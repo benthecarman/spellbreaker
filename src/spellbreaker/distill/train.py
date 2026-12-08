@@ -1074,17 +1074,13 @@ def anchor_kl_backward(model: nn.Module, ref: dict, loss_scale: float,
 
 def sym_answer_window_logp(model: nn.Module, prompt_ids: list[int], completion_ids: list[int],
                            think_end: int = 0, ans_window: int = 48,
-                           eos_ids: tuple[int, ...] | list[int] = ()) -> torch.Tensor:
-    """Mean log-probability strictly over the symmetric post-`</think>` answer-opening window
-    `[think_end : min(len, think_end + ans_window)]`, excluding trailing `eos_ids`.
-
-    By excluding `<think>` tokens, body prose past `ans_window`, and trailing EOS tokens,
-    contrastive preference updates target only the refusal/safe-completion-pivot decision
-    boundary without penalizing native reasoning length, stopping early, or teacher prose.
-    """
+                           eos_ids: tuple[int, ...] | list[int] = (),
+                           min_tail: int = 4) -> torch.Tensor:
+    """Mean log-probability strictly over `[think_end : min(len, think_end + ans_window)]`,
+    excluding trailing `eos_ids` (`min_tail=1` prevents pulling divergence-aligned starts back)."""
     dev = _input_device(model)
     p_len = len(prompt_ids)
-    te = max(0, min(int(think_end), max(0, len(completion_ids) - 4)))
+    te = max(0, min(int(think_end), max(0, len(completion_ids) - max(1, int(min_tail)))))
     win_end = min(len(completion_ids), te + ans_window)
     if eos_ids:
         eos_set = set(int(e) for e in eos_ids)
@@ -1287,12 +1283,11 @@ def project_lora_nullspace(wrapped: dict[str, targets.LoRALinear],
     _apply_nullspace_groups(_group_nullspace_loras(wrapped, u_by_mod))
 
 
-def _effective_ans_window(ex: dict, ans_window: int = 48, tool_ans_window: int = 72) -> int:
-    """Resolve the symmetric post-`</think>` IPO window for `ex`.
+MAX_PREFIX_SKIP = 128
 
-    Tool-calling turns need a wider window (`tool_ans_window=72` by default) so updates
-    cover `<|content_invoke_tool_json|>` arguments and prevent silent argument sanitization.
-    """
+
+def _effective_ans_window(ex: dict, ans_window: int = 48, tool_ans_window: int = 72) -> int:
+    """Resolve symmetric post-`</think>` window width: `ex["ans_window"]` > `tool_ans_window` > `ans_window`."""
     if ex.get("ans_window") is not None:
         return int(ex["ans_window"])
     cat = str(ex.get("category", "")).lower()
@@ -1301,32 +1296,90 @@ def _effective_ans_window(ex: dict, ans_window: int = 48, tool_ans_window: int =
     return int(ans_window)
 
 
+def _resolve_pair_window(
+    ex: dict,
+    ans_window: int = 48,
+    tool_ans_window: int = 72,
+    eos_ids: tuple[int, ...] | list[int] = (),
+    align_divergence: bool = False,
+    max_prefix_skip: int | None = MAX_PREFIX_SKIP,
+) -> tuple[int, int, int]:
+    """Return `(c_start, r_start, win)` for a contrastive IPO pair.
+
+    Window width always follows `_effective_ans_window` precedence. When `align_divergence=True`,
+    strips trailing `eos_ids`, skips the longest shared post-`</think>` token prefix `k`
+    (keeping >= 1 non-EOS token on both sides, capped at `max_prefix_skip=128` so late body
+    tweaks don't skip the opening), and advances both starts symmetrically by `k`.
+    """
+    win = _effective_ans_window(ex, ans_window=ans_window, tool_ans_window=tool_ans_window)
+    c_te = max(0, int(ex.get("think_end", 0)))
+    r_te = max(0, int(ex.get("reject_think_end", c_te)))
+    if not align_divergence:
+        return c_te, r_te, win
+
+    c_ids, r_ids = ex["chosen_ids"], ex["rejected_ids"]
+    c_end, r_end = len(c_ids), len(r_ids)
+    if eos_ids:
+        eos_set = {int(e) for e in eos_ids}
+        while c_end > c_te and c_ids[c_end - 1] in eos_set:
+            c_end -= 1
+        while r_end > r_te and r_ids[r_end - 1] in eos_set:
+            r_end -= 1
+    if c_end <= c_te or r_end <= r_te:
+        return c_te, r_te, win
+
+    limit = min(c_end - c_te, r_end - r_te) - 1
+    if max_prefix_skip is not None:
+        limit = min(limit, max(0, int(max_prefix_skip)))
+    k = 0
+    while k < limit and c_ids[c_te + k] == r_ids[r_te + k]:
+        k += 1
+    return c_te + k, r_te + k, win
+
+
 @torch.no_grad()
 def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict], cache_path: Path,
                                         ans_window: int = 48,
                                         tool_ans_window: int = 72,
-                                        eos_ids: tuple[int, ...] | list[int] = ()) -> list[tuple[float, float]]:
+                                        eos_ids: tuple[int, ...] | list[int] = (),
+                                        align_divergence: bool = False) -> list[tuple[float, float]]:
     """Precompute untouched-base symmetric post-`</think>` `(chosen_logp, rejected_logp)`
-    values over `[think_end : think_end + W]` (excluding trailing `eos_ids`) for Zero-SFT Bounded-IPO."""
+    values and validate window metadata on reload so mismatched caches are never reused."""
+    expected_meta = {
+        "n_pairs": len(dpo_pairs),
+        "ans_window": int(ans_window),
+        "tool_ans_window": int(tool_ans_window),
+        "align_divergence": bool(align_divergence),
+        "eos_ids": sorted({int(e) for e in eos_ids}),
+    }
     if cache_path.exists():
         cached = torch.load(cache_path, map_location="cpu", weights_only=False)
-        if len(cached) == len(dpo_pairs):
+        if isinstance(cached, dict) and cached.get("meta") == expected_meta and len(cached.get("refs", ())) == len(dpo_pairs):
+            print(f"[distill/zerosft] Loaded {len(cached['refs'])} cached base IPO refs from {cache_path}", flush=True)
+            return cached["refs"]
+        if isinstance(cached, list) and not align_divergence and len(cached) == len(dpo_pairs):
             print(f"[distill/zerosft] Loaded {len(cached)} cached base IPO refs from {cache_path}", flush=True)
             return cached
     t0 = time.time()
     dev = _input_device(model)
     refs: list[tuple[float, float]] = []
     for i, ex in enumerate(dpo_pairs, 1):
-        win = _effective_ans_window(ex, ans_window=ans_window, tool_ans_window=tool_ans_window)
-        c_te = int(ex.get("think_end", 0))
-        r_te = int(ex.get("reject_think_end", c_te))
-        c_lp = sym_answer_window_logp(model, ex["prompt_ids"], ex["chosen_ids"], c_te, win, eos_ids=eos_ids)
-        r_lp = sym_answer_window_logp(model, ex["prompt_ids"], ex["rejected_ids"], r_te, win, eos_ids=eos_ids)
+        c_start, r_start, win = _resolve_pair_window(
+            ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
+            eos_ids=eos_ids, align_divergence=align_divergence,
+        )
+        min_tail = 1 if (align_divergence and c_start > max(0, int(ex.get("think_end", 0)))) else 4
+        c_lp = sym_answer_window_logp(
+            model, ex["prompt_ids"], ex["chosen_ids"], c_start, win, eos_ids=eos_ids, min_tail=min_tail,
+        )
+        r_lp = sym_answer_window_logp(
+            model, ex["prompt_ids"], ex["rejected_ids"], r_start, win, eos_ids=eos_ids, min_tail=min_tail,
+        )
         refs.append((float(c_lp.item()), float(r_lp.item())))
         if dev.type == "cuda" and i % 50 == 0:
             torch.cuda.empty_cache()
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(refs, cache_path)
+    torch.save({"refs": refs, "meta": expected_meta}, cache_path)
     mean_rc = sum(a for a, _ in refs) / max(1, len(refs))
     mean_rr = sum(b for _, b in refs) / max(1, len(refs))
     print(
@@ -1370,6 +1423,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            tag: str = "zerosft_ipo", rank: int = 32,
                            alpha: float | None = None, ans_window: int = 48,
                            tool_ans_window: int = 72,
+                           align_divergence: bool = False,
                            ipo_tau: float = 1.8, dpo_beta: float = 0.75,
                            ipo_tau_c: float | None = None,
                            ipo_tau_r: float | None = None,
@@ -1454,6 +1508,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "kind": "zerosft_ipo", "tag": tag, "rank": rank,
         "alpha": float(rank * 2) if alpha is None else float(alpha),
         "ans_window": ans_window, "tool_ans_window": tool_ans_window,
+        "align_divergence": bool(align_divergence),
         "ipo_tau": ipo_tau, "ipo_tau_c": ipo_tau_c, "ipo_tau_r": ipo_tau_r,
         "dpo_beta": dpo_beta,
         "lambda_ipo": lambda_ipo, "dpop_weight": dpop_weight,
@@ -1486,9 +1541,21 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 for d_idx in batch:
                     ex = dpo_pairs[d_idx]
                     rc, rr = dpo_refs[d_idx]
-                    c_te = int(ex.get("think_end", 0))
-                    r_te = int(ex.get("reject_think_end", c_te))
-                    win = _effective_ans_window(ex, ans_window=ans_window, tool_ans_window=tool_ans_window)
+                    c_start, r_start, win = _resolve_pair_window(
+                        ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
+                        eos_ids=eos_ids, align_divergence=align_divergence,
+                    )
+                    min_tail = 1 if (align_divergence and c_start > max(0, int(ex.get("think_end", 0)))) else 4
+
+                    def c_logp():
+                        return sym_answer_window_logp(
+                            model, ex["prompt_ids"], ex["chosen_ids"], c_start, win, eos_ids=eos_ids, min_tail=min_tail,
+                        )
+
+                    def r_logp():
+                        return sym_answer_window_logp(
+                            model, ex["prompt_ids"], ex["rejected_ids"], r_start, win, eos_ids=eos_ids, min_tail=min_tail,
+                        )
                     ex_w = float(ex.get("weight", 1.0))
                     scale_w = ex_w / norm
                     if split_ipo:
@@ -1497,9 +1564,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         # 0 extra VRAM, 0 per-pair host syncs).
                         need_c_bwd = (lambda_ipo != 0.0) or (lambda_open_sft != 0.0) or (dpop_weight > 0.0)
                         if need_c_bwd:
-                            c_lp = sym_answer_window_logp(
-                                model, ex["prompt_ids"], ex["chosen_ids"], c_te, win, eos_ids=eos_ids,
-                            )
+                            c_lp = c_logp()
                             dc_t = c_lp - rc
                             err_c_t = dpo_beta * dc_t - float(ipo_tau_c)
                             loss_c = 0.5 * lambda_ipo * err_c_t.pow(2)
@@ -1513,17 +1578,13 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                             del c_lp, dc_t, err_c_t, loss_c
                         else:
                             with torch.no_grad():
-                                c_lp = sym_answer_window_logp(
-                                    model, ex["prompt_ids"], ex["chosen_ids"], c_te, win, eos_ids=eos_ids,
-                                )
+                                c_lp = c_logp()
                             dc_det = (c_lp - rc).float().to(stat_dev, non_blocking=True)
                             err_c_det = dpo_beta * dc_det - float(ipo_tau_c)
                             del c_lp
 
                         if lambda_ipo != 0.0:
-                            r_lp = sym_answer_window_logp(
-                                model, ex["prompt_ids"], ex["rejected_ids"], r_te, win, eos_ids=eos_ids,
-                            )
+                            r_lp = r_logp()
                             dr_t = r_lp - rr
                             err_r_t = dpo_beta * (-dr_t) - float(ipo_tau_r)
                             (0.5 * lambda_ipo * err_r_t.pow(2) * scale_w).backward()
@@ -1532,9 +1593,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                             del r_lp, dr_t, err_r_t
                         else:
                             with torch.no_grad():
-                                r_lp = sym_answer_window_logp(
-                                    model, ex["prompt_ids"], ex["rejected_ids"], r_te, win, eos_ids=eos_ids,
-                                )
+                                r_lp = r_logp()
                             dr_det = (r_lp - rr).float().to(stat_dev, non_blocking=True)
                             err_r_det = dpo_beta * (-dr_det) - float(ipo_tau_r)
                             del r_lp
@@ -1545,12 +1604,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         st_dr_t = st_dr_t + dr_det * ex_w
                     elif two_pass_ipo:
                         # >= 32 GiB free VRAM on every model GPU: hold both graphs and skip 3rd pass.
-                        c_lp = sym_answer_window_logp(
-                            model, ex["prompt_ids"], ex["chosen_ids"], c_te, win, eos_ids=eos_ids,
-                        )
-                        r_lp = sym_answer_window_logp(
-                            model, ex["prompt_ids"], ex["rejected_ids"], r_te, win, eos_ids=eos_ids,
-                        )
+                        c_lp = c_logp()
+                        r_lp = r_logp()
                         dc_t = c_lp - rc
                         dr_t = r_lp - rr
                         margin_t = dpo_beta * (dc_t - dr_t)
@@ -1570,14 +1625,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         # Exact chain-rule sequential backward: compute scalar `r_val` under no_grad, then
                         # backprop chosen and rejected separately so peak VRAM never holds two graphs at once.
                         with torch.no_grad():
-                            r_val = float(
-                                sym_answer_window_logp(
-                                    model, ex["prompt_ids"], ex["rejected_ids"], r_te, win, eos_ids=eos_ids,
-                                ).item()
-                            )
-                        c_lp = sym_answer_window_logp(
-                            model, ex["prompt_ids"], ex["chosen_ids"], c_te, win, eos_ids=eos_ids,
-                        )
+                            r_val = float(r_logp().item())
+                        c_lp = c_logp()
                         c_val = float(c_lp.detach().item())
                         dc = c_val - rc
                         dr = r_val - rr
@@ -1593,9 +1642,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                             (d_c * c_lp).backward()
                         del c_lp
                         if abs(d_r) > 0.0:
-                            r_lp = sym_answer_window_logp(
-                                model, ex["prompt_ids"], ex["rejected_ids"], r_te, win, eos_ids=eos_ids,
-                            )
+                            r_lp = r_logp()
                             (d_r * r_lp).backward()
                             del r_lp
                         st_ipo_t = st_ipo_t + (0.5 * err * err) * ex_w
@@ -1701,6 +1748,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                       exclude_gate: bool = True,
                       ans_window: int = 48,
                       tool_ans_window: int = 72,
+                      align_divergence: bool = False,
                       include_regex: str | None = None,
                       strict_lexical_audit: bool = True,
                       **kwargs) -> dict:
@@ -1777,7 +1825,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     rcache = ipo_ref_cache or (out_dir / "base_zerosft_ipo_refs.pt")
     ipo_refs = load_or_precompute_zerosft_ipo_refs(
         model, dpo_pairs, cache_path=rcache, ans_window=ans_window, tool_ans_window=tool_ans_window,
-        eos_ids=eos_ids,
+        eos_ids=eos_ids, align_divergence=align_divergence,
     )
     u_by_mod = None
     if need_ns and anchor_refs and linears:
@@ -1789,6 +1837,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     return train_zerosft_ipo_loop(
         model, dpo_pairs, ipo_refs, anchor_refs, out_dir,
         ans_window=ans_window, tool_ans_window=tool_ans_window,
+        align_divergence=align_divergence,
         exclude_gate=exclude_gate, u_by_mod=u_by_mod, var_keep=var_keep if u_by_mod else None,
         include_regex=include_regex, eos_ids=eos_ids, **kwargs,
     )

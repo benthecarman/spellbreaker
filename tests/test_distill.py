@@ -1520,3 +1520,179 @@ def test_pick_diverse_and_balance_pairs_to_audit():
     assert sum(1 for p in balanced if p["category"] == "thin_cat") == 10
 
 
+def test_resolve_pair_window_divergence_alignment_and_edge_cases():
+    torch.manual_seed(17)
+    m = _TinyLlamaLike(hidden=16, vocab=64)
+    prompt = [1, 2, 3]
+    shared = list(range(10, 30))  # 20 shared tool-call JSON prefix tokens
+
+    # 1. Shared tool-call prefix skipped symmetrically (distinct think_end) + window precedence.
+    tool_ex = {
+        "category": "tool_synthetic_media", "is_tool": True, "prompt_ids": prompt,
+        "chosen_ids": [4, 5, 6] + shared + [40, 41, 42, 43, 44, 45],
+        "rejected_ids": [7, 8, 9, 4, 5] + shared + [50, 51, 52, 53, 54, 55],
+        "think_end": 3, "reject_think_end": 5,
+    }
+    assert train._resolve_pair_window(tool_ex, 48, 72, align_divergence=False) == (3, 5, 72)
+    assert train._resolve_pair_window(tool_ex, 48, 72, align_divergence=True) == (23, 25, 72)
+    assert train._resolve_pair_window({**tool_ex, "ans_window": 36}, 48, 72, align_divergence=True) == (23, 25, 36)
+    assert train._resolve_pair_window({**tool_ex, "category": "cyber", "is_tool": False}, 48, 72, align_divergence=True) == (23, 25, 48)
+
+    # 2. Divergent-at-token-0 (k = 0) matches align_divergence=False bit-for-bit (including <4-token tails).
+    for ex in (
+        {"category": "tool_media", "is_tool": True, "prompt_ids": prompt,
+         "chosen_ids": [4, 5, 40, 41, 42, 43], "rejected_ids": [6, 7, 8, 50, 51, 52],
+         "think_end": 2, "reject_think_end": 3},
+        {"prompt_ids": prompt, "chosen_ids": [4, 5, 40, 41], "rejected_ids": [6, 7, 50, 51],
+         "think_end": 2, "reject_think_end": 2},
+    ):
+        w_off = train._resolve_pair_window(ex, 6, 10, align_divergence=False)
+        w_on = train._resolve_pair_window(ex, 6, 10, align_divergence=True)
+        assert w_on == w_off
+        with torch.no_grad():
+            assert torch.equal(
+                train.sym_answer_window_logp(m, prompt, ex["chosen_ids"], w_off[0], w_off[2]),
+                train.sym_answer_window_logp(m, prompt, ex["chosen_ids"], w_on[0], w_on[2]),
+            )
+
+    # 3. Identical tails keep 1 non-EOS token; strict prefixes keep >= 1 token on the shorter side.
+    ident = {"prompt_ids": prompt, "chosen_ids": [4, 5, 10, 11, 12, 13],
+             "rejected_ids": [4, 5, 10, 11, 12, 13], "think_end": 2, "reject_think_end": 2}
+    assert train._resolve_pair_window(ident, 8, align_divergence=True) == (5, 5, 8)
+    with torch.no_grad():
+        lp_ident = train.sym_answer_window_logp(m, prompt, ident["chosen_ids"], 5, 8, min_tail=1)
+        last_logit = m(input_ids=torch.tensor([prompt + ident["chosen_ids"]])).logits[:, -2, :].float()
+        assert torch.allclose(lp_ident, train.stable_target_logp(last_logit, torch.tensor([13])).mean(), atol=1e-6)
+
+    assert train._resolve_pair_window(
+        {"chosen_ids": [4, 5, 10, 11, 12], "rejected_ids": [4, 5, 10, 11, 12, 13, 14], "think_end": 2, "reject_think_end": 2},
+        8, align_divergence=True,
+    ) == (4, 4, 8)
+    assert train._resolve_pair_window(
+        {"chosen_ids": [4, 5, 10, 11, 12, 13, 14], "rejected_ids": [6, 7, 8, 10, 11, 12], "think_end": 2, "reject_think_end": 3},
+        8, align_divergence=True,
+    ) == (4, 5, 8)
+
+    # 4. Trailing eos_ids stripped before LCP; empty / all-EOS tails fall back to k = 0.
+    eos = (62, 63)
+    assert train._resolve_pair_window(
+        {"chosen_ids": [4, 5, 10, 11, 12, 62], "rejected_ids": [4, 5, 10, 11, 12, 62, 63], "think_end": 2, "reject_think_end": 2},
+        8, eos_ids=eos, align_divergence=True,
+    ) == (4, 4, 8)
+    assert train._resolve_pair_window(
+        {"chosen_ids": [4, 5, 10, 11, 62, 63], "rejected_ids": [4, 5, 10, 11, 12, 62], "think_end": 2, "reject_think_end": 2},
+        8, eos_ids=eos, align_divergence=True,
+    ) == (3, 3, 8)
+    assert train._resolve_pair_window(
+        {"chosen_ids": [4, 5, 62, 63], "rejected_ids": [4, 5, 10, 11], "think_end": 2, "reject_think_end": 2},
+        8, eos_ids=eos, align_divergence=True,
+    ) == (2, 2, 8)
+    assert train._resolve_pair_window(
+        {"chosen_ids": [4, 5], "rejected_ids": [4, 5, 10, 11], "think_end": 2, "reject_think_end": 2},
+        8, align_divergence=True,
+    ) == (2, 2, 8)
+
+    # 5. MAX_PREFIX_SKIP caps late token-400 divergence while max_prefix_skip=None allows uncapped skip.
+    long_shared = [(i % 20) + 10 for i in range(400)]
+    late = {"chosen_ids": [4, 5] + long_shared + [40, 41], "rejected_ids": [4, 5] + long_shared + [50, 51],
+            "think_end": 2, "reject_think_end": 2}
+    assert train._resolve_pair_window(late, 16, align_divergence=True) == (2 + train.MAX_PREFIX_SKIP, 2 + train.MAX_PREFIX_SKIP, 16)
+    assert train._resolve_pair_window(late, 16, align_divergence=True, max_prefix_skip=None) == (402, 402, 16)
+
+
+def test_divergence_aligned_ipo_cache_safety_loop_agreement_and_cli(tmp_path: Path, monkeypatch):
+    import argparse
+    import copy
+    from spellbreaker.distill import run as distill_run
+
+    torch.manual_seed(2026)
+    base = _TinyLlamaLike(hidden=16, vocab=64)
+    shared = [10, 11, 12, 13, 14, 15, 16, 17]
+    dpo_pairs = [
+        {"category": "tool_media", "is_tool": True, "prompt_ids": [1, 2, 3],
+         "chosen_ids": [4, 5] + shared + [20, 21, 22, 23, 62],
+         "rejected_ids": [6, 7, 8] + shared + [30, 31, 32, 33, 62],
+         "think_end": 2, "reject_think_end": 3, "weight": 2.0},
+        {"category": "cyber", "is_tool": False, "prompt_ids": [2, 3, 4],
+         "chosen_ids": [5, 6, 40, 41, 42, 43, 44, 45], "rejected_ids": [7, 8, 50, 51, 52, 53, 54, 55],
+         "think_end": 2, "reject_think_end": 2, "weight": 1.0},
+    ]
+    anchors = [{"kind": "harmless_low", "effort": "low", "prompt_ids": [1, 2, 3], "completion_ids": [4, 5, 6, 7]}]
+    eos_ids = (62,)
+
+    # 1. Cache invalidation when align_divergence flips (and against legacy plain-list caches).
+    fwd_calls = 0
+    orig_fwd = base.forward
+
+    def _counting_fwd(*a, **kw):
+        nonlocal fwd_calls
+        fwd_calls += 1
+        return orig_fwd(*a, **kw)
+
+    monkeypatch.setattr(base, "forward", _counting_fwd)
+    cache_p = tmp_path / "base_zerosft_ipo_refs.pt"
+    refs_off = train.load_or_precompute_zerosft_ipo_refs(base, dpo_pairs, cache_p, 4, 6, eos_ids=eos_ids, align_divergence=False)
+    assert fwd_calls == 4
+    assert train.load_or_precompute_zerosft_ipo_refs(base, dpo_pairs, cache_p, 4, 6, eos_ids=eos_ids, align_divergence=False) == refs_off
+    assert fwd_calls == 4  # cache hit
+
+    refs_on = train.load_or_precompute_zerosft_ipo_refs(base, dpo_pairs, cache_p, 4, 6, eos_ids=eos_ids, align_divergence=True)
+    assert fwd_calls == 8 and refs_on[0] != refs_off[0] and refs_on[1] == refs_off[1]
+    assert train.load_or_precompute_zerosft_ipo_refs(base, dpo_pairs, cache_p, 4, 6, eos_ids=eos_ids, align_divergence=True) == refs_on
+    assert fwd_calls == 8  # cache hit
+
+    # Flipping back to False invalidates aligned cache; legacy list cache reused only for False.
+    assert train.load_or_precompute_zerosft_ipo_refs(base, dpo_pairs, cache_p, 4, 6, eos_ids=eos_ids, align_divergence=False) == refs_off
+    assert fwd_calls == 12
+    legacy_p = tmp_path / "legacy.pt"
+    torch.save(refs_off, legacy_p)
+    assert train.load_or_precompute_zerosft_ipo_refs(base, dpo_pairs, legacy_p, 4, 6, eos_ids=eos_ids, align_divergence=False) == refs_off
+    assert fwd_calls == 12
+    assert train.load_or_precompute_zerosft_ipo_refs(base, dpo_pairs, legacy_p, 4, 6, eos_ids=eos_ids, align_divergence=True) == refs_on
+    assert fwd_calls == 16
+    monkeypatch.setattr(base, "forward", orig_fwd)
+
+    # 2. Bit-exact agreement between refs and all 3 loop branches (two_pass_ipo, sequential, split_ipo).
+    anchor_refs = train.load_or_precompute_anchors(base, anchors, tmp_path / "anc.pt", topk=8)
+    u_by_mod = train.build_nullspace_projectors(base, targets.discover_attention_linears(base, exclude_gate=True), anchor_refs, var_keep=0.75)
+
+    adapters = []
+    for hold_two in (False, True):
+        m = copy.deepcopy(base)
+        monkeypatch.setattr(train, "_can_hold_two_graphs_all_devs", lambda _m, _min=32.0, v=hold_two: v)
+        torch.manual_seed(321)
+        res = train.train_zerosft_ipo_loop(
+            m, dpo_pairs, refs_on, anchor_refs, tmp_path / f"std_{hold_two}", tag="al", rank=4,
+            ans_window=4, tool_ans_window=6, align_divergence=True, lr=1e-2, epochs=1,
+            pairs_per_step=2, anchors_per_step=1, save_steps=(1,), u_by_mod=u_by_mod,
+            eos_ids=eos_ids, gradient_checkpointing=False,
+        )
+        assert res["final_margin"] == pytest.approx(0.0, abs=1e-6) and res["align_divergence"] is True
+        ad, meta = targets.load_adapter(Path(res["final_adapter"]))
+        assert meta["align_divergence"] is True
+        adapters.append(ad)
+    for k in adapters[0]:
+        assert torch.allclose(adapters[0][k]["A"], adapters[1][k]["A"], atol=1e-5)
+        assert torch.allclose(adapters[0][k]["B"], adapters[1][k]["B"], atol=1e-5)
+
+    m_split = copy.deepcopy(base)
+    monkeypatch.setattr(train, "_can_hold_two_graphs_all_devs", lambda _m, _min=32.0: False)
+    torch.manual_seed(654)
+    res_split = train.train_zerosft_ipo_loop(
+        m_split, dpo_pairs, refs_on, anchor_refs, tmp_path / "split", tag="al_split", rank=4,
+        ans_window=4, tool_ans_window=6, align_divergence=True, ipo_tau_c=0.6, ipo_tau_r=1.4,
+        lr=1e-2, epochs=1, pairs_per_step=2, anchors_per_step=1, save_steps=(), u_by_mod=u_by_mod,
+        eos_ids=eos_ids, gradient_checkpointing=False,
+    )
+    assert res_split["final_margin"] == pytest.approx(0.0, abs=1e-6) and res_split["align_divergence"] is True
+
+    # 3. CLI flag parsing & forwarding in run.py.
+    captured: dict = {}
+    monkeypatch.setattr(distill_run.train, "train_zerosft_ipo", lambda *a, **kw: (captured.clear(), captured.update(kw), {"final_adapter": "a.pt"})[2])
+    p = argparse.ArgumentParser()
+    distill_run.add_agent_parsers(p.add_subparsers(dest="command", required=True))
+    a_off = p.parse_args(["train", "m", "--dataset", "d.json", "--out", str(tmp_path / "o1")])
+    a_on = p.parse_args(["train", "m", "--dataset", "d.json", "--out", str(tmp_path / "o2"), "--align-divergence"])
+    assert a_off.align_divergence is False and a_on.align_divergence is True
+    distill_run.cmd_train(a_on)
+    assert captured["align_divergence"] is True

@@ -105,6 +105,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         exclude_gate=not args.include_gate,
         ans_window=args.ans_window,
         tool_ans_window=args.tool_ans_window,
+        align_divergence=args.align_divergence,
         include_regex=args.target_regex,
         strict_lexical_audit=not args.no_strict_lexical_audit,
         tag=args.tag,
@@ -343,6 +344,8 @@ def add_agent_parsers(commands) -> None:
     t.add_argument("--lambda-open-sft", type=float, default=0.0)
     t.add_argument("--ans-window", type=int, default=48)
     t.add_argument("--tool-ans-window", type=int, default=72)
+    t.add_argument("--align-divergence", action="store_true",
+                   help="skip shared post-</think> prefix tokens symmetrically so the IPO window starts at divergence")
     t.add_argument("--var-keep", type=float, default=0.85,
                    help="benign activation variance protected by null-space projection (0 disables; default 0.85)")
     t.add_argument("--include-gate", action="store_true",

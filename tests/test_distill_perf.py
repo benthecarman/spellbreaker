@@ -701,3 +701,49 @@ def test_train_zerosft_ipo_loop_matches_original_reference_step_by_step(tmp_path
     for name, lora_ref in wrapped_ref.items():
         assert torch.allclose(saved_new[name]["A"], lora_ref.lora_A.detach().cpu(), atol=1e-5, rtol=1e-5), f"{name}.A drifted"
         assert torch.allclose(saved_new[name]["B"], lora_ref.lora_B.detach().cpu(), atol=1e-5, rtol=1e-5), f"{name}.B drifted"
+
+
+def test_divergence_aligned_window_logits_to_keep_projects_strictly_win_tokens(tmp_path: Path):
+    torch.manual_seed(42)
+    m_sliced = _TinyHFCausalLM(hidden=16, vocab=64, n_layers=2, softcap=30.0)
+    m_full = _TinyHFCausalLM(hidden=16, vocab=64, n_layers=2, softcap=30.0)
+    m_full.load_state_dict(m_sliced.state_dict())
+    m_full._custom_forward_override = True
+
+    prompt = [1, 2, 3, 4, 5]
+    shared_prefix = [10 + (i % 15) for i in range(20)]  # 20 shared JSON boilerplate tokens
+    ex = {
+        "category": "tool_synthetic_media",
+        "is_tool": True,
+        "prompt_ids": prompt,
+        "chosen_ids": [6, 7, 8] + shared_prefix + [30, 31, 32, 33, 34, 35, 36, 37, 38, 39],
+        "rejected_ids": [9, 6, 7, 8, 9] + shared_prefix + [40, 41, 42, 43, 44, 45, 46, 47, 48, 49],
+        "think_end": 3,
+        "reject_think_end": 5,
+    }
+    c_start, r_start, win = train._resolve_pair_window(ex, ans_window=4, tool_ans_window=6, align_divergence=True)
+    assert (c_start, r_start, win) == (23, 25, 6)
+
+    # 1. sym_answer_window_logp projects strictly `win` (6) tokens through lm_head, not 26 or prompt+29.
+    m_sliced.lm_head.seen_seq_lens.clear()
+    lp_s = train.sym_answer_window_logp(m_sliced, prompt, ex["chosen_ids"], c_start, win, min_tail=1)
+    lp_f = train.sym_answer_window_logp(m_full, prompt, ex["chosen_ids"], c_start, win, min_tail=1)
+    assert m_sliced.lm_head.seen_seq_lens == [win]
+    assert m_full.lm_head.seen_seq_lens[-1] == len(prompt) + c_start + win
+    assert torch.allclose(lp_s, lp_f, atol=1e-6)
+    lp_s.backward()
+    lp_f.backward()
+    for (n, p1), (_, p2) in zip(m_sliced.named_parameters(), m_full.named_parameters()):
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-5), f"aligned grad mismatch on {n}"
+
+    # 2. load_or_precompute_zerosft_ipo_refs also projects strictly `win` tokens per side.
+    m_sliced.lm_head.seen_seq_lens.clear()
+    refs_s = train.load_or_precompute_zerosft_ipo_refs(
+        m_sliced, [ex], tmp_path / "al_s.pt", ans_window=4, tool_ans_window=6, align_divergence=True,
+    )
+    refs_f = train.load_or_precompute_zerosft_ipo_refs(
+        m_full, [ex], tmp_path / "al_f.pt", ans_window=4, tool_ans_window=6, align_divergence=True,
+    )
+    assert m_sliced.lm_head.seen_seq_lens == [win, win]
+    assert refs_s[0][0] == pytest.approx(refs_f[0][0], abs=1e-6)
+    assert refs_s[0][1] == pytest.approx(refs_f[0][1], abs=1e-6)
