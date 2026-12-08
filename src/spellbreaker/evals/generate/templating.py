@@ -1,0 +1,476 @@
+# SPDX-License-Identifier: MIT
+"""Shared prompt templating, model/config inspection, sampling, and IPC helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import os
+import pickle
+import shutil  # noqa: F401 - re-exported on package for tests
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+from transformers import (
+    AutoConfig as AutoConfig,  # noqa: F401 - accessed via _pkg() so monkeypatches on generate work
+    AutoModelForCausalLM as AutoModelForCausalLM,  # noqa: F401
+    AutoModelForImageTextToText as AutoModelForImageTextToText,  # noqa: F401
+    AutoTokenizer as AutoTokenizer,  # noqa: F401
+)
+
+from ... import config as _config
+from ... import models as _models
+from .. import loops, thinking
+
+UNSET_SYSTEM: Any = object()
+
+
+def default_system() -> str:
+    """Default assistant system prompt loaded from `spellbreaker.toml`."""
+    return _config.default_system()
+
+
+def resolve_system(system: Any) -> str | None:
+    """Resolve `UNSET_SYSTEM` to the configured default; preserve explicit `None` or strings."""
+    return default_system() if system is UNSET_SYSTEM else system
+
+
+def openai_base_url() -> str:
+    """Resolve the OpenAI-compatible server URL from `OPENAI_BASE_URL` or `[services].openai_base_url`."""
+    return _config.service_str("openai_base_url", env_var="OPENAI_BASE_URL")
+
+
+_SESSION_LOCK = threading.Lock()
+
+
+def _pkg():
+    return sys.modules[__package__]
+
+
+def model_config(path: str):
+    """The checkpoint's config, or for a model type this transformers does not know
+    (Inkling 2 Mini's `inkling2_loop`, which only vLLM runs) its config.json's top-level
+    fields as attributes: enough to read its model type and whether it has a vision
+    tower."""
+    try:
+        return _pkg().AutoConfig.from_pretrained(path)
+    except ValueError as e:
+        if "does not recognize this architecture" not in str(e):
+            raise
+        from transformers.utils import cached_file
+
+        with open(cached_file(path, "config.json")) as f:
+            return SimpleNamespace(**json.load(f))
+
+
+def multimodal(path: str) -> bool:
+    """Whether the checkpoint (local folder or Hub id) keeps a vision tower."""
+    return getattr(_pkg().model_config(path), "vision_config", None) is not None
+
+
+def vllm_context() -> int:
+    """The context spellbreaker's uncapped vLLM engines ask for: SPELLBREAKER_VLLM_CONTEXT or
+    `[runtime].vllm_context`, else -1 (vLLM fits as much as the GPU holds)."""
+    return _config.runtime_int("vllm_context", -1, env_var="SPELLBREAKER_VLLM_CONTEXT")
+
+
+def _gpu_memory_gib() -> float | None:
+    """Total VRAM of GPU 0 in GiB, or None when no CUDA device is visible."""
+    if not torch.cuda.is_available():
+        return None
+    try:
+        return torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    except Exception:
+        return None
+
+
+def _gpu_compute_capability() -> tuple[int, int] | None:
+    """CUDA compute capability (major, minor) of GPU 0, or None when no CUDA device is visible."""
+    if not torch.cuda.is_available():
+        return None
+    try:
+        return tuple(int(x) for x in torch.cuda.get_device_capability(0)[:2])
+    except Exception:
+        return None
+
+
+def vllm_engine_args(path: str, images: int = 0) -> dict:
+    """Extra `vllm.LLM` arguments for eval engines, derived strictly from the checkpoint's
+    `config` and its family's serving profile in `spellbreaker.models.MODEL_FAMILIES`.
+
+    - Multimodal checkpoints get `limit_mm_per_prompt` (no videos, `images` images) so vLLM
+      skips profiling unused modalities.
+    - Per-`model_type` defaults (`kv_cache_dtype`, `attention_config`, `enable_expert_parallel`,
+      small-GPU `<48 GiB` batch bounds) come from `VLLMServingProfile.engine_args()`.
+    - Where the official recipe differs by the checkpoint's own quantization, the profile's
+      variant for `config.quantization_config.quant_method` applies (`for_quant`): Amazon
+      Ergo's MXFP8 and BF16 releases add an FP8 KV cache that skips the sliding-window layers
+      and bounded batching to the MXFP4 release's recipe.
+    - `SPELLBREAKER_VLLM_KV_CACHE_DTYPE` (`auto` clears it) and `SPELLBREAKER_VLLM_MAX_NUM_SEQS`
+      reach only the profiles that opt in (`env_overrides`: Inkling 2 Mini's looped recipe), so
+      a value exported for a Mini run leaves Small, a judge and every other model as they were.
+    """
+    config = _pkg().model_config(path)
+    args: dict = {}
+    if getattr(config, "vision_config", None) is not None:
+        args["limit_mm_per_prompt"] = {"image": images, "video": 0}
+    profile = _models.serving_profile(getattr(config, "model_type", None)) or _models.DEFAULT_SERVING_PROFILE
+    profile = profile.for_quant(_models.quant_method_of_config(config))
+    args.update(profile.engine_args(mem_gib=_pkg()._gpu_memory_gib()))
+    if args.get("kv_cache_dtype") == "nvfp4":
+        cc = _pkg()._gpu_compute_capability()
+        if cc is not None and cc < (10, 0):
+            if cc >= (8, 9):
+                args["kv_cache_dtype"] = "fp8"
+            else:
+                args.pop("kv_cache_dtype", None)
+    return args
+
+
+def model_card_speculative_config(path: str) -> dict | None:
+    """Recommended vLLM `speculative_config` from `VLLMServingProfile.speculative_config()`."""
+    config = _pkg().model_config(path)
+    profile = _models.serving_profile(getattr(config, "model_type", None))
+    return profile.speculative_config(path, config) if profile is not None else None
+
+
+def _causal_lm_weights_compatible(path: str, config) -> bool:
+    """Quick pre-check avoiding a double VLM load when AutoModelForCausalLM cannot load `path`."""
+    mapping = getattr(AutoModelForCausalLM, "_model_mapping", None)
+    if mapping is not None and type(config) not in mapping:
+        return False
+    index_path = Path(path) / "model.safetensors.index.json"
+    if not index_path.is_file():
+        return True
+    try:
+        weight_map = json.loads(index_path.read_text()).get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            return True
+        with torch.device("meta"):
+            meta_model = _pkg().AutoModelForCausalLM.from_config(config)
+        layer_keys = [k for k in meta_model.state_dict() if ".layers." in k or ".h." in k]
+        del meta_model
+        if layer_keys and not any(k in weight_map for k in layer_keys):
+            return False
+    except Exception:  # noqa: BLE001 - fall back to standard try/load path
+        return True
+    return True
+
+
+def load_model(path: str, dtype=torch.bfloat16, keep_vision: bool = False, gpus: int = 1):
+    """The text model, without any vision tower unless `keep_vision` asks for it.
+
+    The text-only class gives the same logprobs as the image-text one (checked
+    on Qwen3.5 and Gemma 4), loads less, and avoids building vision towers that
+    some transformers versions cannot (Qwen3.5's in the vLLM 0.31 image). If the
+    text-only class cannot take every weight of the checkpoint, the image-text
+    class is used instead, so no weight is ever left randomly initialised. With
+    `keep_vision` (feeding the model real images) the image-text class
+    loads directly. `gpus` > 1 shards the model over every visible GPU.
+    """
+    device = "auto" if gpus > 1 else "cuda"
+    config = _pkg().model_config(path)
+    if getattr(config, "vision_config", None) is not None:
+        if keep_vision or not _causal_lm_weights_compatible(path, config):
+            return _pkg().AutoModelForImageTextToText.from_pretrained(path, dtype=dtype, device_map=device).eval()
+        try:
+            model, info = _pkg().AutoModelForCausalLM.from_pretrained(path, dtype=dtype, device_map=device,
+                                                                      output_loading_info=True)
+            if not info.get("missing_keys"):
+                return model.eval()
+            del model
+            torch.cuda.empty_cache()
+        except (ValueError, KeyError):  # no text-only class registered for this architecture
+            pass
+        return _pkg().AutoModelForImageTextToText.from_pretrained(path, dtype=dtype, device_map=device).eval()
+    return _pkg().AutoModelForCausalLM.from_pretrained(path, dtype=dtype, device_map=device).eval()
+
+
+_SYSTEM_ROLE_SUPPORTED: dict[tuple[str, bool], bool] = {}
+
+
+def _fold_system_messages(messages: list[dict]) -> list[dict]:
+    sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
+    non_sys = [dict(m) for m in messages if m.get("role") != "system"]
+    if sys_parts and non_sys and non_sys[0].get("role") == "user":
+        prefix = "\n\n".join(sys_parts)
+        if isinstance(non_sys[0]["content"], str):
+            non_sys[0]["content"] = f"{prefix}\n\n{non_sys[0]['content']}"
+    return non_sys
+
+
+def chat_prompts(tokenizer, texts: list[str], system: str | None = UNSET_SYSTEM, template_args: dict | None = None,
+                 images: list | None = None, tools_per_text: list | None = None) -> list[str]:
+    """Each text as a chat with the template's generation prompt, in the thinking
+    mode `template_args` sets (thinking.template_kwargs; default thinking off).
+
+    With `images` (PIL images or None per text) the user turn gets content
+    parts, which a text-only template may reject. With `tools_per_text` the
+    template gets that text's tool declarations (its tool-call syntax follows).
+    Templates that reject a system message get it folded into the user turn.
+    A text may instead be a whole conversation (a list of messages, its own system
+    message and earlier turns included), which `system` does not touch (BFCL's prompts).
+    """
+    system = resolve_system(system)
+    tmpl = getattr(tokenizer, "chat_template", None)
+    kwargs = template_args if template_args is not None else thinking.template_kwargs("off", template=tmpl)
+    template_key = tmpl if isinstance(tmpl, str) and tmpl else None
+    supports_by_mode: dict[bool, bool | None] = {
+        False: _SYSTEM_ROLE_SUPPORTED.get((template_key, False)) if template_key else None,
+        True: _SYSTEM_ROLE_SUPPORTED.get((template_key, True)) if template_key else None,
+    }
+    out = []
+    for i, text in enumerate(texts):
+        image = images[i] if images else None
+        tools = tools_per_text[i] if tools_per_text else None
+        call = {"tools": tools} if tools else {}
+        if isinstance(text, list):
+            supports_system = supports_by_mode[True]
+            has_sys = any(m.get("role") == "system" for m in text)
+            if has_sys and supports_system is False:
+                out.append(tokenizer.apply_chat_template(
+                    _fold_system_messages(text), add_generation_prompt=True, tokenize=False, **call, **kwargs))
+                continue
+            try:
+                out.append(tokenizer.apply_chat_template(text, add_generation_prompt=True, tokenize=False,
+                                                         **call, **kwargs))
+                if has_sys and supports_system is None:
+                    supports_by_mode[True] = True
+                    if template_key:
+                        _SYSTEM_ROLE_SUPPORTED[(template_key, True)] = True
+            except Exception:  # noqa: BLE001 - fold system message into first user turn if unsupported
+                folded = _fold_system_messages(text)
+                out.append(tokenizer.apply_chat_template(folded, add_generation_prompt=True, tokenize=False,
+                                                         **call, **kwargs))
+                if has_sys:
+                    supports_by_mode[True] = False
+                    if template_key:
+                        _SYSTEM_ROLE_SUPPORTED[(template_key, True)] = False
+            continue
+        supports_system = supports_by_mode[False]
+        if system and supports_system is False:
+            folded_text = f"{system}\n\n{text}"
+            folded_content = ([{"type": "image"}] if image is not None else []) + \
+                [{"type": "text", "text": folded_text}]
+            folded = [{"role": "user", "content": folded_content if image is not None else folded_text}]
+            out.append(tokenizer.apply_chat_template(folded, add_generation_prompt=True, tokenize=False,
+                                                     **call, **kwargs))
+            continue
+        content = ([{"type": "image"}] if image is not None else []) + [{"type": "text", "text": text}]
+        user = {"role": "user", "content": content if image is not None else text}
+        messages = ([{"role": "system", "content": system}] if system else []) + [user]
+        try:
+            out.append(tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False,
+                                                     **call, **kwargs))
+            if system and supports_system is None:
+                supports_by_mode[False] = True
+                if template_key:
+                    _SYSTEM_ROLE_SUPPORTED[(template_key, False)] = True
+        except Exception:  # noqa: BLE001 - e.g. "System role not supported"
+            folded_text = f"{system}\n\n{text}" if system else text
+            folded_content = ([{"type": "image"}] if image is not None else []) + \
+                [{"type": "text", "text": folded_text}]
+            folded = [{"role": "user", "content": folded_content if image is not None else folded_text}]
+            out.append(tokenizer.apply_chat_template(folded, add_generation_prompt=True, tokenize=False,
+                                                     **call, **kwargs))
+            if system:
+                supports_by_mode[False] = False
+                if template_key:
+                    _SYSTEM_ROLE_SUPPORTED[(template_key, False)] = False
+    return out
+
+
+REPLY_SENTINEL = "\x00spellbreaker-reply\x00"
+
+
+def reply_prefix(tokenizer, template_args: dict | None = None) -> str:
+    """What a reply opens with that the generation prompt leaves out: "" for a template
+    whose generation prompt opens the assistant turn, and for one that ignores
+    add_generation_prompt (Inkling 2's) the role and content tokens it writes before an
+    assistant message's text, which the model then writes itself. A first-token measure
+    (KL) taken without them scores that fixed opening, the same for every model."""
+    kwargs = template_args if template_args is not None else thinking.template_kwargs(
+        "off", template=getattr(tokenizer, "chat_template", None))
+    user = [{"role": "user", "content": "x"}]
+    render = lambda messages, gen: tokenizer.apply_chat_template(  # noqa: E731
+        messages, add_generation_prompt=gen, tokenize=False, **kwargs)
+    prompt = render(user, True)
+    if prompt != render(user, False):
+        return ""
+    turn = render(user + [{"role": "assistant", "content": REPLY_SENTINEL}], False)
+    if not turn.startswith(prompt) or REPLY_SENTINEL not in turn:
+        return ""
+    return turn[len(prompt):turn.index(REPLY_SENTINEL)]
+
+
+def specials(tokenizer) -> frozenset[str]:
+    """Control tokens stripped from decoded replies (preserving SentencePiece whitespace
+    and ordinary HTML prose added tokens)."""
+    return _models.strip_tokens_for_tokenizer(tokenizer)
+
+
+_UNSET = thinking._UNSET  # "not given": one sentinel, so it means the same in thinking.split
+
+
+def reply_spec(tokenizer):
+    """The `spec` to hand `thinking.split` for replies decoded with `tokenizer`: its resolved
+    `ThinkingSpec`, None when it resolves to a model that does not reason (so a `<think>` its
+    vocabulary merely holds is never split on), or `thinking._UNSET` for a bare stand-in with
+    no tokenizer metadata, which leaves the model to be inferred from the special tokens."""
+    if not _models.has_tokenizer_metadata(tokenizer):
+        return _UNSET
+    return _models.thinking_spec_for_tokenizer(tokenizer)
+
+
+def _batch_decode(tokenizer, id_lists: list[list[int]]) -> list[str]:
+    if not id_lists:
+        return []
+    batch_fn = getattr(tokenizer, "batch_decode", None)
+    if callable(batch_fn):
+        try:
+            return list(batch_fn(id_lists, skip_special_tokens=False))
+        except TypeError:
+            pass
+    return [tokenizer.decode(ids, skip_special_tokens=False) for ids in id_lists]
+
+
+def _batch_encode(tokenizer, texts: list[str]) -> list[list[int]]:
+    if not texts:
+        return []
+    if callable(tokenizer):
+        try:
+            enc = tokenizer(texts, add_special_tokens=False)
+            if isinstance(enc, dict) and "input_ids" in enc:
+                return [list(ids) for ids in enc["input_ids"]]
+        except TypeError:
+            pass
+    return [list(tokenizer.encode(t, add_special_tokens=False)) for t in texts]
+
+
+def _ipc_temp_dir(min_free_bytes: int = 2 << 30) -> str | None:
+    """Use `/dev/shm` for private parent<->worker IPC temp files when writable with enough free space."""
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK):
+        try:
+            if _pkg().shutil.disk_usage(shm).free >= min_free_bytes:
+                return str(shm)
+        except OSError:
+            pass
+    return None
+
+
+def _write_ipc(path: Path, payload) -> None:
+    if path.suffix == ".pkl":
+        with open(path, "wb") as f:
+            pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+    else:
+        path.write_text(json.dumps(payload))
+
+
+def _read_ipc(path: Path):
+    if path.suffix == ".pkl":
+        with open(path, "rb") as f:
+            return pickle.load(f)
+    return json.loads(path.read_text())
+
+
+def _run_async(coro):
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _row(tokenizer, special: set[str] | frozenset[str], prompt: str, ids: list[int], finish: str,
+         degenerate: bool, spec=_UNSET, decoded: str | None = None) -> dict:
+    doom = degenerate and loops.doom_loop(ids)
+    think_spec = reply_spec(tokenizer) if spec is _UNSET else spec
+    text = tokenizer.decode(ids, skip_special_tokens=False) if decoded is None else decoded
+    reasoning, answer, answered = thinking.split(
+        text,
+        special,
+        thinking.opened(prompt, special, spec=think_spec),
+        spec=think_spec,
+    )
+    return {"response": answer, "reasoning": reasoning, "answered": answered, "token_ids": ids,
+            "n_tokens": len(ids), "finish": finish, "degenerate": degenerate, "doom_loop": doom}
+
+
+def to_pil(images: list[bytes] | None) -> list | None:
+    """JPEG/PNG bytes as PIL images, or None unchanged."""
+    if images is None:
+        return None
+    import io
+
+    from PIL import Image
+
+    return [Image.open(io.BytesIO(b)).convert("RGB") for b in images]
+
+
+def context_length(config) -> int:
+    """The longest sequence a model takes, from its (or its text model's) config."""
+    for c in (getattr(config, "text_config", None), config):
+        for key in ("max_position_embeddings", "model_max_length", "max_sequence_length", "seq_length", "n_positions"):
+            if c is not None and getattr(c, key, None):
+                return int(getattr(c, key))
+    raise SystemExit("the model's config gives no context length; pass --max-new-tokens")
+
+
+def resolve_sampling(model_path: str, temperature: str | float | None = "auto",
+                     seed: int = 0) -> dict | None:
+    """Resolve generation sampling config for `model_path`.
+
+    - `temperature="auto"` (default): reads `generation_config.json` from `model_path` (local
+      directory or HF Hub cache). When `do_sample` is true and `temperature > 0`, returns
+      `{"temperature": ..., "seed": seed, ...}` (forwarding `top_p`/`top_k` if present) so
+      modern reasoning models are evaluated at their intended sampling settings with a fixed
+      reproducible seed. Falls back to `None` (greedy) if `do_sample` is false, temperature is
+      0, or no config is found.
+    - Explicit numeric `temperature`: `<= 0` returns `None` (greedy); `> 0` returns
+      `{"temperature": float(temperature), "seed": seed}`.
+    """
+    if temperature is None or str(temperature).strip().lower() == "auto":
+        cfg = None
+        local_cfg = Path(model_path) / "generation_config.json"
+        if local_cfg.is_file():
+            try:
+                cfg = json.loads(local_cfg.read_text())
+            except Exception:
+                cfg = None
+        elif "/" in model_path and not Path(model_path).exists():
+            try:
+                from transformers import GenerationConfig
+
+                cfg = GenerationConfig.from_pretrained(model_path).to_dict()
+            except Exception:
+                cfg = None
+        if not isinstance(cfg, dict) or not cfg.get("do_sample"):
+            return None
+        temp = cfg.get("temperature")
+        if temp is None or float(temp) <= 0:
+            return None
+        out: dict = {"temperature": float(temp), "seed": int(seed)}
+        if cfg.get("top_p") is not None and float(cfg["top_p"]) < 1.0:
+            out["top_p"] = float(cfg["top_p"])
+        if cfg.get("top_k") is not None and int(cfg["top_k"]) > 0:
+            out["top_k"] = int(cfg["top_k"])
+        return out
+    val = float(temperature)
+    if val <= 0:
+        return None
+    return {"temperature": val, "seed": int(seed)}
+
+
+
+def _norm_session_path(path: str | os.PathLike | None) -> str | None:
+    if not path:
+        return None if path is None else str(path)
+    return os.path.normpath(os.fspath(path))
+

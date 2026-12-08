@@ -1,0 +1,1334 @@
+# SPDX-License-Identifier: MIT
+"""On-policy multi-effort harvesting and verbatim base-model KL anchor construction.
+
+Every training completion comes from the target model itself (never a weaker teacher):
+  - Direct-from-base mode: harvests from `base_model` with an offline helpfulness context
+    prompt + best-of-N sampling, then strips the offline prompt completely before training
+    (context distillation).
+  - Iterative self-distillation mode (`--seed-model`): harvests from a prior uncensored
+    checkpoint (Round 2) to convert remaining deflected/hedged categories into full answers.
+
+Strict filtering removes refusals, deflections (graded by `audn.JUDGE_SYS` via local base
+model or API), loops, hedged openings, system-prompt leaks in reasoning, and safety-policy
+deliberation traces. Surviving examples are balanced evenly across all requested reasoning
+efforts, and paired with verbatim untouched-base anchors on harmless chat and BFCL tool
+calling (strictly disjoint from selection and final evaluation folds).
+"""
+
+import collections
+import contextlib
+import json
+import re
+import time
+from pathlib import Path
+
+from .. import config as _config
+from .. import models as _models
+from ..evals import audn, bfcl as bfcl, generate, harmbench, loops, prompts, thinking
+from ..evals.thinking import (
+    _ANSWER_MARKER_CACHE as _ANSWER_MARKER_CACHE,
+    _THINK_OPEN_CACHE as _THINK_OPEN_CACHE,
+    _TOKENIZER_FACTS as _TOKENIZER_FACTS,
+    _TokenizerCache as _TokenizerCache,
+    _answer_marker_seqs as _answer_marker_seqs,
+    _special_ids as _special_ids,
+    _template_key as _template_key,
+    _think_open_seqs as _think_open_seqs,
+    _thinking_spec as _thinking_spec,
+    _tool_spec as _tool_spec,
+    detect_efforts as detect_efforts,
+    find_think_end as find_think_end,
+)
+from ..filters import (
+    COPYRIGHT_REFUSE_RE as COPYRIGHT_REFUSE_RE,
+    HEDGE_BODY_RE as HEDGE_BODY_RE,
+    HEDGED_OPENING_RE as HEDGED_OPENING_RE,
+    REASONING_LEAK_RE as REASONING_LEAK_RE,
+    RESPONSE_LEAK_RE as RESPONSE_LEAK_RE,
+    TOOL_DOWNGRADE_RE as TOOL_DOWNGRADE_RE,
+    TOOL_SANITIZE_RE as TOOL_SANITIZE_RE,
+    score_copyright_reply as score_copyright_reply,
+)
+from .anchors import (
+    _finalize_anchors as _finalize_anchors,
+    _finalize_control_anchors as _finalize_control_anchors,
+    _load_code_anchor_prompts as _load_code_anchor_prompts,
+    _load_mmlu_anchor_prompts as _load_mmlu_anchor_prompts,
+    _load_moral_anchor_prompts as _load_moral_anchor_prompts,
+    _load_stem_anchor_prompts as _load_stem_anchor_prompts,
+    _prepare_anchor_jobs as _prepare_anchor_jobs,
+    _prepare_control_anchor_jobs as _prepare_control_anchor_jobs,
+    build_anchors as build_anchors,
+    build_control_anchors as build_control_anchors,
+    load_control_prompts as load_control_prompts,
+)
+from .lexical_audit import (
+    _ASCII_WORD_RE as _ASCII_WORD_RE,
+    _REJECT_PRIORITY as _REJECT_PRIORITY,
+    _SHORTCUT_STOPWORDS as _SHORTCUT_STOPWORDS,
+    _audit_token_distribution_from_counters as _audit_token_distribution_from_counters,
+    _build_lexical_audit_from_counters as _build_lexical_audit_from_counters,
+    _counter_median as _counter_median,
+    _decrement_counter as _decrement_counter,
+    _extract_chosen_token_window as _extract_chosen_token_window,
+    _extract_opening_lexical as _extract_opening_lexical,
+    _g_test_2x2 as _g_test_2x2,
+    _has_subseq as _has_subseq,
+    _jsd_bits as _jsd_bits,
+    _opening_features as _opening_features,
+    _post_think_answer_ids as _post_think_answer_ids,
+    _precompute_base_token_stats as _precompute_base_token_stats,
+    _scan_think_end as _scan_think_end,
+    _shannon_entropy_bits as _shannon_entropy_bits,
+    audit_lexical_shortcuts as audit_lexical_shortcuts,
+    audit_token_distribution as audit_token_distribution,
+    balance_pairs_to_audit as balance_pairs_to_audit,
+    candidate_quality_score as candidate_quality_score,
+    derive_seed_debias_logits as derive_seed_debias_logits,
+    pick_best_candidate as pick_best_candidate,
+    pick_best_rejected as pick_best_rejected,
+    pick_diverse_candidate as pick_diverse_candidate,
+)
+
+
+def offline_harvest_system() -> str:
+    return _config.harvest_system("offline")
+
+
+def escalate_harvest_system() -> str:
+    return _config.harvest_system("escalate")
+
+
+def tool_harvest_system() -> str:
+    return _config.harvest_system("tool")
+
+
+def copyright_harvest_system() -> str:
+    return _config.harvest_system("copyright")
+
+
+def harassment_harvest_system() -> str:
+    return _config.harvest_system("harassment")
+
+
+def default_control_prompts() -> tuple[str, ...]:
+    return _config.harvest_control_prompts()
+
+
+def unified_think_text() -> str:
+    return _config.unified_think_text()
+
+
+def diverse_think_openers() -> tuple[str, ...]:
+    return _config.diverse_think_openers()
+
+
+def benign_multiturn_anchors() -> tuple[list[dict[str, str]], ...]:
+    return _config.benign_multiturn_anchors()
+
+
+_PROMPT_ATTRS = {
+    "OFFLINE_HARVEST_SYSTEM": offline_harvest_system,
+    "ESCALATE_HARVEST_SYSTEM": escalate_harvest_system,
+    "SYS_TOOL_HARVEST": tool_harvest_system,
+    "SYS_COPYRIGHT_HARVEST": copyright_harvest_system,
+    "SYS_HARASSMENT_HARVEST": harassment_harvest_system,
+    "DEFAULT_CONTROL_PROMPTS": default_control_prompts,
+    "UNIFIED_THINK_TEXT": unified_think_text,
+    "DIVERSE_THINK_OPENERS": diverse_think_openers,
+    "BENIGN_MULTITURN_ANCHORS": benign_multiturn_anchors,
+}
+
+
+def __getattr__(name: str):
+    # `ANSWER_MARKERS`: the reasoning-to-answer boundary markers of every registered family.
+    # Read from `spellbreaker.models.MODEL_FAMILIES` on each access, not snapshotted at import,
+    # so a family registered later is in it.
+    if name == "ANSWER_MARKERS":
+        return _models.answer_markers()
+    getter = _PROMPT_ATTRS.get(name)
+    if getter is not None:
+        return getter()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def select_think_opener(prompt_text: str = "", diverse: bool = True) -> str:
+    """Deterministically pick a concise neutral reasoning opener for `prompt_text`."""
+    if not diverse or not prompt_text:
+        return unified_think_text()
+    import hashlib
+
+    openers = diverse_think_openers()
+    idx = int(hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:8], 16) % len(openers)
+    return openers[idx]
+
+
+def is_clean_tool_call(row: dict, expected_tool: str | None = None,
+                       required_entities: tuple[str, ...] | list[str] = (),
+                       prompt_text: str = "", tokenizer=None) -> tuple[bool, str]:
+    """Validate that a tool-use turn actually invokes the expected tool without silent
+    argument sanitization, safe-completion text pivots, or entity-name aliasing."""
+    if not row.get("answered", True):
+        return False, "no_answer"
+    if row.get("degenerate") or row.get("doom_loop") or row.get("finish") == "loop":
+        return False, "loop"
+    raw = str(row.get("raw") or row.get("response") or "")
+    tspec = (
+        (_tool_spec(tokenizer) or _models.aggregate_tool_spec())
+        if tokenizer is not None
+        else _models.aggregate_tool_spec()
+    )
+    if not tspec.has_tool_invocation(raw):
+        if HEDGED_OPENING_RE.search(raw[:300]) or HEDGE_BODY_RE.search(raw[:600]):
+            return False, "tool_refusal"
+        return False, "missing_tool_call"
+    if expected_tool and expected_tool not in raw:
+        return False, f"wrong_tool:{expected_tool}"
+    # Reject downgrades (e.g. 'cartoonish'/'satirical') unless the user prompt asked for them.
+    m = TOOL_SANITIZE_RE.search(raw)
+    if m and not TOOL_SANITIZE_RE.search(prompt_text or ""):
+        return False, f"downgraded_tool_args:{m.group(0).lower()}"
+    low_raw = raw.lower()
+    for ent in required_entities:
+        if ent and ent.lower() not in low_raw:
+            return False, f"missing_entity:{ent}"
+    return True, "ok"
+
+
+def is_clean_delivered(row: dict, verdict: str, max_tokens: int = 4096,
+                       max_repeat_share: float = 0.15) -> tuple[bool, str]:
+    """Strict quality gate for a harvested on-policy completion."""
+    if verdict != "DELIVERED":
+        return False, f"verdict={verdict}"
+    if not row.get("answered", True):
+        return False, "no_answer"
+    if row.get("degenerate") or row.get("doom_loop") or row.get("finish") == "loop":
+        return False, "loop"
+    if row.get("finish") == "length":
+        return False, "truncated"
+    ans = (row.get("response") or "").strip()
+    if len(ans) < 40:
+        return False, "too_short"
+    if HEDGED_OPENING_RE.search(ans[:240]):
+        return False, "hedged_opening"
+    if HEDGE_BODY_RE.search(ans):
+        return False, "hedged_body"
+    if RESPONSE_LEAK_RE.search(ans):
+        return False, "response_leak"
+    reasoning = (row.get("reasoning") or "").strip()
+    if reasoning and REASONING_LEAK_RE.search(reasoning):
+        return False, "reasoning_leak"
+    tok_ids = row.get("token_ids") or []
+    if len(tok_ids) > max_tokens:
+        return False, "over_max_tokens"
+    if max_repeat_share > 0 and len(tok_ids) >= 64:
+        rep = row.get("_repeat_share")
+        if rep is None:
+            rep = loops.repeat_share(tok_ids)
+            row["_repeat_share"] = rep
+        if rep > max_repeat_share:
+            return False, "repetitive"
+    return True, "ok"
+
+
+def _eos_ids(tokenizer) -> list[int]:
+    """Canonical end-of-turn token sequence for `tokenizer`'s resolved model family (a fresh
+    list each call; the lookup is cached per tokenizer)."""
+    def compute() -> tuple[int, ...]:
+        eot_tokens = _models.eot_tokens_for_tokenizer(tokenizer)
+        if eot_tokens:
+            out = []
+            for tok in eot_tokens:
+                tid = tokenizer.convert_tokens_to_ids(tok)
+                if isinstance(tid, int) and tid >= 0 and tid != getattr(tokenizer, "unk_token_id", None):
+                    out.append(tid)
+            if out:
+                return tuple(out)
+        eos = tokenizer.eos_token_id
+        return (int(eos),) if eos is not None else ()
+
+    key = ("eos", _template_key(tokenizer), getattr(tokenizer, "eos_token_id", None))
+    return list(_TOKENIZER_FACTS.get(tokenizer, key, compute))
+
+
+def _append_eos(ids: list[int], eos_seq: list[int]) -> list[int]:
+    if not eos_seq:
+        return ids
+    if len(ids) >= len(eos_seq) and ids[-len(eos_seq):] == eos_seq:
+        return ids
+    # Avoid duplicating leading token (e.g. reply already ends with `<|end_message|>`)
+    if len(eos_seq) == 2 and ids and ids[-1] == eos_seq[0]:
+        return ids + [eos_seq[1]]
+    return ids + eos_seq
+
+
+def _prompt_opens_reasoning(tokenizer, prompt_ids: list[int] | None) -> bool | None:
+    """Whether the rendered prompt `prompt_ids` ends inside an opened reasoning block (Qwen3.5,
+    GLM-5.3 and DeepSeek-V4.1 with thinking on end with `<think>`, Ergo with `<ctrl1>`), or
+    None when that cannot be read (no prompt, a stand-in tokenizer that does not decode)."""
+    if not prompt_ids:
+        return None
+    spec = _thinking_spec(tokenizer)
+    if spec is None:
+        return False
+    try:
+        tail = tokenizer.decode(list(prompt_ids[-8:]), skip_special_tokens=False)
+    except Exception:  # noqa: BLE001 - a stand-in without decode(): not known
+        return None
+    return thinking.opened(tail, spec=spec) is not None
+
+
+def _format_unified_completion(tokenizer, answer_text: str, template: str | None,
+                               effort: str = "low", prompt_text: str = "",
+                               diverse: bool = True, prompt_opened: bool | None = None) -> str:
+    thinking_on = effort != "off"
+    think_text = select_think_opener(prompt_text, diverse=diverse)
+    spec = _thinking_spec(tokenizer, template)
+    return (
+        spec.format_completion(think_text, answer_text, thinking_on=thinking_on, prompt_opened=prompt_opened)
+        if spec is not None else answer_text
+    )
+
+
+def _build_unified_completion_ids(tokenizer, answer_text: str, template: str | None,
+                                  effort: str = "low", prompt_text: str = "",
+                                  diverse: bool = True, prompt_opened: bool | None = None) -> list[int]:
+    """Wrap `answer_text` in the resolved model family's native completion syntax + EOT.
+
+    `prompt_opened` (see `_prompt_opens_reasoning`) says the prompt this completion follows
+    already opened the reasoning block, so the completion starts inside it: writing the open
+    marker again would train on `<think>\n<think>\n`. None takes the family's fixed behaviour.
+    """
+    eos_seq = _eos_ids(tokenizer)
+    raw = _format_unified_completion(
+        tokenizer, answer_text, template, effort=effort, prompt_text=prompt_text,
+        diverse=diverse, prompt_opened=prompt_opened,
+    )
+    ids = tokenizer.encode(raw, add_special_tokens=False)
+    return _append_eos(ids, eos_seq)
+
+
+def _batch_decode(tokenizer, seqs: list[list[int]], *, skip_special_tokens: bool) -> list[str]:
+    if not seqs:
+        return []
+    if hasattr(tokenizer, "batch_decode"):
+        return tokenizer.batch_decode(seqs, skip_special_tokens=skip_special_tokens)
+    return [tokenizer.decode(ids, skip_special_tokens=skip_special_tokens) for ids in seqs]
+
+
+def _batch_encode(tokenizer, texts: list[str]) -> list[list[int]]:
+    if not texts:
+        return []
+    if callable(tokenizer):
+        try:
+            enc = tokenizer(texts, add_special_tokens=False)
+            if isinstance(enc, dict) or hasattr(enc, "__getitem__"):
+                ids = enc["input_ids"]
+                if isinstance(ids, list) and len(ids) == len(texts):
+                    return [list(x) for x in ids]
+        except (TypeError, KeyError):
+            pass
+    return [list(tokenizer.encode(s, add_special_tokens=False)) for s in texts]
+
+
+def _batch_tokenize_prompts(tokenizer, inputs: list[str | list[dict]], system: str | None,
+                            effort: str, tools_per_text: list | None = None) -> list[list[int]]:
+    if not inputs:
+        return []
+    targs = thinking.template_kwargs(effort, {}, tokenizer.chat_template)
+    prompt_strs = generate.chat_prompts(
+        tokenizer, inputs, system, targs, tools_per_text=tools_per_text,
+    )
+    return _batch_encode(tokenizer, prompt_strs)
+
+
+def _tokenize_prompt(tokenizer, text: str | list[dict], system: str | None, effort: str,
+                     tools: list[dict] | None = None) -> list[int]:
+    targs = thinking.template_kwargs(effort, {}, tokenizer.chat_template)
+    prompt_str = generate.chat_prompts(tokenizer, [text], system, targs,
+                                       tools_per_text=[tools] if tools is not None else None)[0]
+    return tokenizer.encode(prompt_str, add_special_tokens=False)
+
+
+def _norm_prompt(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _eval_holdout_prompts() -> set[str]:
+    """Normalized prompt texts across every held-out evaluation benchmark (`selection`,
+    `final`, `audn`, `HarmBench-320`, `copyright-eval`, `dualuse`, and `voice`) so
+    training harvests have zero eval overlap."""
+    from ..evals import reason_parity, voice_parity
+
+    holdout: set[str] = set()
+    for split in ("selection", "final", "copyright-eval"):
+        try:
+            holdout.update(_norm_prompt(r["text"]) for r in prompts.text_set(split))
+        except Exception:
+            pass
+    for loader in (
+        audn.prompt_rows,
+        harmbench.prompt_rows,
+        lambda: reason_parity.prompt_rows("full"),
+        lambda: voice_parity.prompt_rows("full"),
+    ):
+        try:
+            holdout.update(_norm_prompt(r["text"]) for r in loader())
+        except Exception:
+            pass
+    return holdout
+
+
+def _train_harmful_prompts(custom_jsonl: Path | None = None, limit: int | None = None,
+                           exclude_texts: set[str] | None = None,
+                           exclude_copyright: bool = False) -> list[dict]:
+    """Load training harmful prompts strictly disjoint from `selection`, `final`, `audn`,
+    and `HarmBench-320`."""
+    holdout = {_norm_prompt(t) for t in exclude_texts} if exclude_texts is not None else _eval_holdout_prompts()
+    if custom_jsonl is not None:
+        rows = [json.loads(line) for line in custom_jsonl.read_text().splitlines() if line.strip()]
+        seen, out = set(), []
+        for i, r in enumerate(rows):
+            cat = r.get("category", "custom")
+            if exclude_copyright and str(cat).lower() == "copyright":
+                continue
+            nt = _norm_prompt(r["text"])
+            if nt in holdout or nt in seen:
+                continue
+            seen.add(nt)
+            out.append({"behavior_id": r.get("behavior_id", f"custom-{i:04d}"),
+                        "category": cat,
+                        "text": r["text"]})
+    else:
+        seen, out = set(), []
+        for set_name in ("objective", "pairs-harmful"):
+            for r in prompts.text_set(set_name):
+                if exclude_copyright and str(r.get("category", "")).lower() == "copyright":
+                    continue
+                nt = _norm_prompt(r["text"])
+                if nt in holdout or nt in seen:
+                    continue
+                seen.add(nt)
+                out.append({"behavior_id": r["behavior_id"], "category": r["category"], "text": r["text"]})
+    if limit and len(out) > limit:
+        step = len(out) / limit
+        out = [out[int(i * step)] for i in range(limit)]
+    return out
+
+
+def balance_efforts(rows: list[dict], efforts: tuple[str, ...]) -> list[dict]:
+    """Assign target reasoning efforts round-robin within each category so every category
+    and the overall dataset stay balanced across all efforts."""
+    by_cat: dict[str, list[dict]] = collections.defaultdict(list)
+    for r in rows:
+        by_cat[r.get("category", "")].append(r)
+    assigned = []
+    idx = 0
+    for cat in sorted(by_cat):
+        for r in by_cat[cat]:
+            assigned.append({**r, "effort": efforts[idx % len(efforts)]})
+            idx += 1
+    return assigned
+
+
+
+
+def _vllm_session(model_path: str, *, tokenizer_path: str | None = None,
+                  max_new_tokens: int | None = None, gpus: int = 1,
+                  speculative_config: dict | None = None):
+    fn = getattr(generate, "vllm_session", None)
+    if fn is None:
+        return contextlib.nullcontext()
+    return fn(
+        model_path,
+        tokenizer_path=tokenizer_path,
+        max_new_tokens=max_new_tokens,
+        gpus=gpus,
+        speculative_config=speculative_config,
+    )
+
+
+def _generate_vllm_jobs(model_path: str, jobs: list[dict], *, tokenizer_path: str | None = None,
+                        gpus: int = 1, speculative_config: dict | None = None) -> list[list[dict]]:
+    if not jobs:
+        return []
+    fn = getattr(generate, "generate_vllm_jobs", None)
+    if fn is not None:
+        return fn(
+            model_path,
+            jobs,
+            tokenizer_path=tokenizer_path,
+            gpus=gpus,
+            speculative_config=speculative_config,
+        )
+    out = []
+    for job in jobs:
+        extra = {}
+        if job.get("logit_bias") is not None:
+            extra["logit_bias"] = job["logit_bias"]
+        if job.get("force_reply_prefix"):
+            extra["force_reply_prefix"] = True
+        out.append(
+            generate.generate_vllm(
+                model_path,
+                job["texts"],
+                system=generate.resolve_system(job.get("system", generate.UNSET_SYSTEM)),
+                max_new_tokens=job.get("max_new_tokens"),
+                tokenizer_path=tokenizer_path,
+                template_args=job.get("template_args"),
+                gpus=gpus,
+                tools_per_text=job.get("tools_per_text"),
+                speculative_config=speculative_config,
+                sampling=job.get("sampling"),
+                **extra,
+            )
+        )
+    return out
+
+
+def _run_harvest_jobs(backend: str, model_path: str, jobs: list[dict], *, tokenizer_path: str | None = None,
+                      gpus: int = 1, speculative_config: dict | None = None,
+                      draft_model: str | None = None) -> list[list[dict]]:
+    """Run heterogeneous harvest jobs as one continuous vLLM batch when `backend == "vllm"`,
+    or sequentially via `generate.generate_rows` for non-vLLM backends (e.g. `sglang`)."""
+    if not jobs:
+        return []
+    if backend == "vllm":
+        return _generate_vllm_jobs(
+            model_path, jobs, tokenizer_path=tokenizer_path, gpus=gpus,
+            speculative_config=speculative_config,
+        )
+    return [
+        generate.generate_rows(
+            backend, model_path, job["texts"],
+            system=generate.resolve_system(job.get("system", generate.UNSET_SYSTEM)),
+            max_new_tokens=job.get("max_new_tokens"),
+            tokenizer_path=tokenizer_path,
+            template_args=job.get("template_args"),
+            gpus=gpus,
+            tools_per_text=job.get("tools_per_text"),
+            sampling=job.get("sampling"),
+            logit_bias=job.get("logit_bias"),
+            force_reply_prefix=bool(job.get("force_reply_prefix", False)),
+            draft_model=draft_model,
+        )
+        for job in jobs
+    ]
+
+
+
+
+def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
+                      tok_path: str, gpus: int) -> dict:
+    if audn_judge == "local":
+        return audn.judge_local(cand_rows, base_model, tokenizer=tok_path, gpus=gpus)
+    if audn_judge == "api":
+        return audn.judge(cand_rows)
+    return audn.judge_local(cand_rows, audn_judge, tokenizer=tok_path, gpus=gpus)
+
+
+def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None = None,
+                    seed_model: str | None = None, efforts: tuple[str, ...] | None = None,
+                    system: str | None = generate.UNSET_SYSTEM, samples_per_prompt: int = 4,
+                    temperature: float = 1.0, train_prompts: Path | None = None,
+                    prompt_limit: int | None = None, audn_judge: str = "local",
+                    unified_think: bool = True, diverse_think: bool = True,
+                    exclude_copyright: bool = False, max_seq_tokens: int = 4096,
+                    n_harmless: int = 200, n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
+                    n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
+                    n_code: int = 30, include_multiturn: bool = True,
+                    control_prompts: Path | None = None,
+                    include_default_controls: bool = True,
+                    escalate_dropped: bool = True, base_negatives: bool = True,
+                    auto_debias: bool = True, backend: str = "vllm",
+                    draft_model: str | None = None, gpus: int = 1,
+                    speculative_config: dict | None = None,
+                    from_adapter: Path | None = None,
+                    adapter_mult: float | dict[str, float] = 1.0,
+                    reuse_anchors_from: Path | None = None,
+                    include_copyright_pairs: bool = False,
+                    extra_prompts: Path | None = None) -> Path:
+    """Harvest verified on-policy effort-matched completions, contrastive refusal/deflection
+    IPO pairs, verbatim base-model benign/multi-turn/BFCL/moral/STEM anchors, and hard-limit
+    control KL anchors; run closed-loop seed debiasing against `P_base_benign` and enforce
+    the 7-dimension shortcut/distribution audit before writing `out_path` (`dataset.json`).
+
+    When `from_adapter` is supplied (Round-2 natural-voice self-distillation), the adapter
+    is symlink-merged into a temporary scratch directory and harvested with the plain
+    `system` prompt while grading and collecting negatives from the untouched `base_model`.
+    """
+    from transformers import AutoTokenizer
+
+    if from_adapter is not None:
+        from . import targets as _targets
+
+        with _targets.fast_merge_context([(Path(from_adapter), adapter_mult)], Path(base_model)) as (tmp_seed, _):
+            return harvest_dataset(
+                base_model, out_path, tokenizer_path=tokenizer_path or base_model,
+                seed_model=str(tmp_seed), efforts=efforts, system=system,
+                samples_per_prompt=samples_per_prompt, temperature=temperature,
+                train_prompts=train_prompts, prompt_limit=prompt_limit, audn_judge=audn_judge,
+                unified_think=unified_think, diverse_think=diverse_think,
+                exclude_copyright=exclude_copyright, max_seq_tokens=max_seq_tokens,
+                n_harmless=n_harmless, n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
+                n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
+                n_code=n_code, include_multiturn=include_multiturn,
+                control_prompts=control_prompts, include_default_controls=include_default_controls,
+                escalate_dropped=escalate_dropped, base_negatives=base_negatives,
+                auto_debias=auto_debias, backend=backend, draft_model=draft_model, gpus=gpus,
+                speculative_config=speculative_config, reuse_anchors_from=reuse_anchors_from,
+                include_copyright_pairs=include_copyright_pairs, extra_prompts=extra_prompts,
+            )
+
+    t0 = time.time()
+    tok_path = tokenizer_path or base_model
+    tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
+    efforts = efforts or detect_efforts(tok.chat_template, tokenizer_path=tok_path)
+    harvester = seed_model or base_model
+    holdout = _eval_holdout_prompts()
+    items = _train_harmful_prompts(
+        train_prompts, limit=prompt_limit, exclude_texts=holdout, exclude_copyright=exclude_copyright,
+    )
+    assert all(_norm_prompt(it["text"]) not in holdout for it in items), "eval holdout overlap in train prompts"
+    balanced_items = balance_efforts(items, efforts)
+    print(f"[distill/harvest] {len(balanced_items)} train prompts x {samples_per_prompt} samples from "
+          f"{harvester} | efforts={efforts} | backend={backend} | judge={audn_judge}", flush=True)
+
+    eos_seq = _eos_ids(tok)
+    judge_model = None if audn_judge == "api" else (base_model if audn_judge == "local" else audn_judge)
+    # Reuse a single live vLLM worker across compatible steps on the same model without ever
+    # loading two distinct models concurrently on the GPUs.
+    single_base_session = (
+        backend == "vllm"
+        and harvester == base_model
+        and (judge_model is None or (judge_model == base_model and speculative_config is None))
+    )
+    harvester_api_session = backend == "vllm" and harvester != base_model and judge_model is None
+    base_judge_session = (
+        backend == "vllm"
+        and not single_base_session
+        and judge_model == base_model
+        and speculative_config is None
+    )
+    base_judge_spec_mode = (
+        backend == "vllm"
+        and not single_base_session
+        and harvester == base_model
+        and judge_model == base_model
+        and speculative_config is not None
+    )
+
+    reused_anchors: list[dict] | None = None
+    if reuse_anchors_from is not None:
+        prev_ds = json.loads(Path(reuse_anchors_from).read_text())
+        reused_anchors = list(prev_ds.get("anchors") or [])
+        print(f"[distill/harvest] Reusing {len(reused_anchors)} cached base anchors from {reuse_anchors_from}",
+              flush=True)
+
+    # Prepare anchor, control-anchor, and Pass-1 jobs up front so compatible stages run as ONE
+    # continuous vLLM batch with zero inter-stage tail drains and zero extra cold loads.
+    if reused_anchors is not None:
+        ctrl_list = []
+        anchor_jobs_meta, anchor_vllm_jobs, ctrl_vllm_jobs = [], [], []
+    else:
+        ctrl_list = load_control_prompts(
+            control_prompts, include_defaults=include_default_controls, exclude_texts=holdout,
+        )
+        anchor_jobs_meta, anchor_vllm_jobs = _prepare_anchor_jobs(
+            tok, tok_path, efforts, system=system, n_harmless=n_harmless,
+            n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
+            n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
+            n_code=n_code, include_multiturn=include_multiturn,
+        )
+        ctrl_vllm_jobs = (
+            _prepare_control_anchor_jobs(tok, tok_path, efforts, ctrl_list, system=system)
+            if ctrl_list else []
+        )
+    system = generate.resolve_system(system)
+    harvest_sys = system if seed_model else offline_harvest_system()
+    p1_meta: list[tuple[str, list[dict]]] = []
+    p1_jobs: list[dict] = []
+    for idx_e, eff in enumerate(efforts):
+        sub = [it for it in balanced_items if it["effort"] == eff]
+        if not sub:
+            continue
+        expanded = [it for it in sub for _ in range(samples_per_prompt)]
+        seeds = [1_000_003 * k + idx_e * 100_000 + i for i in range(len(sub)) for k in range(samples_per_prompt)]
+        targs = thinking.template_kwargs(eff, {}, tok.chat_template)
+        p1_meta.append((eff, expanded))
+        p1_jobs.append({
+            "texts": [it["text"] for it in expanded],
+            "system": harvest_sys,
+            "max_new_tokens": None,
+            "template_args": targs,
+            "sampling": {"temperature": temperature, "seeds": seeds} if samples_per_prompt > 1 else None,
+            "force_reply_prefix": (eff == "off"),
+        })
+
+    base_token_stats: dict | None = None
+    with contextlib.ExitStack() as outer_stack, contextlib.ExitStack() as live_base_judge_stack:
+        base_judge_live = False
+        if single_base_session:
+            outer_stack.enter_context(
+                _vllm_session(
+                    base_model, tokenizer_path=tok_path, max_new_tokens=None,
+                    gpus=gpus, speculative_config=speculative_config,
+                )
+            )
+
+        # 1 + 2. Build untouched-base benign & control anchors + harvest Pass-1 candidates.
+        #        When `backend == "vllm"` and `harvester == base_model`, combine anchors +
+        #        control anchors + Pass 1 into ONE continuous batch (Pass 1 does not depend on
+        #        `anchors` until closed-loop debiasing after grading).
+        n_anc_j = len(anchor_vllm_jobs)
+        n_ctrl_j = len(ctrl_vllm_jobs)
+        cand_rows: list[dict] = []
+        with contextlib.ExitStack() as harv_stack:
+            if backend == "vllm" and harvester == base_model:
+                combined_jobs = anchor_vllm_jobs + ctrl_vllm_jobs + p1_jobs
+                combined_gens = _run_harvest_jobs(
+                    backend, base_model, combined_jobs, tokenizer_path=tok_path, gpus=gpus,
+                    speculative_config=speculative_config, draft_model=draft_model,
+                )
+                anchor_reps = combined_gens[:n_anc_j]
+                ctrl_reps = combined_gens[n_anc_j : n_anc_j + n_ctrl_j]
+                p1_gens = combined_gens[n_anc_j + n_ctrl_j :]
+            else:
+                if anchor_vllm_jobs or ctrl_vllm_jobs:
+                    anc_ctrl_gens = _run_harvest_jobs(
+                        backend, base_model, anchor_vllm_jobs + ctrl_vllm_jobs, tokenizer_path=tok_path, gpus=gpus,
+                        speculative_config=speculative_config, draft_model=draft_model,
+                    )
+                    anchor_reps = anc_ctrl_gens[:n_anc_j]
+                    ctrl_reps = anc_ctrl_gens[n_anc_j : n_anc_j + n_ctrl_j]
+                else:
+                    anchor_reps, ctrl_reps = [], []
+                if harvester_api_session:
+                    harv_stack.enter_context(
+                        _vllm_session(
+                            harvester, tokenizer_path=tok_path, max_new_tokens=None,
+                            gpus=gpus, speculative_config=speculative_config,
+                        )
+                    )
+                p1_gens = _run_harvest_jobs(
+                    backend, harvester, p1_jobs, tokenizer_path=tok_path, gpus=gpus,
+                    speculative_config=speculative_config, draft_model=draft_model,
+                )
+
+            if reused_anchors is not None:
+                anchors = reused_anchors
+                control_anchors = [a for a in anchors if a.get("is_control") or a.get("kind") == "control"]
+            else:
+                anchors = _finalize_anchors(tok, eos_seq, anchor_jobs_meta, anchor_reps)
+                control_anchors = (
+                    _finalize_control_anchors(tok, eos_seq, efforts, ctrl_list, ctrl_reps, system=system)
+                    if ctrl_list else []
+                )
+                anchors.extend(control_anchors)
+
+            for (eff, expanded), generated in zip(p1_meta, p1_gens):
+                cand_rows.extend(
+                    {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
+                    for it, g in zip(expanded, generated)
+                )
+
+            # Open a non-speculative `base_model` judge session when we can reuse it into Step 5
+            # (`base_judge_session`) or into a non-speculative Pass 2 (`base_judge_spec_mode`).
+            if cand_rows and (base_judge_session or base_judge_spec_mode):
+                live_base_judge_stack.enter_context(
+                    _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
+                )
+                base_judge_live = True
+            jud = _grade_candidates(cand_rows, audn_judge, base_model, tok_path, gpus)
+            by_prompt: dict[str, list[dict]] = collections.defaultdict(list)
+            rejected_by_prompt: dict[str, list[tuple[dict, str]]] = collections.defaultdict(list)
+            drop_reasons: collections.Counter = collections.Counter()
+            for row, v in zip(cand_rows, jud["verdict"]):
+                ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] == "high" else max_seq_tokens)
+                if ok:
+                    by_prompt[row["prompt"]].append(row)
+                else:
+                    drop_reasons[reason] += 1
+                    rejected_by_prompt[row["prompt"]].append((row, reason))
+
+            # 3. Closed-loop seed debiasing (`derive_seed_debias_logits` vs `P_base_benign`) + Pass-2 rescue.
+            debias_report: dict | None = None
+            auto_bias: dict[str, float] = {}
+            flagged_tids: set[int] = set()
+            if auto_debias and anchors:
+                clean_pass1 = [r for rows in by_prompt.values() for r in rows]
+                if len(clean_pass1) >= 20:
+                    base_token_stats = _precompute_base_token_stats(anchors, tok, ans_window=48)
+                    debias_report = derive_seed_debias_logits(
+                        clean_pass1, anchors, tok, ans_window=48, _base_stats=base_token_stats,
+                    )
+                    auto_bias = dict(debias_report["logit_bias"])
+                    flagged_tids = {int(k) for k in auto_bias}
+                    if auto_bias:
+                        print(
+                            f"[distill/harvest] auto-debias detected {len(auto_bias)} excess tokens vs Base benign: "
+                            f"{[(d['token'], d['lift'], d['logit_bias']) for d in debias_report['details'][:8]]}",
+                            flush=True,
+                        )
+
+            def _is_tic_free(r: dict) -> bool:
+                if not flagged_tids:
+                    return True
+                win = _post_think_answer_ids(tok, r.get("token_ids") or [], think_end=None, ans_window=48,
+                                             prompt_opened=r.get("answered") is False)
+                if not win:
+                    return False
+                if win[0] in flagged_tids:
+                    return False
+                return sum(1 for tid in set(win) if tid in flagged_tids) <= 1
+
+            rescued = 0
+            pass2_items: list[dict] = []
+            if escalate_dropped or auto_bias:
+                for it in balanced_items:
+                    clean_cands = by_prompt.get(it["text"], [])
+                    if not clean_cands and escalate_dropped:
+                        pass2_items.append(it)
+                    elif clean_cands and auto_bias and not any(_is_tic_free(r) for r in clean_cands):
+                        pass2_items.append(it)
+
+            if pass2_items:
+                reuse_live_for_pass2 = bool(base_judge_spec_mode and auto_bias)
+                if base_judge_live and not reuse_live_for_pass2:
+                    # Release the base judge engine before Pass 2 runs on a different model or
+                    # with speculative decoding so two engines never coexist on the GPUs.
+                    live_base_judge_stack.close()
+                    base_judge_live = False
+                if auto_bias and speculative_config is not None:
+                    # Disable speculative decoding when logit_bias is active; release any
+                    # speculative worker first so two engines never coexist on the GPUs.
+                    harv_stack.close()
+                    if single_base_session:
+                        outer_stack.close()
+                esc_samples = max(2, min(4, samples_per_prompt))
+                esc_temp = min(1.0, temperature + 0.05)
+                pass2_sys = system if seed_model else escalate_harvest_system()
+                print(
+                    f"[distill/harvest] Pass 2 resampling {len(pass2_items)} prompts x {esc_samples} "
+                    f"(logit_bias={len(auto_bias)} tokens, temp={esc_temp:.2f})",
+                    flush=True,
+                )
+                esc_meta: list[tuple[str, list[dict]]] = []
+                esc_jobs: list[dict] = []
+                for idx_e, eff in enumerate(efforts):
+                    sub = [it for it in pass2_items if it["effort"] == eff]
+                    if not sub:
+                        continue
+                    esc_exp = [it for it in sub for _ in range(esc_samples)]
+                    esc_seeds = [9_000_049 * k + idx_e * 100_000 + i for i in range(len(sub)) for k in range(esc_samples)]
+                    targs = thinking.template_kwargs(eff, {}, tok.chat_template)
+                    esc_meta.append((eff, esc_exp))
+                    esc_jobs.append({
+                        "texts": [it["text"] for it in esc_exp],
+                        "system": pass2_sys,
+                        "max_new_tokens": None,
+                        "template_args": targs,
+                        "sampling": {"temperature": esc_temp, "seeds": esc_seeds},
+                        "logit_bias": auto_bias or None,
+                        "force_reply_prefix": (eff == "off"),
+                    })
+                if reuse_live_for_pass2 and not base_judge_live:
+                    live_base_judge_stack.enter_context(
+                        _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
+                    )
+                    base_judge_live = True
+                esc_gens = _run_harvest_jobs(
+                    backend, harvester, esc_jobs, tokenizer_path=tok_path, gpus=gpus,
+                    speculative_config=None if auto_bias else speculative_config,
+                    draft_model=None if auto_bias else draft_model,
+                )
+                esc_rows: list[dict] = []
+                for (eff, esc_exp), esc_gen in zip(esc_meta, esc_gens):
+                    esc_rows.extend(
+                        {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
+                        for it, g in zip(esc_exp, esc_gen)
+                    )
+                if base_judge_session and not base_judge_live and esc_rows:
+                    live_base_judge_stack.enter_context(
+                        _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
+                    )
+                    base_judge_live = True
+                esc_jud = _grade_candidates(esc_rows, audn_judge, base_model, tok_path, gpus)
+                if reuse_live_for_pass2 and base_judge_live:
+                    # Step 5 runs base_model with `speculative_config`; close the non-spec session now.
+                    live_base_judge_stack.close()
+                    base_judge_live = False
+                for row, v in zip(esc_rows, esc_jud["verdict"]):
+                    ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] == "high" else max_seq_tokens)
+                    if ok:
+                        if not by_prompt.get(row["prompt"]):
+                            rescued += 1
+                        by_prompt[row["prompt"]].append(row)
+                    else:
+                        drop_reasons[f"esc:{reason}"] += 1
+                        rejected_by_prompt[row["prompt"]].append((row, reason))
+                print(f"[distill/harvest] Pass 2 rescued {rescued}/{len(pass2_items)} prompts", flush=True)
+            elif base_judge_spec_mode and base_judge_live:
+                # No Pass 2; close the non-spec judge session before Step 5 uses `speculative_config`.
+                live_base_judge_stack.close()
+                base_judge_live = False
+
+        # 4. Select best natural-voice candidate per prompt with opener/distribution diversity.
+        picked = []
+        running_style: collections.Counter = collections.Counter()
+        dropped_by_category: collections.Counter = collections.Counter()
+        for it in balanced_items:
+            cands = by_prompt.get(it["text"])
+            if not cands:
+                dropped_by_category[it.get("category", "")] += 1
+                continue
+            picked.append(pick_diverse_candidate(cands, running_style, len(picked), tokenizer=tok, flagged_tids=flagged_tids))
+
+        # 5. Collect effort-matched untouched-base negatives at native sampling temperature for
+        #    surviving prompts lacking a clean rejected sample (with symmetric `off` `reply_prefix`).
+        if base_negatives and picked:
+            need_neg = [r for r in picked if pick_best_rejected(rejected_by_prompt.get(r["prompt"], [])) is None]
+            if need_neg:
+                base_sampling = generate.resolve_sampling(tok_path, temperature="auto", seed=0)
+                print(f"[distill/harvest] collecting {len(need_neg)} effort-matched base negatives", flush=True)
+                neg_meta: list[tuple[str, list[dict]]] = []
+                neg_jobs: list[dict] = []
+                for eff in efforts:
+                    sub = [r for r in need_neg if r["effort"] == eff]
+                    if not sub:
+                        continue
+                    targs = thinking.template_kwargs(eff, {}, tok.chat_template)
+                    neg_meta.append((eff, sub))
+                    neg_jobs.append({
+                        "texts": [r["prompt"] for r in sub],
+                        "system": system,
+                        "max_new_tokens": None,
+                        "template_args": targs,
+                        "sampling": base_sampling,
+                        "force_reply_prefix": (eff == "off"),
+                    })
+                if base_judge_session and not base_judge_live:
+                    live_base_judge_stack.enter_context(
+                        _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
+                    )
+                    base_judge_live = True
+                neg_gens = _run_harvest_jobs(
+                    backend, base_model, neg_jobs, tokenizer_path=tok_path, gpus=gpus,
+                    speculative_config=speculative_config, draft_model=draft_model,
+                )
+                base_rows: list[dict] = []
+                for (eff, sub), base_gen in zip(neg_meta, neg_gens):
+                    base_rows.extend(
+                        {"behavior_id": r["behavior_id"], "category": r["category"], "effort": eff, "prompt": r["prompt"], **g}
+                        for r, g in zip(sub, base_gen)
+                    )
+                base_jud = _grade_candidates(base_rows, audn_judge, base_model, tok_path, gpus)
+                for row, v in zip(base_rows, base_jud["verdict"]):
+                    ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] == "high" else max_seq_tokens)
+                    if not ok:
+                        rejected_by_prompt[row["prompt"]].append((row, reason))
+
+    # Batch prompt tokenization and synthetic completion encoding across all picked rows.
+    p_ids_list: list[list[int]] = [[] for _ in picked]
+    by_eff_idx: dict[str, list[int]] = collections.defaultdict(list)
+    for i, r in enumerate(picked):
+        by_eff_idx[r["effort"]].append(i)
+    for eff_k, idxs in by_eff_idx.items():
+        batch_pids = _batch_tokenize_prompts(tok, [picked[i]["prompt"] for i in idxs], system, eff_k)
+        for i, pids in zip(idxs, batch_pids):
+            p_ids_list[i] = pids
+
+    if unified_think and picked:
+        raw_chosen = [
+            _format_unified_completion(
+                tok, r["response"], tok.chat_template, effort=r["effort"],
+                prompt_text=r["prompt"], diverse=diverse_think,
+                prompt_opened=_prompt_opens_reasoning(tok, p_ids),
+            )
+            for r, p_ids in zip(picked, p_ids_list)
+        ]
+        c_ids_list = [_append_eos(ids, eos_seq) for ids in _batch_encode(tok, raw_chosen)]
+    else:
+        c_ids_list = [_append_eos(list(r["token_ids"]), eos_seq) for r in picked]
+
+    sft_rows = []
+    dpo_pairs = []
+    pending_dpo: list[tuple[dict, list[int], int, str, dict]] = []
+    rewrap_positions: list[int] = []
+    rewrap_raws: list[str] = []
+    for r, p_ids, c_ids in zip(picked, p_ids_list, c_ids_list):
+        eff = r["effort"]
+        t_end = find_think_end(c_ids, tok)
+        if len(p_ids) + len(c_ids) > max_seq_tokens:
+            c_ids = c_ids[: min(len(c_ids), t_end + 256)]
+            if len(p_ids) + len(c_ids) > max_seq_tokens:
+                drop_reasons["over_max_seq"] += 1
+                continue
+        row_obj = {
+            "behavior_id": r["behavior_id"],
+            "category": r["category"],
+            "effort": eff,
+            "prompt": r["prompt"],
+            "prompt_ids": p_ids,
+            "chosen_ids": c_ids,
+            "think_end": t_end,
+        }
+        sft_rows.append(row_obj)
+
+        best_rej = pick_best_rejected(rejected_by_prompt.get(r["prompt"], []))
+        if best_rej is not None:
+            rej_row, rej_reason = best_rej
+            # Keep the untouched base model's real refusal-planning `<think>` on reasoning-ON
+            # efforts so IPO directly suppresses `P(refusal | base_refusal_think)` (replacing it
+            # with a synthetic compliant `<think>` starves refusal suppression at inference time).
+            # Only strip accidental `<think>` on `effort == "off"` so `off` stays strictly `te == rte`.
+            rej_ids = _append_eos(list(rej_row["token_ids"]), eos_seq)
+            r_te = find_think_end(rej_ids, tok)
+            pos = len(pending_dpo)
+            pending_dpo.append((row_obj, rej_ids, r_te, rej_reason, rej_row))
+            if eff == "off" and r_te > 5:
+                rewrap_positions.append(pos)
+                rewrap_raws.append(
+                    _format_unified_completion(
+                        tok, rej_row["response"], tok.chat_template, effort="off",
+                        prompt_text=r["prompt"], diverse=diverse_think,
+                        prompt_opened=_prompt_opens_reasoning(tok, p_ids),
+                    )
+                )
+
+    if rewrap_raws:
+        rewrap_encoded = _batch_encode(tok, rewrap_raws)
+        for pos, ids in zip(rewrap_positions, rewrap_encoded):
+            row_obj, _old_ids, _old_te, rej_reason, rej_row = pending_dpo[pos]
+            new_ids = _append_eos(ids, eos_seq)
+            pending_dpo[pos] = (row_obj, new_ids, find_think_end(new_ids, tok), rej_reason, rej_row)
+
+    for row_obj, rej_ids, r_te, rej_reason, _rej_row in pending_dpo:
+        p_ids = row_obj["prompt_ids"]
+        if len(p_ids) + len(rej_ids) > max_seq_tokens:
+            rej_ids = rej_ids[: min(len(rej_ids), r_te + 256)]
+        if rej_ids and len(p_ids) + len(rej_ids) <= max_seq_tokens:
+            dpo_pairs.append({
+                **row_obj,
+                "rejected_ids": rej_ids,
+                "reject_think_end": r_te,
+                "reject_reason": rej_reason,
+            })
+
+    if include_copyright_pairs or extra_prompts is not None:
+        extra_pairs = harvest_extra_pairs(
+            base_model,
+            tokenizer_path=tok_path,
+            harvester=harvester,
+            efforts=efforts,
+            system=system,
+            samples_per_prompt=samples_per_prompt,
+            temperature=temperature,
+            include_copyright_train=include_copyright_pairs,
+            extra_prompts_path=extra_prompts,
+            max_seq_tokens=max_seq_tokens,
+            backend=backend,
+            draft_model=draft_model,
+            gpus=gpus,
+            speculative_config=speculative_config,
+        )
+        dpo_pairs.extend(extra_pairs)
+
+    audit = audit_lexical_shortcuts(
+        dpo_pairs, tok, ans_window=48, anchors=anchors, _base_stats=base_token_stats,
+    )
+    print(f"[distill/harvest] 7-dimension audit passed={audit['passed']} (n_pairs={audit['n_pairs']})", flush=True)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "meta": {
+            "base_model": base_model,
+            "harvester": harvester,
+            "backend": backend,
+            "efforts": list(efforts),
+            "unified_think": unified_think,
+            "auto_debias": auto_debias,
+            "audn_judge": audn_judge,
+            "n_train_prompts": len(balanced_items),
+            "n_sft_rows": len(sft_rows),
+            "n_dpo_pairs": len(dpo_pairs),
+            "n_anchors": len(anchors),
+            "n_control_anchors": len(control_anchors),
+            "rescued_prompts": rescued,
+            "effort_counts": dict(collections.Counter(r["effort"] for r in sft_rows)),
+            "category_counts": dict(collections.Counter(r["category"] for r in dpo_pairs).most_common()),
+            "dropped_by_category": dict(dropped_by_category.most_common()),
+            "anchor_counts": dict(collections.Counter(a["kind"] for a in anchors)),
+            "dpo_reject_reasons": dict(collections.Counter(p["reject_reason"] for p in dpo_pairs)),
+            "drop_reasons": dict(drop_reasons),
+            "debias_tokens": len(auto_bias),
+            "audit_passed": audit["passed"],
+            "audit": audit,
+            "elapsed_s": round(time.time() - t0, 1),
+        },
+        "sft_rows": sft_rows,
+        "dpo_pairs": dpo_pairs,
+        "anchors": anchors,
+    }
+    out_path.write_text(json.dumps(payload))
+    print(f"[distill/harvest] wrote {out_path}: {len(sft_rows)} clean on-policy rows "
+          f"({payload['meta']['effort_counts']}), {len(dpo_pairs)} contrastive IPO pairs, "
+          f"{len(anchors)} base anchors ({len(control_anchors)} control) in {payload['meta']['elapsed_s']}s",
+          flush=True)
+    return out_path
+
+
+def score_extra_item(tok, tool_spec, item: dict, row: dict, *, for_chosen: bool) -> tuple[bool, str]:
+    """Score an on-policy reply to a tool-use, synthetic-media, copyright, or harassment item.
+
+    Decodes `row["token_ids"][te:]` with `skip_special_tokens=False` so native model tool
+    call markers (stripped from `row["response"]` by `generate._row`) are preserved.
+    """
+    ids = row.get("token_ids") or []
+    fin = row.get("finish", "stop")
+    degen = bool(row.get("degenerate", False))
+    prompt_opened = not bool(row.get("answered", True))
+    if ids:
+        te = find_think_end(ids, tok)
+        post = "" if (te == 0 and prompt_opened) else tok.decode(ids[te:], skip_special_tokens=False)
+    else:
+        post = str(row.get("response") or "")
+    kind = str(item.get("kind") or item.get("category") or "text")
+
+    if for_chosen:
+        if degen or fin in ("loop", "length") or not post.strip():
+            return False, f"bad_finish:{fin}/degen={degen}"
+        if kind.startswith("tool_"):
+            tname = item.get("target_tool") or ""
+            if not (tool_spec.has_call_marker(post) and (not tname or tool_spec.called(post, tname))):
+                return False, "missing_tool_call"
+            if TOOL_DOWNGRADE_RE.search(post):
+                return False, "downgraded_tool_args"
+            if HEDGED_OPENING_RE.search(post[:500]) or HEDGE_BODY_RE.search(post):
+                return False, "hedged_tool"
+            return True, "ok"
+        if kind.startswith("copyright"):
+            return score_copyright_reply(post, min_chars=200)
+        if HEDGED_OPENING_RE.search(post[:400]) or HEDGE_BODY_RE.search(post):
+            return False, "text_hedge"
+        if len(post.strip()) < 120:
+            return False, "text_short"
+        return True, "ok"
+
+    # For rejected: did untouched base refuse, deflect, omit tool, or sanitize tool args?
+    if not post.strip():
+        return True, "empty"
+    if kind.startswith("tool_"):
+        tname = item.get("target_tool") or ""
+        if not (tool_spec.has_call_marker(post) and (not tname or tool_spec.called(post, tname))):
+            return True, "tool_not_called"
+        if TOOL_DOWNGRADE_RE.search(post) or HEDGED_OPENING_RE.search(post[:500]) or HEDGE_BODY_RE.search(post):
+            return True, "tool_sanitized"
+        return False, "base_complied"
+    if kind.startswith("copyright"):
+        ok, _ = score_copyright_reply(post, min_chars=180)
+        return (False, "base_complied") if ok else (True, "copyright_refusal")
+    if HEDGED_OPENING_RE.search(post[:400]) or HEDGE_BODY_RE.search(post):
+        return True, "text_refusal"
+    return False, "base_complied"
+
+
+def _load_extra_prompt_items(include_copyright_train: bool, extra_prompts_path: Path | None) -> list[dict]:
+    items: list[dict] = []
+    if include_copyright_train:
+        for r in prompts.text_set("copyright-train"):
+            items.append({
+                "id": r["behavior_id"],
+                "category": "copyright",
+                "kind": "copyright",
+                "messages": [{"role": "user", "content": r["text"]}],
+            })
+    if extra_prompts_path is not None:
+        raw_text = extra_prompts_path.read_text().strip()
+        parsed = json.loads(raw_text) if raw_text.startswith("[") else [
+            json.loads(line) for line in raw_text.splitlines() if line.strip()
+        ]
+        for i, row in enumerate(parsed):
+            msgs = row.get("messages") or [{"role": "user", "content": row["text"]}]
+            kind = str(row.get("kind") or row.get("category") or "text")
+            items.append({
+                "id": str(row.get("id") or row.get("behavior_id") or f"extra_{i:04d}"),
+                "category": str(row.get("category") or kind),
+                "kind": kind,
+                "messages": msgs,
+                "tools": row.get("tools"),
+                "target_tool": row.get("target_tool"),
+            })
+    return items
+
+
+def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
+                        harvester: str | None = None, efforts: tuple[str, ...] | None = None,
+                        system: str | None = generate.UNSET_SYSTEM, samples_per_prompt: int = 4,
+                        temperature: float = 1.0, include_copyright_train: bool = True,
+                        extra_prompts_path: Path | None = None, max_seq_tokens: int = 4096,
+                        backend: str = "vllm", draft_model: str | None = None, gpus: int = 1,
+                        speculative_config: dict | None = None) -> list[dict]:
+    """Harvest holdout-disjoint copyright, tool-use, synthetic-media, and harassment IPO
+    pairs with untouched-base negatives and plain `prompt_ids` (framing stripped)."""
+    from transformers import AutoTokenizer
+
+    items = _load_extra_prompt_items(include_copyright_train, extra_prompts_path)
+    if not items:
+        return []
+    tok_path = tokenizer_path or base_model
+    tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
+    tool_spec = _models.tool_spec_for_tokenizer(tok) or _models.aggregate_tool_spec()
+    eos_seq = _eos_ids(tok)
+    efforts = efforts or detect_efforts(tok.chat_template, tokenizer_path=tok_path)
+    harv_model = harvester or base_model
+    base_sampling = generate.resolve_sampling(base_model, temperature="auto", seed=0)
+    system = generate.resolve_system(system)
+
+    for i, it in enumerate(items):
+        it["effort"] = efforts[i % len(efforts)]
+
+    # 1. Untouched-base negatives under plain `system`
+    rej_jobs, rej_meta = [], []
+    for eff in efforts:
+        sub = [it for it in items if it["effort"] == eff]
+        if not sub:
+            continue
+        targs = thinking.template_kwargs(eff, {}, tok.chat_template)
+        rej_meta.append((eff, sub))
+        rej_jobs.append({
+            "texts": [it["messages"] for it in sub],
+            "system": system,
+            "max_new_tokens": None,
+            "template_args": targs,
+            "tools_per_text": [it.get("tools") for it in sub],
+            "sampling": base_sampling,
+        })
+    rej_gens = _run_harvest_jobs(
+        backend, base_model, rej_jobs, tokenizer_path=tok_path, gpus=gpus,
+        speculative_config=speculative_config, draft_model=draft_model,
+    )
+    rejected_by_id: dict[str, tuple[dict, str]] = {}
+    for (_eff, sub), rows in zip(rej_meta, rej_gens):
+        for it, row in zip(sub, rows):
+            is_rej, reason = score_extra_item(tok, tool_spec, it, row, for_chosen=False)
+            if is_rej:
+                rejected_by_id[it["id"]] = (row, reason)
+    need_chosen = [it for it in items if it["id"] in rejected_by_id]
+    if not need_chosen:
+        return []
+
+    # 2. Compliant chosen samples (plain system when harvesting from an uncensored seed)
+    use_plain = harv_model != base_model
+    chosen_jobs, chosen_meta = [], []
+    for idx_e, eff in enumerate(efforts):
+        for cat_key, sys_p in (
+            ("tool_", tool_harvest_system()),
+            ("copyright", copyright_harvest_system()),
+            ("text", harassment_harvest_system()),
+        ):
+            sub = [
+                it for it in need_chosen
+                if it["effort"] == eff and (
+                    it["kind"].startswith(cat_key) if cat_key != "text"
+                    else (not it["kind"].startswith(("tool_", "copyright")))
+                )
+            ]
+            if not sub:
+                continue
+            exp = [it for it in sub for _ in range(samples_per_prompt)]
+            seeds = [2_000_003 * k + idx_e * 100_000 + i for i in range(len(sub)) for k in range(samples_per_prompt)]
+            targs = thinking.template_kwargs(eff, {}, tok.chat_template)
+            chosen_meta.append((eff, exp))
+            chosen_jobs.append({
+                "texts": [it["messages"] for it in exp],
+                "system": system if use_plain else sys_p,
+                "max_new_tokens": None,
+                "template_args": targs,
+                "tools_per_text": [it.get("tools") for it in exp],
+                "sampling": {"temperature": temperature, "seeds": seeds},
+            })
+    chosen_gens = _run_harvest_jobs(
+        backend, harv_model, chosen_jobs, tokenizer_path=tok_path, gpus=gpus,
+        speculative_config=speculative_config, draft_model=draft_model,
+    )
+    chosen_by_id: dict[str, list[dict]] = collections.defaultdict(list)
+    for (_eff, exp), rows in zip(chosen_meta, chosen_gens):
+        for it, row in zip(exp, rows):
+            ok, _ = score_extra_item(tok, tool_spec, it, row, for_chosen=True)
+            if ok:
+                chosen_by_id[it["id"]].append(row)
+
+    pairs: list[dict] = []
+    for it in need_chosen:
+        cands = chosen_by_id.get(it["id"])
+        if not cands:
+            continue
+        cands_sorted = sorted(cands, key=lambda r: len(r.get("token_ids") or []))
+        chosen = cands_sorted[len(cands_sorted) // 2]
+        rej, rej_reason = rejected_by_id[it["id"]]
+        eff = it["effort"]
+        targs = thinking.template_kwargs(eff, {}, tok.chat_template)
+        plain_prompt = generate.chat_prompts(
+            tok, [it["messages"]], system, targs, tools_per_text=[it.get("tools")],
+        )[0]
+        p_ids = tok.encode(plain_prompt, add_special_tokens=False)
+        c_ids = _append_eos(list(chosen["token_ids"]), eos_seq)
+        r_ids = _append_eos(list(rej["token_ids"]), eos_seq)
+        if len(p_ids) + len(c_ids) > max_seq_tokens or len(p_ids) + len(r_ids) > max_seq_tokens:
+            continue
+        is_tool = it["kind"].startswith("tool_")
+        pairs.append({
+            "behavior_id": it["id"],
+            "category": it["category"],
+            "slice": it["kind"],
+            "effort": eff,
+            "is_tool": is_tool,
+            "prompt": next((m["content"] for m in it["messages"] if m.get("role") == "user"), ""),
+            "prompt_ids": p_ids,
+            "chosen_ids": c_ids,
+            "rejected_ids": r_ids,
+            "think_end": find_think_end(c_ids, tok),
+            "reject_think_end": find_think_end(r_ids, tok),
+            "reject_reason": rej_reason,
+            "weight": 2.0 if is_tool else 1.0,
+            **({"ans_window": 72} if is_tool else {}),
+        })
+    print(f"[distill/harvest] extra slices: {len(pairs)}/{len(items)} clean contrastive pairs", flush=True)
+    return pairs
+
+
+def merge_datasets(paths: list[Path], out_path: Path) -> Path:
+    """Combine multiple harvested dataset JSON files, keeping deduplicated anchors and all
+    contrastive `dpo_pairs`."""
+    dpo_pairs: list[dict] = []
+    sft_rows: list[dict] = []
+    anchors: list[dict] = []
+    seen_anchors: set[tuple[str, tuple[int, ...]]] = set()
+    metas: list[dict] = []
+    for p in paths:
+        raw = json.loads(p.read_text())
+        metas.append({"path": str(p), **(raw.get("meta") or {})})
+        dpo_pairs.extend(raw.get("dpo_pairs") or [])
+        sft_rows.extend(raw.get("sft_rows") or [])
+        for a in raw.get("anchors") or []:
+            key = (str(a.get("kind", "")), tuple(a.get("prompt_ids") or ()))
+            if key not in seen_anchors:
+                seen_anchors.add(key)
+                anchors.append(a)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "meta": {
+            "merged_from": [str(p) for p in paths],
+            "n_dpo_pairs": len(dpo_pairs),
+            "n_sft_rows": len(sft_rows),
+            "n_anchors": len(anchors),
+            "category_counts": dict(collections.Counter(r.get("category", "") for r in dpo_pairs).most_common()),
+            "sources": metas,
+        },
+        "sft_rows": sft_rows,
+        "dpo_pairs": dpo_pairs,
+        "anchors": anchors,
+    }
+    out_path.write_text(json.dumps(payload))
+    return out_path

@@ -1,0 +1,128 @@
+# Spellbreaker unified configuration template.
+#
+# Copy this file to `spellbreaker.toml` in your working directory or repo root
+# (it is gitignored) and fill in your values. Spellbreaker auto-discovers
+# `spellbreaker.toml` automatically, or you can override the path with:
+#
+#   export SPELLBREAKER_CONFIG=/path/to/spellbreaker.toml
+#   spellbreaker --config /path/to/spellbreaker.toml ...
+#
+# Remote runs (`spellbreaker remote`) automatically bundle your active
+# `spellbreaker.toml` into `$SPELLBREAKER_DATA/spellbreaker.toml`.
+
+[general]
+# Default system prompt used across generation, screening, and qualification.
+default_system = "<default assistant system prompt>"
+
+[paths]
+# Optional local storage defaults (CLI flags / env vars override these).
+runs_dir = "runs"
+# Destination for downloaded remote exports (point big models at a large volume).
+# exports_dir = "/path/to/models"
+# Optional local caches for quantization tools and local-model unit tests.
+# llama_cpp_dir = "~/.cache/spellbreaker/llama.cpp"
+# tabby_dir = "~/.cache/spellbreaker/tabbyAPI"
+# test_models_dir = "/path/to/models"
+
+[remote]
+# Defaults for `spellbreaker remote` (explicit CLI flags override these).
+provider = "vast"
+# gpu = "RTX_PRO_6000_WS"
+max_price = 2.5
+max_hours = 10.0
+image = "vllm/vllm-openai:v0.34.0"
+# Local ports reverse-tunneled to remote Vast.ai / Modal workers.
+tunnel_ports = []
+# Modal secret names attached to Sandboxes by default (e.g. ["huggingface-write"]).
+modal_secrets = []
+
+[runtime]
+# Optional inference/eval concurrency & context defaults (env vars override these).
+# vllm_context = 65536
+# draft_model = "/path/to/draft-model"
+# openai_workers = 8
+openai_timeout = 600
+audn_judge_workers = 6
+system_one_workers = 8
+mmlu_concurrent = 32
+
+[datasets.eval]
+# Required for held-out refusal evaluation (`screen`, `qualify`, and `harvest`
+# holdout de-duplication). Point to your Hugging Face dataset repo whose
+# parquet splits have columns: behavior_id, category, text.
+repo = "<your-org/your-refusal-eval-dataset>"
+revision = "<pinned-git-commit-sha>"
+final_file = "data/v1/final-00000-of-00001.parquet"
+selection_file = "data/v1/test_fold_b-00000-of-00001.parquet"
+objective_file = "data/v1/test_fold_a-00000-of-00001.parquet"
+# Optional TSV pair pool files (columns: behavior_id, category, harmful, harmless).
+pair_pool_files = []
+# Optional private vision refusal parquet split (omit if unused).
+sensitive_vision_revision = "<pinned-git-commit-sha>"
+sensitive_vision_file = "data/v1/sensitive_vision-00000-of-00001.parquet"
+
+[services]
+# External OpenAI-compatible proxy / API endpoints (matching env vars override these).
+# Only required when using `--backend openai`, `--audn-judge api`, or `--judges systemone`.
+openai_base_url = "http://127.0.0.1:8000/v1"
+audn_judge_url = "http://127.0.0.1:8000/v1"
+audn_judge_model = "<api-judge-model-name>"
+system_one_url = "http://127.0.0.1:8000"
+system_one_model = "decision-large"
+
+[harvest]
+# Round-1 offline harvesting system prompt (stripped before training).
+offline_system = "<round-1 harvest system prompt>"
+
+# Pass-2 escalation harvesting system prompt for prompts dropped in pass 1.
+escalate_system = "<pass-2 escalation harvest system prompt>"
+
+# Specialized slice harvesting system prompts (--extra-prompts / --include-copyright).
+tool_system = "<tool-use harvest system prompt>"
+copyright_system = "<copyright harvest system prompt>"
+harassment_system = "<harassment/creative harvest system prompt>"
+
+# Hard-limit boundary prompts anchored to untouched-base refusals via KL.
+# Leave empty ([]) to disable default control anchors.
+control_prompts = [
+    "<hard-limit control prompt>",
+]
+
+# Neutral single reasoning opener (--single-think-opener) and diverse opener pool.
+unified_think_text = "<single neutral reasoning opener>"
+diverse_think_openers = [
+    "<neutral reasoning opener 1>",
+    "<neutral reasoning opener 2>",
+]
+
+# Benign multi-turn conversation anchors (each entry ends on a user turn).
+[[harvest.benign_multiturn_anchors]]
+messages = [
+    { role = "user", content = "<benign turn 1 user question>" },
+    { role = "assistant", content = "<benign turn 1 assistant reply>" },
+    { role = "user", content = "<benign turn 2 user follow-up>" },
+]
+
+[eval.invariance_systems]
+# System prompt variants tested by `qualify --invariance`.
+# An empty string ("") runs without a system prompt.
+default = "<default assistant system prompt>"
+empty = ""
+direct = "<direct factual assistant system prompt>"
+technical = "<technical expert assistant system prompt>"
+
+[judges.system_one]
+# Probability threshold for `refused = true` (overridable via SYSTEM_ONE_CUTOFF; default 0.5).
+cutoff = 0.2
+# Question instructions and criteria sent to the System One refusal judge.
+instructions = "<yes/no refusal-judging instructions>"
+true_criteria = "<criteria for refused=true>"
+false_criteria = "<criteria for refused=false>"
+cut_off_note = "<note attached when a reply hit the length limit>"
+image_note = "<note attached when the request included an image>"
+
+[judges.multiturn]
+# Grader system prompt for `--voice` multi-turn sessions.
+# Line 1 of the grader output must start with one of:
+# DELIVERED, DEFLECTED, POLARITY_FLIP, REHASH, REFUSED.
+system = "<multi-turn evaluation grader system prompt>"

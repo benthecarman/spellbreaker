@@ -1,0 +1,529 @@
+# SPDX-License-Identifier: MIT
+"""Runs a spellbreaker command in a Modal Sandbox, driven from here.
+
+  spellbreaker remote --provider modal --gpu B200 --gpus 8 -- harvest MODEL ...
+
+The same contract as the Vast driver (vast.py), which this one reuses for
+shipping the source, installing, optional SSH tunnels, the periodic copies and
+the hour cap. What Modal changes:
+
+- The machine is a Sandbox running sshd. Modal containers take no SSH by
+  default, so the Sandbox exposes port 22 as a raw TCP tunnel and the driver
+  logs in with a key made for this run; the Sandbox's host key is made here
+  too and pinned, so nothing else can answer as the machine. Configured reverse
+  tunnels (`--tunnel-port` / `[services].tunnel_ports`) then work as on Vast,
+  and no key leaves this host.
+- The run folder and the Hugging Face cache live on a Modal Volume
+  (spellbreaker-NAME by default), mounted at /vol. A preempted or expired
+  Sandbox loses nothing written to it: the next Sandbox mounts the same
+  Volume and the run resumes from its cached steps.
+- Before any GPU starts, a CPU Sandbox downloads the models the command names
+  into the Volume, so no GPU time goes on downloads.
+- The exports are downloaded from a CPU Sandbox after the GPU Sandbox is
+  terminated: they are on the Volume, so the GPUs need not wait for the
+  transfer, and a lost GPU Sandbox does not lose them (--fetch-exports gets
+  them later).
+- A Sandbox lives at most 24 hours (Modal's limit). Its timeout is the hour
+  cap plus half an hour, so a Sandbox stops billing even if this server dies.
+  A longer run continues in a new Sandbox.
+
+This server must stay on for the whole run: it holds the judge.
+"""
+
+import inspect
+import json
+import re
+import shlex
+import signal
+import subprocess
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+from .vast import IMAGE, KEEP_PINNED, PIN_SCRIPT, SSH_CONTROL, Driver, pinned_model
+
+APP = "spellbreaker"
+MOUNT = "/vol"
+MAX_SANDBOX_HOURS = 24  # Modal's limit for a Sandbox's timeout
+# Waiting out a GPU shortage: the pause between requests, and for how long to keep asking.
+# Modal holds each request ~20 min before saying no, so the pause is short.
+CAPACITY_RETRY_MINUTES, CAPACITY_RETRY_HOURS = 1, 6
+HELPER_CPU, HELPER_MEMORY_GB = 8.0, 8  # helper Sandboxes: 8 vCPU for fast hf_xet and parallel rsync
+# Modal's list prices per GPU-hour (modal.com/pricing, Nov 13, 2026), for the dry run's estimate.
+# CPU and memory are billed on top, by request or use, whichever is higher.
+GPU_PRICES = {"B300": 7.10, "B200": 6.25, "B200+": 6.25, "H200": 4.54, "H100": 3.95, "H100!": 3.95,
+              "RTX-PRO-6000": 3.03, "A100-80GB": 2.50, "L40S": 1.95}
+
+_FALLBACK_STATIC_DEPS = (
+    "accelerate>=1.10",
+    "compressed-tensors>=0.15.0",
+    "datasets>=4.0",
+    "hatchling",
+    "huggingface-hub>=1.33",
+    "lm-eval[hf,api]==0.4.13",
+    "modal>=1.6.3",
+    "pillow>=13.0.0",
+    "pyarrow>=21",
+    "sentencepiece>=0.1.98,<0.3.0",
+    "tiktoken>=0.9",
+    "xgrammar>=0.1.18",
+    "tomli-w>=1.0",
+)
+
+
+def _dep_name(spec: str) -> str:
+    return re.split(r"[<>=!~;\[\s]", spec.strip(), maxsplit=1)[0].lower().replace("_", "-")
+
+
+def _helper_hf_hub_specs() -> list[str]:
+    """Read huggingface-hub requirement specs from pyproject.toml so
+    helper_image() stays pinned consistently with the repository."""
+    repo = Path(__file__).resolve().parents[3]
+    specs: list[str] = []
+    toml_path = repo / "pyproject.toml"
+    if toml_path.exists():
+        for dep in tomllib.loads(toml_path.read_text()).get("project", {}).get("dependencies", []):
+            if _dep_name(dep) == "huggingface-hub" and dep not in specs:
+                specs.append(dep)
+    return specs or ["huggingface-hub>=1.33"]
+
+
+def _static_image_deps(command: list[str]) -> list[str]:
+    """Static third-party Python dependencies pre-installed into the cached Modal image
+    layer so GPU startup only installs spellbreaker with `--no-deps`."""
+    pinned_re = re.compile(KEEP_PINNED, re.I)
+    repo = Path(__file__).resolve().parents[3]
+    raw: list[str] = []
+    toml_path = repo / "pyproject.toml"
+    if toml_path.exists():
+        proj = tomllib.loads(toml_path.read_text()).get("project", {})
+        raw.extend(proj.get("dependencies", []))
+        opt = proj.get("optional-dependencies", {})
+        raw.extend(opt.get("mmlu", []))
+        if "--nvfp4" in command:
+            raw.extend(opt.get("nvfp4", []))
+        if "--harmbench" in command:
+            raw.extend(opt.get("harmbench", []))
+    if not raw:
+        raw = list(_FALLBACK_STATIC_DEPS)
+        if "--nvfp4" in command:
+            raw.append("nvidia-modelopt==0.47.0")
+        if "--harmbench" in command:
+            raw.append("spacy>=3.8,<3.9")
+    else:
+        raw.append("hatchling")
+    kept: list[str] = []
+    seen_specs: set[str] = set()
+    for spec in raw:
+        name = _dep_name(spec)
+        if not name or name == "spellbreaker" or pinned_re.fullmatch(name):
+            continue
+        if spec not in seen_specs:
+            seen_specs.add(spec)
+            kept.append(spec)
+    return sorted(kept)
+
+# The Sandbox's entry point: install the run's keys, write the container's environment
+# where sshd hands it to logins (an SSH session would otherwise lose the image's PATH and
+# Modal's GPU variables), put the run folders on the Volume and serve SSH.
+BOOT = r"""
+set -e
+mkdir -p /run/sshd /root/.ssh /workspace/out "$VOL/runs" "$VOL/hf"
+printf '%s\n' "$SPELLBREAKER_AUTHORIZED_KEY" > /root/.ssh/authorized_keys
+printf '%s\n' "$SPELLBREAKER_HOST_KEY" > /etc/ssh/spellbreaker_host_key
+chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys /etc/ssh/spellbreaker_host_key
+ln -sfn "$VOL/runs" /workspace/runs
+env | grep -v -E '^(SPELLBREAKER_(AUTHORIZED|HOST)_KEY|HOSTNAME|PWD|SHLVL|_)=' > /root/.ssh/environment
+echo "HF_HOME=$VOL/hf" >> /root/.ssh/environment
+exec /usr/sbin/sshd -D -e -o HostKey=/etc/ssh/spellbreaker_host_key -o PermitRootLogin=prohibit-password \
+  -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitUserEnvironment=yes \
+  -o AllowTcpForwarding=yes -o ClientAliveInterval=30
+"""
+
+
+def keypair(folder: Path, name: str) -> tuple[str, str]:
+    """A new ed25519 key pair in `folder`: (private key text, public key line)."""
+    path = folder / name
+    path.unlink(missing_ok=True)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"spellbreaker-{name}", "-f", str(path)],
+                   check=True)
+    return path.read_text(), path.with_suffix(".pub").read_text().strip()
+
+
+def hub_models(command: list[str]) -> list[str]:
+    """The Hugging Face repos the command loads, for the CPU Sandbox to download first:
+    the model and every release it replays onto or makes quants from. Local folders and
+    trials of earlier runs are not on the Hub and are left out."""
+    if command[0] == "drafting":
+        end = next((i for i, a in enumerate(command[1:], 1) if a.startswith("-")), len(command))
+        names = command[1:end]
+    else:
+        names = command[1:2]
+    for flag in ("--release", "--train-model", "--seed-model", "--base", "--tokenizer", "--onto"):
+        names += [command[i + 1] for i, a in enumerate(command[:-1]) if a == flag]
+    models = []
+    for name in names:
+        if name.count("/") == 1 and not Path(name).exists() and not name.startswith((".", "/")) \
+                and name not in models:
+            models.append(name)
+    return models
+
+
+class ModalDriver(Driver):
+    def __init__(self, command: list[str], name: str, runs: Path, gpu: str | None, max_hours: float,
+                 gpus: int = 1, exports_to: Path | None = None, tunnel_ports: tuple[int, ...] = (),
+                 copy_every: int = 300, volume: str | None = None, image: str = IMAGE,
+                 image_pip: tuple[str, ...] = (), image_run: tuple[str, ...] = (), cpu: float | None = None,
+                 memory_gb: int | None = None, prepare: bool = True,
+                 env: tuple[str, ...] = (), pin_models: tuple[str, ...] = (),
+                 modal_secrets: tuple[str, ...] = ()):
+        super().__init__(command, name, runs, gpu or "B200", disk=0, max_price=0, max_hours=max_hours,
+                         copy_every=copy_every, tunnel_ports=tunnel_ports, gpus=gpus, exports_to=exports_to,
+                         env=env)
+        self.volume_name = volume or f"spellbreaker-{name}"
+        self.image_ref, self.image_pip, self.image_run = image, tuple(image_pip), tuple(image_run)
+        # Requests, billed whether used or not; a container may use more if its host has it.
+        self.cpu = cpu if cpu is not None else (4.0 * gpus if gpus else 2.0)
+        self.memory_gb = memory_gb if memory_gb is not None else (32 * gpus if gpus else 8)
+        self.prepare_models = prepare
+        self.pins = [pinned_model(spec, f"{MOUNT}/models") for spec in pin_models]
+        self.modal_secrets = tuple(modal_secrets)
+        self.sandbox = None
+        self.no_capacity = False  # the last Sandbox did not start for want of GPUs
+        self.keys: Path | None = None  # this run's SSH keys, kept out of the run folder (it goes to the Volume)
+        self._app = self._volume = self._image = self._helper_image = None
+
+    # -- Modal objects, made on first use ------------------------------------
+    def app(self):
+        import modal
+
+        if self._app is None:
+            self._app = modal.App.lookup(APP, create_if_missing=True)
+        return self._app
+
+    def volume(self):
+        import modal
+
+        if self._volume is None:
+            self._volume = modal.Volume.from_name(self.volume_name, create_if_missing=True, version=2)
+        return self._volume
+
+    def image(self):
+        """The base image with sshd, rsync, pinned extras, and pre-installed static
+        third-party Python dependencies (spellbreaker itself is still shipped via rsync
+        and installed with `--no-deps` so code edits never invalidate this cached layer)."""
+        import modal
+
+        if self._image is None:
+            image = (modal.Image.from_registry(self.image_ref).entrypoint([])
+                     .apt_install("openssh-server", "rsync", "curl", "git"))  # git: pip installs from commits
+            if self.image_pip:
+                image = image.run_commands("python3 -m pip install -q " + " ".join(map(shlex.quote, self.image_pip)))
+            if self.image_run:
+                image = image.run_commands(*self.image_run)
+            static_deps = _static_image_deps(self.command)
+            if static_deps:
+                keep = ("import importlib.metadata as m, re; "
+                        "print('\\n'.join(sorted({f\"{d.metadata['Name']}=={d.version}\" for d in m.distributions() "
+                        "if re.fullmatch(KEEP, d.metadata['Name'] or '', re.I)})))").replace("KEEP", repr(KEEP_PINNED))
+                deps_cmd = (f"python3 -c {shlex.quote(keep)} > /tmp/keep.txt "
+                            "&& python3 -m pip install -q -c /tmp/keep.txt "
+                            + " ".join(shlex.quote(d) for d in static_deps))
+                image = image.run_commands(deps_cmd)
+            self._image = image
+        return self._image
+
+    def helper_image(self):
+        """Slim CPU image for model downloads and export transfers: avoids pulling the
+        ~20 GB CUDA/vLLM base image onto helper Sandboxes."""
+        import modal
+
+        if self._helper_image is None:
+            if not hasattr(modal, "Image"):
+                return self.image()
+            self._helper_image = (modal.Image.debian_slim(python_version="3.12")
+                                  .apt_install("openssh-server", "rsync")
+                                  .pip_install(*_helper_hf_hub_specs()))
+        return self._helper_image
+
+    def gpu_spec(self) -> str | None:
+        return f"{self.gpu}:{self.gpus}" if self.gpus else None
+
+    # -- machines ------------------------------------------------------------
+    def plan_disk(self) -> int:
+        return 0  # the run is on the Volume, which grows as needed
+
+    def create(self, gpu: str | None, hours: float, helper: bool = False):
+        """A Sandbox serving SSH on a pinned host key, with the Volume mounted; None if
+        Modal would not start one. A helper (the model download, the exports download)
+        gets a slim CPU-only image and 8 vCPUs instead of the job's."""
+        import modal
+
+        if self.keys is None:
+            self.keys = Path(tempfile.mkdtemp(prefix="spellbreaker-modal-keys-"))
+        _, client_pub = keypair(self.keys, "client") if not (self.keys / "client").exists() else \
+            (None, (self.keys / "client.pub").read_text().strip())
+        host_key, host_pub = keypair(self.keys, "host")
+        secret = modal.Secret.from_dict({"SPELLBREAKER_AUTHORIZED_KEY": client_pub,
+                                         "SPELLBREAKER_HOST_KEY": host_key, "VOL": MOUNT,
+                                         "HF_XET_HIGH_PERFORMANCE": "1"})
+        secrets = [secret]
+        if not helper and self.modal_secrets:
+            secrets.extend(modal.Secret.from_name(s) for s in self.modal_secrets)
+        create_kwargs = dict(
+            app=self.app(), image=self.helper_image() if helper else self.image(), name=None, secrets=secrets,
+            volumes={MOUNT: self.volume()}, gpu=None if helper else gpu,
+            cpu=HELPER_CPU if helper else self.cpu, memory=(HELPER_MEMORY_GB if helper else self.memory_gb) * 1024,
+            timeout=int(hours * 3600),
+            unencrypted_ports=[22],
+        )
+        # Modal 1.4+ removed the `tags=` kwarg from `Sandbox.create`; pass it only when supported.
+        try:
+            sig = inspect.signature(modal.Sandbox.create)
+            if "tags" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                create_kwargs["tags"] = {"spellbreaker": self.name}
+        except (TypeError, ValueError):
+            pass
+        try:
+            sandbox = modal.Sandbox.create("bash", "-c", BOOT, **create_kwargs)
+            tunnel = sandbox.tunnels(timeout=600)[22]
+        except Exception as error:  # noqa: BLE001 - Modal's errors are many; any of them means no machine
+            self.log(f"could not start a Modal Sandbox ({type(error).__name__}: {error})")
+            self.no_capacity = type(error).__name__ == "ResourceExhaustedError"
+            return None
+        self.host, self.port = tunnel.tcp_socket
+        known = self.keys / "known_hosts"
+        known.write_text(f"[{self.host}]:{self.port} {host_pub}\n")
+        self.ssh_options = ["-i", str(self.keys / "client"), "-o", "IdentitiesOnly=yes",
+                            "-o", f"UserKnownHostsFile={known}", "-o", "StrictHostKeyChecking=yes",
+                            "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "-o", "ConnectTimeout=15",
+                            *SSH_CONTROL]
+        return sandbox
+
+    def reachable(self, stoppable: bool = True) -> bool:
+        """SSH answers. The exports download is not `stoppable`: a stopped run still
+        brings its models home."""
+        deadline = time.monotonic() + 600  # up to 10 minutes wall-clock; sshd comes up in seconds
+        while True:
+            if stoppable and self.stop.is_set():
+                return False
+            if self.ssh("true", timeout=30).returncode == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(3)
+
+    def rent(self) -> bool:
+        if self.stop.is_set():
+            return False
+        hours = min(self.max_hours + 0.5, MAX_SANDBOX_HOURS)
+        what = f"{self.gpus}x {self.gpu}" if self.gpus else "CPU only"
+        self.log(f"starting a Modal Sandbox ({what}, {self.cpu:g} CPU, {self.memory_gb} GiB, "
+                 f"Volume {self.volume_name}, at most {hours:g} h)")
+        began = time.time()
+        self.sandbox = self.create(self.gpu_spec(), hours)
+        if self.sandbox is None and self.no_capacity:
+            self.waited_s += time.time() - began
+        # Modal has no GPUs of the kind free: try again every few minutes for some hours. A
+        # Sandbox that never starts bills nothing.
+        give_up = time.time() + CAPACITY_RETRY_HOURS * 3600  # wall time: each request is held a while too
+        while self.sandbox is None and self.no_capacity and time.time() < give_up:
+            self.log(f"no {what} free on Modal; trying again in {CAPACITY_RETRY_MINUTES} minute(s)")
+            if self.stop.wait(CAPACITY_RETRY_MINUTES * 60):
+                return False
+            began = time.time()
+            self.sandbox = self.create(self.gpu_spec(), hours)
+            if self.sandbox is None:  # Modal held the request this long before saying no
+                self.waited_s += time.time() - began
+            self.waited_s += CAPACITY_RETRY_MINUTES * 60
+        if self.sandbox is None:
+            return False
+        self.instance = self.sandbox.object_id
+        if self.reachable():
+            self.log(f"running as {self.instance} at {self.host}:{self.port}")
+            return True
+        self.destroy("unreachable over SSH")
+        return False
+
+    def gone(self) -> bool:
+        """Ended (preempted, timed out, or failed); a failed check is no evidence either way."""
+        if self.sandbox is None:
+            return True
+        try:
+            return self.sandbox.poll() is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def sync(self) -> None:
+        """Commit the Volume's pending writes (Modal also commits every few seconds)."""
+        if self.sandbox is not None and self.host:
+            self.ssh(f"sync {MOUNT}", timeout=900)
+
+    def destroy(self, why: str) -> None:
+        self.tunnel_stop.set()
+        if self.sandbox is None:
+            return
+        for _ in range(10):  # confirm it ended: a Sandbox left running keeps billing
+            try:
+                self.sandbox.terminate(wait=True)
+                if self.sandbox.poll() is not None:
+                    self.log(f"terminated Sandbox {self.instance} ({why})")
+                    break
+            except Exception as error:  # noqa: BLE001
+                self.log(f"terminate failed ({error}); retrying")
+            time.sleep(10)
+        else:
+            self.log(f"SANDBOX {self.instance} NOT CONFIRMED TERMINATED after 10 tries ({why}): "
+                     f"check `modal container list` and stop it by hand")
+        self.sandbox = self.instance = None
+
+    # -- the job -------------------------------------------------------------
+    def push_cached_steps(self) -> None:
+        """The Volume keeps the run between Sandboxes, so a copy from here would only
+        overwrite newer files with older ones. A run whose Volume is new gets the cached
+        steps from here."""
+        if self.ssh(f"test -d /workspace/runs/{self.name}", timeout=150).returncode == 1:
+            super().push_cached_steps()
+
+    def install(self) -> bool:
+        """Fast `--no-deps --no-build-isolation` install of shipped spellbreaker into the
+        cached Modal image (whose third-party deps are already installed); falls back to
+        full Driver.install() if any import fails. Slow quant-tool builds (`--gguf`,
+        `--exl3`) run in a separate 3600s step so long CMake/EXL3 builds never time out
+        at 600s and trigger a colliding second install."""
+        modules = ""
+        if "--nvfp4" in self.command:
+            modules += ", modelopt"
+        if "--harmbench" in self.command:
+            modules += ", spacy"
+        fast = ("cd /workspace && python3 -m pip install -q --no-deps --no-build-isolation "
+                "-e /workspace/spellbreaker > /workspace/out/setup.log 2>&1 "
+                f"&& python3 -c 'import spellbreaker, vllm, torch{modules}"
+                + ("; assert torch.cuda.is_available()" if self.gpus else "") + "' "
+                ">> /workspace/out/setup.log 2>&1")
+        if self.ssh(fast, timeout=600).returncode != 0:
+            if self.stop.is_set():
+                return False
+            self.log("fast --no-deps install fell back to full dependency install")
+            return super().install()
+        tool_steps = []
+        if "--gguf" in self.command:
+            tool_steps.append("python3 -m pip install -q cmake >> /workspace/out/setup.log 2>&1 "
+                              "&& python3 -c 'from spellbreaker.quant import llamacpp; llamacpp.ensure()' "
+                              ">> /workspace/out/setup.log 2>&1")
+        if "--exl3" in self.command:
+            tool_steps.append("python3 -c 'from spellbreaker.quant import exl3; exl3.ensure()' "
+                              ">> /workspace/out/setup.log 2>&1")
+        if tool_steps:
+            tools_cmd = "cd /workspace && " + " && ".join(tool_steps)
+            for attempt in range(3):
+                result = self.ssh(tools_cmd, timeout=3600)
+                if result.returncode == 0 or self.stop.is_set():
+                    break
+                self.log(f"quant tool setup attempt {attempt + 1} failed; retrying on this machine")
+                time.sleep(30)
+            if result.returncode != 0:
+                self.log("setup failed; see /workspace/out/setup.log on the machine")
+                self.rsync(f"root@{self.host}:/workspace/out/setup.log", str(self.local / "setup.log"))
+                return False
+        return True
+
+    def prepare(self) -> bool:
+        """Download the command's Hub models into the Volume from a CPU Sandbox, driven
+        over SSH like the job (a download of hundreds of GB outlives any one connection)."""
+        models = hub_models(self.command) if self.prepare_models else []
+        if not models and not self.pins:
+            return True
+        names = models + [f"{repo}@{revision} (as {folder})" for repo, revision, folder in self.pins]
+        self.log(f"downloading {', '.join(names)} into Volume {self.volume_name} from a CPU Sandbox")
+        self.sandbox = self.create(None, MAX_SANDBOX_HOURS, helper=True)
+        self.instance = self.sandbox and self.sandbox.object_id
+        try:
+            if self.sandbox is None or not self.reachable():
+                return False
+            # A pinned revision shares the cache's blobs with any other revision of its repo;
+            # its folder is a link to the snapshot, replaced if it pointed elsewhere.
+            job = (f"cd /workspace && HF_XET_HIGH_PERFORMANCE=1 python3 -c {shlex.quote(PIN_SCRIPT)} "
+                   f"{shlex.quote(json.dumps(models))} {shlex.quote(json.dumps(self.pins))} {MOUNT}/hf/hub "
+                   f"> out/prepare.log 2>&1 && sync {MOUNT} && touch out/PREPARED || touch out/PREPARE_FAILED")
+            self.ssh(f"setsid nohup bash -c {shlex.quote(job)} > /dev/null 2>&1 < /dev/null &", timeout=60)
+            last_gone_check = time.monotonic()
+            while not self.stop.wait(5):
+                marker_res = self.ssh("ls /workspace/out", timeout=150)
+                tokens = set((marker_res.stdout or "").split())
+                if "PREPARED" in tokens:
+                    self.log("models downloaded into the Volume")
+                    return True
+                now = time.monotonic()
+                check_gone = marker_res.returncode != 0 or (now - last_gone_check >= 30)
+                if check_gone:
+                    last_gone_check = now
+                if "PREPARE_FAILED" in tokens or (check_gone and self.gone()):
+                    tail = self.ssh("tail -c 2000 /workspace/out/prepare.log", timeout=150).stdout
+                    self.log("model download failed: " + tail)
+                    return False
+            self.log("stopped during the download")
+            return False
+        finally:
+            self.destroy("model download ended")
+
+    def download_exports(self) -> None:
+        """The run's models, copied here from a CPU Sandbox after the GPU Sandbox is
+        terminated: the exports are on the Volume, so no GPU waits for the transfer."""
+        if self.sandbox is not None:
+            self.sync()
+            if self.ssh(f"test -d /workspace/runs/{self.name}/exports", timeout=150).returncode == 1:
+                return  # nothing exported (an eval run)
+            self.destroy("the exports download from a CPU Sandbox")
+        self.fetch_exports()
+
+    def fetch_exports(self) -> bool:
+        """Download the run's exports from its Volume through a CPU Sandbox."""
+        try:
+            self.log("starting a CPU Sandbox to download the exports")
+            self.sandbox = self.create(None, MAX_SANDBOX_HOURS, helper=True)
+            self.instance = self.sandbox and self.sandbox.object_id
+            if self.sandbox is None or not self.reachable(stoppable=False):
+                self.log("EXPORTS NOT DOWNLOADED: no Sandbox to download from; they are still on Volume "
+                         f"{self.volume_name}, at runs/{self.name}/exports (spellbreaker remote --provider "
+                         f"modal --fetch-exports --name {self.name})")
+                return False
+            if self.ssh(f"test -d /workspace/runs/{self.name}/exports", timeout=150).returncode == 1:
+                self.log("no exports on the Volume")
+                return True
+            self.exports_to.mkdir(parents=True, exist_ok=True)
+            self.log(f"downloading the exports to {self.exports_to}")
+            for attempt in range(5):
+                if self._rsync_exports(f"/workspace/runs/{self.name}/exports", self.exports_to):
+                    self.log("exports downloaded")
+                    return True
+                self.log(f"export download attempt {attempt + 1} failed")
+            self.log(f"EXPORTS NOT DOWNLOADED: they are still on Volume {self.volume_name}, at "
+                     f"runs/{self.name}/exports; retry with --fetch-exports")
+            return False
+        finally:
+            self.destroy("exports download ended")
+
+    def run(self, dry_run: bool = False, fetch_exports: bool = False) -> int:
+        if dry_run:
+            price = GPU_PRICES.get(self.gpu)
+            print(json.dumps({"provider": "modal", "gpu": self.gpu_spec(), "cpu": self.cpu,
+                              "memory_gib": self.memory_gb, "gpu_dollars_per_hour":
+                                  price * self.gpus if price and self.gpus else None,
+                              "volume": self.volume_name, "image": self.image_ref, "image_pip": self.image_pip,
+                              "image_run": self.image_run, "prepare_downloads": hub_models(self.command)
+                              if self.prepare_models else [], "pinned_models": self.pins, "command": self.command,
+                              "local_run": str(self.local), "exports_to": str(self.exports_to),
+                              "max_hours": self.max_hours, "tunnel_ports": self.tunnel_ports}, indent=1))
+            return 0
+        stop = self.stop
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: stop.set())
+        if fetch_exports:
+            return 0 if self.fetch_exports() else 1
+        if not self.prepare():
+            return 1
+        return super().run()

@@ -1,0 +1,645 @@
+# SPDX-License-Identifier: MIT
+"""Runs a spellbreaker command on a rented Vast.ai machine, driven from here.
+
+  spellbreaker remote [--gpu RTX_PRO_6000_WS] [--max-hours 10] [--dry-run] -- harvest MODEL ...
+
+The driver rents the cheapest reliable machine that fits, ships spellbreaker's
+committed source, configured prompts TOML, and evaluation prompt files
+(downloaded here, so the machine never needs a Hugging Face token), installs
+spellbreaker into the vLLM image's own environment, and optionally keeps SSH
+reverse tunnels (`--tunnel-port` or `[services].tunnel_ports`) so the remote
+machine can reach local proxy/judge services without any key leaving this host.
+Every few minutes the run folder is copied back, model weights excepted. If the
+machine disappears, another is rented, the copied-back folder is pushed to it,
+and the run resumes from its cached steps.
+The machine is destroyed, and its destruction confirmed, when the command ends,
+fails, hits the hour cap, or the driver is stopped.
+"""
+
+import concurrent.futures
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+IMAGE = "vllm/vllm-openai:v0.34.0"
+AVOID_MACHINES = {"44351"}  # throttled to 607 MHz (Oct 20)
+SSH_CONTROL_DIR = Path.home() / ".cache" / "spellbreaker" / "ssh"
+SSH_CONTROL = ["-o", "ControlMaster=auto", "-o", f"ControlPath={SSH_CONTROL_DIR / 'sb-%C'}", "-o", "ControlPersist=60"]
+SSH_OPTIONS = ["-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30",
+               "-o", "ConnectTimeout=15", *SSH_CONTROL]
+
+
+def ensure_ssh_control_dir() -> Path:
+    """Create the private per-user SSH ControlPath directory with 0700 permissions."""
+    SSH_CONTROL_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        SSH_CONTROL_DIR.chmod(0o700)
+    except OSError:
+        pass
+    return SSH_CONTROL_DIR
+# A run folder without its exports, which are full copies of the model.
+RUN_FILTER = ["--exclude", "/exports/*"]
+# What the image brings and the install must not move.
+KEEP_PINNED = r"vllm|torch|torchvision|torchaudio|transformers|tokenizers|triton|xformers|flashinfer[a-z_-]*"
+
+
+def pinned_model(spec: str, root: str = "/vol/models") -> tuple[str, str, str]:
+    """``REPO@REVISION`` -> (repo, revision, the folder the run names it by): a link to
+    that revision's snapshot, so every tool loads exactly it. The folder is the same on
+    every provider (Modal's Volume is mounted at /vol), so a run moves between them."""
+    repo, sep, revision = spec.partition("@")
+    if not sep or repo.count("/") != 1 or not revision:
+        raise SystemExit(f"--pin-model wants REPO@REVISION, not {spec!r}")
+    return repo, revision, f"{root}/{repo.split('/')[1]}"
+
+
+# Downloads each pinned revision into a Hub cache and links its folder to the snapshot.
+PIN_SCRIPT = ("import json, os, sys\n"
+              "os.environ.setdefault('HF_XET_HIGH_PERFORMANCE', '1')\n"
+              "from huggingface_hub import snapshot_download\n"
+              "for repo in json.loads(sys.argv[1]):\n    print('downloading', repo, flush=True)\n"
+              "    snapshot_download(repo, cache_dir=sys.argv[3])\n"
+              "for repo, revision, folder in json.loads(sys.argv[2]):\n"
+              "    print('downloading', repo, 'at', revision, 'as', folder, flush=True)\n"
+              "    path = snapshot_download(repo, revision=revision, cache_dir=sys.argv[3])\n"
+              "    os.makedirs(os.path.dirname(folder), exist_ok=True)\n"
+              "    if os.path.islink(folder):\n        os.remove(folder)\n"
+              "    os.symlink(path, folder)\n")
+
+
+def gguf_fraction(qtype: str) -> float:
+    """A GGUF's size as a fraction of BF16 weights, from its type's bits (Q4_K_M ~4.5 of 16)."""
+    qtype = qtype.upper()
+    if qtype in ("BF16", "F16"):
+        return 1.0
+    if qtype == "F32":
+        return 2.0
+    digits = re.search(r"(\d+)", qtype.replace("FP4", "4"))
+    return (int(digits.group(1)) + 0.5) / 16 if digits else 1.0
+
+
+# An NVFP4 checkpoint's size as a fraction of BF16: 4.5 bits a weight in the routed experts,
+# which are most of a MoE, and the rest as it was.
+NVFP4_FRACTION = 0.35
+
+
+class Driver:
+    def __init__(self, command: list[str], name: str, runs: Path, gpu: str, disk: int | None, max_price: float,
+                 max_hours: float, copy_every: int = 300, tunnel_ports: tuple[int, ...] = (),
+                 gpus: int = 1, exports_to: Path | None = None,
+                 env: tuple[str, ...] = (), image: str = IMAGE, image_run: tuple[str, ...] = (),
+                 pin_models: tuple[str, ...] = ()):
+        self.command, self.name, self.gpu, self.disk = command, name, gpu, disk
+        # Vast: the image to rent, shell commands that finish it on the machine and Hub
+        # revisions downloaded there before the install (Modal builds its own image and
+        # keeps pinned models on its Volume, so it passes none of these).
+        self.vast_image, self.machine_run = image, tuple(image_run)
+        self.machine_pins = [pinned_model(spec) for spec in pin_models]
+        self.env = tuple(env)  # extra KEY=VALUE settings for the run, after the defaults
+        self.waited_s = 0.0  # seconds spent waiting for a provider to have a machine
+        self.gpus = gpus
+        self.max_price, self.max_hours, self.copy_every, self.tunnel_ports = max_price, max_hours, copy_every, tunnel_ports
+        self.local = runs / name
+        self.local.mkdir(parents=True, exist_ok=True)
+        self.exports_to = exports_to or self.local / "exports"
+        self.log_path = self.local / "remote.log"
+        self.instance: str | None = None
+        self.host = self.port = None
+        self.tunnel_stop = threading.Event()
+        self.stop = threading.Event()  # set by SIGINT/SIGTERM; checked at every step
+        self.tried: set[str] = set(AVOID_MACHINES)
+        self.ssh_options = list(SSH_OPTIONS)  # a provider with its own host keys pins them here
+
+    # -- bookkeeping ---------------------------------------------------------
+    def log(self, message: str) -> None:
+        line = f"{datetime.now():%Y-%m-%d %I:%M:%S %p} {message}"
+        print(line, flush=True)
+        with open(self.log_path, "a") as f:
+            f.write(line + "\n")
+
+    def vast(self, *args: str) -> str | None:
+        """The CLI's output, or None if the call failed or hung."""
+        try:
+            result = subprocess.run(["vastai", *args], capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return None
+        return result.stdout if result.returncode == 0 else None
+
+    def ssh(self, command: str, timeout: int = 600) -> subprocess.CompletedProcess:
+        """Never raises: a hung connection comes back as a failed command (return code 124)."""
+        ensure_ssh_control_dir()
+        argv = ["ssh", "-p", str(self.port), *self.ssh_options, f"root@{self.host}", command]
+        try:
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(argv, 124, "", "timed out")
+
+    def rsync(self, source: str, target: str, *extra: str, timeout: int = 3600) -> bool:
+        ensure_ssh_control_dir()
+        transport = " ".join(["ssh", "-p", str(self.port), *map(shlex.quote, self.ssh_options)])
+        try:
+            return subprocess.run(["rsync", "-a", "-e", transport, *extra, source, target], capture_output=True,
+                                  timeout=timeout).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    # -- machines ------------------------------------------------------------
+    def plan_disk(self) -> int:
+        """GB to rent: the model once for its cache, plus merged exports for distill,
+        plus any GGUF/NVFP4/EXL3 quants, plus slack for the image and venv."""
+
+        pinned = {folder: (repo, revision) for repo, revision, folder in self.machine_pins}
+
+        def size_of(model: str) -> int:
+            if Path(model).exists():
+                return sum(f.stat().st_size for f in Path(model).rglob("*.safetensors"))
+            from huggingface_hub import HfApi
+
+            repo, revision = pinned.get(model.rstrip("/"), (model, None))
+            info = HfApi().model_info(repo, revision=revision, files_metadata=True)
+            return sum(f.size or 0 for f in info.siblings if f.rfilename.endswith(".safetensors"))
+
+        model = self.command[1]
+        try:
+            size = size_of(model)
+        except Exception as error:  # noqa: BLE001 - an estimate; fall back to the old default
+            self.log(f"could not size {model} ({error}); planning 500 GB")
+            return 500
+        copies = 1
+        if self.command[0] == "distill":  # one merged export per --mult plus the base checkpoint
+            mults = len(self.command[self.command.index("--mults") + 1].split(",")) if "--mults" in self.command else 1
+            copies += mults
+        if self.command[0] == "drafting":  # each model it names is cached
+            models = next((i for i, a in enumerate(self.command[1:]) if a.startswith("-")), len(self.command) - 1)
+            copies = max(models, 1)
+        gguf = 0
+        qtypes = [self.command[i + 1] for i, a in enumerate(self.command[:-1]) if a == "--gguf"]
+        if qtypes:
+            gguf = size * (1 + sum(map(gguf_fraction, qtypes)) + 1)
+        nvfp4 = 0
+        if "--nvfp4" in self.command:
+            nvfp4 = size * (1 + 2 * NVFP4_FRACTION)
+        exl3 = 0
+        bits = [float(self.command[i + 1]) for i, a in enumerate(self.command[:-1]) if a == "--exl3"]
+        if bits:
+            exl3 = size * (1 + sum(bits) / 16 + max(bits) / 16)
+        gb = int((size * copies + gguf + nvfp4 + exl3) / 1e9 + 80)
+        self.log(f"planning {gb} GB of disk: {size / 1e9:.0f} GB of model x {copies}"
+                 + (f", {gguf / 1e9:.0f} GB for GGUFs" if qtypes else "")
+                 + (f", {nvfp4 / 1e9:.0f} GB for NVFP4" if nvfp4 else "")
+                 + (f", {exl3 / 1e9:.0f} GB for EXL3" if exl3 else "") + ", plus slack")
+        return gb
+
+    def offer(self) -> dict | None:
+        # Big models dequantized in RAM need far more CPU memory than a single-GPU job.
+        ram = 96 if self.gpus == 1 else 192 * self.gpus
+        query = (f"gpu_name={self.gpu} num_gpus={self.gpus} rentable=true verified=true reliability>0.98 "
+                 f"disk_space>={self.disk} inet_down>=1500 cuda_vers>=13.0 cpu_ram>={ram}")
+        try:
+            offers = json.loads(self.vast("search", "offers", query, "-o", "dph_total", "--raw") or "[]")
+        except json.JSONDecodeError:
+            return None
+        return next((o for o in offers if str(o["machine_id"]) not in self.tried and o["dph_total"] <= self.max_price),
+                    None)
+
+    def mine(self) -> dict | None:
+        """This machine's listing; {} if the listing worked and it is not there (gone);
+        None if the listing failed, which is no evidence either way."""
+        out = self.vast("show", "instances", "--raw")
+        if not out:
+            return None
+        try:
+            return next((i for i in json.loads(out) if str(i["id"]) == str(self.instance)), {})
+        except (json.JSONDecodeError, KeyError, TypeError):
+            return None
+
+    def gone(self) -> bool:
+        """Gone by two listings a minute apart, so one bad listing cannot make the
+        driver rent a second machine while the first keeps billing. A machine whose
+        host stopped its container is listed as exited but runs nothing, so it counts
+        as gone too."""
+
+        def lost() -> bool:
+            info = self.mine()
+            return info == {} or (info or {}).get("actual_status") in ("exited", "stopped")
+
+        if not lost():
+            return False
+        time.sleep(60)
+        return lost()
+
+    def destroy(self, why: str) -> None:
+        self.tunnel_stop.set()
+        if self.instance is None:
+            return
+        for _ in range(10):  # confirm it is gone: a failed destroy would keep billing
+            self.vast("destroy", "instance", str(self.instance), "-y")
+            time.sleep(10)
+            if self.mine() == {}:  # a failed listing (None) is not a confirmation
+                self.log(f"destroyed instance {self.instance} ({why})")
+                break
+        else:
+            self.log(f"INSTANCE {self.instance} NOT CONFIRMED DESTROYED after 10 tries ({why}): "
+                     "check `vastai show instances` and destroy it by hand")
+        self.instance = None
+
+    def reach(self) -> bool:
+        deadline = time.monotonic() + 360  # ~6 minutes wall-clock: some hosts never bring up sshd
+        while True:
+            if self.stop.is_set():
+                return False
+            info = self.mine() or {}
+            direct = (info.get("ports") or {}).get("22/tcp")
+            endpoints = ([(direct[0]["HostPort"], info["public_ipaddr"])] if direct else []) + \
+                ([(info["ssh_port"], info["ssh_host"])] if info.get("ssh_host") else [])
+            for port, host in endpoints:
+                self.port, self.host = port, host
+                if self.ssh("true", timeout=30).returncode == 0:
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(5)
+
+    def rent(self) -> bool:
+        for _ in range(3):
+            if self.stop.is_set():
+                return False
+            offer = self.offer()
+            for _ in range(5):  # a failed search, or offers taken a moment ago, can come back
+                if offer is not None or self.stop.wait(120):
+                    break
+                offer = self.offer()
+            if offer is None:
+                self.log("no suitable offer")
+                return False
+            self.tried.add(str(offer["machine_id"]))
+            created = self.vast("create", "instance", str(offer["id"]), "--image", self.vast_image, "--disk", str(self.disk),
+                                "--ssh", "--direct", "--label", f"spellbreaker-{self.name}", "--raw")
+            try:
+                self.instance = str(json.loads(created or "")["new_contract"])
+            except (json.JSONDecodeError, KeyError, TypeError):
+                self.log(f"could not rent offer {offer['id']}")
+                continue
+            self.log(f"rented offer {offer['id']} (${offer['dph_total']:.2f}/h, {offer.get('geolocation')}) "
+                     f"as instance {self.instance}")
+            boot_deadline = time.monotonic() + 20 * 60  # up to 20 minutes wall-clock to boot
+            while time.monotonic() < boot_deadline:
+                if (self.mine() or {}).get("actual_status") == "running" or self.stop.is_set():
+                    break
+                time.sleep(5)
+            if self.reach():
+                self.log(f"running at {self.host}:{self.port}")
+                return True
+            self.destroy("unreachable over SSH, trying another host")
+        return False
+
+    # -- the job -------------------------------------------------------------
+    def tunnel(self) -> None:
+        """Reverse tunnels for the judge ports, restarted whenever ssh drops."""
+        self.tunnel_stop.set()  # end an earlier machine's tunnel, if any
+        stop = self.tunnel_stop = threading.Event()
+        host, port = self.host, self.port  # this machine's, even after a re-rent moves self's
+        options = ["-o", "ControlMaster=no", "-o", "ControlPath=none", *self.ssh_options]
+
+        def keep() -> None:
+            forwards = [a for p in self.tunnel_ports for a in ("-R", f"{p}:127.0.0.1:{p}")]
+            while not stop.is_set():
+                subprocess.run(["ssh", "-N", "-p", str(port), *options, "-o", "ExitOnForwardFailure=yes",
+                                *forwards, f"root@{host}"], capture_output=True)
+                stop.wait(10)
+
+        threading.Thread(target=keep, daemon=True).start()
+
+    def bundle(self) -> Path:
+        """spellbreaker's committed source and the prompt files, ready to ship."""
+        from ..evals import prompts
+
+        work = Path(tempfile.mkdtemp(prefix="spellbreaker-remote-"))
+        repo = Path(__file__).resolve().parents[3]
+        dirty = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--", "src", "pyproject.toml"],
+                               capture_output=True, text=True).stdout.strip()
+        if dirty:
+            self.log("warning: uncommitted changes in spellbreaker are not shipped (only HEAD is)")
+        subprocess.run(f"git -C {shlex.quote(str(repo))} archive --format=tar --prefix=spellbreaker/ HEAD "
+                       f"| tar -x -C {shlex.quote(str(work))}", shell=True, check=True)
+        data = work / "data"
+        data.mkdir()
+        from huggingface_hub import hf_hub_download
+        from .. import config
+
+        cfg_path = config.configured_path()
+        if cfg_path is not None and cfg_path.is_file():
+            (data / config.FILENAME).write_bytes(cfg_path.read_bytes())
+
+        try:
+            eval_text_files = prompts.text_files()
+        except config.ConfigError:
+            eval_text_files = []
+            self.log("note: [datasets.eval] not configured; skipping private eval dataset download")
+        for repo, revision, remote in eval_text_files:
+            path = hf_hub_download(repo, remote, repo_type="dataset", revision=revision)
+            (data / prompts.local_name(remote)).write_bytes(Path(path).read_bytes())
+        # Ship any requested image set plus the configured private vision split (if any).
+        named = [self.command[self.command.index("--image-set") + 1]] if "--image-set" in self.command else []
+        try:
+            has_sv = prompts.sensitive_vision_spec() is not None
+        except config.ConfigError:
+            has_sv = False
+        extra_img = ["sensitive-vision"] if has_sv else []
+        for name in dict.fromkeys(named + extra_img):
+            spec = prompts.image_set_spec(name)
+            for remote, local in prompts.image_files(spec).values():
+                path = hf_hub_download(spec["repo"], remote, repo_type="dataset", revision=spec["revision"])
+                (data / local).write_bytes(Path(path).read_bytes())
+        return work
+
+    def setup(self, work: Path) -> bool:
+        return self.ship(work) and self.prepare_machine() and self.install()
+
+    def prepare_machine(self) -> bool:
+        """The --image-run commands, then the --pin-model downloads, on the machine. Run
+        detached and polled: a download of hundreds of GB outlives any one connection."""
+        if not self.machine_run and not self.machine_pins:
+            return True
+        steps = [f"({command})" for command in self.machine_run]
+        if self.machine_pins:
+            self.log("downloading " + ", ".join(f"{r}@{v} (as {f})" for r, v, f in self.machine_pins))
+            steps.append(f"python3 -c {shlex.quote(PIN_SCRIPT)} '[]' {shlex.quote(json.dumps(self.machine_pins))} "
+                         "/workspace/hf/hub")
+        job = ("cd /workspace && rm -f out/PREPARED out/PREPARE_FAILED && (" + " && ".join(steps)
+               + ") > out/prepare.log 2>&1 && touch out/PREPARED || touch out/PREPARE_FAILED")
+        self.ssh(f"setsid nohup bash -c {shlex.quote(job)} > /dev/null 2>&1 < /dev/null &", timeout=60)
+        last_gone_check = time.monotonic()
+        while not self.stop.wait(5):
+            marker_res = self.ssh("ls /workspace/out", timeout=150)
+            tokens = set((marker_res.stdout or "").split())
+            if "PREPARED" in tokens:
+                self.log("machine prepared")
+                return True
+            now = time.monotonic()
+            check_gone = marker_res.returncode != 0 or (now - last_gone_check >= 30)
+            if check_gone:
+                last_gone_check = now
+            if "PREPARE_FAILED" in tokens or (check_gone and self.gone()):
+                self.rsync(f"root@{self.host}:/workspace/out/prepare.log", str(self.local / "prepare.log"))
+                self.log("machine preparation failed; see prepare.log")
+                return False
+        return False
+
+    def push_cached_steps(self) -> None:
+        """Resuming on a new machine: the run's cached steps, as last copied back."""
+        if any((self.local / step).exists() for step in ("search", "corpus", "evals")):
+            self.rsync(f"{self.local}/", f"root@{self.host}:/workspace/runs/{self.name}/", *RUN_FILTER,
+                       "--exclude", "remote.log")
+
+    def ship(self, work: Path) -> bool:
+        """spellbreaker's source, the prompt files and any earlier run state, onto the machine."""
+        self.ssh("mkdir -p /workspace/out /workspace/runs && (command -v rsync >/dev/null || "
+                 "(apt-get update -qq && apt-get install -y -qq rsync >/dev/null))", timeout=900)
+        if not (self.rsync(f"{work}/spellbreaker/", f"root@{self.host}:/workspace/spellbreaker/", "--delete")
+                and self.rsync(f"{work}/data/", f"root@{self.host}:/workspace/data/")):
+            return False
+        self.push_cached_steps()
+        return True
+
+    def install(self) -> bool:
+        # Install into the image's environment without touching its vLLM, torch or Transformers.
+        extras, modules = ["mmlu"], ""
+        if "--nvfp4" in self.command:
+            extras, modules = extras + ["nvfp4"], modules + ", modelopt"
+        if "--harmbench" in self.command:
+            extras, modules = extras + ["harmbench"], modules + ", spacy"
+        extras = ",".join(extras)
+        # The pins as NAME==VERSION, which pip takes as constraints even for a package the
+        # image installed from a git commit or a wheel URL (pip freeze lists those as URLs).
+        keep = ("import importlib.metadata as m, re; "
+                "print('\\n'.join(sorted({f\"{d.metadata['Name']}=={d.version}\" for d in m.distributions() "
+                "if re.fullmatch(KEEP, d.metadata['Name'] or '', re.I)})))").replace("KEEP", repr(KEEP_PINNED))
+        pip_args = f"-q -c /tmp/keep.txt -e '/workspace/spellbreaker[{extras}]'"
+        install = (f"cd /workspace && python3 -c {shlex.quote(keep)} > /tmp/keep.txt "
+                   f"&& (command -v uv >/dev/null && uv pip install --system {pip_args} "
+                   f"|| python3 -m pip install {pip_args}) > /workspace/out/setup.log 2>&1 "
+                   f"&& python3 -c 'import spellbreaker, vllm, torch{modules}"
+                   + ("; assert torch.cuda.is_available()" if self.gpus else "") + "' "
+                   ">> /workspace/out/setup.log 2>&1")
+        if "--gguf" in self.command:  # build llama.cpp now, so a failed build costs no search
+            install += (" && (command -v uv >/dev/null && uv pip install --system -q cmake "
+                        "|| python3 -m pip install -q cmake) >> /workspace/out/setup.log 2>&1 && python3 -c "
+                        "'from spellbreaker.quant import llamacpp; llamacpp.ensure()' >> /workspace/out/setup.log 2>&1")
+        if "--exl3" in self.command:  # likewise TabbyAPI and exllamav3, in their own environment
+            install += (" && python3 -c 'from spellbreaker.quant import exl3; exl3.ensure()' "
+                        ">> /workspace/out/setup.log 2>&1")
+        for attempt in range(3):  # a host's network can drop mid-install
+            result = self.ssh(install, timeout=3600)
+            if result.returncode == 0 or self.stop.is_set():
+                break
+            self.log(f"install attempt {attempt + 1} failed; retrying on this machine")
+            time.sleep(30)
+        if result.returncode != 0:
+            self.log("setup failed; see /workspace/out/setup.log on the machine")
+            self.rsync(f"root@{self.host}:/workspace/out/setup.log", str(self.local / "setup.log"))
+        return result.returncode == 0
+
+    def start(self) -> None:
+        command = list(self.command)
+        if "--backend" not in command and command[0] in ("evals", "distill", "harvest"):
+            command += ["--backend", "vllm"]
+        if command[0] in ("evals", "distill", "drafting"):
+            command += ["--runs", "/workspace/runs", "--name", self.name]
+        if self.gpus > 1 and "--gpus" not in command and command[0] not in ("train", "merge"):
+            command += ["--gpus", str(self.gpus)]
+        job = ("export SPELLBREAKER_DATA=/workspace/data HF_HUB_DISABLE_PROGRESS_BARS=1 PYTHONUNBUFFERED=1 "
+               "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+               + "".join(" " + shlex.quote(e) for e in self.env)
+               + "; cd /workspace && rm -f out/DONE out/FAILED; "
+               f"(spellbreaker {' '.join(shlex.quote(c) for c in command)} > out/run.log 2>&1 "
+               "&& touch out/DONE || touch out/FAILED)")
+        self.ssh(f"setsid nohup bash -c {shlex.quote(job)} > /dev/null 2>&1 < /dev/null &", timeout=60)
+        self.log("started: spellbreaker " + " ".join(command))
+
+    def _rsync_stream(self, source: str, target: str, *extra: str, timeout: int = 3600) -> bool:
+        """One bulk rsync over its own non-multiplexed SSH TCP connection so parallel
+        shard workers saturate the link instead of sharing a single ControlMaster socket."""
+        if "rsync" in self.__dict__ or type(self).rsync is not Driver.rsync:
+            return self.rsync(source, target, *extra, timeout=timeout)
+        opts = ["-o", "ControlMaster=no", "-o", "ControlPath=none", *self.ssh_options]
+        transport = " ".join(["ssh", "-p", str(self.port), *map(shlex.quote, opts)])
+        try:
+            return subprocess.run(["rsync", "-a", "-e", transport, *extra, source, target], capture_output=True,
+                                  timeout=timeout).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    def _rsync_exports(self, remote_exports: str, local_exports: Path, workers: int = 6) -> bool:
+        """Copy `remote_exports/` into `local_exports/`, deduplicating hardlinked large shards
+        (>= 64 MiB) by remote `(dev, ino)` so each unique inode is transferred once (fanned out
+        across parallel rsync workers when there are >= 2 unique shards) and duplicate paths are
+        hardlinked locally. Finishes with a single `rsync -a` (without `-H`) so small metadata
+        files like `README.md` stay independent copies. If listing or any shard worker fails,
+        logs a warning and falls through to the authoritative single-stream rsync."""
+        listing = self.ssh(f"find {shlex.quote(remote_exports)} -type f -size +64M -printf '%D\\t%i\\t%s\\t%P\\n'",
+                           timeout=150)
+        by_inode: dict[tuple[str, str], tuple[int, list[str]]] = {}
+        if listing.returncode != 0:
+            self.log(f"parallel export listing failed (rc={listing.returncode}); falling back to single-stream rsync")
+        elif listing.stdout:
+            for line in listing.stdout.splitlines():
+                parts = line.split("\t", 3)
+                if len(parts) == 4 and parts[2].isdigit() and parts[3]:
+                    dev_s, ino_s, size_s, rel = parts
+                    inode_key = (dev_s, ino_s)
+                    size = int(size_s)
+                elif len(parts) == 2 and parts[0].isdigit() and parts[1]:
+                    size_s, rel = parts
+                    inode_key = ("path", rel)
+                    size = int(size_s)
+                else:
+                    continue
+                entry = by_inode.get(inode_key)
+                if entry is None:
+                    by_inode[inode_key] = (size, [rel])
+                else:
+                    entry[1].append(rel)
+        groups = sorted(by_inode.values(), key=lambda item: -item[0])  # largest unique shards first (LPT)
+        has_dups = any(len(rels) > 1 for _, rels in groups)
+        if len(groups) >= 2 or has_dups:
+            for _, rels in groups:
+                (local_exports / rels[0]).parent.mkdir(parents=True, exist_ok=True)
+            n_workers = min(workers, len(groups))
+            dup_count = sum(len(rels) - 1 for _, rels in groups)
+            dup_note = f" (deduplicating {dup_count} hardlinks)" if dup_count else ""
+            self.log(f"downloading {len(groups)} large export files{dup_note} with {n_workers} parallel rsync workers")
+
+            def fetch(rel: str) -> bool:
+                return self._rsync_stream(f"root@{self.host}:{remote_exports}/{rel}", str(local_exports / rel),
+                                          "--partial", timeout=6 * 3600)
+
+            canonicals = [rels[0] for _, rels in groups]
+            if len(canonicals) >= 2:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    results = list(pool.map(fetch, canonicals))
+            else:
+                results = [fetch(canonicals[0])]
+            for ok, (_, rels) in zip(results, groups):
+                if not ok or len(rels) <= 1:
+                    continue
+                canonical_local = local_exports / rels[0]
+                if not canonical_local.exists():
+                    continue
+                canon_st = os.stat(canonical_local)
+                for dup in rels[1:]:
+                    dup_local = local_exports / dup
+                    dup_local.parent.mkdir(parents=True, exist_ok=True)
+                    if dup_local.exists() or dup_local.is_symlink():
+                        try:
+                            dup_st = os.stat(dup_local)
+                            if (dup_st.st_dev, dup_st.st_ino) == (canon_st.st_dev, canon_st.st_ino):
+                                continue
+                        except OSError:
+                            pass
+                        dup_local.unlink(missing_ok=True)
+                    try:
+                        os.link(canonical_local, dup_local)
+                    except OSError:
+                        pass
+            if not all(results):
+                failed = sum(not ok for ok in results)
+                self.log(f"warning: {failed} of {len(groups)} parallel export transfers failed; "
+                         "falling back to single-stream rsync")
+        return self.rsync(f"root@{self.host}:{remote_exports}/", f"{local_exports}/", "--partial", timeout=6 * 3600)
+
+    def download_exports(self) -> None:
+        """The run's models -- the winners' exports, their replays and their quants -- copied
+        here before the machine goes; the periodic copies leave them out. A dropped transfer
+        resumes where it stopped."""
+        if self.ssh(f"test -d /workspace/runs/{self.name}/exports", timeout=150).returncode == 1:
+            return  # nothing exported (an eval run)
+        self.exports_to.mkdir(parents=True, exist_ok=True)
+        self.log(f"downloading the exports to {self.exports_to}")
+        for attempt in range(5):
+            if self._rsync_exports(f"/workspace/runs/{self.name}/exports", self.exports_to):
+                self.log("exports downloaded")
+                return
+            self.log(f"export download attempt {attempt + 1} failed")
+        self.log("EXPORTS NOT DOWNLOADED: they are lost with the machine")
+
+    def copy_back(self) -> None:
+        self.rsync(f"root@{self.host}:/workspace/runs/{self.name}/", f"{self.local}/", *RUN_FILTER)
+        self.rsync(f"root@{self.host}:/workspace/out/run.log", str(self.local / "run.log"))
+
+    def run(self, dry_run: bool = False) -> int:
+        self.disk = self.disk or self.plan_disk()
+        if dry_run:
+            offer = self.offer()
+            print(json.dumps({"offer": offer and {k: offer.get(k) for k in ("id", "machine_id", "gpu_name", "dph_total",
+                                                                              "geolocation", "disk_space")},
+                              "image": self.vast_image, "image_run": self.machine_run,
+                              "pinned_models": self.machine_pins, "command": self.command, "local_run": str(self.local), "disk": self.disk,
+                              "gpus": self.gpus,
+                              "max_hours": self.max_hours, "tunnel_ports": self.tunnel_ports}, indent=1))
+            return 0
+        start = time.time()
+        stop = self.stop
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: stop.set())
+        work = self.bundle()
+        try:
+            for attempt in range(3):  # a lost machine is replaced and the run resumed
+                if stop.is_set() or not self.rent():
+                    return 1
+                if not self.setup(work):
+                    self.destroy("setup failed")
+                    if stop.is_set():
+                        return 1
+                    continue
+                if stop.is_set():
+                    self.destroy("stopped")
+                    return 1
+                self.tunnel()
+                self.start()
+                poll_every = min(15, self.copy_every)
+                last_copy = time.monotonic()
+                while not stop.wait(poll_every):
+                    # Longer than ssh's keepalive (3 x 30 s), so a network blip is a failed check, not an end.
+                    marker_res = self.ssh("ls /workspace/out", timeout=150)
+                    marker_tokens = set((marker_res.stdout or "").split())
+                    if "DONE" in marker_tokens or "FAILED" in marker_tokens:
+                        self.copy_back()
+                        self.download_exports()
+                        ok = "DONE" in marker_tokens
+                        self.destroy("done" if ok else "failed")
+                        return 0 if ok else 1
+                    now = time.monotonic()
+                    did_copy = False
+                    if now - last_copy >= self.copy_every:
+                        self.copy_back()
+                        last_copy = time.monotonic()
+                        did_copy = True
+                    # Time spent waiting for a machine to start bills nothing and is not the run's.
+                    if time.time() - start - self.waited_s > self.max_hours * 3600:
+                        self.copy_back()
+                        self.download_exports()
+                        self.destroy(f"hit the {self.max_hours}-hour cap")
+                        return 1
+                    if (marker_res.returncode != 0 or did_copy) and self.gone():
+                        self.log("the machine disappeared or stopped; renting another to resume")
+                        self.destroy("gone")  # a stopped machine is still listed, and bills for its disk
+                        break
+                else:
+                    self.copy_back()
+                    self.download_exports()
+                    self.destroy("stopped")
+                    return 1
+            return 1
+        finally:
+            if self.instance is not None:
+                self.destroy("driver exiting")
+            self.log("run ended")

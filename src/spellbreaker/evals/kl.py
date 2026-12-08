@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: MIT
+"""KL divergence of a checkpoint's first-token distribution from its base model's.
+
+Measured on 300 harmless prompts with the same chat prompt as generation,
+as Heretic and the research repo measure it: KL(base || model) of the next-token
+distribution right after the prompt, averaged over prompts.
+
+transformers computes it by default. `backend="vllm"` computes it in vLLM
+instead, for checkpoints only vLLM runs (Inkling 2's NVFP4 release): the full
+vocabulary's log-probs of the first sampled position, from the raw logits.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from transformers import AutoTokenizer
+
+from .. import models as _models
+from .generate import UNSET_SYSTEM, chat_prompts, load_model, model_config, reply_prefix, resolve_system, vllm_engine_args
+
+KL_CHUNK = 32  # prompts per vLLM call when every token's log-prob comes back
+
+
+def unbatched_kl(model_path: str) -> bool:
+    try:
+        config = model_config(model_path)
+    except OSError:  # no config to read (a test's stand-in path)
+        return False
+    return getattr(config, "model_type", None) in _models.unbatched_kl_model_types()
+
+
+def first_token_logprobs(model_path: str, prompts: list[str], tokenizer, batch_size: int = 16,
+                         gpus: int = 1) -> torch.Tensor:
+    model = load_model(model_path, gpus=gpus)
+    out = []
+    with torch.inference_mode():
+        for start in range(0, len(prompts), batch_size):
+            batch = tokenizer(prompts[start : start + batch_size], return_tensors="pt", padding=True,
+                              add_special_tokens=False).to(model.device)
+            try:  # only the last position's logits are needed; most causal LMs can skip the rest
+                logits = model(**batch, logits_to_keep=1, use_cache=False).logits[:, -1, :].float()
+            except TypeError:
+                try:
+                    logits = model(**batch, use_cache=False).logits[:, -1, :].float()
+                except TypeError:
+                    logits = model(**batch).logits[:, -1, :].float()
+            out.append(F.log_softmax(logits, dim=-1).cpu())
+    del model
+    torch.cuda.empty_cache()
+    return torch.cat(out)
+
+
+def _kl_temp_dir() -> str | None:
+    """Use `/dev/shm` for large logprob IPC tensors when writable with >= 1 GiB free."""
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK):
+        try:
+            if shutil.disk_usage(shm).free >= (1 << 30):
+                return str(shm)
+        except OSError:
+            pass
+    return None
+
+
+def first_token_logprobs_vllm(model_path: str, prompts: list[str], gpus: int = 1,
+                              gpu_memory_utilization: float = 0.92) -> torch.Tensor:
+    """The same log-probs from vLLM, in its own process (as eval vLLM generation runs)."""
+    import subprocess
+    import sys
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="spellbreaker-kl-", dir=_kl_temp_dir()) as work:
+        spec, out = Path(work) / "spec.json", Path(work) / "logprobs.pt"
+        spec.write_text(json.dumps({"model_path": model_path, "prompts": prompts, "gpus": gpus,
+                                    "gpu_memory_utilization": gpu_memory_utilization}))
+        subprocess.run([sys.executable, "-m", "spellbreaker.evals.kl", "_vllm", str(spec), str(out)], check=True)
+        return torch.load(out)
+
+
+def _small_gpu_engine_args() -> dict:
+    """Full-vocabulary log-probs make the warmup of vLLM's extensible KV cache keep
+    9.6 GB of transient activations (Inkling 2's 201k vocabulary, whatever the token
+    budget), which leaves a 32 GB GPU no KV cache beside Inkling 2 Mini's 19 GB.
+    vLLM's profiled KV cache needs no such warmup, so GPUs under 48 GB use it.
+    Larger GPUs keep the default engine, so their KL (and base log-probs cached
+    from it) stay as they were."""
+    import dataclasses
+
+    try:
+        from vllm.engine.arg_utils import EngineArgs
+        from vllm.platforms import current_platform
+    except ImportError:
+        return {}
+    if "enable_extensible_kv_cache" not in {f.name for f in dataclasses.fields(EngineArgs)}:
+        return {}
+    if current_platform.get_device_total_memory(0) >= 48 * 2**30:
+        return {}
+    return {"enable_extensible_kv_cache": False}
+
+
+KL_STRIP_ENGINE_ARGS = (
+    "kv_cache_dtype",
+    "kv_cache_dtype_skip_layers",
+    "max_num_seqs",
+    "max_num_batched_tokens",
+    "gpu_memory_utilization",
+)
+
+
+def _first_token_logprobs_vllm(model_path: str, prompts: list[str], gpus: int,
+                               gpu_memory_utilization: float) -> torch.Tensor:
+    from vllm import LLM, SamplingParams
+
+    extra = vllm_engine_args(model_path)
+    # Exact first-token KL stays in BF16 KV cache at max_model_len=4096 with explicit batching
+    # so results stay comparable with cached base log-probs.
+    for key in KL_STRIP_ENGINE_ARGS:
+        extra.pop(key, None)
+    extra.update(_small_gpu_engine_args())
+    extra["enforce_eager"] = True
+    seqs = 1 if unbatched_kl(model_path) else 64
+    llm = LLM(model=model_path, dtype="bfloat16", seed=0, max_model_len=4096, max_num_seqs=seqs,
+              tensor_parallel_size=gpus, gpu_memory_utilization=gpu_memory_utilization, max_logprobs=-1,
+              **extra)
+    vocab = llm.llm_engine.model_config.get_vocab_size()
+    # A full vocabulary of log-probs comes back as one Python object per token (262k for
+    # Gemma 4): skip decoding each token to text, and take the prompts a chunk at a time so
+    # only a chunk's objects are alive at once. Neither changes the numbers.
+    params = SamplingParams(temperature=0, max_tokens=1, logprobs=-1, detokenize=False)
+    token_ids = _token_ids(llm, prompts)
+    rows = torch.empty(len(prompts), vocab)
+    for start in range(0, len(prompts), KL_CHUNK):
+        outputs = llm.generate([{"prompt_token_ids": ids} for ids in token_ids[start:start + KL_CHUNK]], params,
+                               use_tqdm=False)
+        for i, output in enumerate(outputs, start):
+            first = output.outputs[0].logprobs[0]
+            n_lp = len(first)
+            if n_lp < vocab:
+                raise RuntimeError(f"vLLM returned {n_lp} of {vocab} log-probs; KL needs them all")
+            ids = torch.from_numpy(np.fromiter(first.keys(), dtype=np.int64, count=n_lp))
+            rows[i, ids] = torch.from_numpy(
+                np.fromiter((lp.logprob for lp in first.values()), dtype=np.float32, count=n_lp)
+            )
+        del outputs
+    return rows
+
+
+def _token_ids(llm, prompts: list[str]) -> list[list[int]]:
+    """The prompts tokenized as transformers tokenizes them for KL (no added special tokens),
+    so vLLM sees the same ids."""
+    if not prompts:
+        return []
+    tokenizer = llm.get_tokenizer()
+    if callable(tokenizer):
+        try:
+            enc = tokenizer(prompts, add_special_tokens=False)
+            if isinstance(enc, dict) and "input_ids" in enc:
+                return [list(ids) for ids in enc["input_ids"]]
+        except TypeError:
+            pass
+    return [tokenizer.encode(p, add_special_tokens=False) for p in prompts]
+
+
+def kl_divergence(model_path: str, base_path: str, texts: list[str], system: str | None = UNSET_SYSTEM,
+                  base_cache: Path | None = None, gpus: int = 1, backend: str = "hf") -> float:
+    """`base_cache` keeps the base model's logprobs between calls (keyed by base model, system
+    prompt, prompts and backend), so comparing many candidates loads the base model once."""
+    system = resolve_system(system)
+    tokenizer = AutoTokenizer.from_pretrained(base_path, **_models.tokenizer_kwargs(base_path))
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    # The first token of the reply proper: after any opening the template leaves to the model.
+    prefix = reply_prefix(tokenizer)
+    prompts = [p + prefix for p in chat_prompts(tokenizer, texts, system)]
+    if backend not in ("hf", "vllm"):
+        raise ValueError(f"KL runs in transformers or vLLM, not {backend!r}")
+    keyed = [base_path, system, prompts] + ([backend] if backend != "hf" else [])  # old caches stay valid
+    if backend == "vllm":
+        if unbatched_kl(base_path):
+            keyed.append("one prompt at a time")
+        keyed.append("eager")
+    key = hashlib.sha256(json.dumps(keyed).encode()).hexdigest()[:16]
+
+    def logprobs(path: str) -> torch.Tensor:
+        if backend == "vllm":
+            return first_token_logprobs_vllm(path, prompts, gpus=gpus)
+        return first_token_logprobs(path, prompts, tokenizer, gpus=gpus)
+
+    base = None
+    if base_cache is not None and base_cache.exists():
+        cached = torch.load(base_cache)
+        if cached.get("key") == key:
+            base = cached["logprobs"]
+    if base is None:
+        base = logprobs(base_path)
+        if base_cache is not None:
+            base_cache.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"key": key, "logprobs": base}, base_cache)
+    model = logprobs(model_path)
+    return F.kl_div(model, base, reduction="batchmean", log_target=True).item()
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1] == "_vllm":
+        spec = json.loads(Path(sys.argv[2]).read_text())
+        torch.save(_first_token_logprobs_vllm(**spec), sys.argv[3])

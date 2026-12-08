@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Install dependencies (CPU)
+        run: |
+          uv sync --no-install-package torch --no-install-package torchvision
+          uv pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+      - name: Lint
+        run: uv run ruff check src/ tests/ experiments/
+      - name: CLI & example config smoke check
+        run: |
+          env SPELLBREAKER_CONFIG="" uv run spellbreaker --help > /dev/null
+          uv run spellbreaker --config spellbreaker.example.toml config check --allow-placeholders
+      - name: Test
+        run: CUDA_VISIBLE_DEVICES="" uv run pytest -q

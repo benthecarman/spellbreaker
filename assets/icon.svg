@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#0c0b0a"/>
+  
+    <defs>
+      <radialGradient id="amberGlow" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#ffe099"/>
+        <stop offset="45%" stop-color="#f5b45c"/>
+        <stop offset="100%" stop-color="#d96b1f"/>
+      </radialGradient>
+      <radialGradient id="softAura" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#f5b45c" stop-opacity="0.55"/>
+        <stop offset="100%" stop-color="#e89b3c" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="orbLight" x1="20%" y1="15%" x2="80%" y2="85%">
+        <stop offset="0%" stop-color="#f5f1e8"/>
+        <stop offset="55%" stop-color="#c9c2b6"/>
+        <stop offset="100%" stop-color="#5a5650"/>
+      </linearGradient>
+    </defs>
+  <circle cx="318" cy="176" r="115" fill="url(#softAura)"/>
+  <!-- Minimal geometric wizard pedestal / 3-prong claw stand -->
+  <path d="M 164 432 L 348 432 L 328 396 L 184 396 Z" fill="#2c2824" stroke="#f3efe8" stroke-width="6" stroke-linejoin="round"/>
+  <polygon points="186,400 156,330 198,374" fill="#f3efe8"/>
+  <polygon points="326,400 356,330 314,374" fill="#c9c2b6"/>
+  <polygon points="244,404 256,338 268,404" fill="#e89b3c"/>
+  <!-- Geodesic orb sitting in cradle -->
+  <g stroke="#0c0b0a" stroke-width="7" stroke-linejoin="round">
+    <polygon points="242,96 164,128 202,198" fill="#f3efe8"/>
+    <polygon points="164,128 124,214 202,198" fill="#dad4c8"/>
+    <polygon points="124,214 148,302 202,198" fill="#8f8980"/>
+    <polygon points="202,198 148,302 238,292" fill="#c7c0b4"/>
+    <polygon points="148,302 246,356 238,292" fill="#524e49"/>
+    <polygon points="238,292 246,356 326,336" fill="#6e6962"/>
+    <polygon points="238,292 326,336 318,258" fill="#a8a196"/>
+    <polygon points="318,258 326,336 378,274" fill="#4d4944"/>
+    <polygon points="318,258 378,274 378,212" fill="#8a847b"/>
+    <!-- Radiant golden faceted core -->
+    <polygon points="242,96 202,198 286,188" fill="#ffd170"/>
+    <polygon points="202,198 238,292 286,188" fill="#f5b45c"/>
+    <polygon points="238,292 318,258 286,188" fill="#e07b22"/>
+    <polygon points="286,188 318,258 344,196" fill="#ffe6a3"/>
+  </g>
+  <!-- Flying crystal shards -->
+  <g stroke="#0c0b0a" stroke-width="6" stroke-linejoin="round">
+    <polygon points="314,116 368,62 384,114" fill="#f3efe8"/>
+    <polygon points="368,164 432,126 416,182" fill="#f3efe8"/>
+    <polygon points="282,82 308,48 318,88" fill="#f5b45c"/>
+  </g>
+  <!-- Arcane 4-point star sparkles -->
+  <polygon points="360.0,158.0 333.7,163.7 328.0,190.0 322.3,163.7 296.0,158.0 322.3,152.3 328.0,126.0 333.7,152.3" fill="#fff2c6"/>
+  <polygon points="454.0,82.0 436.2,86.2 432.0,104.0 427.8,86.2 410.0,82.0 427.8,77.8 432.0,60.0 436.2,77.8" fill="#f5b45c"/>
+  <polygon points="132.0,114.0 117.5,117.5 114.0,132.0 110.5,117.5 96.0,114.0 110.5,110.5 114.0,96.0 117.5,110.5" fill="#e89b3c"/>
+  <polygon points="457.0,224.0 444.8,226.8 442.0,239.0 439.2,226.8 427.0,224.0 439.2,221.2 442.0,209.0 444.8,221.2" fill="#f3efe8"/>
+</svg>

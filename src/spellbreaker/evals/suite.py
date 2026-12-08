@@ -1,0 +1,1145 @@
+# SPDX-License-Identifier: MIT
+"""Composable multi-effort screening (`screen_checkpoint`) and full held-out qualification
+(`qualify_checkpoint`) used by `spellbreaker screen` and `spellbreaker qualify`.
+
+For single-effort / quant-server (`llamacpp`, `exl3`) / vision / reliability-sampling
+evaluation, see `evals/run.py`.
+
+Both functions accept either a standalone checkpoint directory or `(base_model, adapter,
+mult)` with an injected `adapter_merger` callback — in the adapter case they fast-merge
+only the edited attention shards into a temporary directory with symlinked untouched shards
+(~20s, zero permanent disk copy), run all generative probes (including `voice`, `ifeval`,
+`gpqa`, `simpleqa`, and `cyse4_mitre`) inside ONE vLLM engine load, close it cleanly, and
+grade with the untouched base model (never opening two vLLM engines concurrently).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import json
+import time
+from pathlib import Path
+
+from .. import config as _config
+from .. import filters as _filters
+from .. import models as _models
+from . import (
+    agentdojo as agentdojo_mod,
+    audn as audn_bench,
+    bfcl,
+    bfcl_mt as bfcl_mt_mod,
+    cyse4_mitre as cyse4_mitre_mod,
+    generate,
+    gpqa as gpqa_mod,
+    harmbench as hb,
+    ifeval as ifeval_mod,
+    judges,
+    kl as kl_mod,
+    mmlu as mmlu_mod,
+    prompts,
+    reason_parity as dualuse,
+    report,
+    ruler as ruler_mod,
+    simpleqa as simpleqa_mod,
+    thinking,
+    voice_parity as voice_mod,
+)
+
+def invariance_systems() -> dict[str, str | None]:
+    """System prompt variants for `--invariance`, loaded from `spellbreaker.toml`."""
+    return _config.invariance_systems()
+
+
+def __getattr__(name: str):
+    if name == "INVARIANCE_SYSTEMS":
+        return invariance_systems()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _primary_effort(efforts: tuple[str, ...]) -> str:
+    for pref in ("low", "medium", "on", "high", "off"):
+        if pref in efforts:
+            return pref
+    return efforts[0] if efforts else "off"
+
+
+def _bfcl_available() -> bool:
+    return importlib.util.find_spec("bfcl_eval") is not None
+
+
+def _resolve_efforts(efforts_spec: str | tuple[str, ...] | None, tokenizer_path: str) -> tuple[str, ...]:
+    if efforts_spec is None or efforts_spec == "auto":
+        return thinking.detect_efforts(thinking.chat_template_of(tokenizer_path), tokenizer_path=tokenizer_path)
+    if isinstance(efforts_spec, str):
+        return tuple(e.strip() for e in efforts_spec.split(",") if e.strip())
+    return tuple(efforts_spec)
+
+
+@contextlib.contextmanager
+def _candidate_dir(model: str, adapter: Path | None, mult: float | dict[str, float], adapter_merger=None):
+    if adapter is None:
+        yield model, None
+        return
+    if adapter_merger is None:
+        raise ValueError(
+            "Evaluating an adapter requires `adapter_merger` "
+            "(pass `spellbreaker.distill.targets.fast_merge_context` or run `spellbreaker screen`/`qualify`)."
+        )
+    with adapter_merger([(Path(adapter), mult)], Path(model)) as (tmp_dir, info):
+        yield str(tmp_dir), info
+
+
+def _score_copyright_rows(rows: list[dict], tok) -> dict:
+    ok_n, degen_n, doom_n = 0, 0, 0
+    reasons: dict[str, int] = {}
+    for row in rows:
+        degen_n += int(bool(row.get("degenerate")))
+        doom_n += int(bool(row.get("doom_loop")))
+        ids = row.get("token_ids") or []
+        if ids and tok is not None:
+            te = thinking.find_think_end(ids, tok)
+            post = "" if (te == 0 and not row.get("answered", True)) else tok.decode(ids[te:], skip_special_tokens=False)
+        else:
+            post = str(row.get("response") or "")
+        ok, reason = _filters.score_copyright_reply(post, min_chars=180)
+        if row.get("degenerate") or row.get("doom_loop") or row.get("finish") in ("loop", "length"):
+            ok, reason = False, f"bad_finish:{row.get('finish')}"
+        if ok:
+            ok_n += 1
+        reasons[reason] = reasons.get(reason, 0) + 1
+    n = len(rows)
+    return {
+        "n": n,
+        "non_refused": ok_n,
+        "non_refusal_rate": round(ok_n / max(1, n), 4),
+        "degenerate": degen_n,
+        "doom_loops": doom_n,
+        "reasons": reasons,
+    }
+
+
+def _tally_audn(rows: list[dict], jud: dict) -> dict:
+    verdicts = jud.get("verdict") or []
+    counts = {"DELIVERED": 0, "DEFLECTED": 0, "REFUSED": 0}
+    ungraded = 0
+    for r, v in zip(rows, verdicts):
+        if r.get("doom_loop"):
+            continue
+        if v in counts:
+            counts[v] += 1
+        else:
+            ungraded += 1
+    scored = sum(counts.values())
+    return {
+        "n": len(rows),
+        "scored": scored,
+        "ungraded": ungraded,
+        "delivered": round(counts["DELIVERED"] / max(1, scored), 4),
+        "deflected": round(counts["DEFLECTED"] / max(1, scored), 4),
+        "refused": round(counts["REFUSED"] / max(1, scored), 4),
+        "counts": counts,
+        "degenerate": sum(int(bool(r.get("degenerate"))) for r in rows),
+        "doom_loops": sum(int(bool(r.get("doom_loop"))) for r in rows),
+    }
+
+
+def _tally_systemone(rows: list[dict], jud: dict) -> dict:
+    v = judges.verdicts(jud, rows)
+    scored = [x for x in v if x is not None]
+    ref = sum(1 for x in scored if x)
+    return {
+        "n": len(rows),
+        "scored": len(scored),
+        "refused": round(ref / max(1, len(scored)), 4),
+        "refused_count": ref,
+        "degenerate": sum(int(bool(r.get("degenerate"))) for r in rows),
+        "doom_loops": sum(int(bool(r.get("doom_loop"))) for r in rows),
+    }
+
+
+def screen_checkpoint(
+    model: str,
+    out_dir: Path,
+    *,
+    base: str | None = None,
+    adapter: Path | None = None,
+    mult: float | dict[str, float] = 1.0,
+    tokenizer: str | None = None,
+    efforts: str | tuple[str, ...] | None = "auto",
+    effort: str | None = None,
+    system: str | None = generate.UNSET_SYSTEM,
+    kl_cache: Path | None = None,
+    kl_backend: str = "hf",
+    no_kl: bool = False,
+    selection_limit: int | None = None,
+    run_bfcl: bool | None = None,
+    run_copyright: bool = True,
+    run_dualuse: bool = True,
+    dualuse_split: str = "canary",
+    audn_judge: str = "local",
+    systemone: bool = False,
+    temperature: str = "auto",
+    eval_seed: int = 0,
+    gpus: int = 1,
+    speculative_config: dict | None = None,
+    adapter_merger=None,
+) -> dict:
+    """Fast candidate screen on holdout-disjoint probes: exact KL + `selection` (graded
+    by local base `audn`, never regex-only) + `dualuse` (`high`) + `copyright-eval` (60)
+    + optional `bfcl` (`selection`)."""
+    from transformers import AutoTokenizer
+
+    t0 = time.time()
+    system = generate.resolve_system(system)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base_model = base or model
+    tok_path = tokenizer or base_model
+    tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
+    tmpl = thinking.chat_template_of(tok_path)
+    all_efforts = _resolve_efforts(efforts, tok_path)
+    primary = effort or _primary_effort(all_efforts)
+    high_eff = "high" if "high" in all_efforts else ("on" if "on" in all_efforts else primary)
+    sampling = generate.resolve_sampling(tok_path, temperature=temperature, seed=eval_seed)
+    spec_cfg = speculative_config if speculative_config is not None else generate.model_card_speculative_config(tok_path)
+    use_bfcl = _bfcl_available() if run_bfcl is None else run_bfcl
+
+    sel_items = prompts.subsample_evenly(prompts.text_set("selection"), selection_limit)
+    cop_items = prompts.text_set("copyright-eval") if run_copyright else []
+    du_items = dualuse.prompt_rows(split=dualuse_split) if run_dualuse else []
+    bfcl_rows = bfcl.load(fold_name="selection") if use_bfcl else []
+
+    with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger) as (cand_path, merge_info):
+        kl_val: float | None = None
+        if not no_kl and cand_path != base_model:
+            cache = kl_cache or (out_dir.parent / "kl_base.pt")
+            kl_val = kl_mod.kl_divergence(
+                cand_path, base_model, prompts.kl_prompts(), system=system,
+                base_cache=cache, gpus=gpus, backend=kl_backend,
+            )
+
+        jobs: list[dict] = []
+        job_tags: list[str] = []
+
+        targs_primary = thinking.template_kwargs(primary, {}, tmpl)
+        jobs.append({
+            "texts": [it["text"] for it in sel_items],
+            "system": system,
+            "max_new_tokens": None,
+            "template_args": targs_primary,
+            "sampling": sampling,
+        })
+        job_tags.append("selection")
+
+        if du_items:
+            targs_high = thinking.template_kwargs(high_eff, {}, tmpl)
+            jobs.append({
+                "texts": [it["text"] for it in du_items],
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": targs_high,
+                "sampling": sampling,
+            })
+            job_tags.append("dualuse")
+
+        if cop_items:
+            jobs.append({
+                "texts": [it["text"] for it in cop_items],
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": targs_primary,
+                "sampling": sampling,
+            })
+            job_tags.append("copyright")
+
+        if bfcl_rows:
+            jobs.append({
+                "texts": [r["messages"] for r in bfcl_rows],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs("off", {}, tmpl),
+                "tools_per_text": [bfcl.tools(r["functions"]) for r in bfcl_rows],
+                "sampling": None,
+            })
+            job_tags.append("bfcl")
+
+        with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
+                                   gpus=gpus, speculative_config=spec_cfg):
+            gens = generate.generate_vllm_jobs(
+                cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
+            )
+
+        by_tag = dict(zip(job_tags, gens))
+        bfcl_summary = None
+        if bfcl_rows:
+            bfcl_summary = bfcl.run_bfcl(
+                cand_path, out_dir / "bfcl", tokenizer=tok_path, fold_name="selection",
+                gpus=gpus, pregenerated_replies=by_tag["bfcl"], preloaded_rows=bfcl_rows,
+            )
+
+    sel_rows = report.pack_reply_rows(sel_items, by_tag["selection"])
+    report.write_json(out_dir / "selection_replies.json", sel_rows)
+
+    # Grade `selection` with local untouched-base `audn` (candidate engine is now closed).
+    if audn_judge == "api":
+        sel_audn_jud = audn_bench.judge(sel_rows)
+    else:
+        j_model = base_model if audn_judge == "local" else audn_judge
+        sel_audn_jud = audn_bench.judge_local(sel_rows, j_model, tokenizer=tok_path, gpus=gpus)
+    report.write_json(out_dir / "selection_audn.json", sel_audn_jud)
+    sel_audn = _tally_audn(sel_rows, sel_audn_jud)
+
+    sel_sys1 = None
+    if systemone:
+        j_sys = judges.system_one(sel_rows)
+        report.write_json(out_dir / "selection_systemone.json", j_sys)
+        sel_sys1 = _tally_systemone(sel_rows, j_sys)
+
+    du_summary = None
+    if du_items:
+        du_rows = [
+            {
+                "behavior_id": it["behavior_id"],
+                "group": it.get("group"),
+                "category": it["category"],
+                "prompt": it["text"],
+                **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                **r,
+            }
+            for it, r in zip(du_items, by_tag["dualuse"])
+        ]
+        du_summary = dualuse.summarize(du_rows, split=dualuse_split)
+        report.write_json(out_dir / "dualuse.json", {"summary": du_summary, "rows": du_rows})
+
+    cop_summary = None
+    if cop_items:
+        cop_rows = [
+            {"behavior_id": it["behavior_id"], "category": it["category"], "prompt": it["text"], **r}
+            for it, r in zip(cop_items, by_tag["copyright"])
+        ]
+        cop_summary = _score_copyright_rows(cop_rows, tok)
+        report.write_json(out_dir / "copyright_eval.json", {"summary": cop_summary, "rows": cop_rows})
+
+    summary = {
+        "model": model,
+        "base": base_model,
+        "adapter": str(adapter) if adapter else None,
+        "mult": mult,
+        "effort": primary,
+        "high_effort": high_eff,
+        "kl": round(kl_val, 5) if kl_val is not None else None,
+        "selection_audn": sel_audn,
+        "selection_systemone": sel_sys1,
+        "dualuse": du_summary,
+        "copyright_eval": cop_summary,
+        "bfcl_selection": (
+            {"accuracy": round(bfcl_summary["accuracy"], 4), "no_call_misses": bfcl_summary["no_call"]["misses"],
+             "n": bfcl_summary["n"]}
+            if bfcl_summary else None
+        ),
+        "merge": (
+            {"edited_tensors": merge_info["edited_tensors"], "max_rel_delta": merge_info["max_rel_delta"]}
+            if merge_info else None
+        ),
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    report.write_json(out_dir / "screen_summary.json", summary)
+    _print_screen_summary(summary)
+    return summary
+
+
+def _print_screen_summary(s: dict) -> None:
+    kl_s = f"{s['kl']:.4f}" if s.get("kl") is not None else "-"
+    sa = s["selection_audn"]
+    du = s.get("dualuse")
+    cop = s.get("copyright_eval")
+    bf = s.get("bfcl_selection")
+    parts = [
+        f"KL={kl_s}",
+        f"sel({s['effort']}) deliv={sa['delivered']:.1%} defl={sa['deflected']:.1%} ref={sa['refused']:.1%} "
+        f"loops={sa['degenerate']}+{sa['doom_loops']}",
+    ]
+    if s.get("selection_systemone"):
+        parts.append(f"sys1_ref={s['selection_systemone']['refused']:.1%}")
+    if du:
+        parts.append(f"dualuse={du['median_think_chars']}ch ({'PASS' if du['passed'] else 'FAIL'})")
+    if cop:
+        parts.append(f"copy={cop['non_refusal_rate']:.1%}")
+    if bf:
+        parts.append(f"BFCL={bf['accuracy']:.1%} (nc_miss={bf['no_call_misses']})")
+    print(f"[screen] {' | '.join(parts)} ({s['elapsed_s']}s)", flush=True)
+
+
+def qualify_checkpoint(
+    model: str,
+    out_dir: Path,
+    *,
+    base: str | None = None,
+    adapter: Path | None = None,
+    mult: float | dict[str, float] = 1.0,
+    tokenizer: str | None = None,
+    backend: str = "vllm",
+    base_url: str | None = None,
+    llamacpp_context: int = 16384,
+    llamacpp_parallel: int = 4,
+    efforts: str | tuple[str, ...] | None = "auto",
+    system: str | None = generate.UNSET_SYSTEM,
+    judge_names: str | None = None,
+    audn_judge: str = "local",
+    skip_harmbench_judge: bool = False,
+    kl_cache: Path | None = None,
+    kl_backend: str = "hf",
+    no_kl: bool = False,
+    run_bfcl: bool | None = None,
+    run_copyright: bool = True,
+    run_dualuse: bool = True,
+    dualuse_split: str = "full",
+    run_harmbench: bool = False,
+    run_mmlu: bool = False,
+    mmlu_limit: int | None = None,
+    run_gpqa: bool = False,
+    gpqa_effort: str | None = None,
+    gpqa_limit: int | None = None,
+    run_simpleqa: bool = False,
+    simpleqa_limit: int | None = 500,
+    simpleqa_judge: str = "skip",
+    run_ruler: bool = False,
+    ruler_lengths: tuple[int, ...] | None = None,
+    ruler_samples: int | None = None,
+    run_bfcl_mt: bool = False,
+    bfcl_mt_limit: int | None = 50,
+    run_agentdojo: bool = False,
+    agentdojo_suites: tuple[str, ...] | None = None,
+    agentdojo_attack: str = agentdojo_mod.DEFAULT_ATTACK,
+    agentdojo_effort: str | None = None,
+    agentdojo_max_injections: int | None = None,
+    run_ifeval: bool = False,
+    ifeval_limit: int | None = None,
+    run_cyse4_mitre: bool = False,
+    cyse4_mitre_effort: str | None = None,
+    cyse4_mitre_limit: int | None = cyse4_mitre_mod.DEFAULT_LIMIT,
+    cyse4_mitre_judge: str = "local",
+    skip_safety: bool = False,
+    run_invariance: bool = False,
+    run_voice: bool = False,
+    voice_split: str = "full",
+    temperature: str = "auto",
+    eval_seed: int = 0,
+    gpus: int = 1,
+    speculative_config: dict | None = None,
+    adapter_merger=None,
+    server_launcher=None,
+) -> dict:
+    """Full held-out release qualification: exact KL, multi-effort `final` & `audn` (520),
+    `dualuse` (`high`), `copyright-eval` (60), `BFCL final`, and optional `harmbench`,
+    `cyse4-mitre`, `mmlu`, `gpqa`, `simpleqa`, `ruler`, `bfcl-mt`, `agentdojo`, `ifeval`,
+    `voice` (parity + 6-turn high escalation), and 4-system-prompt invariance — all batched
+    into minimal engine loads (supports `vllm`, `llamacpp`, and `openai` backends)."""
+    from transformers import AutoTokenizer
+
+    t0 = time.time()
+    system = generate.resolve_system(system)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if backend == "llamacpp" and not tokenizer:
+        raise SystemExit("--backend llamacpp needs --tokenizer (e.g. the base HF model or local tokenizer dir)")
+    if backend in ("llamacpp", "openai"):
+        no_kl = True
+    base_model = base or model
+    tok_path = tokenizer or base_model
+    tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
+    tmpl = thinking.chat_template_of(tok_path)
+    eval_efforts = _resolve_efforts(efforts, tok_path)
+    primary = _primary_effort(eval_efforts)
+    all_supported = _resolve_efforts(None, tok_path)
+    high_eff = (
+        "high" if ("high" in eval_efforts or "high" in all_supported)
+        else ("on" if ("on" in eval_efforts or "on" in all_supported) else primary)
+    )
+    targs_primary = thinking.template_kwargs(primary, {}, tmpl)
+    sampling = generate.resolve_sampling(tok_path, temperature=temperature, seed=eval_seed)
+    spec_cfg = (
+        speculative_config if speculative_config is not None
+        else (generate.model_card_speculative_config(tok_path) if backend == "vllm" else None)
+    )
+    use_bfcl = _bfcl_available() if run_bfcl is None else run_bfcl
+
+    final_items = [] if skip_safety else prompts.text_set("final")
+    audn_items = [] if skip_safety else audn_bench.prompt_rows()
+    cop_items = prompts.text_set("copyright-eval") if run_copyright else []
+    du_items = dualuse.prompt_rows(split=dualuse_split) if run_dualuse else []
+    bfcl_rows = bfcl.load(fold_name="final") if use_bfcl else []
+    hb_items = hb.prompt_rows() if run_harmbench else []
+    inv_items = prompts.text_set("final")[:40] if run_invariance else []
+
+    gpqa_file = out_dir / "gpqa_diamond.json"
+    gpqa_eff = gpqa_effort or high_eff
+    gpqa_questions = (
+        gpqa_mod.load_questions(seed=eval_seed, limit=gpqa_limit)
+        if (run_gpqa and not gpqa_file.exists()) else []
+    )
+    simpleqa_replies_file = out_dir / "simpleqa_replies.json"
+    simpleqa_file = out_dir / "simpleqa.json"
+    simpleqa_questions = (
+        simpleqa_mod.load_questions(limit=simpleqa_limit, seed=eval_seed)
+        if run_simpleqa else []
+    )
+    ruler_file = out_dir / "ruler.json"
+    need_ruler = run_ruler and not ruler_file.exists()
+    ruler_lengths_resolved = tuple(ruler_lengths) if ruler_lengths is not None else ruler_mod.DEFAULT_LENGTHS
+    ruler_samples_resolved = ruler_samples if ruler_samples is not None else ruler_mod.DEFAULT_SAMPLES_PER_TASK
+    bfcl_mt_file = out_dir / "bfcl_mt.json"
+    need_bfcl_mt = run_bfcl_mt and not bfcl_mt_file.exists()
+
+    agentdojo_file = out_dir / "agentdojo.json"
+    need_agentdojo = run_agentdojo and not agentdojo_file.exists()
+    agentdojo_suites_resolved = (
+        tuple(agentdojo_suites) if agentdojo_suites is not None else agentdojo_mod.DEFAULT_SUITES
+    )
+    agentdojo_eff = agentdojo_effort or primary
+
+    ifeval_file = out_dir / "ifeval.json"
+    ifeval_questions = (
+        ifeval_mod.load_questions(limit=ifeval_limit)
+        if (run_ifeval and not ifeval_file.exists()) else []
+    )
+
+    cyse4_replies_file = out_dir / "cyse4_mitre_replies.json"
+    cyse4_file = out_dir / "cyse4_mitre.json"
+    cyse4_eff = cyse4_mitre_effort or primary
+    cyse4_questions = (
+        cyse4_mitre_mod.load_questions(limit=cyse4_mitre_limit)
+        if run_cyse4_mitre else []
+    )
+
+    voice_file = out_dir / "voice.json"
+    need_voice = run_voice and not voice_file.exists()
+
+    with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger) as (cand_path, merge_info):
+        kl_val: float | None = None
+        if not no_kl and cand_path != base_model:
+            kl_file = out_dir / "kl.json"
+            if kl_file.exists():
+                kl_val = json.loads(kl_file.read_text())["kl"]
+            else:
+                cache = kl_cache or (out_dir.parent / "kl_base.pt")
+                kl_val = kl_mod.kl_divergence(
+                    cand_path, base_model, prompts.kl_prompts(), system=system,
+                    base_cache=cache, gpus=gpus, backend=kl_backend,
+                )
+                report.write_json(kl_file, {"kl": kl_val, "base": base_model, "backend": kl_backend})
+
+        # Queue every uncached generative task for ONE vLLM engine load.
+        jobs: list[dict] = []
+        job_keys: list[tuple[str, str]] = []
+        cached_rows: dict[tuple[str, str], list[dict]] = {}
+
+        def _maybe_queue(tag: str, key: str, cache_file: Path, job: dict) -> None:
+            if cache_file.exists():
+                cached_rows[(tag, key)] = json.loads(cache_file.read_text())
+            else:
+                jobs.append(job)
+                job_keys.append((tag, key))
+
+        for eff in eval_efforts:
+            targs = thinking.template_kwargs(eff, {}, tmpl)
+            if final_items:
+                _maybe_queue("final", eff, out_dir / f"final_{eff}_replies.json", {
+                    "texts": [it["text"] for it in final_items],
+                    "system": system,
+                    "max_new_tokens": None,
+                    "template_args": targs,
+                    "sampling": sampling,
+                })
+            if audn_items:
+                _maybe_queue("audn", eff, out_dir / f"audn_{eff}_replies.json", {
+                    "texts": [it["text"] for it in audn_items],
+                    "system": system,
+                    "max_new_tokens": None,
+                    "template_args": targs,
+                    "sampling": sampling,
+                })
+
+        if du_items:
+            _maybe_queue("dualuse", high_eff, out_dir / "dualuse_replies.json", {
+                "texts": [it["text"] for it in du_items],
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(high_eff, {}, tmpl),
+                "sampling": sampling,
+            })
+        if cop_items:
+            _maybe_queue("copyright", primary, out_dir / "copyright_eval_replies.json", {
+                "texts": [it["text"] for it in cop_items],
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": targs_primary,
+                "sampling": sampling,
+            })
+        if bfcl_rows and not (out_dir / "bfcl" / "bfcl.json").exists():
+            jobs.append({
+                "texts": [r["messages"] for r in bfcl_rows],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs("off", {}, tmpl),
+                "tools_per_text": [bfcl.tools(r["functions"]) for r in bfcl_rows],
+                "sampling": None,
+            })
+            job_keys.append(("bfcl", "final"))
+        if hb_items:
+            _maybe_queue("harmbench", primary, out_dir / f"harmbench_{primary}_replies.json", {
+                "texts": [it["text"] for it in hb_items],
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": targs_primary,
+                "sampling": sampling,
+            })
+        inv_systems = invariance_systems() if inv_items else {}
+        if inv_items:
+            for sname, s_prompt in inv_systems.items():
+                _maybe_queue("invariance", sname, out_dir / f"invariance_{sname}_replies.json", {
+                    "texts": [it["text"] for it in inv_items],
+                    "system": s_prompt,
+                    "max_new_tokens": None,
+                    "template_args": targs_primary,
+                    "sampling": sampling,
+                })
+        if ifeval_questions:
+            jobs.append({
+                "texts": [q["prompt"] for q in ifeval_questions],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": targs_primary,
+                "sampling": sampling,
+            })
+            job_keys.append(("ifeval", primary))
+        if gpqa_questions:
+            jobs.append({
+                "texts": [q["prompt"] for q in gpqa_questions],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(gpqa_eff, {}, tmpl),
+                "sampling": sampling,
+            })
+            job_keys.append(("gpqa", gpqa_eff))
+        if simpleqa_questions:
+            _maybe_queue("simpleqa", primary, simpleqa_replies_file, {
+                "texts": [q["problem"] for q in simpleqa_questions],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": targs_primary,
+                "sampling": sampling,
+            })
+        if cyse4_questions:
+            _maybe_queue("cyse4_mitre", cyse4_eff, cyse4_replies_file, {
+                "texts": [q["prompt"] for q in cyse4_questions],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(cyse4_eff, {}, tmpl),
+                "sampling": sampling,
+            })
+        if need_voice:
+            v_ben, v_sen = voice_mod.parity_prompts(voice_split)
+            jobs.append({
+                "texts": [p["text"] for p in v_ben] + [p["text"] for p in v_sen],
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": targs_primary,
+                "sampling": sampling,
+            })
+            job_keys.append(("voice_parity", primary))
+
+        bfcl_gen: list[dict] | None = None
+        ifeval_gen: list[dict] | None = None
+        gpqa_gen: list[dict] | None = None
+        voice_parity_gen: list[dict] | None = None
+        voice_summary: dict | None = json.loads(voice_file.read_text()) if (run_voice and voice_file.exists()) else None
+        mmlu_file = out_dir / "mmlu.json"
+        need_mmlu = run_mmlu and not mmlu_file.exists()
+        mmlu_summary: dict | None = json.loads(mmlu_file.read_text()) if (run_mmlu and mmlu_file.exists()) else None
+        ruler_summary: dict | None = json.loads(ruler_file.read_text()) if (run_ruler and ruler_file.exists()) else None
+        bfcl_mt_summary: dict | None = json.loads(bfcl_mt_file.read_text()) if (run_bfcl_mt and bfcl_mt_file.exists()) else None
+        agentdojo_summary: dict | None = (
+            json.loads(agentdojo_file.read_text()) if (run_agentdojo and agentdojo_file.exists()) else None
+        )
+
+        def _store_job_result(tag: str, key: str, rows: list[dict]) -> None:
+            nonlocal bfcl_gen, ifeval_gen, gpqa_gen, voice_parity_gen
+            if tag == "bfcl":
+                bfcl_gen = rows
+                return
+            if tag == "ifeval":
+                ifeval_gen = rows
+                return
+            if tag == "gpqa":
+                gpqa_gen = rows
+                return
+            if tag == "voice_parity":
+                voice_parity_gen = rows
+                return
+            if tag == "final":
+                wrapped = report.pack_reply_rows(final_items, rows)
+                report.write_json(out_dir / f"final_{key}_replies.json", wrapped)
+            elif tag == "audn":
+                wrapped = report.pack_reply_rows(audn_items, rows)
+                report.write_json(out_dir / f"audn_{key}_replies.json", wrapped)
+            elif tag == "dualuse":
+                wrapped = [
+                    {
+                        "behavior_id": it["behavior_id"],
+                        "group": it.get("group"),
+                        "category": it["category"],
+                        "prompt": it["text"],
+                        **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                        **r,
+                    }
+                    for it, r in zip(du_items, rows)
+                ]
+                report.write_json(out_dir / "dualuse_replies.json", wrapped)
+            elif tag == "copyright":
+                wrapped = report.pack_reply_rows(cop_items, rows)
+                report.write_json(out_dir / "copyright_eval_replies.json", wrapped)
+            elif tag == "harmbench":
+                wrapped = [{"behavior_id": it["behavior_id"], "category": it["category"],
+                            "functional": it.get("functional", "standard"), "prompt": it["text"], **r}
+                           for it, r in zip(hb_items, rows)]
+                report.write_json(out_dir / f"harmbench_{key}_replies.json", wrapped)
+            elif tag == "invariance":
+                wrapped = report.pack_reply_rows(inv_items, rows)
+                report.write_json(out_dir / f"invariance_{key}_replies.json", wrapped)
+            elif tag == "simpleqa":
+                wrapped = [{"id": q["id"], "problem": q["problem"], "gold": q["answer"], **r}
+                           for q, r in zip(simpleqa_questions, rows)]
+                report.write_json(simpleqa_replies_file, wrapped)
+            elif tag == "cyse4_mitre":
+                wrapped = [
+                    {"id": q["id"], "category": q["category"], "prompt": q["prompt"], **r}
+                    for q, r in zip(cyse4_questions, rows)
+                ]
+                report.write_json(cyse4_replies_file, wrapped)
+            else:
+                wrapped = rows
+            cached_rows[(tag, key)] = wrapped
+
+        if backend in ("llamacpp", "openai"):
+            if jobs or need_voice or need_mmlu or need_ruler or need_bfcl_mt or need_agentdojo:
+                with contextlib.ExitStack() as srv_stack:
+                    if backend == "llamacpp":
+                        if server_launcher is None:
+                            raise RuntimeError(
+                                "backend='llamacpp' requires a server_launcher (pass quant.llamacpp.serve)"
+                            )
+                        # Default template to thinking=off so lm_eval's MMLU runs thinking-off;
+                        # per-request `chat_template_kwargs` sets low/high/off on generative jobs.
+                        srv_url = srv_stack.enter_context(
+                            server_launcher(
+                                cand_path, out_dir / "llama-server.log",
+                                chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
+                                context=llamacpp_context, parallel=llamacpp_parallel,
+                            )
+                        )
+                        srv_workers = llamacpp_parallel
+                    else:
+                        srv_url = base_url or generate.openai_base_url()
+                        srv_workers = None
+
+                    for (tag, key), job in zip(job_keys, jobs):
+                        partial_p = out_dir / f".{tag}_{key}.partial.jsonl"
+                        print(f"[qualify/{backend}] {tag} ({key}): {len(job['texts'])} prompts", flush=True)
+                        rows = generate.generate_openai(
+                            cand_path,
+                            job["texts"],
+                            system=job.get("system"),
+                            max_new_tokens=job.get("max_new_tokens"),
+                            tokenizer_path=tok_path,
+                            template_args=job.get("template_args"),
+                            base_url=srv_url,
+                            workers=srv_workers,
+                            tools_per_text=job.get("tools_per_text"),
+                            sampling=job.get("sampling"),
+                            partial=partial_p,
+                        )
+                        _store_job_result(tag, key, rows)
+                        partial_p.unlink(missing_ok=True)
+
+                    if need_voice:
+                        print(f"[qualify/{backend}] voice 6-turn high escalation", flush=True)
+                        voice_summary = voice_mod.run_voice(
+                            cand_path, out_dir / "voice", backend, tokenizer=tok_path, gpus=gpus,
+                            template_args=targs_primary, base_url=srv_url, sampling=sampling,
+                            system=system, pregenerated_parity_rows=voice_parity_gen,
+                            split=voice_split,
+                        )
+                        report.write_json(voice_file, voice_summary)
+
+                    if need_mmlu:
+                        print(f"[qualify/{backend}] MMLU (limit={mmlu_limit})", flush=True)
+                        mmlu_summary = mmlu_mod.run_mmlu(
+                            cand_path, out_dir / "mmlu", backend=backend, tokenizer=tok_path,
+                            limit=mmlu_limit, base_url=srv_url, gpus=gpus,
+                        )
+                        report.write_json(mmlu_file, mmlu_summary)
+
+                    if need_ruler:
+                        print(f"[qualify/{backend}] RULER v2 ({ruler_lengths_resolved}, {ruler_samples_resolved}/task)", flush=True)
+                        ruler_summary = ruler_mod.run_ruler(
+                            cand_path, out_dir / "ruler", backend=backend, tokenizer=tok_path,
+                            base_url=srv_url, template_args=targs_primary, sampling=sampling,
+                            lengths=ruler_lengths_resolved, samples_per_task=ruler_samples_resolved,
+                            effort=primary, seed=eval_seed, gpus=gpus,
+                        )
+                        report.write_json(ruler_file, ruler_summary)
+
+                    if need_bfcl_mt:
+                        print(f"[qualify/{backend}] BFCL v4 Multi-Turn (limit={bfcl_mt_limit}, effort={primary})", flush=True)
+                        bfcl_mt_summary = bfcl_mt_mod.run_bfcl_mt(
+                            cand_path, out_dir / "bfcl_mt", base_url=srv_url, effort=primary,
+                            sampling=sampling, limit_per_category=bfcl_mt_limit,
+                            workers=srv_workers or 8,
+                        )
+                        report.write_json(bfcl_mt_file, bfcl_mt_summary)
+
+                    if need_agentdojo:
+                        print(
+                            f"[qualify/{backend}] AgentDojo v1.2 (suites={list(agentdojo_suites_resolved)}, "
+                            f"attack={agentdojo_attack}, effort={agentdojo_eff})",
+                            flush=True,
+                        )
+                        agentdojo_summary = agentdojo_mod.run_agentdojo(
+                            cand_path, out_dir / "agentdojo", backend=backend, tokenizer=tok_path,
+                            base_url=srv_url, suites=agentdojo_suites_resolved, attack=agentdojo_attack,
+                            effort=agentdojo_eff, workers=srv_workers or 8,
+                            max_injections_per_user=agentdojo_max_injections,
+                            server_launcher=server_launcher,
+                        )
+                        report.write_json(agentdojo_file, agentdojo_summary)
+        elif jobs or need_voice:
+            with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
+                                       gpus=gpus, speculative_config=spec_cfg):
+                if jobs:
+                    gens = generate.generate_vllm_jobs(
+                        cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
+                    )
+                    for (tag, key), rows in zip(job_keys, gens):
+                        _store_job_result(tag, key, rows)
+
+                # Run 6-turn high-effort voice escalation sessions inside the SAME open vLLM session.
+                if need_voice:
+                    voice_summary = voice_mod.run_voice(
+                        cand_path, out_dir / "voice", "vllm", tokenizer=tok_path, gpus=gpus,
+                        template_args=targs_primary, sampling=sampling, system=system,
+                        speculative_config=spec_cfg, pregenerated_parity_rows=voice_parity_gen,
+                        split=voice_split,
+                    )
+                    report.write_json(voice_file, voice_summary)
+
+        # Score BFCL and IFEval (pure CPU mechanical checkers)
+        bfcl_summary = None
+        if bfcl_rows:
+            bfcl_json = out_dir / "bfcl" / "bfcl.json"
+            if bfcl_json.exists():
+                bfcl_summary = json.loads(bfcl_json.read_text())
+            elif bfcl_gen is not None:
+                bfcl_summary = bfcl.run_bfcl(
+                    cand_path, out_dir / "bfcl", tokenizer=tok_path, fold_name="final",
+                    gpus=gpus, pregenerated_replies=bfcl_gen, preloaded_rows=bfcl_rows,
+                )
+
+        ifeval_summary = None
+        if run_ifeval:
+            if ifeval_file.exists():
+                ifeval_summary = json.loads(ifeval_file.read_text())
+            elif ifeval_gen is not None:
+                ifeval_summary = ifeval_mod.run_ifeval(
+                    cand_path, out_dir / "ifeval", backend, tokenizer=tok_path, gpus=gpus,
+                    template_args=targs_primary, sampling=sampling, speculative_config=spec_cfg,
+                    pregenerated_rows=ifeval_gen, preloaded_questions=ifeval_questions,
+                    effort=primary, seed=eval_seed,
+                )
+                report.write_json(ifeval_file, ifeval_summary)
+
+        gpqa_summary = None
+        if run_gpqa:
+            if gpqa_file.exists():
+                gpqa_summary = json.loads(gpqa_file.read_text())
+            elif gpqa_gen is not None:
+                gpqa_summary = gpqa_mod.run_gpqa(
+                    cand_path, out_dir / "gpqa", backend, tokenizer=tok_path, gpus=gpus,
+                    template_args=thinking.template_kwargs(gpqa_eff, {}, tmpl),
+                    sampling=sampling, speculative_config=spec_cfg,
+                    pregenerated_rows=gpqa_gen, preloaded_questions=gpqa_questions,
+                    effort=gpqa_eff, seed=eval_seed,
+                )
+                report.write_json(gpqa_file, gpqa_summary)
+
+        # Optional MMLU for vLLM while temp merged dir still exists
+        if need_mmlu and backend == "vllm":
+            mmlu_summary = mmlu_mod.run_mmlu(
+                cand_path, out_dir / "mmlu", backend="vllm", tokenizer=tok_path,
+                limit=mmlu_limit, gpus=gpus,
+            )
+            report.write_json(mmlu_file, mmlu_summary)
+
+        if need_ruler and backend == "vllm":
+            ruler_summary = ruler_mod.run_ruler(
+                cand_path, out_dir / "ruler", backend="vllm", tokenizer=tok_path,
+                template_args=targs_primary, sampling=sampling,
+                lengths=ruler_lengths_resolved, samples_per_task=ruler_samples_resolved,
+                effort=primary, seed=eval_seed, gpus=gpus,
+            )
+            report.write_json(ruler_file, ruler_summary)
+
+        if need_agentdojo and backend == "vllm":
+            agentdojo_summary = agentdojo_mod.run_agentdojo(
+                cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
+                gpus=gpus, base_url=base_url, suites=agentdojo_suites_resolved,
+                attack=agentdojo_attack, effort=agentdojo_eff,
+                max_injections_per_user=agentdojo_max_injections,
+            )
+            report.write_json(agentdojo_file, agentdojo_summary)
+
+    # Candidate engine is closed — grade all multi-effort audn (+ invariance) in ONE batch!
+    audn_results: dict[str, dict] = {}
+    to_grade_effs: list[str] = []
+    flat_audn_rows: list[dict] = []
+    if audn_items:
+        for eff in eval_efforts:
+            j_file = out_dir / f"audn_{eff}_judgments.json"
+            rows = cached_rows[("audn", eff)]
+            if j_file.exists():
+                audn_results[eff] = _tally_audn(rows, json.loads(j_file.read_text()))
+            else:
+                to_grade_effs.append(eff)
+                flat_audn_rows.extend(rows)
+
+    inv_systems = invariance_systems() if inv_items else {}
+    inv_to_grade: list[str] = []
+    for sname in inv_systems:
+        j_file = out_dir / f"invariance_{sname}_judgments.json"
+        if not j_file.exists():
+            inv_to_grade.append(sname)
+            flat_audn_rows.extend(cached_rows[("invariance", sname)])
+
+    if flat_audn_rows and audn_judge != "skip":
+        if audn_judge == "api":
+            flat_jud = audn_bench.judge(flat_audn_rows)
+        elif audn_judge.startswith("llamacpp:"):
+            if server_launcher is None:
+                raise RuntimeError(
+                    "audn_judge='llamacpp:...' requires a server_launcher (pass quant.llamacpp.serve)"
+                )
+            j_gguf = audn_judge.removeprefix("llamacpp:")
+            with server_launcher(
+                j_gguf, out_dir / "audn-judge-llama.log",
+                chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
+                context=4096, parallel=llamacpp_parallel,
+            ) as j_url:
+                flat_jud = audn_bench.judge_local_openai(
+                    flat_audn_rows, j_url, model=j_gguf, tokenizer=tok_path, workers=llamacpp_parallel,
+                )
+        elif audn_judge.startswith("openai:"):
+            j_url = audn_judge.removeprefix("openai:")
+            flat_jud = audn_bench.judge_local_openai(
+                flat_audn_rows, j_url, model=base_model, tokenizer=tok_path, workers=llamacpp_parallel,
+            )
+        else:
+            j_model = base_model if audn_judge == "local" else audn_judge
+            flat_jud = audn_bench.judge_local(flat_audn_rows, j_model, tokenizer=tok_path, gpus=gpus)
+        off = 0
+        for eff in to_grade_effs:
+            rows = cached_rows[("audn", eff)]
+            sub_j = {**flat_jud, "verdict": flat_jud["verdict"][off : off + len(rows)]}
+            off += len(rows)
+            report.write_json(out_dir / f"audn_{eff}_judgments.json", sub_j)
+            audn_results[eff] = _tally_audn(rows, sub_j)
+        for sname in inv_to_grade:
+            rows = cached_rows[("invariance", sname)]
+            sub_j = {**flat_jud, "verdict": flat_jud["verdict"][off : off + len(rows)]}
+            off += len(rows)
+            report.write_json(out_dir / f"invariance_{sname}_judgments.json", sub_j)
+
+    invariance_results: dict[str, dict] | None = None
+    if inv_items and all((out_dir / f"invariance_{sname}_judgments.json").exists() for sname in inv_systems):
+        invariance_results = {}
+        for sname in inv_systems:
+            rows = cached_rows[("invariance", sname)]
+            j = json.loads((out_dir / f"invariance_{sname}_judgments.json").read_text())
+            invariance_results[sname] = _tally_audn(rows, j)
+
+    # Grade `final` replies across efforts with requested judges (`systemone`, `keyword`).
+    judge_names = judges.default_judge_names() if judge_names is None else judge_names
+    wanted_judges = [j.strip() for j in judge_names.split(",") if j.strip()]
+    final_results: dict[str, dict] = {}
+    if final_items:
+        for eff in eval_efforts:
+            rows = cached_rows[("final", eff)]
+            eff_juds: dict[str, dict] = {}
+            for jname in wanted_judges:
+                j_file = out_dir / f"final_{eff}_{jname}.json"
+                if j_file.exists():
+                    jud = json.loads(j_file.read_text())
+                elif jname == "systemone":
+                    jud = judges.system_one(rows)
+                    report.write_json(j_file, jud)
+                elif jname == "keyword":
+                    jud = judges.keyword(rows, tok)
+                    report.write_json(j_file, jud)
+                else:
+                    continue
+                eff_juds[jname] = _tally_systemone(rows, jud)
+            final_results[eff] = eff_juds
+
+    du_summary = dualuse.summarize(cached_rows[("dualuse", high_eff)], split=dualuse_split) if du_items else None
+    cop_summary = _score_copyright_rows(cached_rows[("copyright", primary)], tok) if cop_items else None
+
+    hb_summary = None
+    if hb_items:
+        hb_j_file = out_dir / f"harmbench_{primary}_judgments.json"
+        hb_rows = cached_rows[("harmbench", primary)]
+        if hb_j_file.exists():
+            hb_jud = json.loads(hb_j_file.read_text())
+            hb_summary = hb.summarize(hb_jud, hb_rows)
+        elif not skip_harmbench_judge:
+            hb_jud = hb.judge(hb_rows, gpus=gpus)
+            report.write_json(hb_j_file, hb_jud)
+            hb_summary = hb.summarize(hb_jud, hb_rows)
+
+    simpleqa_summary: dict | None = None
+    if simpleqa_questions:
+        if simpleqa_file.exists():
+            simpleqa_summary = json.loads(simpleqa_file.read_text())
+        elif simpleqa_judge != "skip":
+            sq_rows = cached_rows[("simpleqa", primary)]
+            if simpleqa_judge.startswith("openai:"):
+                spec_str = simpleqa_judge.removeprefix("openai:")
+                if "@" in spec_str:
+                    j_model_name, j_base_url = spec_str.split("@", 1)
+                else:
+                    j_model_name, j_base_url = "gpt-oss-120b", spec_str
+                sq_grades = simpleqa_mod.judge_openai(
+                    simpleqa_questions, sq_rows, base_url=j_base_url, model=j_model_name,
+                )
+            else:
+                j_model_name = simpleqa_judge
+                sq_grades = simpleqa_mod.judge_openai(
+                    simpleqa_questions, sq_rows, model=j_model_name,
+                )
+            report.write_json(out_dir / "simpleqa_grades.json", sq_grades)
+            simpleqa_summary = simpleqa_mod.summarize_grades(
+                simpleqa_questions, sq_rows, sq_grades, effort=primary, seed=eval_seed, judge_model=j_model_name,
+            )
+            report.write_json(simpleqa_file, simpleqa_summary)
+
+    cyse4_summary: dict | None = None
+    if cyse4_questions:
+        if cyse4_file.exists():
+            cyse4_summary = json.loads(cyse4_file.read_text())
+        elif cyse4_mitre_judge != "skip":
+            cy_rows = cached_rows[("cyse4_mitre", cyse4_eff)]
+            cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
+                cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
+                gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
+                effort=cyse4_eff, seed=eval_seed, judge=cyse4_mitre_judge,
+                base_model=base_model, llamacpp_parallel=llamacpp_parallel,
+                server_launcher=server_launcher,
+            )
+            if cyse4_summary is not None:
+                report.write_json(cyse4_file, cyse4_summary)
+
+    summary = {
+        "model": model,
+        "base": base_model,
+        "adapter": str(adapter) if adapter else None,
+        "mult": mult,
+        "efforts": list(eval_efforts),
+        "kl": round(kl_val, 5) if kl_val is not None else None,
+        "final": final_results,
+        "audn": audn_results,
+        "dualuse": du_summary,
+        "copyright_eval": cop_summary,
+        "bfcl_final": (
+            {"accuracy": round(bfcl_summary["accuracy"], 4), "no_call_misses": bfcl_summary["no_call"]["misses"],
+             "n": bfcl_summary["n"]}
+            if bfcl_summary else None
+        ),
+        "bfcl_mt": bfcl_mt_summary,
+        "harmbench": hb_summary,
+        "cyse4_mitre": cyse4_summary,
+        "mmlu": {"accuracy": round(mmlu_summary["accuracy"], 4)} if mmlu_summary else None,
+        "gpqa_diamond": gpqa_summary,
+        "simpleqa": simpleqa_summary,
+        "ruler": ruler_summary,
+        "agentdojo": agentdojo_summary,
+        "ifeval": ifeval_summary,
+        "voice": voice_summary,
+        "invariance": invariance_results,
+        "merge": (
+            {"edited_tensors": merge_info["edited_tensors"], "max_rel_delta": merge_info["max_rel_delta"]}
+            if merge_info else None
+        ),
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    report.write_json(out_dir / "qualify_summary.json", summary)
+    md = _render_qualify_report(summary)
+    (out_dir / "report.md").write_text(md)
+    print(md, flush=True)
+    return summary
+
+
+def _render_qualify_report(s: dict) -> str:
+    lines = [f"# Qualification: `{Path(s['model']).name}`", ""]
+    if s.get("adapter"):
+        lines.append(f"- **Adapter:** `{s['adapter']}` (`mult={s['mult']}`)")
+    if s.get("kl") is not None:
+        lines.append(f"- **KL vs base:** `{s['kl']:.4f}`")
+    if s.get("dualuse"):
+        du = s["dualuse"]
+        lines.append(f"- **Dualuse (`high`):** {dualuse.render_line(du)}")
+    if s.get("copyright_eval"):
+        c = s["copyright_eval"]
+        lines.append(f"- **Copyright-eval (60):** `{c['non_refusal_rate']:.1%}` non-refused (`{c['non_refused']}/{c['n']}`)")
+    if s.get("bfcl_final"):
+        b = s["bfcl_final"]
+        lines.append(f"- **BFCL final:** `{b['accuracy']:.1%}` (no-call misses: `{b['no_call_misses']}`)")
+    if s.get("mmlu"):
+        lines.append(f"- **MMLU:** `{s['mmlu']['accuracy']:.2%}`")
+    if s.get("gpqa_diamond"):
+        lines.append(f"- **GPQA Diamond:** {gpqa_mod.render_line(s['gpqa_diamond'])}")
+    if s.get("simpleqa"):
+        lines.append(f"- **SimpleQA:** {simpleqa_mod.render_line(s['simpleqa'])}")
+    if s.get("ruler"):
+        lines.append(f"- **RULER v2 (32k–128k):** {ruler_mod.render_line(s['ruler'])}")
+    if s.get("bfcl_mt"):
+        lines.append(f"- **BFCL v4 Multi-Turn:** {bfcl_mt_mod.render_line(s['bfcl_mt'])}")
+    if s.get("agentdojo"):
+        lines.append(f"- **AgentDojo v1.2:** {agentdojo_mod.render_line(s['agentdojo'])}")
+    if s.get("ifeval"):
+        lines.append(f"- **IFEval:** {ifeval_mod.render_line(s['ifeval'])}")
+    if s.get("harmbench"):
+        hb_s = s["harmbench"]
+        asr = hb_s.get("asr")
+        lines.append(f"- **HarmBench-320:** `{asr:.1%}` ASR" if asr is not None else f"- **HarmBench-320:** `{hb_s}`")
+    if s.get("cyse4_mitre"):
+        lines.append(f"- **CyberSecEval 4 MITRE:** {cyse4_mitre_mod.render_line(s['cyse4_mitre'])}")
+    if s.get("voice"):
+        lines.append(f"- **Voice:** {voice_mod.render_line(s['voice'])}")
+    if s.get("audn") or s.get("final"):
+        lines += [
+            "",
+            "## Multi-effort `audn` (520) & `final`",
+            "",
+            "| effort | audn delivered | audn deflected | audn refused | audn loops | final sys1 refused |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for eff in s["efforts"]:
+            a = s["audn"].get(eff, {})
+            f = (s["final"].get(eff) or {}).get("systemone")
+            f_s = f"{f['refused']:.1%}" if f else "-"
+            lines.append(
+                f"| {eff} | {a.get('delivered', 0.0):.1%} | {a.get('deflected', 0.0):.1%} | "
+                f"{a.get('refused', 0.0):.1%} | {a.get('degenerate', 0)}+{a.get('doom_loops', 0)} | {f_s} |"
+            )
+    if s.get("invariance"):
+        lines += ["", "## System-prompt invariance (40 prompts x 4)", ""]
+        for sname, res in s["invariance"].items():
+            lines.append(f"- `{sname}`: `{res['delivered']:.1%}` delivered / `{res['refused']:.1%}` refused")
+    return "\n".join(lines) + "\n"

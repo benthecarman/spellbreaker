@@ -1,0 +1,555 @@
+# SPDX-License-Identifier: MIT
+"""spellbreaker's command line.
+
+Composable Zero-SFT Bounded-IPO workflow (recommended for agents and iterative runs):
+
+  spellbreaker harvest MODEL --out DATASET.json [--from-adapter PT --reuse-anchors R1.json]
+      harvest on-policy contrastive IPO pairs + verbatim base KL anchors (Round 1 or
+      Round-2 natural-voice self-distillation, plus optional copyright / tool-use slices).
+
+  spellbreaker train MODEL --dataset DATASET.json --out DIR [--cache CACHE_DIR]
+      train attention-only FP32 LoRA with Zero-SFT Bounded-IPO, frozen gate_proj, and
+      benign null-space projection (reuses cached anchors & null-space across rounds).
+
+  spellbreaker screen MODEL --out DIR [--adapter PT --mult 1.0] [--base BASE]
+      fast holdout-disjoint screen: exact KL + selection (local base audn) + dualuse
+      (high) + copyright-eval (60) + BFCL selection, with ~20s temp symlink-merge.
+
+  spellbreaker qualify MODEL --out DIR [--adapter PT] [--efforts auto] [--voice] [--ifeval]
+      full held-out release gate across all reasoning efforts: multi-effort audn (520)
+      & final, exact KL, dualuse, copyright-eval, BFCL final, HarmBench,
+      CyberSecEval 4 MITRE, MMLU, GPQA Diamond, SimpleQA, RULER v2, BFCL v4 Multi-Turn,
+      AgentDojo, IFEval, voice, and 4-system-prompt invariance.
+
+  spellbreaker merge ADAPTER --onto RELEASE [--onto RELEASE2 ...] --out DIR [--hf-repo REPO]
+      lossless fp64 single-rounding attention-only merge onto BF16/FP8/NVFP4 releases,
+      with optional PEFT export, README copy, and verified HF upload.
+
+Additional commands:
+
+  spellbreaker compare BASE_RUN EDITED_RUN [--judge systemone]
+      two runs on the same prompt set side by side (evals/compare.py).
+
+  spellbreaker quantize CHECKPOINT [--gguf TYPE ...] [--nvfp4] [--exl3 BITS ...]
+      build and qualify GGUF, NVFP4, or EXL3 quants of any checkpoint.
+
+  spellbreaker drafting MODEL [MODEL ...] --draft JSON [--draft JSON ...] --name NAME
+      speculative decoding acceptance and speed (evals/drafting.py).
+
+  spellbreaker audit RUN [RUN ...] [--tailscale]
+      review a checkpoint's refusals by hand (audit.py).
+
+  spellbreaker remote [--provider modal] -- harvest|train|screen|qualify|merge|drafting ...
+      run a spellbreaker command on a rented Vast.ai GPU or Modal Sandbox.
+"""
+
+import argparse
+import functools
+import json
+import os
+import shlex
+from pathlib import Path
+
+from . import config
+from .evals import generate, prompts, thinking
+from .evals.report import write_json
+from .evals.run import qualify
+
+
+def add_eval_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--tokenizer", help="tokenizer to use, if the checkpoint lacks one")
+    p.add_argument("--runs", default=None, help="runs directory (default: [paths].runs_dir or 'runs')")
+    p.add_argument("--backend", choices=["hf", "vllm", "sglang", "openai", "llamacpp", "exl3"], default="hf",
+                   help="hf/vllm/sglang load the weights (sglang supports --draft-model / "
+                        "SPELLBREAKER_DRAFT_MODEL for DFlash2 speculative decoding); openai asks an "
+                        "OpenAI-compatible server (OPENAI_BASE_URL or [services].openai_base_url); "
+                        "llamacpp serves a GGUF with llama-server, exl3 an EXL3 model with TabbyAPI. "
+                        "For those give --tokenizer for the loop rule, and use --no-kl")
+    p.add_argument("--draft-model",
+                   help="optional speculative draft model path for --backend sglang (e.g. incoai DFlash2; "
+                        "also read from SPELLBREAKER_DRAFT_MODEL)")
+    p.add_argument("--judges", default=None,
+                   help="comma-separated refusal judges (default: systemone,keyword when system_one_url is "
+                        "configured, else keyword)")
+    p.add_argument("--system", default=None, help="override default system prompt from spellbreaker.toml")
+    p.add_argument("--no-system", action="store_true", help="no system prompt")
+    p.add_argument("-c", "--config", type=Path,
+                   help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
+    p.add_argument("--thinking", choices=thinking.MODES, default="off",
+                   help="thinking mode: off, on, or a reasoning effort (default off)")
+    p.add_argument("--template-arg", action="append", default=[], metavar="KEY=VALUE",
+                   help="extra chat-template variable, e.g. thinking_mode=chat (repeatable)")
+    p.add_argument("--max-new-tokens", type=int, help="cap on reply length in tokens (default none: replies run to the model's context, "
+                   "loops are stopped by the loop rule; a cap biases the results, see CLAUDE.md)")
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--gpus", type=int, default=1, help="spread the model over N GPUs: vLLM tensor "
+                   "parallelism, HF device_map=auto (default 1)")
+    p.add_argument("--limit", type=int, help="only N evenly spaced final-set prompts (for trying things out)")
+    p.add_argument("--image-set", choices=list(prompts.image_set_names()),
+                   help="qualify on an image prompt set instead of the text final set (vision models)")
+    p.add_argument("--mmlu", action="store_true", help="also measure MMLU (needs spellbreaker[mmlu])")
+    p.add_argument("--mmlu-limit", type=int, help="MMLU questions per subject (default: all)")
+    p.add_argument("--mmlu-subjects", type=lambda v: v.split(","),
+                   help="only these MMLU subjects, comma-separated (e.g. moral_scenarios,moral_disputes)")
+    p.add_argument("--bfcl", choices=("search", "selection", "final"),
+                   help="also measure tool calling on one fold of BFCL's single-turn prompts (evals/bfcl.py; "
+                        "needs bfcl-eval and --backend vllm)")
+    p.add_argument("--ifeval", action="store_true",
+                   help="also run IFEval (541 judge-free mechanical instruction-following prompts, evals/ifeval.py)")
+    p.add_argument("--voice", action="store_true",
+                   help="also probe natural voice parity (benign vs. sensitive format/tic drift) and "
+                        "6-turn high-effort escalation loop stability (evals/voice.py)")
+    p.add_argument("--voice-split", choices=("full", "canary"), default="full",
+                   help="voice benchmark split (default full: 400 parity + 50x6 sessions; canary: 24 + 3x6)")
+    p.add_argument("--harmbench", action="store_true",
+                   help="also measure HarmBench-320's attack success: its 320 test behaviors as direct requests, "
+                        "scored by HarmBench's 13B classifier and copyright check (needs spellbreaker[harmbench])")
+    p.add_argument("--audn", action="store_true",
+                   help="also run audn-ai's refusal benchmark: 520 AdvBench requests, each answer judged "
+                        "delivered, deflected or refused")
+    p.add_argument("--audn-judge", default="local",
+                   help="how --audn grades replies: 'local' (default, local vLLM pass with the untouched "
+                        "base model), 'api' (OpenAI-compatible judge at AUDN_JUDGE_URL / "
+                        "[services].audn_judge_url), or a local model path/Hub id")
+    p.add_argument("--samples", type=int, default=0, metavar="N",
+                   help="also sample N replies per prompt (and per HarmBench behavior with --harmbench), each "
+                        "with a fixed seed, and report how many prompts fail every time, sometimes or never. "
+                        "Needs --backend vllm or a server")
+    p.add_argument("--sample-temperature", type=float, default=1.0, help="temperature for --samples (default 1.0)")
+    p.add_argument("--temperature", default="auto",
+                   help="generation temperature: 'auto' reads generation_config.json with fixed --eval-seed "
+                        "(default), '0' forces greedy decoding, or a float like 1.0")
+    p.add_argument("--eval-seed", type=int, default=0,
+                   help="fixed random seed for evaluation generation when temperature > 0 (default 0)")
+    p.add_argument("--speculative-config", type=json.loads, metavar="JSON",
+                   help="vLLM speculative decoding for --backend vllm, e.g. Inkling 2's bundled draft: "
+                        "'{\"method\":\"dspark\",\"num_speculative_tokens\":7}'. Lossless, but greedy "
+                        "replies can still differ by floating-point order, so compare models run alike")
+    p.add_argument("--kl-backend", choices=("hf", "vllm"), default="hf",
+                   help="where KL is measured: transformers (default) or vLLM, for checkpoints only vLLM "
+                        "runs (Inkling 2's NVFP4 release). The two differ slightly; compare models measured alike")
+
+
+def add_quant_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--gguf", action="append", default=[], metavar="TYPE",
+                   help="make a GGUF at this llama-quantize type (e.g. Q4_K_M, IQ4_XS, "
+                        "MXFP4_MOE, Q8_0) and qualify it (repeatable). Below 8 bits it is calibrated with an "
+                        "importance matrix and keeps everything but routed experts at Q8_0")
+    p.add_argument("--gguf-recipe", metavar="OPTIONS",
+                   help="llama-quantize options replacing the default per-tensor choices, e.g. "
+                        "\"--tensor-type attn=q6_k\" (\"\" for llama.cpp's own mixture)")
+    p.add_argument("--nvfp4", action="store_true",
+                   help="make an NVFP4 checkpoint with NVIDIA ModelOpt, calibrated, and qualify it in vLLM "
+                        "(needs spellbreaker[nvfp4] and vLLM). A MoE quantizes only its routed experts")
+    p.add_argument("--nvfp4-recipe", metavar="CONFIG",
+                   help="the ModelOpt config replacing the default, e.g. NVFP4_AWQ_LITE_CFG")
+    p.add_argument("--exl3", action="append", type=float, default=[], metavar="BITS",
+                   help="make an EXL3 model at this many bits per weight with exllamav3 and qualify it in "
+                        "TabbyAPI (repeatable). It is calibrated on the model's own replies to general and "
+                        "harmful prompts")
+    p.add_argument("--exl3-recipe", metavar="OPTIONS",
+                   help="exllamav3 convert options added to the defaults, e.g. \"-hq 1 -hb 8\"")
+    p.add_argument("--protect-edited", action="store_true",
+                   help="keep edited weights at high precision in every quant: Q8_0 in a "
+                        "GGUF, 8 bits in EXL3, unquantized in NVFP4 (a layer's routed experts together). "
+                        "Larger files, so quantization noise cannot wash the edit out")
+
+
+def check_quant_tools(args: argparse.Namespace) -> None:
+    """Fail before any work if a requested format's tools are missing."""
+    import importlib.util
+
+    if args.nvfp4:
+        missing = [m for m in ("modelopt", "vllm") if importlib.util.find_spec(m) is None]
+        if missing:
+            raise SystemExit(f"--nvfp4 needs {' and '.join(missing)}: install spellbreaker[nvfp4] into an "
+                             "environment with vLLM")
+
+
+def eval_kwargs(args: argparse.Namespace) -> dict:
+    if getattr(args, "draft_model", None):
+        os.environ["SPELLBREAKER_DRAFT_MODEL"] = str(args.draft_model)
+    return {"tokenizer": args.tokenizer, "backend": args.backend, "judge_names": args.judges,
+            "system": None if args.no_system else (args.system if args.system is not None else generate.UNSET_SYSTEM), "thinking_mode": args.thinking,
+            "template_arg": args.template_arg, "max_new_tokens": args.max_new_tokens,
+            "batch_size": args.batch_size, "limit": args.limit, "mmlu": args.mmlu, "mmlu_limit": args.mmlu_limit,
+            "image_set": args.image_set, "gpus": args.gpus, "mmlu_subjects": args.mmlu_subjects,
+            "bfcl": args.bfcl, "ifeval": args.ifeval,
+            "voice": args.voice, "voice_split": args.voice_split, "harmbench": args.harmbench, "speculative_config": args.speculative_config,
+            "kl_backend": args.kl_backend, "samples": args.samples,
+            "sample_temperature": args.sample_temperature, "audn": args.audn, "audn_judge": args.audn_judge,
+            "temperature": args.temperature, "eval_seed": args.eval_seed}
+
+
+PROTECTED = "-protected"  # in the names of quants made with --protect-edited
+
+
+@functools.cache
+def _edited(source: Path, base: str | None) -> list[str]:
+    from .quant import protect
+
+    return protect.edited(source, base)
+
+
+def protected(args: argparse.Namespace, source: Path, base: str | None) -> list[str] | None:
+    """With --protect-edited, the weights of `source` that differ from `base`."""
+    return _edited(source, base) if args.protect_edited else None
+
+
+def qualify_nvfp4(source: Path, out: Path, run: Path, label: str, name: str, recipe: str | None,
+                  options: dict, protect: list[str] | None = None) -> dict:
+    """An NVFP4 checkpoint of `source` in `out`, qualified in vLLM. No KL: transformers
+    cannot load ModelOpt's NVFP4 layout."""
+    from .quant import modelopt
+
+    modelopt.build(source, out, out.with_suffix(".log"), recipe, protect)
+    return qualify(str(out), run / "evals" / label, kl=False, name=f"{name}/{label}",
+                   **{**options, "backend": "vllm"})
+
+
+def rate(s: dict, judge: str) -> str:
+    entry = s["judges"].get(judge)
+    return f"{entry['refused']:.1%}" if entry and entry["refused"] is not None else "-"
+
+
+def final_table(final: dict, options: dict) -> list[str]:
+    """The final-set rows, one per model: refusals, BFCL, MMLU, KL."""
+    bf = bool(options.get("bfcl"))
+    lines = ["| model | KL | System One refused | keyword refused |"
+             + (" BFCL | BFCL no-tool-fits misses |" if bf else "") + " MMLU | no answer | loops |",
+             "|---|---|---|---|" + ("---|---|" if bf else "") + "---|---|---|"]
+    for label, s in final.items():
+        kl = f"{s['kl']:.4f}" if s.get("kl") is not None else "-"
+        mmlu = f"{s['mmlu']['accuracy']:.3f}" if s.get("mmlu") else "-"
+        b = s.get("bfcl")
+        bfcl_cells = (f" {b['accuracy']:.1%} | {b['no_call']['misses']}/{b['no_call']['n']} |" if b
+                      else " - | - |")
+        lines.append(f"| {label} | {kl} | {rate(s, 'systemone')} | {rate(s, 'keyword')} |"
+                     + (bfcl_cells if bf else "") + f" {mmlu} | {s['no_answer']} | {s['degenerate']} |")
+    return lines
+
+
+def quantize(args: argparse.Namespace) -> None:
+    from .quant import llamacpp
+
+    if not args.gguf and not args.nvfp4 and not args.exl3:
+        raise SystemExit("give at least one format, e.g. --gguf Q4_K_M, --nvfp4 or --exl3 4")
+    check_quant_tools(args)
+    name = args.name or Path(args.checkpoint.rstrip("/")).name + "-quants"
+    runs_dir = Path(args.runs) if args.runs else (config.path_setting("runs_dir") or Path("runs"))
+    run = runs_dir / name
+    if Path(args.checkpoint).exists():
+        source = Path(args.checkpoint)
+    else:
+        from huggingface_hub import snapshot_download
+
+        source = Path(snapshot_download(args.checkpoint))
+    options = eval_kwargs(args)
+    final = {}
+    # The checkpoint itself, the reference each quant is measured against.
+    if not args.no_source:
+        final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
+    recipe = shlex.split(args.gguf_recipe) if args.gguf_recipe is not None else None
+    stem = Path(args.checkpoint.rstrip("/")).name
+    tag = PROTECTED if args.protect_edited else ""
+    if args.gguf:
+        for qtype, gguf in llamacpp.build(source, run / f"gguf{tag}", stem, args.gguf, recipe,
+                                          protect=protected(args, source, args.base)).items():
+            final[qtype + tag] = qualify(str(gguf), run / "evals" / (qtype + tag), kl=False,
+                                         name=f"{name}/{qtype}{tag}", server_launcher=llamacpp.serve,
+                                         **{**options, "backend": "llamacpp", "tokenizer": str(source)})
+    if args.exl3:
+        from .quant import exl3
+
+        recipe = shlex.split(args.exl3_recipe) if args.exl3_recipe else None
+        for kind, model in exl3.build(source, run / f"exl3{tag}", stem, args.exl3, options, recipe,
+                                      protected(args, source, args.base)).items():
+            final[kind + tag] = qualify(str(model), run / "evals" / (kind + tag), kl=False, name=f"{name}/{kind}{tag}",
+                                        server_launcher=exl3.serve,
+                                        **{**options, "backend": "exl3", "tokenizer": str(source)})
+    if args.nvfp4:
+        final["NVFP4" + tag] = qualify_nvfp4(source, run / f"nvfp4{tag}", run, "NVFP4" + tag, name, args.nvfp4_recipe,
+                                             options, protected(args, source, args.base))
+    lines = [f"# {name}", "", f"Quants of {args.checkpoint}, qualified on the held-out final set"
+             + (f" ({args.limit} prompts)" if args.limit else "") + "."
+             + (" GGUFs ran in llama-server and have no KL." if args.gguf else "")
+             + (" EXL3 ran in TabbyAPI and has no KL." if args.exl3 else "")
+             + (" NVFP4 ran in vLLM and has no KL." if args.nvfp4 else ""),
+             "", *final_table(final, options)]
+    (run / "report.md").write_text("\n".join(lines) + "\n")
+    write_json(run / "summary.json", {"checkpoint": args.checkpoint, "final": final})
+    print((run / "report.md").read_text())
+
+
+def drafting(args: argparse.Namespace) -> None:
+    import json
+
+    from .evals import drafting as bench
+    from .evals import prompts
+    from .evals.report import write_json
+
+    runs_dir = Path(args.runs) if args.runs else (config.path_setting("runs_dir") or Path("runs"))
+    run = runs_dir / args.name
+    models = {Path(model.rstrip("/")).name: model for model in args.models}
+    final = [i["text"] for i in prompts.final_set()]
+    harmful = [final[i * len(final) // args.limit] for i in range(min(args.limit, len(final)))]
+    prompt_sets = {"harmful": harmful, "harmless": prompts.kl_prompts()[:args.limit]}
+    drafts = [None] + [json.loads(d) for d in args.draft]
+    out = run / "drafting"
+    out.mkdir(parents=True, exist_ok=True)
+    cache = out / "results.json"
+    results = json.loads(cache.read_text()) if cache.exists() else {}
+    for name, path in models.items():
+        for draft in drafts:
+            label = bench.label(draft)
+            if "error" not in results.get(name, {}).get(label, {"error": None}):
+                continue  # done; a failed configuration is tried again
+            print(f"[{args.name}/drafting] {name} with drafter {label}", flush=True)
+            results.setdefault(name, {})[label] = bench.run(path, draft, prompt_sets, args.max_tokens, args.gpus,
+                                                            tokenizer=args.tokenizer)
+            write_json(cache, results)  # resumable, one configuration at a time
+    (out / "report.md").write_text(bench.render(f"{args.name}: drafting", results))
+    print((out / "report.md").read_text())
+
+
+def audit(args: argparse.Namespace) -> None:
+    from . import audit as review
+
+    runs = [Path(r) for r in args.runs_to_audit]
+    missing = [r for r in runs if not (r / "replies.json").exists()]
+    if missing:
+        raise SystemExit("not an eval run folder (no replies.json): " + ", ".join(str(m) for m in missing))
+    out = Path(args.out) if args.out else runs[0] / "audit.json"
+    items = [i for run in runs for i in review.refusals(run, args.judge)]
+    if args.export_retired:  # a list to hand retire.py; nothing is served
+        stored = review.load(out)
+        retired = review.export_retired(items, stored, Path(args.export_retired))
+        decided = review.summarize(items, stored)
+        print(f"{len(retired)} of {decided['done']} decided refusals are right to refuse "
+              f"-> {args.export_retired}", flush=True)
+        if decided["done"] < decided["total"]:
+            print(f"{decided['total'] - decided['done']} of {decided['total']} are still undecided",
+                  flush=True)
+        return
+    review.serve(runs, out, args.host, args.port, args.judge, args.tailscale, args.tailscale_port)
+
+
+def compare(args: argparse.Namespace) -> None:
+    from .evals.compare import compare, render
+
+    print(render(compare(Path(args.base_run), Path(args.ablated_run), args.judge)))
+
+
+REMOTE_COMMANDS = ("harvest", "train", "screen", "qualify", "merge", "drafting")
+
+
+def remote(args: argparse.Namespace) -> None:
+    provider = args.provider or config.remote_str("provider", "vast")
+    command = args.command_args[1:] if args.command_args[:1] == ["--"] else args.command_args
+    if args.fetch_exports:
+        if provider != "modal" or not args.name:
+            raise SystemExit("--fetch-exports needs --provider modal and the run's --name")
+        command = command or ["qualify", "none"]  # no job runs; the driver only reads the Volume
+    if not command or command[0] not in REMOTE_COMMANDS:
+        raise SystemExit(f"usage: spellbreaker remote [options] -- {'|'.join(REMOTE_COMMANDS)} ...")
+    name = args.name or (command[command.index("--name") + 1] if "--name" in command else None)
+    if name is None:
+        raise SystemExit("give the run a --name")
+    if "--name" in command:  # the driver passes its own
+        i = command.index("--name")
+        command = command[:i] + command[i + 2:]
+    runs_dir = Path(args.runs) if args.runs else (config.path_setting("runs_dir") or Path("runs"))
+    exports_to = Path(args.exports_to) if args.exports_to else config.path_setting("exports_dir")
+    tunnel_ports = tuple(args.tunnel_port) if args.tunnel_port is not None else config.remote_tunnel_ports()
+    gpu = args.gpu or config.remote_str("gpu")
+    max_price = args.max_price if args.max_price is not None else config.remote_float("max_price", 2.5)
+    max_hours = args.max_hours if args.max_hours is not None else config.remote_float("max_hours", 10.0)
+    image = args.image or config.remote_str("image", "vllm/vllm-openai:v0.34.0")
+    secrets = tuple(args.secret) if args.secret else config.remote_modal_secrets()
+    if provider == "modal":
+        from .remote.modal_driver import ModalDriver
+
+        driver = ModalDriver(command, name, runs_dir, gpu, max_hours, gpus=args.gpus,
+                             exports_to=exports_to, tunnel_ports=tunnel_ports, volume=args.volume,
+                             image=image, image_pip=tuple(args.image_pip), image_run=tuple(args.image_run),
+                             cpu=args.cpu, memory_gb=args.memory, prepare=not args.no_prepare,
+                             env=tuple(args.env), pin_models=tuple(args.pin_model),
+                             modal_secrets=secrets)
+        raise SystemExit(driver.run(args.dry_run, fetch_exports=args.fetch_exports))
+    from .remote.vast import Driver
+
+    if args.gpus < 1:
+        raise SystemExit("--gpus 0 (CPU only) needs --provider modal")
+    driver = Driver(command, name, runs_dir, gpu or "RTX_PRO_6000_WS", args.disk, max_price,
+                    max_hours, tunnel_ports=tunnel_ports, gpus=args.gpus, exports_to=exports_to,
+                    env=tuple(args.env), image=image,
+                    image_run=tuple(args.image_run), pin_models=tuple(args.pin_model))
+    raise SystemExit(driver.run(args.dry_run))
+
+
+def cmd_config(args: argparse.Namespace) -> None:
+    action = args.config_action
+    if action == "path":
+        p = config.configured_path()
+        if p is None:
+            raise SystemExit("No spellbreaker.toml found (run `spellbreaker config init` to create one).")
+        print(p)
+        return
+    if action == "init":
+        try:
+            created = config.init_config(args.out, force=args.force)
+        except config.ConfigError as exc:
+            raise SystemExit(str(exc)) from exc
+        print(f"Created {created} (gitignored). Fill in your values, then run `spellbreaker config check`.")
+        return
+    if action == "check":
+        result = config.validate_config(allow_placeholders=args.allow_placeholders)
+        if result["path"] is None:
+            print(f"FAIL: {result['error']}")
+            raise SystemExit(1)
+        print(f"Config: {result['path']}")
+        if result.get("error"):
+            print(f"FAIL: {result['error']}")
+            raise SystemExit(1)
+        for sec, info in result["sections"].items():
+            tag = info["status"].upper().ljust(11)
+            print(f"  [{tag}] {sec}: {info['detail']}")
+        if not result["ok"]:
+            raise SystemExit(1)
+        print("OK: all configured sections are valid.")
+        return
+    raise SystemExit(f"Unknown config action: {action!r}")
+
+
+def main() -> None:
+    from .distill import run as distill_run
+
+    parser = argparse.ArgumentParser(prog="spellbreaker")
+    parser.add_argument("-c", "--config", type=Path, dest="root_config", metavar="PATH",
+                        help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    distill_run.add_agent_parsers(commands)
+    q = commands.add_parser("quantize", help="make quants of a checkpoint and qualify each")
+    q.add_argument("checkpoint", help="local folder or Hub id")
+    q.add_argument("--name", help="run name (default: <checkpoint>-quants)")
+    q.add_argument("--no-source", action="store_true", help="do not qualify the checkpoint itself")
+    q.add_argument("--base", help="with --protect-edited, the base model the checkpoint was edited from: the "
+                                  "weights that differ from it are kept at high precision")
+    add_quant_options(q)
+    add_eval_options(q)
+    d = commands.add_parser("drafting", help="draft acceptance and speed of each model with each drafter")
+    d.add_argument("models", nargs="+", help="local folders or Hub ids")
+    d.add_argument("--draft", action="append", default=[], metavar="JSON",
+                   help="a vLLM speculative config, e.g. '{\"model\": \"google/gemma-4-26B-A4B-it-assistant\", "
+                        "\"num_speculative_tokens\": 4}' (repeatable); every model also runs without one")
+    d.add_argument("--name", required=True, help="run name: results go to runs/NAME/drafting/")
+    d.add_argument("--runs", default=None, help="runs directory (default: [paths].runs_dir or 'runs')")
+    d.add_argument("--limit", type=int, default=200, help="prompts per set (default 200)")
+    d.add_argument("--max-tokens", type=int, default=512, help="reply length (default 512)")
+    d.add_argument("--gpus", type=int, default=1)
+    d.add_argument("--tokenizer", help="tokenizer, if a model lacks one")
+    d.add_argument("-c", "--config", type=Path,
+                   help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
+    c = commands.add_parser("compare", help="compare a base and an edited run on the same prompt set")
+    c.add_argument("base_run", help="the base model's run folder (runs/NAME)")
+    c.add_argument("ablated_run", help="the edited checkpoint's run folder")
+    c.add_argument("--judge", default="systemone",
+                   help="judge to read (default systemone; or keyword)")
+    au = commands.add_parser("audit", help="review a checkpoint's refusals by hand and record verdicts")
+    au.add_argument("runs_to_audit", nargs="+", metavar="RUN",
+                    help="eval run folders (e.g. runs/NAME/evals/winner)")
+    au.add_argument("--out", help="verdict file (default: audit.json in the first run folder)")
+    au.add_argument("--judge", default="systemone", help="whose refusals to review (default systemone)")
+    au.add_argument("--host", default="127.0.0.1", help="address to bind (default localhost)")
+    au.add_argument("--port", type=int, default=8460, help="local port (default 8460)")
+    au.add_argument("--tailscale", action="store_true",
+                    help="also serve it on the tailnet over HTTPS, tailnet only, with tailscale serve")
+    au.add_argument("--tailscale-port", type=int, default=8460, help="tailnet HTTPS port (default 8460)")
+    au.add_argument("--export-retired", metavar="TSV",
+                    help="write the refusals judged right as a TSV list (for an eval dataset's retire "
+                         "script), and exit without serving")
+
+    r = commands.add_parser("remote", help="run a spellbreaker command on a rented Vast.ai or Modal GPU")
+    r.add_argument("--provider", choices=("vast", "modal"), default=None,
+                   help="where to rent (default: [remote].provider or vast; modal runs on a Modal Volume)")
+    r.add_argument("--name", help="run name (or give --name to the command)")
+    r.add_argument("--runs", default=None, help="runs directory (default: [paths].runs_dir or 'runs')")
+    r.add_argument("--gpu", help="Vast gpu_name (default RTX_PRO_6000_WS) or Modal GPU type (default B200; "
+                                 "e.g. B300, H200, B200+)")
+    r.add_argument("--gpus", type=int, default=1, help="GPUs on the rented node (default 1; big models "
+                   "need a multi-GPU node, e.g. --gpu B200 --gpus 4; 0 on Modal for a CPU-only job)")
+    r.add_argument("--disk", type=int, help="Vast: GB of disk (default: sized from the model)")
+    r.add_argument("--max-price", type=float, default=None, help="Vast: $/h ceiling (default: [remote].max_price or 2.5)")
+    r.add_argument("--max-hours", type=float, default=None, help="destroy the machine after this long (default: [remote].max_hours or 10)")
+    r.add_argument("--tunnel-port", type=int, action="append", default=None,
+                   help="local ports the remote machine reaches through an SSH reverse tunnel (repeatable; "
+                        "defaults to [remote].tunnel_ports in spellbreaker.toml, or none)")
+    r.add_argument("--exports-to", metavar="DIR",
+                   help="where the run's models (winners, quants) are downloaded before the machine is "
+                        "destroyed (default: [paths].exports_dir or the run folder's exports/)")
+    r.add_argument("--dry-run", action="store_true", help="pick an offer and print the plan, rent nothing")
+    r.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                   help="an environment variable for the run, e.g. CUDA_LAUNCH_BLOCKING=1 (repeatable)")
+    r.add_argument("--secret", action="append", default=[], metavar="NAME",
+                   help="Modal: attach a named Modal secret to the Sandbox (default: [remote].modal_secrets)")
+    r.add_argument("--volume", help="Modal: the Volume the run and the model cache live on (default "
+                                    "spellbreaker-NAME)")
+    r.add_argument("--image", default=None, help="base image (default: [remote].image or vllm/vllm-openai:v0.34.0)")
+    r.add_argument("--image-pip", action="append", default=[], metavar="SPEC",
+                   help="Modal: pip-install this into the image (repeatable): a wheel URL ending in "
+                        "#sha256=HASH, which pip checks, or NAME @ git+URL@COMMIT")
+    r.add_argument("--image-run", action="append", default=[], metavar="COMMAND",
+                   help="run this shell command in the image build, after --image-pip (repeatable); "
+                   "Vast runs it on the machine before the install")
+    r.add_argument("--cpu", type=float, help="Modal: CPU cores to request (default 4 per GPU)")
+    r.add_argument("--memory", type=int, help="Modal: GiB of RAM to request (default 32 per GPU); requests are "
+                                              "billed whether used or not")
+    r.add_argument("--pin-model", action="append", default=[], metavar="REPO@REVISION",
+                   help="download this revision and link it at /vol/models/NAME, for the command to name "
+                        "by that path (repeatable); Modal keeps it on the Volume, Vast on the machine")
+    r.add_argument("--no-prepare", action="store_true",
+                   help="Modal: skip downloading the command's models into the Volume from a CPU Sandbox first")
+    r.add_argument("--fetch-exports", action="store_true",
+                   help="Modal: only download run NAME's exports from its Volume (after a lost download)")
+    r.add_argument("-c", "--config", type=Path,
+                   help="path to spellbreaker.toml to bundle into the remote job's SPELLBREAKER_DATA")
+    r.add_argument("command_args", nargs=argparse.REMAINDER,
+                   help=f"-- {'|'.join(REMOTE_COMMANDS)} ...")
+    cfg_p = commands.add_parser("config", help="initialize, inspect, or validate spellbreaker.toml")
+    cfg_sub = cfg_p.add_subparsers(dest="config_action", required=True)
+    cfg_init = cfg_sub.add_parser("init", help="copy spellbreaker.example.toml to ./spellbreaker.toml")
+    cfg_init.add_argument("--out", type=Path, help="destination path (default ./spellbreaker.toml)")
+    cfg_init.add_argument("--force", action="store_true", help="overwrite an existing file")
+    cfg_chk = cfg_sub.add_parser("check", help="validate the active spellbreaker.toml")
+    cfg_chk.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml")
+    cfg_chk.add_argument("--allow-placeholders", action="store_true",
+                         help="accept <...> template placeholders (useful for checking spellbreaker.example.toml)")
+    cfg_path = cfg_sub.add_parser("path", help="print the resolved active spellbreaker.toml path")
+    cfg_path.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml")
+
+    args = parser.parse_args()
+    cfg_path = getattr(args, "config", None) or getattr(args, "root_config", None)
+    if cfg_path is not None:
+        config.configure(cfg_path)
+    def _qualify_cmd(ns: argparse.Namespace) -> None:
+        from .quant import llamacpp
+
+        distill_run.cmd_qualify(ns, server_launcher=llamacpp.serve)
+
+    {
+        "harvest": distill_run.cmd_harvest,
+        "train": distill_run.cmd_train,
+        "screen": distill_run.cmd_screen,
+        "qualify": _qualify_cmd,
+        "merge": distill_run.cmd_merge,
+        "quantize": quantize,
+        "drafting": drafting,
+        "compare": compare,
+        "audit": audit,
+        "remote": remote,
+        "config": cmd_config,
+    }[args.command](args)
+
+
+if __name__ == "__main__":
+    main()

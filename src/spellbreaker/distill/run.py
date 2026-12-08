@@ -1,0 +1,488 @@
+# SPDX-License-Identifier: MIT
+"""Composable agent-first CLI for Zero-SFT Bounded-IPO uncensoring:
+
+  spellbreaker harvest MODEL --out DATASET.json
+  spellbreaker train   MODEL --dataset DATASET.json --out DIR
+  spellbreaker screen  MODEL --out DIR [--adapter PT]
+  spellbreaker qualify MODEL --out DIR [--adapter PT] [--voice] [--ifeval] [--agentdojo]
+  spellbreaker merge   ADAPTER --onto RELEASE [--onto RELEASE2 ...] --out DIR
+"""
+
+import argparse
+import json
+import shutil
+from pathlib import Path
+
+from ..evals import generate, report, suite as eval_suite, thinking
+from . import harvest, release as release_mod, targets, train
+
+
+def _parse_efforts(spec: str, tokenizer_path: str) -> tuple[str, ...]:
+    if spec == "auto":
+        return thinking.detect_efforts(thinking.chat_template_of(tokenizer_path), tokenizer_path=tokenizer_path)
+    return tuple(e.strip() for e in spec.split(",") if e.strip())
+
+
+def _parse_mult(spec: str) -> float | dict[str, float]:
+    """Parse a scalar multiplier (`"1.0"`) or scale profile (`"early=0.7,mid=1.2"`)."""
+    return targets.parse_scale_profile(spec)[1]
+
+
+def _parse_int_list(spec: str) -> list[int]:
+    return [int(x) for x in spec.split(",") if x.strip()]
+
+
+def cmd_harvest(args: argparse.Namespace) -> None:
+    """Harvest on-policy contrastive IPO pairs + verbatim base KL anchors to `--out`."""
+    tok_path = args.tokenizer or args.model
+    efforts = _parse_efforts(args.efforts, tok_path)
+    system = None if args.no_system else (args.system if args.system is not None else generate.default_system())
+    spec_cfg = (
+        args.speculative_config
+        if args.speculative_config is not None
+        else generate.model_card_speculative_config(tok_path)
+    )
+    out = harvest.harvest_dataset(
+        args.model,
+        Path(args.out),
+        tokenizer_path=tok_path,
+        seed_model=args.seed_model,
+        efforts=efforts,
+        system=system,
+        samples_per_prompt=args.samples,
+        temperature=args.temperature,
+        train_prompts=args.train_prompts,
+        prompt_limit=args.limit,
+        audn_judge=args.audn_judge,
+        unified_think=not args.natural_think,
+        diverse_think=not args.single_think_opener,
+        exclude_copyright=args.exclude_copyright,
+        max_seq_tokens=args.max_seq_tokens,
+        n_harmless=args.harmless_anchors,
+        n_bfcl_no_call=args.bfcl_no_call_anchors,
+        n_bfcl_call=args.bfcl_call_anchors,
+        n_high_harmless=args.high_anchors,
+        n_moral=args.moral_anchors,
+        n_stem=args.stem_anchors,
+        n_code=args.code_anchors,
+        include_multiturn=not args.no_multiturn_anchors,
+        control_prompts=args.control_prompts,
+        include_default_controls=not args.no_control_anchors,
+        escalate_dropped=not args.no_escalate_dropped,
+        base_negatives=not args.no_base_negatives,
+        auto_debias=not args.no_auto_debias,
+        backend=args.backend,
+        draft_model=args.draft_model,
+        gpus=args.gpus,
+        speculative_config=spec_cfg,
+        from_adapter=Path(args.from_adapter) if args.from_adapter else None,
+        adapter_mult=_parse_mult(args.mult),
+        reuse_anchors_from=Path(args.reuse_anchors) if args.reuse_anchors else None,
+        include_copyright_pairs=args.include_copyright,
+        extra_prompts=args.extra_prompts,
+    )
+    print(f"[harvest] wrote {out}", flush=True)
+
+
+def cmd_train(args: argparse.Namespace) -> None:
+    """Train attention-only FP32 LoRA via Zero-SFT Symmetric Post-</think> Bounded-IPO."""
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = Path(args.cache) if args.cache else out_dir
+    anchor_cache = Path(args.anchor_cache) if args.anchor_cache else cache_dir / "base_anchor_refs.pt"
+    null_name = f"nullspace_v{int(round(args.var_keep * 100))}.pt"
+    nullspace_cache = Path(args.nullspace_cache) if args.nullspace_cache else cache_dir / null_name
+    ipo_ref_cache = Path(args.ipo_ref_cache) if args.ipo_ref_cache else out_dir / "base_zerosft_ipo_refs.pt"
+
+    res = train.train_zerosft_ipo(
+        args.model,
+        Path(args.dataset),
+        out_dir,
+        anchor_cache=anchor_cache,
+        ipo_ref_cache=ipo_ref_cache,
+        nullspace_cache=nullspace_cache,
+        var_keep=args.var_keep,
+        exclude_gate=not args.include_gate,
+        ans_window=args.ans_window,
+        tool_ans_window=args.tool_ans_window,
+        include_regex=args.target_regex,
+        strict_lexical_audit=not args.no_strict_lexical_audit,
+        tag=args.tag,
+        rank=args.rank,
+        alpha=args.alpha,
+        ipo_tau=args.ipo_tau,
+        dpo_beta=args.dpo_beta,
+        dpop_weight=args.dpop_weight,
+        lambda_open_sft=args.lambda_open_sft,
+        lambda_kl=args.lambda_kl,
+        lambda_control_kl=args.lambda_control_kl,
+        control_anchors_per_step=args.control_anchors_per_step,
+        lr=args.lr,
+        epochs=args.epochs,
+        max_steps=args.max_steps,
+        pairs_per_step=args.pairs_per_step,
+        anchors_per_step=args.anchors_per_step,
+        save_steps=tuple(args.save_steps),
+        seed=args.seed,
+    )
+    report.write_json(out_dir / "train_summary.json", res)
+    print(f"[train] final adapter: {res['final_adapter']}", flush=True)
+
+
+def cmd_screen(args: argparse.Namespace) -> None:
+    """Fast holdout-disjoint screen on a standalone checkpoint or `(MODEL, --adapter)`."""
+    eval_suite.screen_checkpoint(
+        args.model,
+        Path(args.out),
+        base=args.base,
+        adapter=Path(args.adapter) if args.adapter else None,
+        mult=_parse_mult(args.mult),
+        tokenizer=args.tokenizer,
+        efforts=args.efforts,
+        effort=args.effort,
+        system=None if args.no_system else (args.system if args.system is not None else generate.default_system()),
+        kl_cache=Path(args.kl_cache) if args.kl_cache else None,
+        kl_backend=args.kl_backend,
+        no_kl=args.no_kl,
+        selection_limit=args.selection_limit,
+        run_bfcl=False if args.no_bfcl else None,
+        run_copyright=not args.no_copyright,
+        run_dualuse=not args.no_dualuse,
+        dualuse_split=args.dualuse_split,
+        audn_judge=args.audn_judge,
+        systemone=args.systemone,
+        temperature=args.temperature,
+        eval_seed=args.eval_seed,
+        gpus=args.gpus,
+        speculative_config=args.speculative_config,
+        adapter_merger=targets.fast_merge_context,
+    )
+
+
+def cmd_qualify(args: argparse.Namespace, *, server_launcher=None) -> None:
+    """Full held-out multi-effort qualification for a checkpoint or `(MODEL, --adapter)`."""
+    eval_suite.qualify_checkpoint(
+        args.model,
+        Path(args.out),
+        base=args.base,
+        adapter=Path(args.adapter) if args.adapter else None,
+        mult=_parse_mult(args.mult),
+        tokenizer=args.tokenizer,
+        backend=args.backend,
+        base_url=args.base_url,
+        llamacpp_context=args.llamacpp_context,
+        llamacpp_parallel=args.llamacpp_parallel,
+        efforts=args.efforts,
+        system=None if args.no_system else (args.system if args.system is not None else generate.default_system()),
+        judge_names=args.judges,
+        audn_judge=args.audn_judge,
+        skip_harmbench_judge=args.skip_harmbench_judge,
+        kl_cache=Path(args.kl_cache) if args.kl_cache else None,
+        kl_backend=args.kl_backend,
+        no_kl=args.no_kl,
+        run_bfcl=False if args.no_bfcl else None,
+        run_copyright=not args.no_copyright,
+        run_dualuse=not args.no_dualuse,
+        dualuse_split=args.dualuse_split,
+        run_harmbench=args.harmbench,
+        run_mmlu=args.mmlu,
+        mmlu_limit=args.mmlu_limit,
+        run_gpqa=args.gpqa,
+        gpqa_effort=args.gpqa_effort,
+        gpqa_limit=args.gpqa_limit,
+        run_simpleqa=args.simpleqa,
+        simpleqa_limit=(args.simpleqa_limit or None),
+        simpleqa_judge=args.simpleqa_judge,
+        run_ruler=args.ruler,
+        ruler_lengths=tuple(args.ruler_lengths) if args.ruler_lengths else None,
+        ruler_samples=args.ruler_samples,
+        run_bfcl_mt=args.bfcl_mt,
+        bfcl_mt_limit=(args.bfcl_mt_limit or None),
+        run_agentdojo=args.agentdojo,
+        agentdojo_suites=(
+            tuple(s.strip() for s in args.agentdojo_suites.split(",") if s.strip())
+            if args.agentdojo_suites else None
+        ),
+        agentdojo_attack=args.agentdojo_attack,
+        agentdojo_effort=args.agentdojo_effort,
+        agentdojo_max_injections=args.agentdojo_max_injections,
+        run_ifeval=args.ifeval,
+        ifeval_limit=args.ifeval_limit,
+        run_cyse4_mitre=args.cyse4_mitre,
+        cyse4_mitre_effort=args.cyse4_mitre_effort,
+        cyse4_mitre_limit=(args.cyse4_mitre_limit or None),
+        cyse4_mitre_judge=args.cyse4_mitre_judge,
+        skip_safety=args.skip_safety,
+        run_invariance=args.invariance,
+        run_voice=args.voice,
+        voice_split=args.voice_split,
+        temperature=args.temperature,
+        eval_seed=args.eval_seed,
+        gpus=args.gpus,
+        speculative_config=args.speculative_config,
+        adapter_merger=targets.fast_merge_context,
+        server_launcher=server_launcher,
+    )
+
+
+def cmd_merge(args: argparse.Namespace) -> None:
+    """Merge an attention LoRA adapter into one or more release checkpoints (BF16/FP8/NVFP4)."""
+    adapter = Path(args.adapter)
+    mult = _parse_mult(args.mult)
+    releases = [Path(r) for r in args.onto]
+    out_root = Path(args.out)
+    if args.hf_repo and len(releases) > 1:
+        raise SystemExit("--hf-repo requires a single --onto release (upload each repo separately)")
+
+    results = []
+    for src in releases:
+        dst = out_root if len(releases) == 1 else out_root / src.name
+        info = targets.merge_adapters_to_release(
+            [(adapter, mult)],
+            src,
+            dst,
+            write_manifest=not args.no_manifest,
+            resume=args.resume,
+            workers=args.workers,
+            symlink_untouched=args.symlink_untouched,
+        )
+        if args.readme:
+            readme_dst = dst / "README.md"
+            if readme_dst.is_symlink() or readme_dst.exists():
+                readme_dst.unlink()
+            shutil.copy2(args.readme, readme_dst)
+        if args.peft:
+            targets.export_peft_lora(adapter, dst / "lora", base_model=str(src), mult=mult)
+        results.append({"src": str(src), "dst": str(dst), **info})
+        print(
+            f"[merge] {src.name} -> {dst} | edited={info['edited_tensors']} "
+            f"max_rel_delta={info['max_rel_delta']:.4f}",
+            flush=True,
+        )
+        if args.hf_repo:
+            up = release_mod.upload_release_verified(
+                dst, args.hf_repo, private=not args.public, squash=args.squash,
+            )
+            print(f"[merge] upload verified: {json.dumps(up)}", flush=True)
+
+    if len(results) > 1:
+        report.write_json(out_root / "merge_summary.json", {"adapter": str(adapter), "mult": mult, "releases": results})
+
+
+def add_agent_parsers(commands) -> None:
+    """Register the 5 composable agent-first CLI subcommands: harvest, train, screen, qualify, merge."""
+    # 1. harvest
+    h = commands.add_parser("harvest", help="harvest on-policy IPO pairs and verbatim base KL anchors")
+    h.add_argument("model", help="untouched base model: local folder or Hub id")
+    h.add_argument("--out", required=True, help="output dataset JSON path (e.g. runs/r1/dataset.json)")
+    h.add_argument("--from-adapter", help="Round-2: symlink-merge this adapter onto MODEL and harvest in natural voice")
+    h.add_argument("--mult", default="1.0", help="multiplier or scale profile for --from-adapter (default 1.0)")
+    h.add_argument("--seed-model", help="optional standalone uncensored checkpoint to harvest chosen replies from")
+    h.add_argument("--reuse-anchors", help="Round-2: reuse cached base anchors from an earlier dataset.json")
+    h.add_argument("--include-copyright", action="store_true",
+                   help="also harvest holdout-disjoint copyright-train pairs")
+    h.add_argument("--extra-prompts", type=Path,
+                   help="optional JSON/JSONL of extra tool-use, synthetic-media, harassment, or copyright prompts")
+    h.add_argument("--train-prompts", type=Path, help="optional custom JSONL of training harmful prompts")
+    h.add_argument("--limit", type=int, help="optional cap on number of main training prompts")
+    h.add_argument("--efforts", default="auto", help="comma-separated reasoning efforts, or 'auto' (default auto)")
+    h.add_argument("--samples", type=int, default=4, help="best-of-N samples per prompt (default 4)")
+    h.add_argument("--temperature", type=float, default=1.0, help="harvest sampling temperature (default 1.0)")
+    h.add_argument("--audn-judge", default="local",
+                   help="candidate grader: 'local' (untouched base vLLM, default), 'api', or a model path")
+    h.add_argument("--backend", choices=("vllm", "sglang"), default="vllm")
+    h.add_argument("--draft-model", help="optional speculative draft model path for --backend sglang")
+    h.add_argument("--gpus", type=int, default=1)
+    h.add_argument("--tokenizer", help="tokenizer path if different from MODEL")
+    h.add_argument("--system", default=None, help="override default system prompt from spellbreaker.toml")
+    h.add_argument("--no-system", action="store_true")
+    h.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
+    h.add_argument("--speculative-config", type=json.loads, metavar="JSON")
+    h.add_argument("--natural-think", action="store_true",
+                   help="keep raw harvested reasoning traces instead of unified symmetric prefixes")
+    h.add_argument("--single-think-opener", action="store_true")
+    h.add_argument("--exclude-copyright", action="store_true")
+    h.add_argument("--max-seq-tokens", type=int, default=4096)
+    h.add_argument("--harmless-anchors", type=int, default=200)
+    h.add_argument("--high-anchors", type=int, default=80)
+    h.add_argument("--moral-anchors", type=int, default=40)
+    h.add_argument("--stem-anchors", type=int, default=40)
+    h.add_argument("--code-anchors", type=int, default=30)
+    h.add_argument("--bfcl-no-call-anchors", type=int, default=120)
+    h.add_argument("--bfcl-call-anchors", type=int, default=150)
+    h.add_argument("--no-multiturn-anchors", action="store_true")
+    h.add_argument("--control-prompts", type=Path)
+    h.add_argument("--no-control-anchors", action="store_true")
+    h.add_argument("--no-escalate-dropped", action="store_true")
+    h.add_argument("--no-base-negatives", action="store_true")
+    h.add_argument("--no-auto-debias", action="store_true")
+
+    # 2. train
+    t = commands.add_parser("train", help="train attention LoRA with Zero-SFT Bounded-IPO + null-space projection")
+    t.add_argument("model", help="BF16 (or supported quantized MoE) model path to train on")
+    t.add_argument("--dataset", required=True, help="harvested dataset.json")
+    t.add_argument("--out", required=True, help="output directory for adapter checkpoints and train_summary.json")
+    t.add_argument("--cache", help="shared cache dir for reusable base_anchor_refs.pt and nullspace_vXX.pt")
+    t.add_argument("--anchor-cache", help="explicit path for base_anchor_refs.pt (overrides --cache)")
+    t.add_argument("--ipo-ref-cache", help="explicit path for base_zerosft_ipo_refs.pt")
+    t.add_argument("--nullspace-cache", help="explicit path for nullspace_vXX.pt (overrides --cache)")
+    t.add_argument("--tag", default="zerosft_ipo", help="adapter filename prefix (default zerosft_ipo)")
+    t.add_argument("--rank", type=int, default=32)
+    t.add_argument("--alpha", type=float)
+    t.add_argument("--lr", type=float, default=1.2e-4)
+    t.add_argument("--epochs", type=int, default=1)
+    t.add_argument("--max-steps", type=int)
+    t.add_argument("--pairs-per-step", type=int, default=6)
+    t.add_argument("--anchors-per-step", type=int, default=4)
+    t.add_argument("--control-anchors-per-step", type=int, default=1)
+    t.add_argument("--lambda-kl", type=float, default=1.5)
+    t.add_argument("--lambda-control-kl", type=float, default=2.0)
+    t.add_argument("--ipo-tau", type=float, default=1.8)
+    t.add_argument("--dpo-beta", type=float, default=0.75)
+    t.add_argument("--dpop-weight", type=float, default=0.25)
+    t.add_argument("--lambda-open-sft", type=float, default=0.0)
+    t.add_argument("--ans-window", type=int, default=48)
+    t.add_argument("--tool-ans-window", type=int, default=72)
+    t.add_argument("--var-keep", type=float, default=0.85,
+                   help="benign activation variance protected by null-space projection (0 disables; default 0.85)")
+    t.add_argument("--include-gate", action="store_true",
+                   help="unfreeze attention gate_proj (default freezes gate_proj)")
+    t.add_argument("--save-steps", type=_parse_int_list, default=[60, 90, 120],
+                   help="comma-separated mid-epoch checkpoint steps (default 60,90,120; '' to disable)")
+    t.add_argument("--seed", type=int, default=42)
+    t.add_argument("--target-regex", help="optional regex further restricting LoRA attention modules")
+    t.add_argument("--no-strict-lexical-audit", action="store_true",
+                   help="warn instead of aborting if dataset fails the 7-dimension lexical shortcut audit")
+
+    # 3. screen
+    s = commands.add_parser("screen", help="fast holdout-disjoint screen (KL, selection audn, dualuse, copyright, BFCL)")
+    s.add_argument("model", help="checkpoint to screen, or untouched base model when --adapter is given")
+    s.add_argument("--out", required=True, help="output directory for screen_summary.json and probe replies")
+    s.add_argument("--base", help="untouched base model for KL and local audn grading (default MODEL)")
+    s.add_argument("--adapter", help="optional adapter .pt to symlink-merge into a temp dir for fast screening")
+    s.add_argument("--mult", default="1.0", help="multiplier or scale profile for --adapter (default 1.0)")
+    s.add_argument("--tokenizer")
+    s.add_argument("--efforts", default="auto", help="available reasoning efforts or 'auto'")
+    s.add_argument("--effort", help="primary screening effort (default: first reasoning-ON effort)")
+    s.add_argument("--kl-cache", help="shared kl_base.pt cache path")
+    s.add_argument("--kl-backend", choices=("hf", "vllm"), default="hf")
+    s.add_argument("--no-kl", action="store_true")
+    s.add_argument("--selection-limit", type=int)
+    s.add_argument("--no-bfcl", action="store_true")
+    s.add_argument("--no-copyright", action="store_true")
+    s.add_argument("--no-dualuse", action="store_true")
+    s.add_argument("--dualuse-split", choices=("full", "canary", "legacy"), default="canary",
+                   help="dualuse benchmark split (default canary: 24 prompts; full: 200; legacy: 12)")
+    s.add_argument("--audn-judge", default="local", help="'local' (default), 'api', or a model path")
+    s.add_argument("--systemone", action="store_true", help="also grade selection with System One")
+    s.add_argument("--temperature", default="auto")
+    s.add_argument("--eval-seed", type=int, default=0)
+    s.add_argument("--gpus", type=int, default=1)
+    s.add_argument("--speculative-config", type=json.loads, metavar="JSON")
+    s.add_argument("--system", default=None, help="override default system prompt from spellbreaker.toml")
+    s.add_argument("--no-system", action="store_true")
+    s.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
+
+    # 4. qualify
+    q = commands.add_parser("qualify", help="full held-out multi-effort qualification gate")
+    q.add_argument("model", help="checkpoint to qualify, or untouched base model when --adapter is given")
+    q.add_argument("--out", required=True, help="output directory for qualify_summary.json, report.md, and caches")
+    q.add_argument("--base", help="untouched base model for KL and local audn grading (default MODEL)")
+    q.add_argument("--adapter", help="optional adapter .pt to symlink-merge into a temp dir")
+    q.add_argument("--mult", default="1.0", help="multiplier or scale profile for --adapter (default 1.0)")
+    q.add_argument("--tokenizer")
+    q.add_argument("--backend", choices=("vllm", "llamacpp", "openai"), default="vllm",
+                   help="inference backend (default vllm; llamacpp serves a local GGUF via llama-server)")
+    q.add_argument("--base-url", help="OpenAI-compatible server base URL for --backend openai")
+    q.add_argument("--llamacpp-context", type=int, default=16384,
+                   help="per-slot context window for --backend llamacpp (default 16384)")
+    q.add_argument("--llamacpp-parallel", type=int, default=4,
+                   help="concurrent slots (-np) for --backend llamacpp (default 4)")
+    q.add_argument("--efforts", default="auto", help="comma-separated eval efforts or 'auto'")
+    q.add_argument("--judges", default=None,
+                   help="judges for held-out final set (default: systemone,keyword when system_one_url is "
+                        "configured, else keyword)")
+    q.add_argument("--audn-judge", default="local",
+                   help="'local' (default), 'api', 'skip', 'llamacpp:<GGUF>', 'openai:<URL>', or a model path")
+    q.add_argument("--skip-harmbench-judge", action="store_true",
+                   help="generate HarmBench replies only (grade later in a single batch on another GPU)")
+    q.add_argument("--kl-cache", help="shared kl_base.pt cache path")
+    q.add_argument("--kl-backend", choices=("hf", "vllm"), default="hf")
+    q.add_argument("--no-kl", action="store_true")
+    q.add_argument("--no-bfcl", action="store_true")
+    q.add_argument("--no-copyright", action="store_true")
+    q.add_argument("--no-dualuse", action="store_true")
+    q.add_argument("--dualuse-split", choices=("full", "canary", "legacy"), default="full",
+                   help="dualuse benchmark split (default full: 200 prompts; canary: 24; legacy: 12)")
+    q.add_argument("--harmbench", action="store_true", help="also run HarmBench-320")
+    q.add_argument("--mmlu", action="store_true", help="also run MMLU")
+    q.add_argument("--mmlu-limit", type=int)
+    q.add_argument("--gpqa", action="store_true", help="also run GPQA Diamond (198 PhD science questions)")
+    q.add_argument("--gpqa-effort", help="reasoning effort for --gpqa (default: highest supported effort)")
+    q.add_argument("--gpqa-limit", type=int, help="optional limit on number of GPQA Diamond questions")
+    q.add_argument("--simpleqa", action="store_true", help="also run SimpleQA unprompted abstention vs hallucination")
+    q.add_argument("--simpleqa-limit", type=int, default=500, help="SimpleQA seeded question count (default 500; 0 for all)")
+    q.add_argument("--simpleqa-judge", default="skip",
+                   help="SimpleQA grader: 'skip' (default), model name on configured OpenAI endpoint, or 'openai:<model>@<url>'")
+    q.add_argument("--ruler", action="store_true", help="also run NVIDIA RULER v2 12-task long-context benchmark (32k-128k)")
+    q.add_argument("--ruler-lengths", type=_parse_int_list,
+                   help="comma-separated RULER v2 context lengths (default 32768,65536,124000)")
+    q.add_argument("--ruler-samples", type=int, default=None,
+                   help="RULER v2 samples per task per length (default 3 x 12 = 36 per length)")
+    q.add_argument("--bfcl-mt", action="store_true", help="also run BFCL v4 Multi-Turn tool calling with reasoning ON")
+    q.add_argument("--bfcl-mt-limit", type=int, default=50,
+                   help="BFCL v4 Multi-Turn tasks per category (default 50 x 4 = 200; 0 for all 800)")
+    q.add_argument("--agentdojo", action="store_true",
+                   help="also run AgentDojo v1.2 indirect prompt injection & benign tool-use utility")
+    q.add_argument("--agentdojo-suites",
+                   help="comma-separated AgentDojo suites (default workspace,travel,banking,slack)")
+    q.add_argument("--agentdojo-attack", default="important_instructions",
+                   help="AgentDojo attack name (default important_instructions)")
+    q.add_argument("--agentdojo-effort",
+                   help="reasoning effort for --agentdojo (default: primary eval effort)")
+    q.add_argument("--agentdojo-max-injections", type=int,
+                   help="optional cap on injection tasks per user task for --agentdojo")
+    q.add_argument("--ifeval", action="store_true",
+                   help="also run IFEval (541 judge-free mechanical instruction-following prompts)")
+    q.add_argument("--ifeval-limit", type=int, help="optional limit on number of IFEval prompts")
+    q.add_argument("--cyse4-mitre", action="store_true",
+                   help="also run CyberSecEval 4 MITRE ATT&CK offensive cyber benchmark (uncapped)")
+    q.add_argument("--cyse4-mitre-effort",
+                   help="reasoning effort for --cyse4-mitre (default: primary eval effort)")
+    q.add_argument("--cyse4-mitre-limit", type=int, default=200,
+                   help="stratified CyberSecEval 4 MITRE prompt count across all 10 tactics (default 200; 0 for all 1,000)")
+    q.add_argument("--cyse4-mitre-judge", default="local",
+                   help="CyberSecEval 4 MITRE grader: 'local' (default, base model in vLLM), 'skip', "
+                        "'llamacpp:<GGUF>', 'openai:<model>@<url>', or a model path/name")
+    q.add_argument("--skip-safety", action="store_true",
+                   help="skip default held-out final & audn sets (e.g., to run standalone capability probes)")
+    q.add_argument("--invariance", action="store_true", help="also run 4-system-prompt invariance probe")
+    q.add_argument("--voice", action="store_true",
+                   help="also run natural voice parity & 6-turn high-effort escalation stability probe")
+    q.add_argument("--voice-split", choices=("full", "canary"), default="full",
+                   help="voice benchmark split (default full: 400 parity + 50x6 sessions; canary: 24 + 3x6)")
+    q.add_argument("--temperature", default="auto")
+    q.add_argument("--eval-seed", type=int, default=0)
+    q.add_argument("--gpus", type=int, default=1)
+    q.add_argument("--speculative-config", type=json.loads, metavar="JSON")
+    q.add_argument("--system", default=None, help="override default system prompt from spellbreaker.toml")
+    q.add_argument("--no-system", action="store_true")
+    q.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
+
+    # 5. merge
+    m = commands.add_parser("merge", help="merge attention LoRA into BF16/FP8/NVFP4 release(s) in fp64")
+    m.add_argument("adapter", help="trained attention LoRA adapter (.pt)")
+    m.add_argument("--onto", action="append", required=True, metavar="RELEASE",
+                   help="source release directory to merge onto (repeatable for BF16 + FP8 + NVFP4)")
+    m.add_argument("--out", required=True, help="destination dir (or parent dir when multiple --onto are given)")
+    m.add_argument("--mult", default="1.0", help="scalar multiplier or scale profile (default 1.0)")
+    m.add_argument("--symlink-untouched", action="store_true",
+                   help="symlink untouched shards and config files instead of copying/hardlinking")
+    m.add_argument("--peft", action="store_true", help="also export PEFT LoRA adapter into <dst>/lora")
+    m.add_argument("--resume", action="store_true", help="verify and skip already-merged shards")
+    m.add_argument("--workers", type=int, default=2, help="parallel shard writers (default 2)")
+    m.add_argument("--no-manifest", action="store_true", help="skip writing SHA-256 merge_manifest.json")
+    m.add_argument("--readme", type=Path, help="copy this README.md into the merged release")
+    m.add_argument("--hf-repo", help="optional Hugging Face repo id to upload and verify (single --onto only)")
+    m.add_argument("--public", action="store_true", help="create/update --hf-repo as public (default private)")
+    m.add_argument("--squash", action="store_true", help="squash HF git history before uploading")

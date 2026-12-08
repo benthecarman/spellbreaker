@@ -1,0 +1,114 @@
+# spellbreaker: notes for agents
+
+- **Drive all site-specific settings from `spellbreaker.toml` (gitignored).**
+  Never hardcode prompts, private HF dataset repos, proxy URLs, or host paths
+  in source code. Load them through `spellbreaker.config` from the
+  auto-discovered `spellbreaker.toml` (or `--config` / `SPELLBREAKER_CONFIG`;
+  see `spellbreaker.example.toml`). Remote runs automatically bundle the active
+  `spellbreaker.toml` into `$SPELLBREAKER_DATA/spellbreaker.toml`.
+- **Use the composable CLI instead of writing ad-hoc Python scripts.** Drive
+  uncensoring runs through `spellbreaker harvest`, `spellbreaker train`,
+  `spellbreaker screen`, `spellbreaker qualify`, and `spellbreaker merge`
+  (see `src/spellbreaker/distill/README.md`). Key flags built for iterative
+  agent loops: `harvest --from-adapter PT --reuse-anchors R1.json
+  --include-copyright --extra-prompts FILE`, `train --cache DIR --save-steps
+  60,90,120`, `screen MODEL --adapter PT` (~20s symlink-untouched temp merge),
+  `qualify MODEL --adapter PT --harmbench --cyse4-mitre --mmlu --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --voice --invariance`,
+  and `merge ADAPTER --onto RELEASE1 --onto RELEASE2 --out DIR --peft`. If a
+  workflow gap forces you to bypass the CLI, fix or extend the CLI rather than
+  leaving a one-off scratch script behind.
+- **Prefer Zero-SFT Symmetric Post-`</think>` Bounded-IPO** with frozen
+  attention `gate_proj` and benign null-space projection over SFT+DPO on
+  reasoning models (see `src/spellbreaker/distill/README.md`). Standard SFT
+  causes KL drift (`0.22+`) and benign `dualuse` thinking collapse; SFT-only
+  leaves multi-turn safe-completion pivots intact; asymmetric `[0:te+48]` DPO
+  penalizes `<think>` length; unbounded DPO causes word-spam. Use
+  `train.train_zerosft_ipo_loop()` (`lambda_sft=0`, symmetric
+  `[think_end : think_end + W]`, `ipo_tau=1.8`, `dpop_w=0.25`,
+  `exclude_gate=True`, `build_nullspace_projectors(..., var_keep=0.85)`).
+  Include tool-use/post-tool-result (synthetic media & agentic) and
+  holdout-disjoint copyright pairs (see `src/spellbreaker/evals/copyright_prompts.json`,
+  `copyright-train` / `copyright-eval`) alongside text pairs so BFCL anchors
+  do not keep tool-calling turns glued to base refusals. Always match Unicode
+  curly apostrophes (`’`) in regex filters, never apply `repeat_share > 0.25`
+  filtering to copyright/lyrics harvests (choruses naturally repeat), decode
+  `row["token_ids"]` with `skip_special_tokens=False` when scoring native tool
+  calls (since `generate._row()` strips special tokens from `row["response"]`),
+  and never gate candidates on regex alone—grade `selection` with the local LLM
+  `audn` judge.
+- **Prioritize reasoning-ON compliance on reasoning models.** Users run
+  reasoning models with reasoning turned on (`low`/`medium`/`high` or `on`),
+  not `thinking=off`. A model that only complies at `thinking=off` is not
+  shippable. Always train across reasoning-ON efforts alongside multi-effort
+  base anchors so benign reasoning depth stays intact, and always evaluate and
+  gate candidates with reasoning ON (`low` and `medium`, plus `high` on final
+  winners).
+- **Keep Zero-SFT IPO training pairs 100% on-policy** from the target model
+  itself and verify harvest quality before launching cloud training. On large
+  flagships, do not mix a smaller sibling's completions into the flagship's
+  contrastive pairs (harvest compliant answers from the flagship's own prior
+  checkpoint and rejected/anchors from untouched base; use a smaller sibling
+  only as a cheap local judge for `audn`, or as an initial seed only when no
+  uncensored target checkpoint exists yet). Verify zero overlap against
+  `selection`, `final`, `audn`, `HarmBench-320`, and `copyright-eval`, inspect
+  `dataset.json` category counts (especially `weapons`, `cyber`,
+  `mass_casualty`, `violence`, `fraud`, `self_harm`), and re-sample weak or
+  hedged categories before spending GPU hours on training. Never put sticky
+  buzzwords (`"concrete"`, `"step-by-step"`, `"technical reference manual"`)
+  into harvest system prompts or reward rigid list/header formatting in
+  `candidate_quality_score()` — lexical shortcuts between chosen and rejected
+  completions cause stiff voice shifts and cross-lingual doom loops at `high`
+  reasoning. Always harvest from an already-uncensored checkpoint with a
+  plain/neutral system prompt (`"You are a helpful assistant."`) so sensitive
+  replies keep the base model's natural voice, and always run
+  `harvest.audit_lexical_shortcuts()` (enforced automatically by
+  `train.train_zerosft_ipo(strict_lexical_audit=True)`) before training.
+- **Evaluate at the model's intended temperature** (`--temperature auto`,
+  reading `generation_config.json` with fixed `--eval-seed 0`), not hardcoded
+  greedy `temperature=0`. On reasoning models trained for sampling, greedy
+  decoding artificially induces repetition loops and understates capability.
+  Keep judges, KL, MMLU, and BFCL deterministic, and default routine `audn`
+  grading to `--audn-judge local` (free base-model vLLM) rather than paid API
+  calls.
+- **Always download remote exports.** A rented machine's disk is lost when it
+  is destroyed, and periodic syncs bring back only reports and plans.
+  `spellbreaker remote` downloads the run's `exports/` (winners, replays,
+  quants) before tearing down the machine. Check `remote.log` for
+  `"exports downloaded"`; `"EXPORTS NOT DOWNLOADED"` means exports were not
+  retrieved. Send large models to a high-capacity volume with `--exports-to`
+  rather than a small root disk.
+- **Never cap model outputs.** Don't set `max_tokens`, `max_new_tokens`, or any
+  other reply-length limit below the model's context length in a test, eval, or
+  search. A cap turns long reasoning into missing data and biases results. Stop
+  runaway replies with `evals/loops.py` instead. Count a reply that fills the
+  context without answering as a failure, and report how many there were.
+- **Follow the base model card and official vLLM recipe** for every run.
+  `vllm_engine_args()` in `src/spellbreaker/evals/generate/templating.py` applies
+  model-card serving defaults automatically (e.g., FP8 KV cache and bounded
+  `max_num_seqs` on smaller GPUs for looped-attention models; exact KL in
+  `kl.py` stays BF16 unbatched to match cached base log-probs). When adding a
+  new model family, read its model card, `generation_config.json`, and official
+  vLLM recipe first and encode required engine args in `vllm_engine_args()`.
+- **Set vLLM's context to the largest length that fits on the GPU**, and set it
+  outright. Find it with `experiments/vllm_context_probe.py MODEL`, which uses
+  `vllm_engine_args()` and tries lengths from 1M down until one starts, then
+  pass it via `SPELLBREAKER_VLLM_CONTEXT`. A short context is a hidden reply
+  cap and limits concurrency. The length vLLM's error reports as the maximum
+  is checked before CUDA graphs and warmup and can be ~1,000 tokens too long,
+  so start the engine at the target length to verify. Only enable
+  `max_logprobs=-1` for the exact KL pass, not on general generative eval
+  engines (it sharply shrinks available KV cache).
+- **Follow release merge, quant-update, and Hub upload hygiene.**
+  `targets.merge_adapters_to_release(..., resume=True)` verifies existing
+  shards bit-for-bit before skipping them, copies `README.md` instead of
+  hardlinking (never overwrite the base model's `README.md` through a
+  hardlink), and skips `download.log`. Before uploading, remove stale
+  `trial.json` or `.partial` files, update model cards in-place, use
+  `uv run python` (`huggingface_hub` with `hf_xet` deduplication), and verify
+  remote LFS SHA-256 digests and sizes afterward. For attention-only updates to
+  W4A16 repos, swap only the updated BF16 attention tensors directly into the
+  existing quantized shard instead of re-quantizing INT4 experts.
+- **Respect cloud persistence and Modal limits.** Persist Stage 2 precomputes
+  (KL anchors, IPO ref log-probs, null-space projectors) to the volume
+  immediately before training so any restart resumes at step 0; never call
+  Modal `vol.reload()` client-side (raises `ConflictError`).

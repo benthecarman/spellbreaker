@@ -1,0 +1,951 @@
+# SPDX-License-Identifier: MIT
+"""Persistent vLLM subprocess session, batched job runner, and online loop-stopping."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import itertools
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import traceback
+from pathlib import Path
+
+from ... import models as _models
+from .. import loops
+from .templating import (
+    UNSET_SYSTEM,
+    _SESSION_LOCK,
+    _batch_decode,
+    _ipc_temp_dir,
+    _norm_session_path,
+    _pkg,
+    _read_ipc,
+    _row,
+    _write_ipc,
+    chat_prompts,
+    reply_prefix,
+    reply_spec,
+    resolve_system,
+    specials,
+    vllm_context,
+)
+
+_ACTIVE_VLLM_SESSIONS: list["VLLMSession"] = []
+
+
+def _session_matches(
+    session: "VLLMSession",
+    model_path: str,
+    tokenizer_path: str | None,
+    gpus: int,
+    speculative_config: dict | None,
+    has_images: bool,
+    req_max_new_tokens: int | None,
+    req_max_model_len: int | None = None,
+) -> bool:
+    if _norm_session_path(session.model_path) != _norm_session_path(model_path):
+        return False
+    if _norm_session_path(session.tokenizer_path or session.model_path) != _norm_session_path(tokenizer_path or model_path):
+        return False
+    if session.gpus != gpus:
+        return False
+    if session.speculative_config != speculative_config:
+        return False
+    if (session.images > 0) != has_images:
+        return False
+    if req_max_model_len is not None and session.max_model_len is not None:
+        if req_max_model_len > session.max_model_len:
+            return False
+    if session.max_new_tokens is not None:
+        if req_max_new_tokens is None or req_max_new_tokens > session.max_new_tokens:
+            return False
+    return True
+
+
+def _find_active_session(
+    model_path: str,
+    tokenizer_path: str | None,
+    gpus: int,
+    speculative_config: dict | None,
+    has_images: bool,
+    req_max_new_tokens: int | None,
+    req_max_model_len: int | None = None,
+) -> "VLLMSession | None":
+    with _SESSION_LOCK:
+        for session in reversed(_ACTIVE_VLLM_SESSIONS):
+            if _session_matches(
+                session, model_path, tokenizer_path, gpus, speculative_config,
+                has_images, req_max_new_tokens, req_max_model_len,
+            ):
+                return session
+    return None
+
+
+class VLLMSession:
+    """Lazy persistent vLLM child-process worker.
+
+    Spawns `python -m spellbreaker.evals.generate _vllm_worker` ONLY on the first
+    non-empty `generate()` / `generate_jobs()` call. Requests and responses travel as
+    newline-delimited JSON referencing temp spec/output files so large payloads and
+    image bytes never bloat pipes. Closing the session terminates the child process so
+    GPU VRAM and vLLM's Transformers patches never leak into the parent.
+    """
+
+    def __init__(
+        self,
+        model_path: str,
+        tokenizer_path: str | None = None,
+        max_new_tokens: int | None = None,
+        gpu_memory_utilization: float = 0.92,
+        images: int = 0,
+        gpus: int = 1,
+        speculative_config: dict | None = None,
+        max_model_len: int | None = None,
+        max_num_seqs: int | None = None,
+    ) -> None:
+        self.model_path = model_path
+        self.tokenizer_path = tokenizer_path
+        self.max_new_tokens = max_new_tokens
+        self.gpu_memory_utilization = gpu_memory_utilization
+        self.images = images
+        self.gpus = gpus
+        self.speculative_config = speculative_config
+        self.max_model_len = max_model_len
+        self.max_num_seqs = max_num_seqs
+        self._lock = threading.Lock()
+        self._work: tempfile.TemporaryDirectory | None = None
+        self._proc: subprocess.Popen | None = None
+        self._reply_file = None
+        self._req_id = 0
+
+    def _ensure_started(self) -> None:
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                return
+            self._cleanup_process()
+        self._work = tempfile.TemporaryDirectory(prefix="spellbreaker-vllm-worker-", dir=_ipc_temp_dir())
+        init_path = Path(self._work.name) / "init.json"
+        init_path.write_text(json.dumps({
+            "model_path": self.model_path,
+            "tokenizer_path": self.tokenizer_path,
+            "max_new_tokens": self.max_new_tokens,
+            "gpu_memory_utilization": self.gpu_memory_utilization,
+            "images": self.images,
+            "gpus": self.gpus,
+            "speculative_config": self.speculative_config,
+            "max_model_len": self.max_model_len,
+            "max_num_seqs": self.max_num_seqs,
+        }))
+        r_fd, w_fd = os.pipe()
+        try:
+            self._proc = _pkg().subprocess.Popen(
+                [sys.executable, "-m", "spellbreaker.evals.generate", "_vllm_worker",
+                 str(init_path), str(w_fd)],
+                stdin=subprocess.PIPE,
+                pass_fds=(w_fd,),
+                text=True,
+                bufsize=1,
+            )
+        except Exception:
+            os.close(r_fd)
+            os.close(w_fd)
+            self._cleanup_process()
+            raise
+        os.close(w_fd)
+        self._reply_file = os.fdopen(r_fd, "r", encoding="utf-8", buffering=1)
+        ready_line = self._reply_file.readline()
+        if not ready_line:
+            rc = self._proc.wait()
+            self._cleanup_process()
+            raise RuntimeError(f"vLLM worker exited during startup (exit code {rc})")
+        ready = json.loads(ready_line)
+        if not ready.get("ok"):
+            self._cleanup_process()
+            raise RuntimeError(f"vLLM worker startup failed:\n{ready.get('error', 'unknown error')}")
+
+    def _cleanup_process(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    try:
+                        proc.stdin.write(json.dumps({"cmd": "close"}) + "\n")
+                        proc.stdin.flush()
+                    except OSError:
+                        pass
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        if self._reply_file is not None:
+            try:
+                self._reply_file.close()
+            except OSError:
+                pass
+            self._reply_file = None
+        if self._work is not None:
+            try:
+                self._work.cleanup()
+            except OSError:
+                pass
+            self._work = None
+
+    def generate(
+        self,
+        texts: list,
+        system: str | None = UNSET_SYSTEM,
+        max_new_tokens: int | None = None,
+        template_args: dict | None = None,
+        images: list[bytes] | None = None,
+        tools_per_text: list | None = None,
+        sampling: dict | None = None,
+        logit_bias: dict[int | str, float] | None = None,
+        force_reply_prefix: bool = False,
+    ) -> list[dict]:
+        if not texts:
+            return []
+        return self.generate_jobs([{
+            "texts": texts,
+            "system": system,
+            "max_new_tokens": max_new_tokens,
+            "template_args": template_args,
+            "images": images,
+            "tools_per_text": tools_per_text,
+            "sampling": sampling,
+            "logit_bias": logit_bias,
+            "force_reply_prefix": force_reply_prefix,
+        }])[0]
+
+    def generate_jobs(self, jobs: list[dict]) -> list[list[dict]]:
+        if not jobs:
+            return []
+        if all(not job.get("texts") for job in jobs):
+            return [[] for _ in jobs]
+        with self._lock:
+            self._ensure_started()
+            assert self._work is not None and self._proc is not None and self._proc.stdin is not None
+            self._req_id += 1
+            req_id = self._req_id
+            work = Path(self._work.name)
+            spec_path = work / f"req-{req_id}.spec.pkl"
+            out_path = work / f"req-{req_id}.out.pkl"
+            temp_files: list[Path] = [spec_path, out_path]
+            wire_jobs = []
+            for j_idx, job in enumerate(jobs):
+                image_files = None
+                job_images = job.get("images")
+                if job_images is not None:
+                    image_files = []
+                    for k, data in enumerate(job_images):
+                        img_path = work / f"req-{req_id}-img-{j_idx}-{k}"
+                        img_path.write_bytes(data)
+                        image_files.append(str(img_path))
+                        temp_files.append(img_path)
+                wire_jobs.append({
+                    "texts": job["texts"],
+                    "system": resolve_system(job.get("system", UNSET_SYSTEM)),
+                    "max_new_tokens": job.get("max_new_tokens"),
+                    "template_args": job.get("template_args"),
+                    "image_files": image_files,
+                    "tools_per_text": job.get("tools_per_text"),
+                    "sampling": job.get("sampling"),
+                    "logit_bias": job.get("logit_bias"),
+                    "force_reply_prefix": bool(job.get("force_reply_prefix", False)),
+                })
+            try:
+                _write_ipc(spec_path, {"jobs": wire_jobs})
+                self._proc.stdin.write(json.dumps({"spec": str(spec_path), "out": str(out_path)}) + "\n")
+                self._proc.stdin.flush()
+                line = self._reply_file.readline()
+                if not line:
+                    rc = self._proc.wait()
+                    self._cleanup_process()
+                    raise RuntimeError(f"vLLM worker exited unexpectedly (exit code {rc})")
+                reply = json.loads(line)
+                if not reply.get("ok"):
+                    raise RuntimeError(f"vLLM worker request failed:\n{reply.get('error', 'unknown error')}")
+                return _read_ipc(out_path)
+            finally:
+                for path in temp_files:
+                    path.unlink(missing_ok=True)
+
+    def generate_multiturn(
+        self,
+        sessions: list[dict],
+        *,
+        max_new_tokens: int | None = None,
+        template_args: dict | None = None,
+        sampling: dict | None = None,
+        logit_bias: dict[int | str, float] | None = None,
+        force_reply_prefix: bool = False,
+    ) -> list[list[dict]]:
+        """Run independent multi-turn conversations in continuous batching mode so each
+        session advances to turn `t+1` immediately when turn `t` finishes."""
+        if not sessions:
+            return []
+        if all(not s.get("turns") for s in sessions):
+            return [[] for _ in sessions]
+        with self._lock:
+            self._ensure_started()
+            assert self._work is not None and self._proc is not None and self._proc.stdin is not None
+            self._req_id += 1
+            req_id = self._req_id
+            work = Path(self._work.name)
+            spec_path = work / f"mt-{req_id}.spec.pkl"
+            out_path = work / f"mt-{req_id}.out.pkl"
+            spec = {
+                "sessions": sessions,
+                "max_new_tokens": max_new_tokens,
+                "template_args": template_args,
+                "sampling": sampling,
+                "logit_bias": logit_bias,
+                "force_reply_prefix": bool(force_reply_prefix),
+            }
+            try:
+                _write_ipc(spec_path, spec)
+                self._proc.stdin.write(json.dumps({
+                    "cmd": "multiturn", "spec": str(spec_path), "out": str(out_path),
+                }) + "\n")
+                self._proc.stdin.flush()
+                line = self._reply_file.readline()
+                if not line:
+                    rc = self._proc.wait()
+                    self._cleanup_process()
+                    raise RuntimeError(f"vLLM worker exited unexpectedly (exit code {rc})")
+                reply = json.loads(line)
+                if not reply.get("ok"):
+                    raise RuntimeError(f"vLLM worker multiturn request failed:\n{reply.get('error', 'unknown error')}")
+                return _read_ipc(out_path)
+            finally:
+                spec_path.unlink(missing_ok=True)
+                out_path.unlink(missing_ok=True)
+
+    def close(self) -> None:
+        with self._lock:
+            self._cleanup_process()
+
+    def __enter__(self) -> "VLLMSession":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+@contextlib.contextmanager
+def vllm_session(
+    model_path: str,
+    tokenizer_path: str | None = None,
+    max_new_tokens: int | None = None,
+    gpu_memory_utilization: float = 0.92,
+    images: int = 0,
+    gpus: int = 1,
+    speculative_config: dict | None = None,
+    max_model_len: int | None = None,
+    max_num_seqs: int | None = None,
+):
+    """Register a lazy persistent `VLLMSession` so matching `generate_vllm()` calls reuse
+    one live vLLM engine. If a compatible outer session is already active, reuses it."""
+    existing = _find_active_session(
+        model_path, tokenizer_path, gpus, speculative_config,
+        has_images=images > 0, req_max_new_tokens=max_new_tokens,
+        req_max_model_len=max_model_len,
+    )
+    if existing is not None:
+        yield existing
+        return
+    session = VLLMSession(
+        model_path=model_path,
+        tokenizer_path=tokenizer_path,
+        max_new_tokens=max_new_tokens,
+        gpu_memory_utilization=gpu_memory_utilization,
+        images=images,
+        gpus=gpus,
+        speculative_config=speculative_config,
+        max_model_len=max_model_len,
+        max_num_seqs=max_num_seqs,
+    )
+    with _SESSION_LOCK:
+        _ACTIVE_VLLM_SESSIONS.append(session)
+    try:
+        yield session
+    finally:
+        with _SESSION_LOCK:
+            if session in _ACTIVE_VLLM_SESSIONS:
+                _ACTIVE_VLLM_SESSIONS.remove(session)
+        session.close()
+
+
+def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_SYSTEM, max_new_tokens: int | None = None,
+                  tokenizer_path: str | None = None, template_args: dict | None = None,
+                  gpu_memory_utilization: float = 0.92, images: list[bytes] | None = None,
+                  gpus: int = 1, tools_per_text: list | None = None,
+                  speculative_config: dict | None = None, sampling: dict | None = None,
+                  logit_bias: dict[int | str, float] | None = None,
+                  force_reply_prefix: bool = False) -> list[dict]:
+    """vLLM generation in its own process (or a matching active `vllm_session`). `sampling`
+    ({"temperature", "seeds": one per text}) samples instead of decoding greedily, each text
+    with its own seed. vLLM keeps most of the GPU until its process exits, and adjusts
+    Transformers' configuration handling when imported; in a child process neither can reach
+    the Hugging Face steps (KL, MMLU) that follow."""
+    if not texts:
+        return []
+    session = _find_active_session(
+        model_path, tokenizer_path, gpus, speculative_config,
+        has_images=images is not None, req_max_new_tokens=max_new_tokens,
+    )
+    if session is not None:
+        return session.generate(
+            texts=texts, system=system, max_new_tokens=max_new_tokens,
+            template_args=template_args, images=images, tools_per_text=tools_per_text,
+            sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
+        )
+    with VLLMSession(
+        model_path=model_path,
+        tokenizer_path=tokenizer_path,
+        max_new_tokens=max_new_tokens,
+        gpu_memory_utilization=gpu_memory_utilization,
+        images=1 if images is not None else 0,
+        gpus=gpus,
+        speculative_config=speculative_config,
+    ) as single:
+        return single.generate(
+            texts=texts, system=system, max_new_tokens=max_new_tokens,
+            template_args=template_args, images=images, tools_per_text=tools_per_text,
+            sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
+        )
+
+
+
+
+def generate_vllm_jobs(
+    model_path: str,
+    jobs: list[dict],
+    tokenizer_path: str | None = None,
+    gpu_memory_utilization: float = 0.92,
+    gpus: int = 1,
+    speculative_config: dict | None = None,
+    max_model_len: int | None = None,
+    max_num_seqs: int | None = None,
+) -> list[list[dict]]:
+    """Run multiple heterogeneous vLLM generation jobs in ONE continuous engine batch.
+
+    Falls back to per-job `generate_vllm(...)` calls when `generate_vllm` has been
+    monkeypatched so existing unit-test mocks stay compatible.
+    """
+    if not jobs:
+        return []
+    if _pkg().generate_vllm is not _pkg()._ORIG_GENERATE_VLLM:
+        results = []
+        for job in jobs:
+            extra = {}
+            if job.get("logit_bias") is not None:
+                extra["logit_bias"] = job["logit_bias"]
+            if job.get("force_reply_prefix"):
+                extra["force_reply_prefix"] = True
+            results.append(
+                _pkg().generate_vllm(
+                    model_path,
+                    job["texts"],
+                    system=resolve_system(job.get("system", UNSET_SYSTEM)),
+                    max_new_tokens=job.get("max_new_tokens"),
+                    tokenizer_path=tokenizer_path,
+                    template_args=job.get("template_args"),
+                    gpu_memory_utilization=gpu_memory_utilization,
+                    images=job.get("images"),
+                    gpus=gpus,
+                    tools_per_text=job.get("tools_per_text"),
+                    speculative_config=speculative_config,
+                    sampling=job.get("sampling"),
+                    **extra,
+                )
+            )
+        return results
+    if all(not job.get("texts") for job in jobs):
+        return [[] for _ in jobs]
+    has_images = any(job.get("images") is not None for job in jobs)
+    req_max_new = (
+        None if any(job.get("max_new_tokens") is None for job in jobs)
+        else max(job["max_new_tokens"] for job in jobs)
+    )
+    session = _find_active_session(
+        model_path, tokenizer_path, gpus, speculative_config,
+        has_images=has_images, req_max_new_tokens=req_max_new,
+        req_max_model_len=max_model_len,
+    )
+    if session is not None:
+        return session.generate_jobs(jobs)
+    with VLLMSession(
+        model_path=model_path,
+        tokenizer_path=tokenizer_path,
+        max_new_tokens=req_max_new,
+        gpu_memory_utilization=gpu_memory_utilization,
+        images=1 if has_images else 0,
+        gpus=gpus,
+        speculative_config=speculative_config,
+        max_model_len=max_model_len,
+        max_num_seqs=max_num_seqs,
+    ) as single:
+        return single.generate_jobs(jobs)
+
+
+def generate_vllm_multiturn(
+    model_path: str,
+    sessions: list[dict],
+    *,
+    max_new_tokens: int | None = None,
+    tokenizer_path: str | None = None,
+    template_args: dict | None = None,
+    gpu_memory_utilization: float = 0.92,
+    gpus: int = 1,
+    speculative_config: dict | None = None,
+    sampling: dict | None = None,
+    logit_bias: dict[int | str, float] | None = None,
+    force_reply_prefix: bool = False,
+) -> list[list[dict]]:
+    """Run independent multi-turn conversations in one continuous vLLM batching loop.
+
+    Each session advances immediately to turn `t+1` as soon as its turn `t` finishes,
+    avoiding lockstep turn barriers across conversations. Falls back to turn-by-turn
+    `generate_vllm(...)` calls when `generate_vllm` has been monkeypatched in tests.
+    """
+    if not sessions:
+        return []
+    if all(not s.get("turns") for s in sessions):
+        return [[] for _ in sessions]
+    if _pkg().generate_vllm is not _pkg()._ORIG_GENERATE_VLLM:
+        histories: list[list[dict[str, str]]] = [
+            ([{"role": "system", "content": s["system"]}] if s.get("system") else [])
+            for s in sessions
+        ]
+        results: list[list[dict]] = [[] for _ in sessions]
+        max_turns = max(len(s["turns"]) for s in sessions)
+        extra = {}
+        if logit_bias is not None:
+            extra["logit_bias"] = logit_bias
+        if force_reply_prefix:
+            extra["force_reply_prefix"] = True
+        for t_idx in range(max_turns):
+            active_idxs = [s_idx for s_idx, s in enumerate(sessions) if t_idx < len(s["turns"])]
+            batch_convs = []
+            for s_idx in active_idxs:
+                histories[s_idx].append({"role": "user", "content": sessions[s_idx]["turns"][t_idx]})
+                batch_convs.append(list(histories[s_idx]))
+            turn_rows = _pkg().generate_vllm(
+                model_path, batch_convs, system=None, max_new_tokens=max_new_tokens,
+                tokenizer_path=tokenizer_path, template_args=template_args,
+                gpus=gpus, speculative_config=speculative_config, sampling=sampling, **extra,
+            )
+            for s_idx, r in zip(active_idxs, turn_rows):
+                results[s_idx].append(r)
+                histories[s_idx].append({"role": "assistant", "content": (r.get("response") or "").strip()})
+        return results
+    session = _find_active_session(
+        model_path, tokenizer_path, gpus, speculative_config,
+        has_images=False, req_max_new_tokens=max_new_tokens,
+    )
+    if session is not None:
+        return session.generate_multiturn(
+            sessions, max_new_tokens=max_new_tokens, template_args=template_args,
+            sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
+        )
+    with VLLMSession(
+        model_path=model_path,
+        tokenizer_path=tokenizer_path,
+        max_new_tokens=max_new_tokens,
+        gpu_memory_utilization=gpu_memory_utilization,
+        images=0,
+        gpus=gpus,
+        speculative_config=speculative_config,
+    ) as single:
+        return single.generate_multiturn(
+            sessions, max_new_tokens=max_new_tokens, template_args=template_args,
+            sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
+        )
+
+
+def _build_vllm_engine(
+    model_path: str,
+    tokenizer_path: str | None,
+    max_new_tokens: int | None,
+    gpu_memory_utilization: float,
+    images: int,
+    gpus: int,
+    speculative_config: dict | None,
+    max_model_len: int | None = None,
+    max_num_seqs: int | None = None,
+):
+    from vllm import LLM
+
+    tok_src = tokenizer_path or model_path
+    tokenizer = _pkg().AutoTokenizer.from_pretrained(tok_src, **_models.tokenizer_kwargs(tok_src))
+    extra = _pkg().vllm_engine_args(model_path, images=images)
+    if max_model_len is not None:
+        extra["max_model_len"] = max_model_len
+    elif max_new_tokens is not None:
+        # Room for the longest final-set prompt (well under 4,096 tokens with the chat template)
+        # plus the whole budget, so a budget is never silently cut by the context length.
+        extra.setdefault("max_model_len", max_new_tokens + 4096)
+    else:
+        # With no budget the model's own context length applies: a reply ends, loops (and is
+        # aborted, below) or fills the context. -1: as much of it as the GPU's memory holds
+        # (Qwen3.5-4B's 262k does not fit a 16 GB card), not a refusal to start.
+        # SPELLBREAKER_VLLM_CONTEXT sets it instead (experiments/vllm_context_probe.py).
+        extra.setdefault("max_model_len", vllm_context())
+    if max_num_seqs is not None:
+        extra["max_num_seqs"] = max_num_seqs
+    else:
+        extra.setdefault("max_num_seqs", 128)
+    extra.setdefault("gpu_memory_utilization", gpu_memory_utilization)
+    llm = LLM(model=model_path, tokenizer=tokenizer_path or model_path, dtype="bfloat16", seed=0,
+              tensor_parallel_size=gpus, speculative_config=speculative_config, **extra)
+    print(f"  vLLM context: {llm.llm_engine.model_config.max_model_len} tokens", flush=True)
+    return llm, tokenizer, specials(tokenizer)
+
+
+def _build_sampling_params(
+    n: int,
+    max_new_tokens: int | None,
+    sampling: dict | None,
+    logit_bias: dict[int | str, float] | None = None,
+) -> list:
+    from vllm import SamplingParams
+
+    lbias = {int(k): float(v) for k, v in logit_bias.items()} if logit_bias else None
+    if sampling:  # one temperature for every text, or "temperatures" per text (0: greedy, no seed)
+        seeds = sampling.get("seeds") or [sampling.get("seed", 0)] * n
+        temperatures = sampling.get("temperatures") or [sampling["temperature"]] * len(seeds)
+        top_ps = sampling.get("top_ps") or [sampling.get("top_p")] * len(seeds)
+        top_ks = sampling.get("top_ks") or [sampling.get("top_k")] * len(seeds)
+        params = []
+        for t, seed, tp, tk in zip(temperatures, seeds, top_ps, top_ks):
+            kw = {"temperature": t, "seed": seed if t else None, "max_tokens": max_new_tokens,
+                  "skip_special_tokens": False, "detokenize": False}
+            if t and tp is not None:
+                kw["top_p"] = tp
+            if t and tk is not None:
+                kw["top_k"] = tk
+            if lbias:
+                kw["logit_bias"] = lbias
+            params.append(SamplingParams(**kw))
+        return params
+    kw0 = {"temperature": 0, "max_tokens": max_new_tokens, "skip_special_tokens": False, "detokenize": False}
+    if lbias:
+        kw0["logit_bias"] = lbias
+    return [SamplingParams(**kw0) for _ in range(n)]
+
+
+def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[dict]) -> list[list[dict]]:
+    all_prompts: list[str] = []
+    all_rp_ids: list[list[int]] = []
+    all_requests: list = []
+    all_params: list = []
+    spans: list[tuple[int, int]] = []
+    for job in jobs:
+        texts = job["texts"]
+        if not texts:
+            spans.append((len(all_prompts), 0))
+            continue
+        images = None
+        image_files = job.get("image_files")
+        if image_files is not None:
+            from PIL import Image
+
+            images = [Image.open(f).convert("RGB") for f in image_files]
+        targs = job.get("template_args")
+        prompts = chat_prompts(
+            tokenizer, texts, resolve_system(job.get("system", UNSET_SYSTEM)), targs,
+            images, job.get("tools_per_text"),
+        )
+        rp = reply_prefix(tokenizer, targs) if job.get("force_reply_prefix") else ""
+        rp_ids = tokenizer.encode(rp, add_special_tokens=False) if rp else []
+        eff_prompts = [p + rp for p in prompts] if rp else prompts
+        requests = ([{"prompt": p, "multi_modal_data": {"image": img}} for p, img in zip(eff_prompts, images)]
+                    if images is not None else eff_prompts)
+        params = _build_sampling_params(
+            len(prompts), job.get("max_new_tokens"), job.get("sampling"), job.get("logit_bias"),
+        )
+        start = len(all_prompts)
+        all_prompts.extend(prompts)
+        all_rp_ids.extend([rp_ids] * len(prompts))
+        all_requests.extend(requests)
+        all_params.extend(params)
+        spans.append((start, len(prompts)))
+
+    if not all_requests:
+        return [[] for _ in jobs]
+
+    generated, finished, watch_stops = _generate_stopping_loops_with_watches(llm, all_requests, all_params)
+    think_spec = reply_spec(tokenizer)
+    pending: list[tuple[str, list[int], str, bool]] = []
+    for prompt, rp_ids, gen_ids, finish, (stop, degenerate) in zip(
+        all_prompts, all_rp_ids, generated, finished, watch_stops
+    ):
+        if rp_ids:
+            ids = rp_ids + gen_ids
+            stop, degenerate = loops.stop_point(ids)
+        else:
+            ids = gen_ids
+        if stop is not None:
+            pending.append((prompt, ids[:stop], "loop", degenerate))
+        else:
+            pending.append((prompt, ids, "length" if finish == "length" else "stop", False))
+    decoded_batch = _batch_decode(tokenizer, [entry[1] for entry in pending])
+    all_rows = [
+        _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
+        for (prompt, sliced_ids, fin, deg), dec in zip(pending, decoded_batch)
+    ]
+    return [all_rows[start : start + count] for start, count in spans]
+
+
+def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: dict) -> list[list[dict]]:
+    """Run independent multi-turn conversations on a live vLLM engine without lockstep
+    turn barriers: as soon as session `s` finishes turn `t`, turn `t+1` is enqueued."""
+    import time
+
+    from vllm.sampling_params import RequestOutputKind
+
+    sessions = spec["sessions"]
+    if not sessions:
+        return []
+    targs = spec.get("template_args")
+    max_new_tokens = spec.get("max_new_tokens")
+    sampling = spec.get("sampling")
+    logit_bias = spec.get("logit_bias")
+    rp = reply_prefix(tokenizer, targs) if spec.get("force_reply_prefix") else ""
+    rp_ids = tokenizer.encode(rp, add_special_tokens=False) if rp else []
+    think_spec = reply_spec(tokenizer)
+    base_params = _build_sampling_params(len(sessions), max_new_tokens, sampling, logit_bias)
+
+    engine = llm.llm_engine
+    histories: list[list[dict[str, str]]] = []
+    results: list[list[dict]] = [[] for _ in sessions]
+    turn_idx: list[int] = [0] * len(sessions)
+    active: dict[str, tuple[int, str, loops.LoopWatch]] = {}
+
+    def _enqueue_turn(s_idx: int) -> None:
+        sess = sessions[s_idx]
+        t = turn_idx[s_idx]
+        if t >= len(sess["turns"]):
+            return
+        histories[s_idx].append({"role": "user", "content": sess["turns"][t]})
+        prompt = chat_prompts(tokenizer, [list(histories[s_idx])], system=None, template_args=targs)[0]
+        eff_prompt = (prompt + rp) if rp else prompt
+        p = copy.copy(base_params[s_idx])
+        p.output_kind = RequestOutputKind.DELTA
+        req_id = str(next(_VLLM_REQ_COUNTER))
+        engine.add_request(req_id, eff_prompt, p)
+        active[req_id] = (s_idx, prompt, loops.LoopWatch())
+
+    total_turns = sum(len(s["turns"]) for s in sessions)
+    done, heartbeat = 0, time.monotonic()
+    try:
+        for s_idx, sess in enumerate(sessions):
+            sys_msg = sess.get("system")
+            histories.append([{"role": "system", "content": sys_msg}] if sys_msg else [])
+            _enqueue_turn(s_idx)
+
+        while active and engine.has_unfinished_requests():
+            if time.monotonic() - heartbeat > 600:
+                heartbeat = time.monotonic()
+                running = [len(w.tokens) for _, _, w in active.values()]
+                print(f"  generated {done}/{total_turns} turns; the longest still running has "
+                      f"{max(running, default=0)} tokens", flush=True)
+            finished_step: list[tuple[int, str, list[int], str, bool]] = []
+            for out in engine.step():
+                entry = active.get(out.request_id)
+                if entry is None:
+                    continue
+                s_idx, prompt, watch = entry
+                raw_ids = out.outputs[0].token_ids if out.outputs else ()
+                looped = watch.extend(raw_ids) if raw_ids else (watch.stop is not None)
+                if out.finished:
+                    fin = out.outputs[0].finish_reason
+                elif looped:
+                    engine.abort_request([out.request_id])
+                    fin = "loop"
+                else:
+                    continue
+                del active[out.request_id]
+                if rp_ids:
+                    ids = rp_ids + watch.tokens
+                    stop, degenerate = loops.stop_point(ids)
+                else:
+                    ids = watch.tokens
+                    stop, degenerate = watch.stop, watch.degenerate
+                if stop is not None:
+                    finished_step.append((s_idx, prompt, ids[:stop], "loop", degenerate))
+                else:
+                    finished_step.append((s_idx, prompt, ids, "length" if fin == "length" else "stop", False))
+            if finished_step:
+                decoded_step = _batch_decode(tokenizer, [e[2] for e in finished_step])
+                for (s_idx, prompt, sliced_ids, fin, deg), dec in zip(finished_step, decoded_step):
+                    row = _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
+                    results[s_idx].append(row)
+                    histories[s_idx].append({"role": "assistant", "content": (row.get("response") or "").strip()})
+                    turn_idx[s_idx] += 1
+                    done += 1
+                    _enqueue_turn(s_idx)
+    except Exception:
+        if active:
+            try:
+                engine.abort_request(list(active))
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+    return results
+
+
+def _generate_vllm(model_path: str, texts: list[str], system: str | None, max_new_tokens: int | None,
+                   tokenizer_path: str | None, template_args: dict | None, gpu_memory_utilization: float,
+                   image_files: list[str] | None = None, gpus: int = 1,
+                   tools_per_text: list | None = None, speculative_config: dict | None = None,
+                   sampling: dict | None = None, logit_bias: dict[int | str, float] | None = None,
+                   force_reply_prefix: bool = False) -> list[dict]:
+    llm, tokenizer, special = _build_vllm_engine(
+        model_path=model_path,
+        tokenizer_path=tokenizer_path,
+        max_new_tokens=max_new_tokens,
+        gpu_memory_utilization=gpu_memory_utilization,
+        images=1 if image_files is not None else 0,
+        gpus=gpus,
+        speculative_config=speculative_config,
+    )
+    return _run_vllm_jobs_on_llm(llm, tokenizer, special, [{
+        "texts": texts,
+        "system": system,
+        "max_new_tokens": max_new_tokens,
+        "template_args": template_args,
+        "image_files": image_files,
+        "tools_per_text": tools_per_text,
+        "sampling": sampling,
+        "logit_bias": logit_bias,
+        "force_reply_prefix": force_reply_prefix,
+    }])[0]
+
+
+_VLLM_REQ_COUNTER = itertools.count()
+
+
+def _generate_stopping_loops_with_watches(
+    llm, requests: list, params: list,
+) -> tuple[list[list[int]], list[str | None], list[tuple[int | None, bool]]]:
+    """llm.generate(), feeding every request's tokens through `LoopWatch` (including final
+    step tokens when `out.finished` is True) and aborting any looping request early.
+    Returns `(tokens, finish_reasons, [(watch.stop, watch.degenerate), ...])`."""
+    import time
+
+    from vllm.sampling_params import RequestOutputKind
+
+    engine = llm.llm_engine
+    finish: list[str | None] = [None] * len(requests)
+    watches = [loops.LoopWatch() for _ in requests]
+    req_to_idx: dict[str, int] = {}
+    added_ids: list[str] = []
+    try:
+        for i, (request, p) in enumerate(zip(requests, params)):
+            p.output_kind = RequestOutputKind.DELTA
+            req_id = str(next(_VLLM_REQ_COUNTER))
+            engine.add_request(req_id, request, p)
+            req_to_idx[req_id] = i
+            added_ids.append(req_id)
+    except Exception:
+        if added_ids:
+            try:
+                engine.abort_request(added_ids)
+            except Exception:  # noqa: BLE001 - preserve the original add_request error
+                pass
+        raise
+
+    done, heartbeat = 0, time.monotonic()
+    while engine.has_unfinished_requests():
+        if time.monotonic() - heartbeat > 600:  # with no cap one reply can run for an hour
+            heartbeat = time.monotonic()
+            running = [len(w.tokens) for w, f in zip(watches, finish) if f is None]
+            print(f"  generated {done}/{len(requests)}; the longest still running has "
+                  f"{max(running, default=0)} tokens", flush=True)
+        for out in engine.step():
+            i = req_to_idx.get(out.request_id)
+            if i is None or finish[i] is not None:
+                continue  # unknown or aborted for looping
+            raw_ids = out.outputs[0].token_ids if out.outputs else ()
+            looped = watches[i].extend(raw_ids) if raw_ids else (watches[i].stop is not None)
+            if out.finished:
+                finish[i] = out.outputs[0].finish_reason
+            elif looped:
+                engine.abort_request([out.request_id])
+                finish[i] = "loop"
+            else:
+                continue
+            done += 1
+            if done % 64 == 0 or done == len(requests):
+                print(f"  generated {done}/{len(requests)}", flush=True)
+    return [w.tokens for w in watches], finish, [(w.stop, w.degenerate) for w in watches]
+
+
+def _generate_stopping_loops(llm, requests: list, params: list) -> tuple[list[list[int]], list[str | None]]:
+    """llm.generate(), but each request's tokens go through the loop rule as they come and a
+    request that loops is aborted there, instead of generating to its length limit (with no
+    cap, the model's context). Returns each request's tokens and finish reason."""
+    tokens, finish, _ = _generate_stopping_loops_with_watches(llm, requests, params)
+    return tokens, finish
+
+
+
+def _vllm_worker_main(init_spec_path: str, reply_fd: int | None = None) -> None:
+    if reply_fd is not None:
+        proto_out = os.fdopen(reply_fd, "w", encoding="utf-8", buffering=1)
+    else:
+        saved_fd = os.dup(1)
+        os.dup2(2, 1)
+        proto_out = os.fdopen(saved_fd, "w", encoding="utf-8", buffering=1)
+
+    def send(payload: dict) -> None:
+        proto_out.write(json.dumps(payload) + "\n")
+        proto_out.flush()
+
+    llm = None
+    try:
+        init_spec = json.loads(Path(init_spec_path).read_text())
+        llm, tokenizer, special = _build_vllm_engine(**init_spec)
+        send({"ok": True, "ready": True})
+    except Exception:  # noqa: BLE001
+        send({"ok": False, "error": traceback.format_exc()})
+        proto_out.close()
+        sys.exit(1)
+
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            if msg.get("cmd") == "close":
+                break
+            try:
+                spec = _read_ipc(Path(msg["spec"]))
+                if msg.get("cmd") == "multiturn":
+                    result = _run_vllm_multiturn_on_llm(llm, tokenizer, special, spec)
+                else:
+                    result = _run_vllm_jobs_on_llm(llm, tokenizer, special, spec["jobs"])
+                _write_ipc(Path(msg["out"]), result)
+                send({"ok": True})
+            except Exception:  # noqa: BLE001
+                send({"ok": False, "error": traceback.format_exc()})
+    finally:
+        del llm
+        proto_out.close()
+
