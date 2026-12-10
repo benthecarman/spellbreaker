@@ -103,7 +103,11 @@
   shards bit-for-bit before skipping them, copies `README.md` instead of
   hardlinking (never overwrite the base model's `README.md` through a
   hardlink), and skips `download.log`. Before uploading, remove stale
-  `trial.json` or `.partial` files, update model cards in-place, use
+  `trial.json` or `.partial` files, update model cards in-place (always tagging
+  both the main release and every quant/conversion repo — FP8, NVFP4, GGUF,
+  MLX, W4A16 — directly as `base_model: <original-upstream-model>` and
+  `base_model_relation: finetune`, not `quantized` of our uncensored parent,
+  for Hugging Face Model Tree discoverability), use
   `uv run python` (`huggingface_hub` with `hf_xet` deduplication), and verify
   remote LFS SHA-256 digests and sizes afterward. For attention-only updates to
   W4A16 repos, swap only the updated BF16 attention tensors directly into the
