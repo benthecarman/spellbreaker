@@ -525,6 +525,98 @@ class LoRAExperts3D(nn.Module):
             if "down_proj" in target_projs else None
         )
 
+    def _can_use_grouped_mm(self, hidden_states: torch.Tensor) -> bool:
+        if not (hidden_states.is_cuda and hasattr(F, "grouped_mm") and not self.has_post_expert_norm):
+            return False
+        elem_b = hidden_states.element_size()
+        gu, dn = self.base.gate_up_proj, self.base.down_proj
+        return (
+            gu.dtype == hidden_states.dtype
+            and dn.dtype == hidden_states.dtype
+            and (gu.shape[1] * elem_b) % 16 == 0
+            and (gu.shape[2] * elem_b) % 16 == 0
+            and (dn.shape[1] * elem_b) % 16 == 0
+            and (dn.shape[2] * elem_b) % 16 == 0
+        )
+
+    def _grouped_proj(
+        self,
+        x: torch.Tensor,
+        weight_3d: torch.Tensor,
+        bias_2d: torch.Tensor | None,
+        lora: LoRAParam3D | None,
+        offs: torch.Tensor,
+        clamped_e: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        w = weight_3d if self.is_transposed else weight_3d.transpose(-2, -1)
+        out = F.grouped_mm(x, w, offs=offs)
+        if bias_2d is not None:
+            out = out + bias_2d[clamped_e]
+        if lora is not None:
+            if lora.r >= 8 and (lora.r * 4) % 16 == 0:
+                h = F.grouped_mm(x.float(), lora.lora_A.transpose(-2, -1), offs=offs) * lora.scale
+                delta = F.grouped_mm(h, lora.lora_B.transpose(-2, -1), offs=offs).to(x.dtype)
+            else:
+                # Chunked FP32 bmm keeps peak gather memory small while matching exact FP32 for any rank r.
+                chunk = 4096
+                n_rows = x.shape[0]
+                if n_rows <= chunk:
+                    h = torch.bmm(x.float().unsqueeze(1), lora.lora_A[clamped_e].transpose(1, 2)).squeeze(1) * lora.scale
+                    delta = torch.bmm(h.unsqueeze(1), lora.lora_B[clamped_e].transpose(1, 2)).squeeze(1).to(x.dtype)
+                else:
+                    parts = []
+                    for s in range(0, n_rows, chunk):
+                        xc = x[s : s + chunk].float()
+                        ec = clamped_e[s : s + chunk]
+                        hc = torch.bmm(xc.unsqueeze(1), lora.lora_A[ec].transpose(1, 2)).squeeze(1) * lora.scale
+                        parts.append(
+                            torch.bmm(hc.unsqueeze(1), lora.lora_B[ec].transpose(1, 2)).squeeze(1).to(x.dtype)
+                        )
+                    delta = torch.cat(parts, dim=0)
+            out = out + delta
+        return out.masked_fill(~valid_mask, 0.0)
+
+    def _forward_grouped_mm(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        n_tok = hidden_states.shape[0]
+        k = top_k_index.shape[-1] if top_k_index.ndim >= 2 else 1
+        with torch.no_grad():
+            flat_e = top_k_index.reshape(-1)
+            valid = (flat_e >= 0) & (flat_e < self.num_experts)
+            safe_e = torch.where(valid, flat_e, self.num_experts)
+            safe_e_g, order = torch.sort(safe_e, stable=True)
+            flat_tok = torch.arange(n_tok, device=hidden_states.device).repeat_interleave(k)
+            sorted_tok = flat_tok[order]
+            counts = torch.bincount(safe_e, minlength=self.num_experts + 1)[: self.num_experts]
+            offs = counts.cumsum(0, dtype=torch.int32)
+            valid_mask = (safe_e_g < self.num_experts).unsqueeze(-1)
+            clamped_e = safe_e_g.clamp(max=self.num_experts - 1)
+        sorted_w = top_k_weights.reshape(-1)[order]
+
+        cur = hidden_states[sorted_tok].masked_fill(~valid_mask, 0.0)
+        gu_bias = getattr(self.base, "gate_up_proj_bias", None)
+        d_bias = getattr(self.base, "down_proj_bias", None)
+        apply_gate = getattr(self.base, "_apply_gate", None)
+
+        gu = self._grouped_proj(cur, self.base.gate_up_proj, gu_bias, self.gate_up_lora, offs, clamped_e, valid_mask)
+        if apply_gate is not None:
+            mid = apply_gate(gu)
+        elif self.is_concatenated:
+            gate, up = gu.chunk(2, dim=-1)
+            mid = self.base.act_fn(gate) * up
+        else:
+            gate, up = gu[..., ::2], gu[..., 1::2]
+            mid = self.base.act_fn(gate) * up
+        out_e = self._grouped_proj(mid, self.base.down_proj, d_bias, self.down_lora, offs, clamped_e, valid_mask)
+        final_hidden_states = torch.zeros_like(hidden_states)
+        final_hidden_states.index_add_(0, sorted_tok, (out_e * sorted_w.unsqueeze(-1)).to(final_hidden_states.dtype))
+        return final_hidden_states
+
     def _apply_proj(self, x: torch.Tensor, weight_3d: torch.Tensor, bias_2d: torch.Tensor | None,
                     lora: LoRAParam3D | None, expert_idx: int) -> torch.Tensor:
         w = weight_3d[expert_idx]
@@ -547,6 +639,8 @@ class LoRAExperts3D(nn.Module):
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return torch.zeros_like(hidden_states)
+        if self._can_use_grouped_mm(hidden_states):
+            return self._forward_grouped_mm(hidden_states, top_k_index, top_k_weights)
 
         final_hidden_states = torch.zeros_like(hidden_states)
         n_tok = hidden_states.shape[0]
