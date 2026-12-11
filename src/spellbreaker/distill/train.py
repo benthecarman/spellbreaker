@@ -41,6 +41,69 @@ except ImportError:
 TOPK_KL = 16
 
 
+def _ple_offload_device_map(model_path: str) -> dict[str, int | str] | str:
+    """Keep huge frozen PLE n-gram embedding tables (and unused vision towers) on CPU when a
+    checkpoint's total BF16 footprint would otherwise force `device_map='auto'` to spill
+    compute-heavy decoder layers off GPU 0.
+
+    Maps non-overlapping sibling modules rather than `""` so `accelerate.dispatch_model` never
+    attaches a parent GPU hook that tries to move the 38+ GiB CPU n-gram table onto GPU 0.
+    """
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        return "auto"
+    idx_path = Path(model_path) / "model.safetensors.index.json"
+    if not idx_path.is_file():
+        return "auto"
+    try:
+        idx = json.loads(idx_path.read_text())
+    except Exception:
+        return "auto"
+    wmap = idx.get("weight_map") or {}
+    ple_mods = sorted({
+        k.split(".ngram_embedding")[0] + ".ngram_embedding"
+        for k in wmap
+        if ".ple.ple_embedding.ngram_embedding" in k
+    })
+    if not ple_mods:
+        return "auto"
+    total_bytes = int((idx.get("metadata") or {}).get("total_size") or 0)
+    free_b, _ = torch.cuda.mem_get_info(0)
+    if total_bytes and total_bytes <= int(free_b * 0.85):
+        return "auto"
+
+    cpu_prefixes = set(ple_mods)
+    for v_pref in ("model.visual", "visual", "vision_tower", "model.vision_tower"):
+        if any(k.startswith(f"{v_pref}.") for k in wmap):
+            cpu_prefixes.add(v_pref)
+
+    # Collect ancestor prefixes of any CPU-offloaded module so we never map an ancestor to GPU 0.
+    ancestors: set[str] = set()
+    for p in cpu_prefixes:
+        parts = p.split(".")
+        for i in range(1, len(parts)):
+            ancestors.add(".".join(parts[:i]))
+
+    dmap: dict[str, int | str] = {p: "cpu" for p in sorted(cpu_prefixes)}
+    for k in sorted(wmap):
+        if k.startswith("mtp.") or ".mtp." in k:
+            continue
+        if any(k == p or k.startswith(f"{p}.") for p in cpu_prefixes):
+            continue
+        # Walk down from the shallowest prefix that is NOT an ancestor of any CPU module.
+        parts = k.split(".")
+        placed = False
+        for i in range(1, len(parts)):
+            pref = ".".join(parts[:i])
+            if pref not in ancestors and pref not in cpu_prefixes:
+                dmap[pref] = 0
+                placed = True
+                break
+        if not placed:
+            dmap[k] = 0
+    print(f"[distill/train] Offloading frozen PLE/vision modules to CPU: {sorted(cpu_prefixes)}", flush=True)
+    return dmap
+
+
 def load_model_for_training(model_path: str, dtype: torch.dtype = torch.bfloat16) -> nn.Module:
     """Load any HF causal LM or multimodal image-text-to-text checkpoint for BF16 LoRA training.
     Native quantized releases of a family with its own loader (`ModelFamily.quant_loader`:
@@ -67,13 +130,28 @@ def load_model_for_training(model_path: str, dtype: torch.dtype = torch.bfloat16
     config = AutoConfig.from_pretrained(model_path)
     is_vlm = hasattr(config, "vision_config") and config.vision_config is not None
     loader = AutoModelForImageTextToText if is_vlm else AutoModelForCausalLM
+    dmap = _ple_offload_device_map(model_path)
     try:
-        model = loader.from_pretrained(model_path, dtype=dtype, device_map="auto")
+        model = loader.from_pretrained(model_path, dtype=dtype, device_map=dmap)
     except Exception:
         if loader is AutoModelForImageTextToText:
-            model = AutoModelForCausalLM.from_pretrained(model_path, dtype=dtype, device_map="auto")
+            model = AutoModelForCausalLM.from_pretrained(model_path, dtype=dtype, device_map=dmap)
         else:
             raise
+    if isinstance(dmap, dict):
+        from accelerate.hooks import remove_hook_from_module
+
+        for mod_name, dev_target in dmap.items():
+            if dev_target != "cpu":
+                continue
+            try:
+                sub = model.get_submodule(mod_name)
+            except AttributeError:
+                continue
+            # Restore real CPU tensors from accelerate's weights_map and remove meta offload stubs
+            # so Qwen4's native CPU ngram lookup runs directly without moving 38+ GiB to GPU or
+            # tripping transformers' kernelize() check on `meta` parameters.
+            remove_hook_from_module(sub, recurse=True)
     model.eval()
     model.config.use_cache = False
     if hasattr(model.config, "text_config"):
