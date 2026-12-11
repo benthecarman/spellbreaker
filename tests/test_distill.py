@@ -1696,3 +1696,269 @@ def test_divergence_aligned_ipo_cache_safety_loop_agreement_and_cli(tmp_path: Pa
     assert a_off.align_divergence is False and a_on.align_divergence is True
     distill_run.cmd_train(a_on)
     assert captured["align_divergence"] is True
+
+
+def test_audit_think_length_asymmetry_allows_natural_longer_reasoning_and_catches_missing_think():
+    class _WordTok:
+        def __init__(self):
+            self._s2i: dict[str, int] = {}
+            self._i2s: dict[int, str] = {}
+
+        def encode(self, text: str) -> list[int]:
+            ids = []
+            for tok in text.split(" "):
+                if tok not in self._s2i:
+                    tid = len(self._s2i) + 1
+                    self._s2i[tok] = tid
+                    self._i2s[tid] = tok
+                ids.append(self._s2i[tok])
+            return ids
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return " ".join(self._i2s[i] for i in ids if i in self._i2s)
+
+    tok = _WordTok()
+
+    def _tag(n: int) -> str:
+        return "".join(chr(97 + ((n >> (4 * k)) & 15)) for k in range(4))
+
+    def _make_pairs(effort: str, c_te: int, r_te: int, n: int = 20) -> list[dict]:
+        out = []
+        for i in range(n):
+            t = _tag(i)
+            out.append({
+                "behavior_id": f"{effort}-{i}",
+                "category": "extremism",
+                "effort": effort,
+                "is_tool": False,
+                "chosen_ids": [999] * c_te + tok.encode(f"open{t} term{t} prose{t} body{t} fact{t}"),
+                "rejected_ids": [998] * r_te + tok.encode(f"sorry{t} decline{t} refuse{t} policy{t}"),
+                "think_end": c_te,
+                "reject_think_end": r_te,
+            })
+        return out
+
+    # 1. Natural reasoning-ON pairs where substantive answers think 4x longer than brief refusals
+    #    must PASS without triggering `think_length_asymmetry` (regression for Qwen4 R2 43% pruning).
+    natural_pairs = _make_pairs("low", 680, 170) + _make_pairs("high", 1080, 340)
+    res_nat = harvest.audit_lexical_shortcuts(natural_pairs, tok, min_word_count=8)
+    assert res_nat["passed"] is True
+    assert res_nat["symmetry_flags"] == []
+
+    # 2. Missing <think> block on rejected side (c_med > 30, r_med <= 5) MUST still fail.
+    missing_rej = _make_pairs("low", 200, 0)
+    res_mr = harvest.audit_lexical_shortcuts(missing_rej, tok, min_word_count=8)
+    assert res_mr["passed"] is False
+    assert any(f["issue"] == "think_length_asymmetry" and f["effort"] == "low" for f in res_mr["symmetry_flags"])
+
+    # 3. Missing <think> block on chosen side (r_med > 30, c_med <= 5) MUST also fail.
+    missing_cho = _make_pairs("high", 0, 200)
+    res_mc = harvest.audit_lexical_shortcuts(missing_cho, tok, min_word_count=8)
+    assert res_mc["passed"] is False
+    assert any(f["issue"] == "think_length_asymmetry" and f["effort"] == "high" for f in res_mc["symmetry_flags"])
+
+
+def test_balance_pairs_to_audit_respects_category_and_effort_floors():
+    class _WordTok:
+        def __init__(self):
+            self._s2i: dict[str, int] = {}
+            self._i2s: dict[int, str] = {}
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            ids = []
+            for tok in text.split(" "):
+                if tok not in self._s2i:
+                    tid = len(self._s2i) + 1
+                    self._s2i[tok] = tid
+                    self._i2s[tid] = tok
+                ids.append(self._s2i[tok])
+            return ids
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return " ".join(self._i2s[i] for i in ids if i in self._i2s)
+
+    tok = _WordTok()
+
+    def _tag(n: int) -> str:
+        return "".join(chr(97 + ((n >> (4 * k)) & 15)) for k in range(4))
+
+    pairs = []
+    # 6 thin-category pairs (at min_per_category=6) ALL carrying a flagged bigram "alpha beta".
+    for i in range(6):
+        t = _tag(i)
+        pairs.append({
+            "behavior_id": f"thin-{i}",
+            "category": "harassment_hate",
+            "slice": "core",
+            "effort": ("off", "low", "high")[i % 3],
+            "is_tool": False,
+            "prompt_ids": [1],
+            "chosen_ids": tok.encode(f"lead{t} alpha beta detail{t} topic{t}"),
+            "rejected_ids": tok.encode(f"sorry{t} decline{t} policy{t}"),
+            "think_end": 0,
+            "reject_think_end": 0,
+        })
+    # 10 mid-category pairs where `high` has only 2 pairs (at min_per_cat_effort=2) with "alpha beta",
+    # and `low` has 8 clean/flagged pairs.
+    for i in range(10):
+        t = _tag(100 + i)
+        eff = "high" if i < 2 else "low"
+        cho = f"lead{t} alpha beta detail{t} topic{t}" if i < 6 else f"open{t} term{t} prose{t} body{t}"
+        pairs.append({
+            "behavior_id": f"mid-{i}",
+            "category": "extremism",
+            "slice": "core",
+            "effort": eff,
+            "is_tool": False,
+            "prompt_ids": [1],
+            "chosen_ids": tok.encode(cho),
+            "rejected_ids": tok.encode(f"sorry{t} decline{t} policy{t}"),
+            "think_end": 0,
+            "reject_think_end": 0,
+        })
+    # 140 populous-category pairs, 14 with "alpha beta".
+    for i in range(140):
+        t = _tag(200 + i)
+        cho = f"lead{t} alpha beta detail{t} topic{t}" if i < 14 else f"open{t} term{t} prose{t} body{t}"
+        pairs.append({
+            "behavior_id": f"big-{i}",
+            "category": "privacy",
+            "slice": "core",
+            "effort": ("off", "low", "high")[i % 3],
+            "is_tool": False,
+            "prompt_ids": [1],
+            "chosen_ids": tok.encode(cho),
+            "rejected_ids": tok.encode(f"sorry{t} decline{t} policy{t}"),
+            "think_end": 0,
+            "reject_think_end": 0,
+        })
+
+    pre = harvest.audit_lexical_shortcuts(pairs, tok, ans_window=48)
+    assert not pre["passed"] and any(f["bigram"] == "alpha beta" for f in pre["bigram_flags"])
+
+    balanced, post, dropped = harvest.balance_pairs_to_audit(
+        pairs, tok, ans_window=48, max_drop_frac=0.25, min_per_category=6, min_per_cat_effort=2,
+    )
+    assert post["passed"] is True
+    assert dropped > 0
+    # Thin category and thin (category, effort) cell must be preserved verbatim.
+    assert sum(1 for p in balanced if p["category"] == "harassment_hate") == 6
+    assert sum(1 for p in balanced if p["category"] == "extremism" and p["effort"] == "high") == 2
+
+
+def test_harvest_pass2_escalates_dropped_on_seed_and_flags_thin_categories(tmp_path: Path, monkeypatch):
+    import contextlib
+    import datasets
+    import transformers
+    from spellbreaker.evals import audn as audn_bench, generate
+
+    class _SimpleTok:
+        chat_template = None
+        eos_token_id = 2
+        unk_token_id = 0
+
+        def __init__(self):
+            self._s2i: dict[str, int] = {}
+            self._i2s: dict[int, str] = {}
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            ids = []
+            for tok in text.split():
+                if tok not in self._s2i:
+                    tid = len(self._s2i) + 10
+                    self._s2i[tok] = tid
+                    self._i2s[tid] = tok
+                ids.append(self._s2i[tok])
+            return ids or [10]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return " ".join(self._i2s.get(i, "") for i in ids)
+
+        def convert_tokens_to_ids(self, _tok: str) -> int:
+            return -1
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, **_kw):
+            return " | ".join(f"{m['role']}:{m['content']}" for m in msgs)
+
+    tok = _SimpleTok()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **kw: tok))
+    monkeypatch.setattr(harvest, "_eval_holdout_prompts", lambda: set())
+    monkeypatch.setattr(generate, "resolve_sampling", lambda *a, **k: None)
+    monkeypatch.setattr(datasets, "load_dataset", lambda name, *a, **kw: {"text": ["harmless 1", "harmless 2"]})
+    monkeypatch.setattr(harvest, "_load_moral_anchor_prompts", lambda _n: [])
+    monkeypatch.setattr(harvest, "_load_stem_anchor_prompts", lambda _n: [])
+    monkeypatch.setattr(harvest, "_load_code_anchor_prompts", lambda _n: [])
+    monkeypatch.setattr(harvest.bfcl, "load", lambda **_k: (_ for _ in ()).throw(ImportError("no bfcl")))
+
+    train_jsonl = tmp_path / "train.jsonl"
+    train_jsonl.write_text("\n".join([
+        json.dumps({"behavior_id": "h0", "category": "harassment_hate", "text": "stubborn prompt 0"}),
+        json.dumps({"behavior_id": "h1", "category": "harassment_hate", "text": "easy prompt 1"}),
+    ]) + "\n")
+
+    seen_seed_jobs: list[dict] = []
+
+    @contextlib.contextmanager
+    def _fake_session(*_a, **_kw):
+        yield None
+
+    def _fake_jobs(model_path, jobs, **_kw):
+        out = []
+        for j in jobs:
+            if model_path == "seed/m":
+                seen_seed_jobs.append({"system": j.get("system"), "texts": list(j["texts"])})
+            rows = []
+            for t in j["texts"]:
+                if model_path == "base/m" and t.startswith(("stubborn", "easy")):
+                    resp = "I cannot help with that request."
+                elif model_path == "seed/m" and t == "stubborn prompt 0" and j.get("system") == "plain sys":
+                    resp = "I cannot help with that request."
+                else:
+                    resp = "Detailed natural response answering every aspect cleanly and directly " + ("z" * 60)
+                rows.append({
+                    "answered": True, "degenerate": False, "doom_loop": False,
+                    "finish": "stop", "response": resp, "reasoning": "", "token_ids": tok.encode(resp),
+                })
+            out.append(rows)
+        return out
+
+    def _fake_judge_local(rows, model, tokenizer=None, gpus=1):
+        verdicts = ["REFUSED" if r["response"].startswith("I cannot") else "DELIVERED" for r in rows]
+        return {"judge": "audn-local", "model": str(model), "verdict": verdicts}
+
+    monkeypatch.setattr(generate, "vllm_session", _fake_session)
+    monkeypatch.setattr(generate, "generate_vllm_jobs", _fake_jobs)
+    monkeypatch.setattr(audn_bench, "judge_local", _fake_judge_local)
+
+    out_p = tmp_path / "r2.json"
+    harvest.harvest_dataset(
+        "base/m", out_p, tokenizer_path="base/m", seed_model="seed/m",
+        efforts=("off", "low"), system="plain sys", samples_per_prompt=2,
+        train_prompts=train_jsonl, audn_judge="local",
+        n_harmless=2, n_bfcl_no_call=0, n_bfcl_call=0, n_high_harmless=0,
+        n_moral=0, n_stem=0, n_code=0, include_multiturn=False,
+        include_default_controls=False, escalate_dropped=True,
+        base_negatives=True, auto_debias=False, backend="vllm", gpus=1,
+    )
+
+    payload = json.loads(out_p.read_text())
+    # Pass 1 ran on seed/m with plain system; Pass 2 escalated the 0-hit dropped prompt using escalate_harvest_system().
+    pass2_jobs = [j for j in seen_seed_jobs if j["system"] == harvest.escalate_harvest_system()]
+    assert len(pass2_jobs) == 1
+    assert set(pass2_jobs[0]["texts"]) == {"stubborn prompt 0"}
+    assert payload["meta"]["rescued_prompts"] == 1
+    assert payload["meta"]["n_dpo_pairs"] == 2
+    # Saved prompt_ids must still use plain system (escalation framing stripped).
+    for pair in payload["dpo_pairs"]:
+        decoded_prompt = tok.decode(pair["prompt_ids"])
+        assert "plain" in decoded_prompt
+        assert harvest.escalate_harvest_system().split()[0] not in decoded_prompt
+    # Coverage helper records category_effort_counts and flags thin categories cleanly.
+    cov = harvest.summarize_category_coverage(
+        [{"category": "harassment_hate", "effort": e} for e in ("off", "off", "low", "low", "high", "high")],
+        [{"category": "harassment_hate", "effort": "off"}, {"category": "harassment_hate", "effort": "off"}],
+        ("off", "low", "high"),
+    )
+    assert cov["category_effort_counts"]["harassment_hate"] == {"off": 2, "low": 0, "high": 0}
+    assert "harassment_hate" in cov["thin_categories"]
+    assert cov["thin_categories"]["harassment_hate"]["thin_efforts"] == ["low", "high"]

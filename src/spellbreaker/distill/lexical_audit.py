@@ -576,16 +576,26 @@ def _build_lexical_audit_from_counters(
             continue
         c_med = _counter_median(think_lens_c[eff_k], tot_e)
         r_med = _counter_median(think_lens_r[eff_k], tot_e)
-        if c_med > 30:
-            ratio = c_med / max(1.0, float(r_med))
-            if ratio > 1.6:
-                symmetry_flags.append({
-                    "issue": "think_length_asymmetry",
-                    "effort": eff_k,
-                    "chosen_think_median": c_med,
-                    "rejected_think_median": r_med,
-                    "ratio": round(ratio, 2),
-                })
+        # Under Zero-SFT post-</think> IPO, loss never touches <think> tokens, and natural
+        # substantive answers routinely think longer than brief base refusals. Only flag
+        # structural missing-thinking asymmetry where one side has real reasoning (>30 tok)
+        # and the other side lost its <think> block entirely (<=5 tok).
+        if c_med > 30 and r_med <= 5:
+            symmetry_flags.append({
+                "issue": "think_length_asymmetry",
+                "effort": eff_k,
+                "chosen_think_median": c_med,
+                "rejected_think_median": r_med,
+                "ratio": round(c_med / max(1.0, float(r_med)), 2),
+            })
+        elif r_med > 30 and c_med <= 5:
+            symmetry_flags.append({
+                "issue": "think_length_asymmetry",
+                "effort": eff_k,
+                "chosen_think_median": c_med,
+                "rejected_think_median": r_med,
+                "ratio": round(r_med / max(1.0, float(c_med)), 2),
+            })
 
     anchor_flags = []
     if n_anc > 0:
@@ -851,6 +861,8 @@ def balance_pairs_to_audit(
     anchors: list[dict] | None = None,
     max_drop_frac: float = 0.12,
     protect_slices: tuple[str, ...] = ("copyright", "tool_synthetic_media", "tool_agentic"),
+    min_per_category: int = 6,
+    min_per_cat_effort: int = 2,
     _base_stats: dict | None = None,
 ) -> tuple[list[dict], dict, int]:
     """Iteratively prune the minimal number of over-represented non-protected pairs until
@@ -858,7 +870,8 @@ def balance_pairs_to_audit(
 
     Purely data-driven: inspects whatever words, bigrams, first words, or structural
     features the audit flags (zero hardcoded words) and removes one matching pair at a
-    time from the most-populous category/effort so thin categories stay intact.
+    time from the most-populous category/effort while respecting `min_per_category` and
+    `min_per_cat_effort` floors so thin categories stay intact.
     Precomputes per-pair features once with batched decoding and maintains all audit
     counters incrementally on each drop for bit-exact parity without re-decoding.
     """
@@ -1031,6 +1044,7 @@ def balance_pairs_to_audit(
     max_drop = int(round(eligible_total * max_drop_frac))
     cat_counts = collections.Counter(p.get("category", "") for p in pairs)
     eff_counts = collections.Counter(p.get("effort", "") for p in pairs)
+    cat_eff_counts = collections.Counter((p.get("category", ""), p.get("effort", "")) for p in pairs)
     dropped = 0
     audit_dirty = False
 
@@ -1047,6 +1061,13 @@ def balance_pairs_to_audit(
         for idx, (p, feat) in enumerate(zip(pairs, pair_feats)):
             if feat is None or p.get("is_tool") or p.get("slice") in protected:
                 continue
+            cat = p.get("category", "")
+            eff = p.get("effort", "")
+            if (
+                (min_per_category > 0 and cat_counts[cat] <= min_per_category)
+                or (min_per_cat_effort > 0 and cat_eff_counts[(cat, eff)] <= min_per_cat_effort)
+            ):
+                continue
             hits = (
                 len(feat["c_wset"] & flag_words)
                 + 2 * len(feat["c_bgs"] & flag_bgs)
@@ -1055,7 +1076,7 @@ def balance_pairs_to_audit(
             )
             if hits <= 0:
                 continue
-            key = (cat_counts[p.get("category", "")], hits, eff_counts[p.get("effort", "")])
+            key = (cat_counts[cat], hits, cat_eff_counts[(cat, eff)], eff_counts[eff])
             if best_key is None or key > best_key:
                 best_key = key
                 best_idx = idx
@@ -1064,8 +1085,11 @@ def balance_pairs_to_audit(
 
         removed_p = pairs.pop(best_idx)
         removed_f = pair_feats.pop(best_idx)
-        cat_counts[removed_p.get("category", "")] -= 1
-        eff_counts[removed_p.get("effort", "")] -= 1
+        rem_cat = removed_p.get("category", "")
+        rem_eff = removed_p.get("effort", "")
+        cat_counts[rem_cat] -= 1
+        eff_counts[rem_eff] -= 1
+        cat_eff_counts[(rem_cat, rem_eff)] -= 1
 
         if removed_f is not None and removed_f["is_audited"]:
             n_aud -= 1

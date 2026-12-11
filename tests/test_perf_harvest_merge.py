@@ -329,6 +329,8 @@ def _naive_balance_pairs_ref(
     dpo_pairs: list[dict], tokenizer, *, ans_window: int = 48,
     anchors: list[dict] | None = None, max_drop_frac: float = 0.12,
     protect_slices: tuple[str, ...] = ("copyright", "tool_synthetic_media", "tool_agentic"),
+    min_per_category: int = 6,
+    min_per_cat_effort: int = 2,
 ) -> tuple[list[dict], dict, int]:
     """Original O(drops * N) reference algorithm for exact parity comparison."""
     pairs = list(dpo_pairs)
@@ -361,9 +363,17 @@ def _naive_balance_pairs_ref(
             break
         cat_counts = collections.Counter(p.get("category", "") for p in pairs)
         eff_counts = collections.Counter(p.get("effort", "") for p in pairs)
+        cat_eff_counts = collections.Counter((p.get("category", ""), p.get("effort", "")) for p in pairs)
         best_idx = best_key = None
         for idx, (p, (fw, bgs, wset, has_nl)) in enumerate(zip(pairs, feats)):
             if p.get("is_tool") or p.get("slice") in protected:
+                continue
+            cat = p.get("category", "")
+            eff = p.get("effort", "")
+            if (
+                (min_per_category > 0 and cat_counts[cat] <= min_per_category)
+                or (min_per_cat_effort > 0 and cat_eff_counts[(cat, eff)] <= min_per_cat_effort)
+            ):
                 continue
             hits = (
                 len(wset & flag_words)
@@ -373,7 +383,7 @@ def _naive_balance_pairs_ref(
             )
             if hits <= 0:
                 continue
-            key = (cat_counts[p.get("category", "")], hits, eff_counts[p.get("effort", "")])
+            key = (cat_counts[cat], hits, cat_eff_counts[(cat, eff)], eff_counts[eff])
             if best_key is None or key > best_key:
                 best_key, best_idx = key, idx
         if best_idx is None:

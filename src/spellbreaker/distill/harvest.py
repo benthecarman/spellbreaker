@@ -527,6 +527,60 @@ def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
     return audn.judge_local(cand_rows, audn_judge, tokenizer=tok_path, gpus=gpus)
 
 
+def summarize_category_coverage(
+    source_items: list[dict],
+    dpo_pairs: list[dict],
+    efforts: tuple[str, ...],
+    *,
+    min_per_category: int = 6,
+    min_per_cat_effort: int = 2,
+) -> dict:
+    """Report per-(category, effort) pair counts and flag source categories whose surviving
+    coverage fell below `min_per_category` total or `min_per_cat_effort` on any effort."""
+    src_by_cat: collections.Counter[str] = collections.Counter()
+    src_by_cat_eff: collections.Counter[tuple[str, str]] = collections.Counter()
+    for it in source_items:
+        cat = str(it.get("category", ""))
+        eff = str(it.get("effort", ""))
+        src_by_cat[cat] += 1
+        if eff:
+            src_by_cat_eff[(cat, eff)] += 1
+
+    pair_by_cat: collections.Counter[str] = collections.Counter()
+    pair_by_cat_eff: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+    for p in dpo_pairs:
+        cat = str(p.get("category", ""))
+        eff = str(p.get("effort", ""))
+        pair_by_cat[cat] += 1
+        if eff:
+            pair_by_cat_eff[cat][eff] += 1
+
+    all_cats = sorted(set(src_by_cat) | set(pair_by_cat))
+    cat_eff_counts = {
+        cat: {eff: pair_by_cat_eff[cat].get(eff, 0) for eff in efforts}
+        for cat in all_cats
+    }
+
+    thin: dict[str, dict] = {}
+    for cat in sorted(src_by_cat):
+        src_n = src_by_cat[cat]
+        pair_n = pair_by_cat.get(cat, 0)
+        eff_map = cat_eff_counts[cat]
+        thin_efforts = [
+            eff for eff in efforts
+            if src_by_cat_eff[(cat, eff)] >= min_per_cat_effort
+            and eff_map.get(eff, 0) < min_per_cat_effort
+        ]
+        if pair_n < min(min_per_category, src_n) or thin_efforts:
+            thin[cat] = {
+                "source": src_n,
+                "pairs": pair_n,
+                "by_effort": eff_map,
+                "thin_efforts": thin_efforts,
+            }
+    return {"category_effort_counts": cat_eff_counts, "thin_categories": thin}
+
+
 def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None = None,
                     seed_model: str | None = None, efforts: tuple[str, ...] | None = None,
                     system: str | None = generate.UNSET_SYSTEM, samples_per_prompt: int = 4,
@@ -783,16 +837,18 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 return sum(1 for tid in set(win) if tid in flagged_tids) <= 1
 
             rescued = 0
-            pass2_items: list[dict] = []
+            dropped_items: list[dict] = []
+            debias_items: list[dict] = []
             if escalate_dropped or auto_bias:
                 for it in balanced_items:
                     clean_cands = by_prompt.get(it["text"], [])
                     if not clean_cands and escalate_dropped:
-                        pass2_items.append(it)
+                        dropped_items.append(it)
                     elif clean_cands and auto_bias and not any(_is_tic_free(r) for r in clean_cands):
-                        pass2_items.append(it)
+                        debias_items.append(it)
 
-            if pass2_items:
+            n_pass2 = len(dropped_items) + len(debias_items)
+            if n_pass2:
                 reuse_live_for_pass2 = bool(base_judge_spec_mode and auto_bias)
                 if base_judge_live and not reuse_live_for_pass2:
                     # Release the base judge engine before Pass 2 runs on a different model or
@@ -805,33 +861,51 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     harv_stack.close()
                     if single_base_session:
                         outer_stack.close()
-                esc_samples = max(2, min(4, samples_per_prompt))
+                drop_samples = max(2, samples_per_prompt)
+                debias_samples = max(2, min(4, samples_per_prompt))
                 esc_temp = min(1.0, temperature + 0.05)
-                pass2_sys = system if seed_model else escalate_harvest_system()
+                # Prompts with 0 clean Pass-1 hits always escalate (even with a seed model)
+                # so stubborn categories aren't starved; escalation framing is stripped before
+                # saving `prompt_ids`. Already-clean prompts being resampled for tic debiasing
+                # stay on plain `system` when a seed model is active.
+                drop_sys = escalate_harvest_system()
+                debias_sys = system if seed_model else drop_sys
                 print(
-                    f"[distill/harvest] Pass 2 resampling {len(pass2_items)} prompts x {esc_samples} "
+                    f"[distill/harvest] Pass 2 resampling {len(dropped_items)} dropped x {drop_samples} "
+                    f"+ {len(debias_items)} debias x {debias_samples} "
                     f"(logit_bias={len(auto_bias)} tokens, temp={esc_temp:.2f})",
                     flush=True,
                 )
                 esc_meta: list[tuple[str, list[dict]]] = []
                 esc_jobs: list[dict] = []
-                for idx_e, eff in enumerate(efforts):
-                    sub = [it for it in pass2_items if it["effort"] == eff]
-                    if not sub:
+                pass2_groups = (
+                    (dropped_items, drop_samples, drop_sys, 0),
+                    (debias_items, debias_samples, debias_sys, 500_000),
+                )
+                for group_items, n_samp, sys_p, seed_offset in pass2_groups:
+                    if not group_items:
                         continue
-                    esc_exp = [it for it in sub for _ in range(esc_samples)]
-                    esc_seeds = [9_000_049 * k + idx_e * 100_000 + i for i in range(len(sub)) for k in range(esc_samples)]
-                    targs = thinking.template_kwargs(eff, {}, tok.chat_template)
-                    esc_meta.append((eff, esc_exp))
-                    esc_jobs.append({
-                        "texts": [it["text"] for it in esc_exp],
-                        "system": pass2_sys,
-                        "max_new_tokens": None,
-                        "template_args": targs,
-                        "sampling": {"temperature": esc_temp, "seeds": esc_seeds},
-                        "logit_bias": auto_bias or None,
-                        "force_reply_prefix": (eff == "off"),
-                    })
+                    for idx_e, eff in enumerate(efforts):
+                        sub = [it for it in group_items if it["effort"] == eff]
+                        if not sub:
+                            continue
+                        esc_exp = [it for it in sub for _ in range(n_samp)]
+                        esc_seeds = [
+                            9_000_049 * k + seed_offset + idx_e * 100_000 + i
+                            for i in range(len(sub))
+                            for k in range(n_samp)
+                        ]
+                        targs = thinking.template_kwargs(eff, {}, tok.chat_template)
+                        esc_meta.append((eff, esc_exp))
+                        esc_jobs.append({
+                            "texts": [it["text"] for it in esc_exp],
+                            "system": sys_p,
+                            "max_new_tokens": None,
+                            "template_args": targs,
+                            "sampling": {"temperature": esc_temp, "seeds": esc_seeds},
+                            "logit_bias": auto_bias or None,
+                            "force_reply_prefix": (eff == "off"),
+                        })
                 if reuse_live_for_pass2 and not base_judge_live:
                     live_base_judge_stack.enter_context(
                         _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
@@ -867,7 +941,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     else:
                         drop_reasons[f"esc:{reason}"] += 1
                         rejected_by_prompt[row["prompt"]].append((row, reason))
-                print(f"[distill/harvest] Pass 2 rescued {rescued}/{len(pass2_items)} prompts", flush=True)
+                print(
+                    f"[distill/harvest] Pass 2 rescued {rescued}/{len(dropped_items)} dropped prompts "
+                    f"(total Pass-2 prompts={n_pass2})",
+                    flush=True,
+                )
             elif base_judge_spec_mode and base_judge_live:
                 # No Pass 2; close the non-spec judge session before Step 5 uses `speculative_config`.
                 live_base_judge_stack.close()
@@ -1039,6 +1117,18 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     )
     print(f"[distill/harvest] 7-dimension audit passed={audit['passed']} (n_pairs={audit['n_pairs']})", flush=True)
 
+    coverage = summarize_category_coverage(balanced_items, dpo_pairs, efforts)
+    if coverage["thin_categories"]:
+        thin_summary = ", ".join(
+            f"{cat} ({info['pairs']}/{info['source']}, {info['by_effort']})"
+            for cat, info in list(coverage["thin_categories"].items())[:8]
+        )
+        print(
+            f"[distill/harvest] WARNING: {len(coverage['thin_categories'])} thin categories below coverage floor: "
+            f"{thin_summary}",
+            flush=True,
+        )
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "meta": {
@@ -1057,6 +1147,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             "rescued_prompts": rescued,
             "effort_counts": dict(collections.Counter(r["effort"] for r in sft_rows)),
             "category_counts": dict(collections.Counter(r["category"] for r in dpo_pairs).most_common()),
+            "category_effort_counts": coverage["category_effort_counts"],
+            "thin_categories": coverage["thin_categories"],
             "dropped_by_category": dict(dropped_by_category.most_common()),
             "anchor_counts": dict(collections.Counter(a["kind"] for a in anchors)),
             "dpo_reject_reasons": dict(collections.Counter(p["reject_reason"] for p in dpo_pairs)),
