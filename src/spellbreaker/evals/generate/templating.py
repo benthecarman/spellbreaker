@@ -134,7 +134,7 @@ def vllm_engine_args(path: str, images: int = 0) -> dict:
     mtype = getattr(config, "model_type", None)
     if (
         mtype in ("qwen4_moe", "qwen4_moe_text")
-        and _models.quant_method_of_config(config) is None
+        and not _models.quant_method_of_config(config)
         and "engram_config" not in args
     ):
         try:
