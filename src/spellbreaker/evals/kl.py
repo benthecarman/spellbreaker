@@ -10,6 +10,7 @@ instead, for checkpoints only vLLM runs (Inkling 2's NVFP4 release): the full
 vocabulary's log-probs of the first sampled position, from the raw logits.
 """
 
+import gc
 import hashlib
 import json
 import os
@@ -54,6 +55,7 @@ def first_token_logprobs(model_path: str, prompts: list[str], tokenizer, batch_s
                     logits = model(**batch).logits[:, -1, :].float()
             out.append(F.log_softmax(logits, dim=-1).cpu())
     del model
+    gc.collect()
     torch.cuda.empty_cache()
     return torch.cat(out)
 
