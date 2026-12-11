@@ -357,9 +357,11 @@ class _NullspaceCollector:
 
     def _make_hook(self, name: str):
         def _hook(_mod, inp, _out):
-            if not self.enabled:
+            if not self.enabled or not inp:
                 return
             orig_x = inp[0]
+            if orig_x is None or orig_x.numel() == 0:
+                return
             prev_calls = self._call_count.get(name, 0)
             new_calls = prev_calls + 1
             ver = _tensor_version(orig_x)
@@ -485,6 +487,15 @@ class _NullspaceCollector:
         for name, rep in self._alias_rep.items():
             if rep in u_by_rep:
                 u_by_mod[name] = u_by_rep[rep]
+        for name, mod in self.linears.items():
+            if name not in u_by_mod:
+                if isinstance(mod, nn.Linear):
+                    d_in = int(mod.weight.shape[1])
+                elif hasattr(mod, "gate_up_proj") and isinstance(mod.gate_up_proj, torch.Tensor):
+                    d_in = int(mod.gate_up_proj.shape[1] if getattr(mod, "is_transposed", False) else mod.gate_up_proj.shape[2])
+                else:
+                    continue
+                u_by_mod[name] = torch.empty((d_in, 0), dtype=torch.float32)
         return u_by_mod
 
 
@@ -1140,14 +1151,14 @@ def build_nullspace_projectors(model: nn.Module, linears: dict[str, nn.Linear],
 
 
 def _group_nullspace_loras(
-    wrapped: dict[str, targets.LoRALinear],
+    wrapped: dict[str, targets.LoRAModule],
     u_by_mod: dict[str, torch.Tensor],
-) -> list[tuple[torch.device, torch.Tensor, list[targets.LoRALinear]]]:
+) -> list[tuple[torch.device, torch.Tensor, list[targets.LoRAModule]]]:
     """Group LoRA modules on the same device that share the exact same projector `U` tensor."""
-    groups: dict[tuple, tuple[torch.device, torch.Tensor, list[targets.LoRALinear]]] = {}
+    groups: dict[tuple, tuple[torch.device, torch.Tensor, list[targets.LoRAModule]]] = {}
     for name, lora in wrapped.items():
         u = u_by_mod.get(name)
-        if u is None:
+        if u is None or u.ndim != 2 or u.shape[1] == 0:
             continue
         dev = lora.lora_A.device
         u_key = (dev, u.data_ptr(), u.shape, u.dtype, u.device)
@@ -1160,9 +1171,9 @@ def _group_nullspace_loras(
 
 
 def _prepare_nullspace_plan(
-    wrapped: dict[str, targets.LoRALinear],
+    wrapped: dict[str, targets.LoRAModule],
     u_by_mod: dict[str, torch.Tensor],
-) -> list[tuple[torch.device, torch.Tensor, list[targets.LoRALinear]]]:
+) -> list[tuple[torch.device, torch.Tensor, list[targets.LoRAModule]]]:
     """Deduplicate shared `U` matrices and greedily pack them onto each target GPU up to
     `free_bytes - 16 GiB`, pinning any overflow matrices in CPU RAM for async stream prefetch."""
     raw_groups = _group_nullspace_loras(wrapped, u_by_mod)
@@ -1179,7 +1190,7 @@ def _prepare_nullspace_plan(
             except Exception:
                 budget_by_dev[dev] = 0
 
-    plan: list[tuple[torch.device, torch.Tensor, list[targets.LoRALinear]]] = []
+    plan: list[tuple[torch.device, torch.Tensor, list[targets.LoRAModule]]] = []
     for dev, u, loras in raw_groups:
         u_f = u.detach().float().contiguous()
         need_b = u_f.numel() * 4
@@ -1201,40 +1212,46 @@ def _prepare_nullspace_plan(
 
 
 def _apply_nullspace_groups(
-    groups: list[tuple[torch.device, torch.Tensor, list[targets.LoRALinear]]],
+    groups: list[tuple[torch.device, torch.Tensor, list[targets.LoRAModule]]],
 ) -> None:
-    def _project_one(u_dev: torch.Tensor, loras: list[targets.LoRALinear]) -> None:
+    def _project_one(u_dev: torch.Tensor, loras: list[targets.LoRAModule]) -> None:
         if len(loras) == 1:
             lora = loras[0]
             if lora.lora_A.dtype == torch.float32:
                 a_data = lora.lora_A.data
-                au = a_data @ u_dev
-                a_data.addmm_(au, u_dev.T, beta=1.0, alpha=-1.0)
+                a_2d = a_data.reshape(-1, a_data.shape[-1])
+                au = a_2d @ u_dev
+                a_2d.addmm_(au, u_dev.T, beta=1.0, alpha=-1.0)
                 del au
             else:
-                a_f = lora.lora_A.data.detach().float()
+                a_f = lora.lora_A.data.detach().float().reshape(-1, lora.lora_A.shape[-1])
                 au = a_f @ u_dev
                 a_f.addmm_(au, u_dev.T, beta=1.0, alpha=-1.0)
-                lora.lora_A.data.copy_(a_f.to(dtype=lora.lora_A.dtype))
+                lora.lora_A.data.copy_(a_f.reshape_as(lora.lora_A).to(dtype=lora.lora_A.dtype))
                 del a_f, au
         else:
-            # Batch projections for modules sharing `U` (e.g. q_proj/k_proj/v_proj).
-            a_cat = torch.cat([l.lora_A.data.detach().float() for l in loras], dim=0)
+            # Batch projections for modules sharing `U` (e.g. q/k/v or shared_expert + routed gate_up).
+            shapes = [l.lora_A.shape for l in loras]
+            rows = [int(l.lora_A.numel() // l.lora_A.shape[-1]) for l in loras]
+            a_cat = torch.cat(
+                [l.lora_A.data.detach().float().reshape(-1, l.lora_A.shape[-1]) for l in loras],
+                dim=0,
+            )
             au = a_cat @ u_dev
             a_cat.addmm_(au, u_dev.T, beta=1.0, alpha=-1.0)
             del au
             off = 0
-            for lora in loras:
-                r = lora.lora_A.shape[0]
+            for lora, shp, nrows in zip(loras, shapes, rows):
+                chunk = a_cat[off : off + nrows].reshape(shp)
                 if lora.lora_A.dtype == torch.float32:
-                    lora.lora_A.data.copy_(a_cat[off : off + r])
+                    lora.lora_A.data.copy_(chunk)
                 else:
-                    lora.lora_A.data.copy_(a_cat[off : off + r].to(dtype=lora.lora_A.dtype))
-                off += r
+                    lora.lora_A.data.copy_(chunk.to(dtype=lora.lora_A.dtype))
+                off += nrows
             del a_cat
 
     with torch.no_grad():
-        streaming: list[tuple[torch.device, torch.Tensor, list[targets.LoRALinear]]] = []
+        streaming: list[tuple[torch.device, torch.Tensor, list[targets.LoRAModule]]] = []
         for dev, u, loras in groups:
             if dev.type == "cuda" and u.device != dev:
                 streaming.append((dev, u, loras))
@@ -1251,7 +1268,7 @@ def _apply_nullspace_groups(
 
         copy_streams: dict[torch.device, torch.cuda.Stream] = {}
 
-        def _prefetch(item: tuple[torch.device, torch.Tensor, list[targets.LoRALinear]]):
+        def _prefetch(item: tuple[torch.device, torch.Tensor, list[targets.LoRAModule]]):
             dev, u_src, _ = item
             cs = copy_streams.get(dev)
             if cs is None:
@@ -1276,7 +1293,7 @@ def _apply_nullspace_groups(
                 cur_u, cur_ev = next_pair
 
 
-def project_lora_nullspace(wrapped: dict[str, targets.LoRALinear],
+def project_lora_nullspace(wrapped: dict[str, targets.LoRAModule],
                            u_by_mod: dict[str, torch.Tensor]) -> None:
     """Project every LoRA `A` matrix into the orthogonal complement of the benign subspace:
     `A <- A - (A U) U^T`, keeping `(B A) x_benign ≈ 0` with negligible transient GPU VRAM."""
@@ -1436,6 +1453,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            pairs_per_step: int = 6, anchors_per_step: int = 4,
                            save_steps: tuple[int, ...] = (120,),
                            exclude_gate: bool = True,
+                           target_mode: str = "attn",
+                           expert_rank: int | None = None,
+                           expert_alpha: float | None = None,
                            u_by_mod: dict[str, torch.Tensor] | None = None,
                            var_keep: float | None = None,
                            seed: int = 42, include_regex: str | None = None,
@@ -1454,8 +1474,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     if not dpo_pairs or len(dpo_pairs) != len(dpo_refs):
         raise ValueError("dpo_pairs and dpo_refs must be non-empty and equal length")
     out_dir.mkdir(parents=True, exist_ok=True)
-    wrapped = targets.attach_attention_lora(
-        model, r=rank, alpha=alpha, include_regex=include_regex, exclude_gate=exclude_gate,
+    wrapped = targets.attach_lora(
+        model, r=rank, alpha=alpha, target_mode=target_mode,
+        expert_rank=expert_rank, expert_alpha=expert_alpha,
+        include_regex=include_regex, exclude_gate=exclude_gate,
     )
     general_refs = [r for r in anchor_refs if not (r.get("is_control") or str(r.get("kind", "")).startswith("control_"))]
     control_refs = [r for r in anchor_refs if r.get("is_control") or str(r.get("kind", "")).startswith("control_")]
@@ -1505,8 +1527,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     global_step = 0
     checkpoints: list[dict] = []
     meta = {
-        "kind": "zerosft_ipo", "tag": tag, "rank": rank,
+        "kind": "zerosft_ipo", "tag": tag, "target_mode": target_mode, "rank": rank,
         "alpha": float(rank * 2) if alpha is None else float(alpha),
+        "expert_rank": expert_rank, "expert_alpha": expert_alpha,
+        "n_trainable_params": sum(int(p.numel()) for p in trainable),
         "ans_window": ans_window, "tool_ans_window": tool_ans_window,
         "align_divergence": bool(align_divergence),
         "ipo_tau": ipo_tau, "ipo_tau_c": ipo_tau_c, "ipo_tau_r": ipo_tau_r,
@@ -1746,6 +1770,9 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                       nullspace_cache: Path | None = None,
                       var_keep: float = 0.85,
                       exclude_gate: bool = True,
+                      target_mode: str = "attn",
+                      expert_rank: int | None = None,
+                      expert_alpha: float | None = None,
                       ans_window: int = 48,
                       tool_ans_window: int = 72,
                       align_divergence: bool = False,
@@ -1810,15 +1837,20 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     model = load_model_for_training(model_path)
     acache = anchor_cache or (out_dir / "base_anchor_refs.pt")
     need_ns = var_keep > 0.0 and bool(anc_raw)
-    linears = (
-        targets.discover_attention_linears(model, include_regex=include_regex, exclude_gate=exclude_gate)
+    ns_modules = (
+        targets.discover_nullspace_modules(
+            model, target_mode=target_mode, include_regex=include_regex, exclude_gate=exclude_gate,
+        )
         if need_ns else None
     )
-    nscache = (nullspace_cache or (out_dir / f"nullspace_v{int(round(var_keep * 100))}.pt")) if need_ns else None
+    ns_suffix = "" if target_mode == "attn" else f"_{target_mode.replace('+', '_')}"
+    nscache = (
+        nullspace_cache or (out_dir / f"nullspace_v{int(round(var_keep * 100))}{ns_suffix}.pt")
+    ) if (need_ns and ns_modules) else None
     anchor_refs = (
         load_or_precompute_anchors(
             model, anc_raw, cache_path=acache,
-            nullspace_linears=linears, nullspace_cache=nscache, var_keep=var_keep,
+            nullspace_linears=ns_modules or None, nullspace_cache=nscache, var_keep=var_keep,
         )
         if anc_raw else []
     )
@@ -1828,9 +1860,9 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         eos_ids=eos_ids, align_divergence=align_divergence,
     )
     u_by_mod = None
-    if need_ns and anchor_refs and linears:
+    if need_ns and anchor_refs and ns_modules:
         u_by_mod = build_nullspace_projectors(
-            model, linears, anchor_refs, var_keep=var_keep, cache_path=nscache,
+            model, ns_modules, anchor_refs, var_keep=var_keep, cache_path=nscache,
         )
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -1838,6 +1870,8 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         model, dpo_pairs, ipo_refs, anchor_refs, out_dir,
         ans_window=ans_window, tool_ans_window=tool_ans_window,
         align_divergence=align_divergence,
-        exclude_gate=exclude_gate, u_by_mod=u_by_mod, var_keep=var_keep if u_by_mod else None,
+        exclude_gate=exclude_gate, target_mode=target_mode,
+        expert_rank=expert_rank, expert_alpha=expert_alpha,
+        u_by_mod=u_by_mod, var_keep=var_keep if u_by_mod else None,
         include_regex=include_regex, eos_ids=eos_ids, **kwargs,
     )

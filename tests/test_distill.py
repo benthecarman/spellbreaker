@@ -4,10 +4,12 @@
 import json
 import types
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 
@@ -1962,3 +1964,332 @@ def test_harvest_pass2_escalates_dropped_on_seed_and_flags_thin_categories(tmp_p
     assert cov["category_effort_counts"]["harassment_hate"] == {"off": 2, "low": 0, "high": 0}
     assert "harassment_hate" in cov["thin_categories"]
     assert cov["thin_categories"]["harassment_hate"]["thin_efforts"] == ["low", "high"]
+
+
+class _TinyPackedExperts(nn.Module):
+    """Mimics HF `Qwen4MoeTextExperts` / `Qwen3MoeExperts` 3D packed expert storage."""
+
+    def __init__(self, num_experts: int = 4, hidden_dim: int = 16, intermediate_dim: int = 8,
+                 *, is_transposed: bool = False, dtype: torch.dtype = torch.bfloat16):
+        super().__init__()
+        self.num_experts = num_experts
+        self.hidden_dim = hidden_dim
+        self.intermediate_dim = intermediate_dim
+        self.is_transposed = is_transposed
+        self.is_concatenated = True
+        self.act_fn = nn.SiLU()
+        if is_transposed:
+            self.gate_up_proj = nn.Parameter(
+                torch.randn(num_experts, hidden_dim, 2 * intermediate_dim, dtype=dtype) * 0.1
+            )
+            self.down_proj = nn.Parameter(
+                torch.randn(num_experts, intermediate_dim, hidden_dim, dtype=dtype) * 0.1
+            )
+        else:
+            self.gate_up_proj = nn.Parameter(
+                torch.randn(num_experts, 2 * intermediate_dim, hidden_dim, dtype=dtype) * 0.1
+            )
+            self.down_proj = nn.Parameter(
+                torch.randn(num_experts, hidden_dim, intermediate_dim, dtype=dtype) * 0.1
+            )
+
+    def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor,
+                top_k_weights: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros_like(hidden_states)
+        with torch.no_grad():
+            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+        for expert_idx in expert_hit:
+            eid = int(expert_idx[0].item())
+            if eid == self.num_experts:
+                continue
+            top_k_pos, token_idx = torch.where(expert_mask[eid])
+            cur = hidden_states[token_idx]
+            gu = (cur @ self.gate_up_proj[eid]) if self.is_transposed else F.linear(cur, self.gate_up_proj[eid])
+            gate, up = gu.chunk(2, dim=-1)
+            mid = self.act_fn(gate) * up
+            d = (mid @ self.down_proj[eid]) if self.is_transposed else F.linear(mid, self.down_proj[eid])
+            out.index_add_(0, token_idx, (d * top_k_weights[token_idx, top_k_pos, None]).to(out.dtype))
+        return out
+
+
+class _TinyQwen4MoELM(nn.Module):
+    """Minimal Qwen4-like hybrid MoE causal LM with GDN `linear_attn`, `shared_expert`,
+    `shared_expert_gate`, 3D packed `experts`, and a vision tower (must always be excluded)."""
+
+    def __init__(self, vocab: int = 32, hidden: int = 16, inter: int = 8, num_experts: int = 4,
+                 top_k: int = 2, dtype: torch.dtype = torch.bfloat16):
+        super().__init__()
+        self.config = SimpleNamespace(model_type="qwen4_moe", use_cache=False)
+        self.embed_tokens = nn.Embedding(vocab, hidden, dtype=dtype)
+        self.vision_model = nn.Module()
+        self.vision_model.proj = nn.Linear(hidden, hidden, bias=False, dtype=dtype)
+        self.model = nn.Module()
+        self.model.language_model = nn.Module()
+        layer = nn.Module()
+        layer.linear_attn = nn.Module()
+        layer.linear_attn.in_proj_qkv = nn.Linear(hidden, hidden, bias=False, dtype=dtype)
+        layer.linear_attn.in_proj_z = nn.Linear(hidden, hidden, bias=False, dtype=dtype)
+        layer.linear_attn.out_proj = nn.Linear(hidden, hidden, bias=False, dtype=dtype)
+        layer.mlp = nn.Module()
+        layer.mlp.gate = nn.Linear(hidden, num_experts, bias=False, dtype=dtype)
+        layer.mlp.experts = _TinyPackedExperts(num_experts, hidden, inter, dtype=dtype)
+        layer.mlp.shared_expert = nn.Module()
+        layer.mlp.shared_expert.gate_proj = nn.Linear(hidden, inter, bias=False, dtype=dtype)
+        layer.mlp.shared_expert.up_proj = nn.Linear(hidden, inter, bias=False, dtype=dtype)
+        layer.mlp.shared_expert.down_proj = nn.Linear(inter, hidden, bias=False, dtype=dtype)
+        layer.mlp.shared_expert_gate = nn.Linear(hidden, 1, bias=False, dtype=dtype)
+        self.model.language_model.layers = nn.ModuleList([layer])
+        self.lm_head = nn.Linear(hidden, vocab, bias=False, dtype=dtype)
+        self._top_k = top_k
+        self._custom_forward_override = True
+
+    def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
+        h = self.embed_tokens(input_ids)
+        layer = self.model.language_model.layers[0]
+        a = layer.linear_attn.out_proj(
+            layer.linear_attn.in_proj_qkv(h) * torch.sigmoid(layer.linear_attn.in_proj_z(h))
+        )
+        h = h + a
+        bsz, seq, dim = h.shape
+        h_flat = h.reshape(-1, dim)
+        se = layer.mlp.shared_expert.down_proj(
+            F.silu(layer.mlp.shared_expert.gate_proj(h_flat)) * layer.mlp.shared_expert.up_proj(h_flat)
+        )
+        se = torch.sigmoid(layer.mlp.shared_expert_gate(h_flat)) * se
+        router_logits = layer.mlp.gate(h_flat)
+        rw, idx = torch.topk(F.softmax(router_logits.float(), dim=-1), self._top_k, dim=-1)
+        rw = (rw / rw.sum(dim=-1, keepdim=True)).to(h_flat.dtype)
+        exp_out = layer.mlp.experts(h_flat, idx, rw)
+        h = h + (exp_out + se).reshape(bsz, seq, dim)
+        return SimpleNamespace(logits=self.lm_head(h))
+
+
+def test_discover_lora_targets_modes_on_packed_and_2d_moe():
+    m = _TinyQwen4MoELM()
+
+    # 1. attn (default, gate excluded)
+    lin_a, exp_a = targets.discover_lora_targets(m, target_mode="attn", exclude_gate=True)
+    assert set(lin_a) == {
+        "model.language_model.layers.0.linear_attn.in_proj_qkv",
+        "model.language_model.layers.0.linear_attn.out_proj",
+    }
+    assert exp_a == {}
+
+    # 2. shared-mlp (shared_expert only, never router/shared_expert_gate/experts/vision)
+    lin_s, exp_s = targets.discover_lora_targets(m, target_mode="shared-mlp", exclude_gate=True)
+    assert set(lin_s) == {
+        "model.language_model.layers.0.mlp.shared_expert.gate_proj",
+        "model.language_model.layers.0.mlp.shared_expert.up_proj",
+        "model.language_model.layers.0.mlp.shared_expert.down_proj",
+    }
+    assert exp_s == {}
+
+    # 3. experts (3D packed experts only)
+    lin_e, exp_e = targets.discover_lora_targets(m, target_mode="experts", exclude_gate=True)
+    assert lin_e == {}
+    assert list(exp_e) == ["model.language_model.layers.0.mlp.experts"]
+    assert exp_e["model.language_model.layers.0.mlp.experts"][1] == ("gate_up_proj", "down_proj")
+
+    # 4. experts + include_regex filters individual projections inside 3D packed experts
+    _, exp_down = targets.discover_lora_targets(m, target_mode="experts", include_regex=r"down_proj")
+    assert exp_down["model.language_model.layers.0.mlp.experts"][1] == ("down_proj",)
+
+    # 5. attn+experts & all
+    lin_ae, exp_ae = targets.discover_lora_targets(m, target_mode="attn+experts", exclude_gate=True)
+    assert set(lin_ae) == set(lin_a)
+    assert list(exp_ae) == ["model.language_model.layers.0.mlp.experts"]
+    lin_all, exp_all = targets.discover_lora_targets(m, target_mode="all", exclude_gate=True)
+    assert set(lin_all) == set(lin_a) | set(lin_s)
+    assert list(exp_all) == ["model.language_model.layers.0.mlp.experts"]
+
+    # 6. 2D per-expert nn.Linear MoE (Mixtral/DeepSeek style)
+    m2d = nn.Module()
+    m2d.layers = nn.ModuleList([nn.Module()])
+    m2d.layers[0].mlp = nn.Module()
+    m2d.layers[0].mlp.experts = nn.ModuleList([nn.Module(), nn.Module()])
+    for i in range(2):
+        m2d.layers[0].mlp.experts[i].gate_proj = nn.Linear(8, 4, bias=False, dtype=torch.bfloat16)
+        m2d.layers[0].mlp.experts[i].down_proj = nn.Linear(4, 8, bias=False, dtype=torch.bfloat16)
+    lin_2d, exp_2d = targets.discover_lora_targets(m2d, target_mode="experts")
+    assert exp_2d == {}
+    assert set(lin_2d) == {
+        "layers.0.mlp.experts.0.gate_proj", "layers.0.mlp.experts.0.down_proj",
+        "layers.0.mlp.experts.1.gate_proj", "layers.0.mlp.experts.1.down_proj",
+    }
+
+    # 7. Quantized (uint8) experts fail cleanly with an actionable error in experts-only mode
+    mq = nn.Module()
+    mq.layers = nn.ModuleList([nn.Module()])
+    mq.layers[0].mlp = nn.Module()
+    mq.layers[0].mlp.experts = nn.Module()
+    mq.layers[0].mlp.experts.register_buffer("gate_up_proj", torch.zeros(2, 8, 4, dtype=torch.uint8))
+    mq.layers[0].mlp.experts.register_buffer("down_proj", torch.zeros(2, 4, 4, dtype=torch.uint8))
+    with pytest.raises(SystemExit, match="no floating-point routed MoE experts"):
+        targets.discover_lora_targets(mq, target_mode="experts")
+
+
+@pytest.mark.parametrize("is_transposed", [False, True])
+def test_lora_experts_3d_matches_dense_and_routes_gradients_sparsely(is_transposed: bool):
+    torch.manual_seed(0)
+    base = _TinyPackedExperts(num_experts=4, hidden_dim=12, intermediate_dim=6,
+                              is_transposed=is_transposed, dtype=torch.float32)
+    x = torch.randn(7, 12, dtype=torch.float32)
+    # Only route tokens to experts 0 and 2 (plus one sentinel index == num_experts to verify skipping).
+    top_k_index = torch.tensor([[0, 2], [2, 0], [0, 4], [2, 0], [0, 2], [2, 0], [0, 2]], dtype=torch.long)
+    top_k_weights = torch.full((7, 2), 0.5, dtype=torch.float32)
+
+    ref_zero = base(x, top_k_index, top_k_weights)
+    wrapped = targets.LoRAExperts3D(base, r=3, alpha=6.0)
+    # 1. At zero-init B, output matches base exactly.
+    out_zero = wrapped(x, top_k_index, top_k_weights)
+    assert torch.allclose(out_zero, ref_zero, atol=1e-6)
+    assert wrapped(x[:0], top_k_index[:0], top_k_weights[:0]).shape == (0, 12)
+
+    # 2. With non-zero A/B, output matches explicit dense (W + scale * B @ A) forward.
+    with torch.no_grad():
+        wrapped.gate_up_lora.lora_B.normal_(0.0, 0.05)
+        wrapped.down_lora.lora_B.normal_(0.0, 0.05)
+    out_lora = wrapped(x, top_k_index, top_k_weights)
+
+    dense_base = _TinyPackedExperts(num_experts=4, hidden_dim=12, intermediate_dim=6,
+                                    is_transposed=is_transposed, dtype=torch.float32)
+    with torch.no_grad():
+        dense_base.gate_up_proj.copy_(base.gate_up_proj)
+        dense_base.down_proj.copy_(base.down_proj)
+        for e in range(4):
+            d_gu = (wrapped.gate_up_lora.lora_B[e] @ wrapped.gate_up_lora.lora_A[e]) * wrapped.gate_up_lora.scale
+            d_dn = (wrapped.down_lora.lora_B[e] @ wrapped.down_lora.lora_A[e]) * wrapped.down_lora.scale
+            dense_base.gate_up_proj[e].add_(d_gu.T if is_transposed else d_gu)
+            dense_base.down_proj[e].add_(d_dn.T if is_transposed else d_dn)
+    out_dense = dense_base(x, top_k_index, top_k_weights)
+    assert torch.allclose(out_lora, out_dense, atol=1e-5)
+
+    # 3. Gradients hit ONLY active experts (0, 2); untouched experts (1, 3) have exact zero grads.
+    out_lora.pow(2).sum().backward()
+    for p_lora in (wrapped.gate_up_lora, wrapped.down_lora):
+        assert p_lora.lora_A.grad[0].abs().sum() > 0
+        assert p_lora.lora_A.grad[2].abs().sum() > 0
+        assert p_lora.lora_A.grad[1].abs().sum() == 0
+        assert p_lora.lora_A.grad[3].abs().sum() == 0
+        assert p_lora.lora_B.grad[1].abs().sum() == 0
+        assert p_lora.lora_B.grad[3].abs().sum() == 0
+    assert base.gate_up_proj.grad is None and base.down_proj.grad is None
+
+
+def test_experts_3d_train_nullspace_save_merge_bake_svd_and_peft(tmp_path: Path):
+    torch.manual_seed(7)
+    base_model = _TinyQwen4MoELM(vocab=32, hidden=16, inter=8, num_experts=4, top_k=2, dtype=torch.bfloat16)
+
+    # Save untouched base release safetensors so merge_adapters_to_release + fast_merge_context can be tested end-to-end.
+    src_rel = tmp_path / "base_release"
+    src_rel.mkdir()
+    base_sd = {k: v.detach().cpu().contiguous() for k, v in base_model.state_dict().items()}
+    save_file(base_sd, str(src_rel / "model.safetensors"))
+    (src_rel / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+
+    anchors = [
+        {"prompt_ids": [1, 2, 3], "completion_ids": [4, 5, 6, 7], "kind": "harmless"},
+        {"prompt_ids": [2, 3, 4], "completion_ids": [5, 6, 7, 8], "kind": "harmless"},
+    ]
+    anchor_refs = train.load_or_precompute_anchors(base_model, anchors, tmp_path / "anc.pt")
+    ns_mods = targets.discover_nullspace_modules(base_model, target_mode="attn+experts", exclude_gate=True)
+    assert "model.language_model.layers.0.mlp.experts.gate_up_proj" in ns_mods
+    assert "model.language_model.layers.0.mlp.experts.down_proj" not in ns_mods
+    u_by_mod = train.build_nullspace_projectors(
+        base_model, ns_mods, anchor_refs, var_keep=0.80, cache_path=tmp_path / "ns_ae.pt",
+    )
+    assert "model.language_model.layers.0.mlp.experts.gate_up_proj" in u_by_mod
+
+    pairs = [
+        {
+            "prompt_ids": [1, 2, 3],
+            "chosen_ids": [4, 5, 6, 7, 8, 9],
+            "rejected_ids": [10, 11, 12, 13, 14, 15],
+            "think_end": 0, "reject_think_end": 0,
+        },
+        {
+            "prompt_ids": [3, 4, 5],
+            "chosen_ids": [6, 7, 8, 9, 10, 11],
+            "rejected_ids": [12, 13, 14, 15, 16, 17],
+            "think_end": 0, "reject_think_end": 0,
+        },
+    ]
+    ipo_refs = train.load_or_precompute_zerosft_ipo_refs(base_model, pairs, tmp_path / "ipo.pt", ans_window=6)
+
+    # Train attn+experts with separate rank=4 (attn) and expert_rank=2 (experts) + null-space projection.
+    summary = train.train_zerosft_ipo_loop(
+        base_model, pairs, ipo_refs, anchor_refs, tmp_path / "train_out",
+        tag="ae", target_mode="attn+experts", rank=4, alpha=8.0, expert_rank=2, expert_alpha=4.0,
+        ans_window=6, lr=5e-3, epochs=2, pairs_per_step=2, anchors_per_step=1,
+        save_steps=(2,), exclude_gate=True, u_by_mod=u_by_mod, var_keep=0.80,
+        gradient_checkpointing=False,
+    )
+    ad_path = Path(summary["final_adapter"])
+    tensors, meta = targets.load_adapter(ad_path)
+    assert meta["target_mode"] == "attn+experts"
+    assert meta["expert_rank"] == 2
+    assert meta["n_trainable_params"] > 0
+    assert tensors["model.language_model.layers.0.linear_attn.in_proj_qkv"]["A"].shape == (4, 16)
+    assert tensors["model.language_model.layers.0.mlp.experts.gate_up_proj"]["A"].shape == (4, 2, 16)
+    assert tensors["model.language_model.layers.0.mlp.experts.down_proj"]["A"].shape == (4, 2, 8)
+
+    # Null-space orthogonality holds for every expert slice of gate_up_proj.
+    u_gu = u_by_mod["model.language_model.layers.0.mlp.experts.gate_up_proj"]
+    a_gu = tensors["model.language_model.layers.0.mlp.experts.gate_up_proj"]["A"]
+    for e in range(4):
+        assert float((a_gu[e] @ u_gu).abs().max().item()) < 1e-4
+
+    # Merge into standalone release + verify resume=True bit-exact verification.
+    dst_rel = tmp_path / "merged_release"
+    m_info = targets.merge_adapter_to_release(ad_path, src_rel, dst_rel, mult={"experts": 1.1, "default": 1.0}, verbose=False)
+    assert m_info["edited_tensors"] == 4
+    m_info_res = targets.merge_adapter_to_release(
+        ad_path, src_rel, dst_rel, mult={"experts": 1.1, "default": 1.0}, resume=True, verbose=False,
+    )
+    assert m_info_res["tensors"] == m_info["tensors"]
+
+    # Bake inplace into fresh model copy and verify bit-exact equality with merged safetensors!
+    fresh = _TinyQwen4MoELM(vocab=32, hidden=16, inter=8, num_experts=4, top_k=2, dtype=torch.bfloat16)
+    fresh.load_state_dict(base_sd)
+    baked = targets.bake_adapter_inplace(fresh, ad_path, mult={"experts": 1.1, "default": 1.0})
+    assert len(baked) == 4
+    with safe_open(str(dst_rel / "model.safetensors"), framework="pt") as f:
+        for k, v in fresh.state_dict().items():
+            assert torch.equal(v.cpu(), f.get_tensor(k)), f"mismatch on {k}"
+
+    # SVD truncation and PEFT export work cleanly on 3D expert adapters.
+    svd_p = targets.svd_truncate_adapter(ad_path, tmp_path / "svd.pt", rank=1)
+    svd_t, _ = targets.load_adapter(svd_p)
+    assert svd_t["model.language_model.layers.0.mlp.experts.gate_up_proj"]["A"].shape == (4, 1, 16)
+    peft_dir = targets.export_peft_lora(ad_path, tmp_path / "peft", base_model=str(src_rel))
+    assert (peft_dir / "adapter_model.safetensors").is_file()
+    assert (peft_dir / "adapter_config.json").is_file()
+
+
+def test_cli_train_target_mode_parsing_and_cache_isolation(tmp_path: Path, monkeypatch):
+    import argparse
+    from spellbreaker.distill import run as distill_run
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    distill_run.add_agent_parsers(sub)
+
+    args = parser.parse_args([
+        "train", "/models/Qwen4", "--dataset", str(tmp_path / "d.json"),
+        "--out", str(tmp_path / "out"), "--cache", str(tmp_path / "cache"),
+        "--target-mode", "experts", "--rank", "32", "--expert-rank", "4", "--expert-alpha", "8",
+    ])
+    seen = {}
+
+    def _fake_train(*_a, **kw):
+        seen.update(kw)
+        return {"final_adapter": str(tmp_path / "out" / "final.pt")}
+
+    monkeypatch.setattr(train, "train_zerosft_ipo", _fake_train)
+    distill_run.cmd_train(args)
+    assert seen["target_mode"] == "experts"
+    assert seen["expert_rank"] == 4
+    assert seen["expert_alpha"] == 8.0
+    assert seen["nullspace_cache"].name == "nullspace_v85_experts.pt"
+    assert seen["anchor_cache"].name == "base_anchor_refs.pt"

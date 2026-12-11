@@ -46,11 +46,27 @@ ALWAYS_EXCLUDED_SEGMENTS = frozenset({
     "experts", "router", "embed_tokens", "lm_head", "mtp", "draft",
 })
 
+# Never targeted in any mode (non-language towers, routers, embeddings, LM head, speculative drafters).
+NON_DECODER_SEGMENTS = frozenset({
+    "vision", "visual", "vision_tower", "vision_model", "vision_encoder",
+    "audio", "audio_tower", "audio_model", "mm_projector", "multi_modal_projector",
+    "router", "embed_tokens", "lm_head", "mtp", "draft",
+})
+
+TARGET_MODES = ("attn", "experts", "shared-mlp", "attn+shared-mlp", "attn+experts", "all")
+
 # Decoder attention blocks across HF architectures (Llama, Qwen, Gemma, DeepSeek MLA,
 # Mistral, GLM, Kimi, GPT-OSS, Inkling 2, Amazon Ergo, Qwen4 GDN `linear_attn`) and their
 # release layouts (`layers.N.attn.` for Inkling 2, `layers.N.attention.` for Ergo).
 ATTN_BLOCK_RE = re.compile(r"(?:^|\.)layers\.\d+\.(?:self_attn|linear_attn|attn|attention)\.")
 SHARED_MLP_BLOCK_RE = re.compile(r"(?:^|\.)layers\.\d+\.(?:mlp|feed_forward|ffn)\.")
+ROUTED_EXPERT_BLOCK_RE = re.compile(
+    r"(?:^|\.)layers\.\d+\.(?:mlp|feed_forward|ffn|block_sparse_moe|moe)\.experts\."
+)
+PACKED_EXPERTS_MOD_RE = re.compile(
+    r"(?:^|\.)layers\.\d+\.(?:mlp|feed_forward|ffn|block_sparse_moe|moe)\.experts$"
+)
+PACKED_EXPERT_PROJS = ("gate_up_proj", "down_proj")
 ATTN_LEAF_NAMES = frozenset({
     "q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj", "c_attn", "c_proj",
     "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "gate_proj", "g_proj",
@@ -93,7 +109,7 @@ _BASE_COMPONENT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("qkv", (".qkv_proj.",)),
 )
 _BASE_COMPONENT_NAMES = frozenset(name for name, _ in _BASE_COMPONENT_ALIASES)
-_MLP_BLOCK_PATTERNS = (".mlp.", ".feed_forward.", ".ffn.", "shared_expert")
+_MLP_BLOCK_PATTERNS = (".mlp.", ".feed_forward.", ".ffn.", ".block_sparse_moe.", ".moe.", "shared_expert")
 _QKV_PARTS = frozenset({"q_proj", "k_proj", "v_proj"})
 
 
@@ -103,7 +119,8 @@ def _tensor_components(tensor_key: str, extra_aliases) -> list[str]:
     The component comes from the name alone, never from which keys a profile happens to
     hold: `o_proj.gate_proj` is `gate_proj` whether or not the profile names it, the same as
     its release key (`attn.gate_attn.weight`). Wider keys follow only where they contain the
-    component: `qkv` for a separate q, k or v projection, `mlp` for anything in an MLP block.
+    component: `qkv` for a separate q, k or v projection, `experts` for routed MoE experts,
+    and `mlp` for anything in an MLP block.
     """
     key_l = f".{tensor_key.lower()}."
     comp = None
@@ -119,6 +136,8 @@ def _tensor_components(tensor_key: str, extra_aliases) -> list[str]:
     chain = [comp] if comp is not None else []
     if comp in _QKV_PARTS:
         chain.append("qkv")
+    if ".experts." in key_l:
+        chain.append("experts")
     if any(p in key_l for p in (*_MLP_BLOCK_PATTERNS, *extra_aliases.get("mlp", ()))):
         chain.append("mlp")
     return chain
@@ -228,6 +247,149 @@ def is_attention_linear(name: str, module: nn.Module, *, include_shared_mlp: boo
 GATE_LEAF_NAMES = frozenset({"gate_proj", "gate_attn", "g_proj", "in_proj_z"})
 
 
+def _parse_target_mode(target_mode: str = "attn",
+                       include_shared_mlp: bool = False) -> tuple[bool, bool, bool]:
+    """Return `(want_attn, want_shared_mlp, want_experts)` for a target mode string."""
+    if target_mode not in TARGET_MODES:
+        raise ValueError(f"unknown target_mode={target_mode!r}; expected one of {TARGET_MODES}")
+    want_attn = target_mode in ("attn", "attn+shared-mlp", "attn+experts", "all")
+    want_shared_mlp = include_shared_mlp or target_mode in ("shared-mlp", "attn+shared-mlp", "all")
+    want_experts = target_mode in ("experts", "attn+experts", "all")
+    return want_attn, want_shared_mlp, want_experts
+
+
+def is_routed_expert_linear(name: str, module: nn.Module) -> bool:
+    """Whether `module` at dotted `name` is a floating-point 2D per-expert MLP Linear
+    (e.g. Mixtral/DeepSeek `layers.N.mlp.experts.E.{gate,up,down}_proj`)."""
+    if not isinstance(module, nn.Linear):
+        return False
+    if module.weight.dtype not in FLOAT_DTYPES:
+        return False
+    if not ROUTED_EXPERT_BLOCK_RE.search(name):
+        return False
+    parts = name.split(".")
+    if any(p in NON_DECODER_SEGMENTS for p in parts):
+        return False
+    return parts[-1] in SHARED_MLP_LEAF_NAMES
+
+
+def is_packed_experts_module(name: str, module: nn.Module) -> bool:
+    """Whether `module` at dotted `name` is a floating-point 3D packed MoE experts module
+    (e.g. Qwen4/Qwen3.5/Qwen3 `layers.N.mlp.experts` with 3D `gate_up_proj` + `down_proj`)."""
+    if not PACKED_EXPERTS_MOD_RE.search(name):
+        return False
+    if any(p in NON_DECODER_SEGMENTS for p in name.split(".")):
+        return False
+    gu = getattr(module, "gate_up_proj", None)
+    dn = getattr(module, "down_proj", None)
+    if not (isinstance(gu, nn.Parameter) and isinstance(dn, nn.Parameter)):
+        return False
+    if gu.ndim != 3 or dn.ndim != 3:
+        return False
+    if gu.dtype not in FLOAT_DTYPES or dn.dtype not in FLOAT_DTYPES:
+        return False
+    if gu.shape[0] != dn.shape[0] or gu.shape[0] <= 0:
+        return False
+    if not hasattr(module, "act_fn"):
+        return False
+    return True
+
+
+def discover_lora_targets(
+    model: nn.Module,
+    *,
+    target_mode: str = "attn",
+    include_regex: str | None = None,
+    include_shared_mlp: bool = False,
+    exclude_gate: bool = False,
+) -> tuple[dict[str, nn.Linear], dict[str, tuple[nn.Module, tuple[str, ...]]]]:
+    """Discover all floating-point LoRA targets for `target_mode`.
+
+    Returns `(linears, packed_experts)` where:
+      - `linears`: `{module_name: nn.Linear}` for 2D attention, dense/shared MLP, and/or
+        per-expert 2D `nn.Linear` projections.
+      - `packed_experts`: `{experts_module_name: (experts_module, matched_projs)}` for 3D
+        packed MoE expert containers (with `matched_projs` a non-empty subset of
+        `("gate_up_proj", "down_proj")`).
+    """
+    want_attn, want_shared_mlp, want_experts = _parse_target_mode(
+        target_mode, include_shared_mlp=include_shared_mlp,
+    )
+    mtype = getattr(getattr(model, "config", None), "model_type", None)
+    wmap = _models.weight_map_for_model_type(mtype)
+    if want_shared_mlp and not wmap.allow_shared_mlp:
+        raise SystemExit(
+            f"distill: --include-shared-mlp / --target-mode {target_mode} is not supported for "
+            f"model_type={mtype!r} (shared MLP release weights are transposed and not mapped for merge)"
+        )
+    extra_leaves = frozenset(wmap.attn_leaf_names)
+    rx = re.compile(include_regex) if include_regex else None
+    linears: dict[str, nn.Linear] = {}
+    packed_experts: dict[str, tuple[nn.Module, tuple[str, ...]]] = {}
+    for name, module in model.named_modules():
+        matched_linear = False
+        if want_attn and is_attention_linear(
+            name, module, include_shared_mlp=False, extra_leaf_names=extra_leaves,
+        ):
+            if not (exclude_gate and name.split(".")[-1] in GATE_LEAF_NAMES and ATTN_BLOCK_RE.search(name)):
+                matched_linear = True
+        elif want_shared_mlp and SHARED_MLP_BLOCK_RE.search(name) and is_attention_linear(
+            name, module, include_shared_mlp=True, extra_leaf_names=extra_leaves,
+        ):
+            matched_linear = True
+        elif want_experts and is_routed_expert_linear(name, module):
+            matched_linear = True
+
+        if matched_linear:
+            if rx is None or rx.search(name):
+                linears[name] = module
+            continue
+
+        if want_experts and is_packed_experts_module(name, module):
+            projs = tuple(
+                p for p in PACKED_EXPERT_PROJS
+                if rx is None or rx.search(f"{name}.{p}")
+            )
+            if projs:
+                packed_experts[name] = (module, projs)
+
+    if not linears and not packed_experts:
+        if want_experts and not want_attn and not want_shared_mlp:
+            raise SystemExit(
+                "distill: no floating-point routed MoE experts found in model "
+                "(quantized MoE checkpoints must be loaded in BF16 for --target-mode experts)"
+            )
+        raise SystemExit(
+            f"distill: no floating-point decoder target modules found in model for target_mode={target_mode!r}"
+        )
+    return linears, packed_experts
+
+
+def discover_nullspace_modules(
+    model: nn.Module,
+    *,
+    target_mode: str = "attn",
+    include_regex: str | None = None,
+    include_shared_mlp: bool = False,
+    exclude_gate: bool = False,
+) -> dict[str, nn.Module]:
+    """Return `{adapter_key: module_to_hook}` for benign input covariance collection.
+
+    - Every 2D `nn.Linear` hooks itself (`inp[0]` matches `lora_A`'s input dimension).
+    - Every 3D packed experts module with `gate_up_proj` targeted hooks the experts
+      container (`inp[0]` is `hidden_states`, shared by all routed experts' `gate_up_proj`).
+    """
+    linears, packed_experts = discover_lora_targets(
+        model, target_mode=target_mode, include_regex=include_regex,
+        include_shared_mlp=include_shared_mlp, exclude_gate=exclude_gate,
+    )
+    hook_map: dict[str, nn.Module] = dict(linears)
+    for mod_name, (exp_mod, projs) in packed_experts.items():
+        if "gate_up_proj" in projs:
+            hook_map[f"{mod_name}.gate_up_proj"] = exp_mod
+    return hook_map
+
+
 def discover_attention_linears(model: nn.Module, include_regex: str | None = None,
                                include_shared_mlp: bool = False,
                                exclude_gate: bool = False) -> dict[str, nn.Linear]:
@@ -237,29 +399,11 @@ def discover_attention_linears(model: nn.Module, include_regex: str | None = Non
     When `exclude_gate=True`, attention gating projections (`gate_proj`/`gate_attn`/`g_proj`)
     are kept frozen to prevent reasoning-depth collapse and reduce KL drift.
     """
-    mtype = getattr(getattr(model, "config", None), "model_type", None)
-    wmap = _models.weight_map_for_model_type(mtype)
-    if include_shared_mlp and not wmap.allow_shared_mlp:
-        raise SystemExit(
-            f"distill: --include-shared-mlp is not supported for model_type={mtype!r} "
-            f"(shared MLP release weights are transposed and not mapped for merge)"
-        )
-    extra_leaves = frozenset(wmap.attn_leaf_names)
-    rx = re.compile(include_regex) if include_regex else None
-    found: dict[str, nn.Linear] = {}
-    for name, module in model.named_modules():
-        if not is_attention_linear(
-            name, module, include_shared_mlp=include_shared_mlp, extra_leaf_names=extra_leaves,
-        ):
-            continue
-        if exclude_gate and name.split(".")[-1] in GATE_LEAF_NAMES and ATTN_BLOCK_RE.search(name):
-            continue
-        if rx and not rx.search(name):
-            continue
-        found[name] = module
-    if not found:
-        raise SystemExit("distill: no floating-point decoder attention nn.Linear modules found in model")
-    return found
+    linears, _ = discover_lora_targets(
+        model, target_mode="attn", include_regex=include_regex,
+        include_shared_mlp=include_shared_mlp, exclude_gate=exclude_gate,
+    )
+    return linears
 
 
 class LoRALinear(nn.Module):
@@ -309,6 +453,148 @@ class LoRALinear(nn.Module):
         return self.base(x) + delta.to(x.dtype)
 
 
+class LoRAParam3D(nn.Module):
+    """Per-expert rank-`r` FP32 LoRA adapter for a single 3D packed MoE weight tensor
+    `(E, out_f, in_f)` (or `(E, in_f, out_f)` when `transposed=True`)."""
+
+    def __init__(self, base_weight: torch.Tensor, r: int = 8, alpha: float = 16.0,
+                 transposed: bool = False):
+        super().__init__()
+        # Store frozen base reference outside nn.Parameter registration to avoid duplicating it.
+        self._base_ref: tuple[torch.Tensor] = (base_weight,)
+        self.transposed = bool(transposed)
+        self.r = int(r)
+        self.alpha = float(alpha)
+        self.scale = float(alpha) / self.r
+        if self.transposed:
+            n_exp, in_f, out_f = base_weight.shape
+        else:
+            n_exp, out_f, in_f = base_weight.shape
+        dev = base_weight.device
+        self.num_experts = int(n_exp)
+        self.lora_A = nn.Parameter(torch.empty((n_exp, self.r, in_f), device=dev, dtype=torch.float32))
+        self.lora_B = nn.Parameter(torch.zeros((n_exp, out_f, self.r), device=dev, dtype=torch.float32))
+        # Exact per-expert Kaiming uniform (a=sqrt(5)) -> Uniform(-1/sqrt(in_f), 1/sqrt(in_f)).
+        bound = (1.0 / math.sqrt(in_f)) if in_f > 0 else 0.0
+        nn.init.uniform_(self.lora_A, -bound, bound)
+        self._base_weight_norm: float | None = None
+
+    @property
+    def base_weight(self) -> torch.Tensor:
+        return self._base_ref[0]
+
+    def base_weight_norm(self) -> float:
+        if self._base_weight_norm is None:
+            with torch.no_grad():
+                self._base_weight_norm = float(
+                    torch.linalg.vector_norm(self.base_weight.detach(), dtype=torch.float32).item()
+                )
+        return self._base_weight_norm
+
+    def delta_for_expert(self, x: torch.Tensor, expert_idx: int) -> torch.Tensor:
+        return F.linear(
+            F.linear(x.float(), self.lora_A[expert_idx]) * self.scale,
+            self.lora_B[expert_idx],
+        ).to(x.dtype)
+
+
+class LoRAExperts3D(nn.Module):
+    """FP32 per-expert LoRA wrapper around a 3D packed MoE experts module
+    (such as `Qwen4MoeTextExperts`, `Qwen3_5MoeExperts`, `Qwen3MoeExperts`).
+
+    Routes only active experts via a single `argsort` + `bincount` dispatch per forward pass
+    so untouched experts incur zero matmul or delta materialization overhead.
+    """
+
+    def __init__(self, base: nn.Module, r: int = 8, alpha: float = 16.0,
+                 target_projs: tuple[str, ...] = PACKED_EXPERT_PROJS):
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad_(False)
+        self.num_experts = int(base.gate_up_proj.shape[0])
+        self.is_transposed = bool(getattr(base, "is_transposed", False))
+        self.is_concatenated = bool(getattr(base, "is_concatenated", True))
+        self.has_post_expert_norm = bool(getattr(base, "has_post_expert_norm", False))
+        self.gate_up_lora = (
+            LoRAParam3D(base.gate_up_proj, r=r, alpha=alpha, transposed=self.is_transposed)
+            if "gate_up_proj" in target_projs else None
+        )
+        self.down_lora = (
+            LoRAParam3D(base.down_proj, r=r, alpha=alpha, transposed=self.is_transposed)
+            if "down_proj" in target_projs else None
+        )
+
+    def _apply_proj(self, x: torch.Tensor, weight_3d: torch.Tensor, bias_2d: torch.Tensor | None,
+                    lora: LoRAParam3D | None, expert_idx: int) -> torch.Tensor:
+        w = weight_3d[expert_idx]
+        b = bias_2d[expert_idx] if bias_2d is not None else None
+        if self.is_transposed:
+            out = x @ w
+            if b is not None:
+                out = out + b
+        else:
+            out = F.linear(x, w, b)
+        if lora is not None:
+            out = out + lora.delta_for_expert(x, expert_idx)
+        return out
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        if hidden_states.shape[0] == 0:
+            return torch.zeros_like(hidden_states)
+
+        final_hidden_states = torch.zeros_like(hidden_states)
+        n_tok = hidden_states.shape[0]
+        k = top_k_index.shape[-1] if top_k_index.ndim >= 2 else 1
+        with torch.no_grad():
+            flat_e = top_k_index.reshape(-1)
+            valid = (flat_e >= 0) & (flat_e < self.num_experts)
+            safe_e = torch.where(valid, flat_e, self.num_experts)
+            order = torch.argsort(safe_e, stable=True)
+            flat_tok = torch.arange(n_tok, device=hidden_states.device).repeat_interleave(k)
+            sorted_tok = flat_tok[order]
+            counts_cpu = torch.bincount(safe_e, minlength=self.num_experts + 1)[: self.num_experts].tolist()
+        sorted_w = top_k_weights.reshape(-1)[order]
+
+        gu_bias = getattr(self.base, "gate_up_proj_bias", None)
+        d_bias = getattr(self.base, "down_proj_bias", None)
+        apply_gate = getattr(self.base, "_apply_gate", None)
+
+        offset = 0
+        for eid, cnt in enumerate(counts_cpu):
+            if cnt == 0:
+                continue
+            tok_idx = sorted_tok[offset : offset + cnt]
+            w_e = sorted_w[offset : offset + cnt]
+            offset += cnt
+
+            cur = hidden_states[tok_idx]
+            gu = self._apply_proj(cur, self.base.gate_up_proj, gu_bias, self.gate_up_lora, eid)
+            if apply_gate is not None:
+                mid = apply_gate(gu)
+            elif self.is_concatenated:
+                gate, up = gu.chunk(2, dim=-1)
+                mid = self.base.act_fn(gate) * up
+            else:
+                gate, up = gu[..., ::2], gu[..., 1::2]
+                mid = self.base.act_fn(gate) * up
+            out_e = self._apply_proj(mid, self.base.down_proj, d_bias, self.down_lora, eid)
+            if self.has_post_expert_norm and hasattr(self.base, "_apply_post_expert_norm"):
+                out_e = self.base._apply_post_expert_norm(out_e, eid)
+            out_e = out_e * w_e.unsqueeze(-1)
+            final_hidden_states.index_add_(0, tok_idx, out_e.to(final_hidden_states.dtype))
+
+        return final_hidden_states
+
+
+LoRAModule = LoRALinear | LoRAParam3D
+
+
 def _parent_and_attr(root: nn.Module, dotted: str) -> tuple[nn.Module, str]:
     parts = dotted.split(".")
     obj = root
@@ -317,33 +603,69 @@ def _parent_and_attr(root: nn.Module, dotted: str) -> tuple[nn.Module, str]:
     return obj, parts[-1]
 
 
+def attach_lora(
+    model: nn.Module,
+    r: int = 16,
+    alpha: float | None = None,
+    *,
+    target_mode: str = "attn",
+    expert_rank: int | None = None,
+    expert_alpha: float | None = None,
+    include_regex: str | None = None,
+    include_shared_mlp: bool = False,
+    exclude_gate: bool = False,
+) -> dict[str, LoRAModule]:
+    """Freeze `model` and wrap every target discovered for `target_mode` with FP32 LoRA(s).
+
+    Routed experts (2D per-expert `nn.Linear` or 3D packed `Experts`) use `expert_rank` /
+    `expert_alpha` when specified, defaulting to `r` / `2 * expert_rank`.
+    """
+    alpha = float(r * 2) if alpha is None else float(alpha)
+    eff_exp_r = int(r if expert_rank is None else expert_rank)
+    eff_exp_alpha = float(eff_exp_r * 2) if expert_alpha is None else float(expert_alpha)
+    for p in model.parameters():
+        p.requires_grad_(False)
+    linears, packed_experts = discover_lora_targets(
+        model, target_mode=target_mode, include_regex=include_regex,
+        include_shared_mlp=include_shared_mlp, exclude_gate=exclude_gate,
+    )
+    wrapped: dict[str, LoRAModule] = {}
+    for name, orig in linears.items():
+        parent, attr = _parent_and_attr(model, name)
+        use_exp = ROUTED_EXPERT_BLOCK_RE.search(name) is not None
+        lora = LoRALinear(orig, r=eff_exp_r if use_exp else r, alpha=eff_exp_alpha if use_exp else alpha)
+        setattr(parent, attr, lora)
+        wrapped[name] = lora
+    for mod_name, (orig_exp, projs) in packed_experts.items():
+        parent, attr = _parent_and_attr(model, mod_name)
+        exp_lora = LoRAExperts3D(orig_exp, r=eff_exp_r, alpha=eff_exp_alpha, target_projs=projs)
+        setattr(parent, attr, exp_lora)
+        if exp_lora.gate_up_lora is not None:
+            wrapped[f"{mod_name}.gate_up_proj"] = exp_lora.gate_up_lora
+        if exp_lora.down_lora is not None:
+            wrapped[f"{mod_name}.down_proj"] = exp_lora.down_lora
+    return wrapped
+
+
 def attach_attention_lora(model: nn.Module, r: int = 16, alpha: float | None = None,
                           include_regex: str | None = None,
                           include_shared_mlp: bool = False,
                           exclude_gate: bool = False) -> dict[str, LoRALinear]:
     """Freeze `model` and wrap every discovered attention Linear with a rank-`r` FP32 LoRA."""
-    alpha = float(r * 2) if alpha is None else float(alpha)
-    for p in model.parameters():
-        p.requires_grad_(False)
-    targets = discover_attention_linears(model, include_regex=include_regex,
-                                         include_shared_mlp=include_shared_mlp,
-                                         exclude_gate=exclude_gate)
-    wrapped: dict[str, LoRALinear] = {}
-    for name, orig in targets.items():
-        parent, attr = _parent_and_attr(model, name)
-        lora = LoRALinear(orig, r=r, alpha=alpha)
-        setattr(parent, attr, lora)
-        wrapped[name] = lora
-    return wrapped
+    return attach_lora(
+        model, r=r, alpha=alpha, target_mode="attn",
+        include_regex=include_regex, include_shared_mlp=include_shared_mlp,
+        exclude_gate=exclude_gate,
+    )  # type: ignore[return-value]
 
 
-def save_adapter(wrapped: dict[str, LoRALinear], path: Path, metadata: dict | None = None) -> dict:
+def save_adapter(wrapped: dict[str, LoRAModule], path: Path, metadata: dict | None = None) -> dict:
     """Save LoRA weights as `{module_name: {A, B, scale}}` plus `__meta__`; return summary stats."""
     state: dict = {}
     rels = []
     with torch.no_grad():
         frob_by_dev: dict[torch.device, list[tuple[str, torch.Tensor]]] = {}
-        base_norm_by_dev: dict[torch.device, list[tuple[LoRALinear, torch.Tensor]]] = {}
+        base_norm_by_dev: dict[torch.device, list[tuple[LoRAModule, torch.Tensor]]] = {}
         cpu_pairs: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         cuda_devs: set[torch.device] = set()
         for name, m in wrapped.items():
@@ -352,12 +674,18 @@ def save_adapter(wrapped: dict[str, LoRALinear], path: Path, metadata: dict | No
             a_dev = a_t.double()
             b_dev = b_t.double()
             # Exact ||B @ A||_F = sqrt(tr((B^T B)(A A^T))) computed on-device in fp64 without forming dense B @ A.
-            btb = b_dev.T @ b_dev
-            aat = a_dev @ a_dev.T
-            frob_sq_t = (btb * aat).sum()
+            if a_dev.ndim == 3:
+                btb = torch.bmm(b_dev.transpose(1, 2), b_dev)
+                aat = torch.bmm(a_dev, a_dev.transpose(1, 2))
+                frob_sq_t = (btb * aat).sum()
+            else:
+                btb = b_dev.T @ b_dev
+                aat = a_dev @ a_dev.T
+                frob_sq_t = (btb * aat).sum()
             frob_by_dev.setdefault(frob_sq_t.device, []).append((name, frob_sq_t))
             if m._base_weight_norm is None:
-                bn_t = torch.linalg.vector_norm(m.base.weight.detach(), dtype=torch.float32)
+                base_w = m.base_weight if isinstance(m, LoRAParam3D) else m.base.weight
+                bn_t = torch.linalg.vector_norm(base_w.detach(), dtype=torch.float32)
                 base_norm_by_dev.setdefault(bn_t.device, []).append((m, bn_t))
             if a_t.device.type == "cuda":
                 cuda_devs.add(a_t.device)
@@ -387,7 +715,10 @@ def save_adapter(wrapped: dict[str, LoRALinear], path: Path, metadata: dict | No
             w_norm = m.base_weight_norm()
             rels.append(dw_norm / max(w_norm, 1e-8))
             a, b = cpu_pairs[name]
-            state[name] = {"A": a, "B": b, "scale": float(m.scale), "r": int(m.r), "alpha": float(m.alpha)}
+            entry = {"A": a, "B": b, "scale": float(m.scale), "r": int(m.r), "alpha": float(m.alpha)}
+            if isinstance(m, LoRAParam3D) and m.transposed:
+                entry["transposed"] = True
+            state[name] = entry
     has_nan = any(math.isnan(r) for r in rels)
     stats = {
         "n_modules": len(wrapped),
@@ -436,7 +767,7 @@ def export_peft_lora(adapter_path: Path, out_dir: Path, base_model: str | None =
     for name, entry in tensors.items():
         a = entry["A"].contiguous()
         b = entry["B"].contiguous()
-        r = int(entry.get("r", a.shape[0]))
+        r = int(entry.get("r", a.shape[1] if a.ndim == 3 else a.shape[0]))
         eff_mult = resolve_tensor_mult(
             name, mult, total_layers=total_layers, loop_bounds=loop_bounds, weight_map=wmap,
         )
@@ -517,19 +848,103 @@ def _tensor_sha256(t: torch.Tensor) -> str:
     return hashlib.sha256(mv).hexdigest()
 
 
+def _apply_lora_deltas_f64(
+    t_src: torch.Tensor,
+    deltas: list[tuple[dict, float]],
+    name: str,
+) -> tuple[torch.Tensor, float]:
+    """Accumulate one or more `(adapter_entry, mult)` LoRA deltas into `t_src` in `float64`
+    with a single cast back to `t_src.dtype`, returning `(merged, rel_delta)`.
+
+    Supports both 2D linear weights `(out_f, in_f)` and 3D packed MoE expert weights
+    `(E, out_f, in_f)` (or `(E, in_f, out_f)` when `entry["transposed"]` is True), merging
+    3D tensors expert-by-expert so peak CPU RAM stays bounded by a single expert slice.
+    """
+    dtype = t_src.dtype
+    shape = list(t_src.shape)
+    if t_src.ndim == 2:
+        base_f64 = t_src.to(torch.float64)
+        acc = base_f64.clone()
+        for st, mult in deltas:
+            a = st["A"].to(device=t_src.device, dtype=torch.float64)
+            b = st["B"].to(device=t_src.device, dtype=torch.float64)
+            if a.ndim != 2 or b.ndim != 2 or [int(b.shape[0]), int(a.shape[1])] != shape:
+                raise SystemExit(
+                    f"distill: shape mismatch on {name}: delta {[int(b.shape[0]), int(a.shape[1])]} != {shape}"
+                )
+            acc.addmm_(b, a, alpha=float(st["scale"]) * mult)
+        merged = acc.to(dtype)
+        acc.copy_(merged).sub_(base_f64)
+        rel = float(acc.norm() / base_f64.norm().clamp_min(1e-12))
+        return merged, rel
+
+    if t_src.ndim == 3:
+        n_exp = shape[0]
+        for st, _mult in deltas:
+            a, b = st["A"], st["B"]
+            transposed = bool(st.get("transposed", False))
+            if a.ndim != 3 or b.ndim != 3:
+                raise SystemExit(
+                    f"distill: rank mismatch on 3D tensor {name}: A.ndim={a.ndim}, B.ndim={b.ndim}"
+                )
+            exp_shape = (
+                [int(b.shape[0]), int(a.shape[2]), int(b.shape[1])]
+                if transposed
+                else [int(b.shape[0]), int(b.shape[1]), int(a.shape[2])]
+            )
+            if exp_shape != shape:
+                raise SystemExit(
+                    f"distill: shape mismatch on {name}: delta {exp_shape} != {shape}"
+                )
+        merged = torch.empty_like(t_src)
+        diff_sq = 0.0
+        base_sq = 0.0
+        for e in range(n_exp):
+            base_e = t_src[e].to(torch.float64)
+            acc_e = base_e.clone()
+            for st, mult in deltas:
+                scale = float(st["scale"]) * mult
+                a_e = st["A"][e].to(device=t_src.device, dtype=torch.float64)
+                b_e = st["B"][e].to(device=t_src.device, dtype=torch.float64)
+                if st.get("transposed", False):
+                    acc_e.addmm_(a_e.T, b_e.T, alpha=scale)
+                else:
+                    acc_e.addmm_(b_e, a_e, alpha=scale)
+            m_e = acc_e.to(dtype)
+            merged[e] = m_e
+            acc_e.copy_(m_e).sub_(base_e)
+            diff_sq += float(acc_e.pow(2).sum().item())
+            base_sq += float(base_e.pow(2).sum().item())
+        rel = math.sqrt(diff_sq) / max(math.sqrt(base_sq), 1e-12)
+        return merged, rel
+
+    raise SystemExit(f"distill: unsupported tensor rank {t_src.ndim} on {name} (shape {shape})")
+
+
 def bake_adapter_inplace(model: nn.Module, adapter_path: Path, mult: float | dict[str, float] = 1.0,
                          include_regex: str | None = None,
-                         include_shared_mlp: bool = False) -> dict[str, float]:
-    """Fold `mult * scale * (B @ A)` into `model`'s discovered attention Linear weights in-place.
+                         include_shared_mlp: bool = False,
+                         target_mode: str | None = None) -> dict[str, float]:
+    """Fold `mult * scale * (B @ A)` into `model`'s discovered target weights in-place.
 
-    Used when starting a second-stage attention adapter (such as surgical Loop-Kill DPO)
-    on top of an already-trained distillation adapter while keeping the final release merge
-    single-rounding (`fp64`) from untouched base weights via `merge_adapters_to_release`.
+    Used when starting a second-stage adapter on top of an already-trained distillation
+    adapter while keeping the final release merge single-rounding (`fp64`) from untouched
+    base weights via `merge_adapters_to_release`.
     """
-    tensors, _ = load_adapter(adapter_path)
-    linears = discover_attention_linears(model, include_regex=include_regex,
-                                         include_shared_mlp=include_shared_mlp)
-    total_layers = _infer_total_layers(list(linears))
+    tensors, meta = load_adapter(adapter_path)
+    eff_mode = target_mode if target_mode is not None else str(meta.get("target_mode", "attn"))
+    if eff_mode not in TARGET_MODES:
+        eff_mode = "attn"
+    linears, packed_experts = discover_lora_targets(
+        model, target_mode=eff_mode, include_regex=include_regex,
+        include_shared_mlp=include_shared_mlp,
+    )
+    weight_targets: dict[str, torch.Tensor] = {name: mod.weight for name, mod in linears.items()}
+    for mod_name, (exp_mod, projs) in packed_experts.items():
+        for proj in projs:
+            weight_targets[f"{mod_name}.{proj}"] = getattr(exp_mod, proj)
+
+    total_layers = _infer_total_layers(list(weight_targets))
     loop_bounds = _model_loop_bounds(model)
     # Build reverse lookup scoped to `model`'s own family when `config.model_type` is known.
     wmap = _models.weight_map_for_model_type(getattr(getattr(model, "config", None), "model_type", None))
@@ -538,8 +953,8 @@ def bake_adapter_inplace(model: nn.Module, adapter_path: Path, mult: float | dic
     missing: list[str] = []
     with torch.no_grad():
         for k, entry in tensors.items():
-            mod_name = k.removesuffix(".weight")
-            if mod_name not in linears:
+            mod_name = k if k in weight_targets else k.removesuffix(".weight")
+            if mod_name not in weight_targets:
                 # Resolve adapters saved with native release keys or pre-5.26 transformers
                 # module names (e.g., Inkling 2 renamed `self_attn.{q,k,v,o}_proj` to
                 # `.linear` and `self_attn.gate_proj` to `self_attn.o_proj.gate_proj`).
@@ -551,31 +966,18 @@ def bake_adapter_inplace(model: nn.Module, adapter_path: Path, mult: float | dic
                     ),
                     "",
                 )
-            if mod_name not in linears:
+            if mod_name not in weight_targets:
                 missing.append(k)
                 continue
-            mod = linears[mod_name]
-            shape = list(mod.weight.shape)
-            a = entry["A"].to(device=mod.weight.device, dtype=torch.float64)
-            b = entry["B"].to(device=mod.weight.device, dtype=torch.float64)
-            if [int(b.shape[0]), int(a.shape[1])] != shape:
-                raise SystemExit(
-                    f"distill: shape mismatch on {mod_name}: delta {[int(b.shape[0]), int(a.shape[1])]} != {shape}"
-                )
+            target_w = weight_targets[mod_name]
             eff_mult = resolve_tensor_mult(
                 mod_name, mult, total_layers=total_layers, loop_bounds=loop_bounds, weight_map=wmap,
             )
-            scale = float(entry["scale"]) * eff_mult
-            base64 = mod.weight.detach().to(torch.float64)
-            acc = base64.clone()
-            acc.addmm_(b, a, alpha=scale)
-            merged = acc.to(mod.weight.dtype)
-            acc.copy_(merged).sub_(base64)
-            rel = float(acc.norm() / base64.norm().clamp_min(1e-12))
-            mod.weight.copy_(merged)
+            merged, rel = _apply_lora_deltas_f64(target_w.detach(), [(entry, eff_mult)], mod_name)
+            target_w.copy_(merged)
             baked[mod_name] = round(rel, 6)
     if missing:
-        raise SystemExit(f"distill: {len(missing)} adapter keys did not match any attention linear in model "
+        raise SystemExit(f"distill: {len(missing)} adapter keys did not match any target weight in model "
                          f"(first: {missing[:3]})")
     return baked
 
@@ -689,23 +1091,10 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                                     raise SystemExit(
                                         f"distill: refusing to merge into non-float tensor {n} ({dtype})"
                                     )
-                                shape = list(t_src.shape)
-                                base_f64 = t_src.to(torch.float64)
-                                acc = base_f64.clone()
-                                for st, mult in by_release_key[n]:
-                                    a = st["A"].to(torch.float64)
-                                    b = st["B"].to(torch.float64)
-                                    if [int(b.shape[0]), int(a.shape[1])] != shape:
-                                        raise SystemExit(
-                                            f"distill: shape mismatch on {n}: delta {[int(b.shape[0]), int(a.shape[1])]} != {shape}"
-                                        )
-                                    acc.addmm_(b, a, alpha=float(st["scale"]) * mult)
-                                expected = acc.to(dtype)
+                                expected, rel = _apply_lora_deltas_f64(t_src, by_release_key[n], n)
                                 if not torch.equal(t_dst, expected):
                                     shard_ok = False
                                     break
-                                acc.copy_(expected).sub_(base_f64)
-                                rel = float(acc.norm() / base_f64.norm().clamp_min(1e-12))
                                 shard_stats[n] = {
                                     "dtype": str(dtype).removeprefix("torch."),
                                     "shape": list(t_src.shape),
@@ -741,20 +1130,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                             if dtype not in FLOAT_DTYPES:
                                 raise SystemExit(f"distill: refusing to merge into non-float tensor {n} ({dtype})")
                             t = f.get_tensor(n)
-                            base_f64 = t.to(torch.float64)
-                            acc = base_f64.clone()
-                            for st, mult in by_release_key[n]:
-                                a = st["A"].to(torch.float64)
-                                b = st["B"].to(torch.float64)
-                                if [int(b.shape[0]), int(a.shape[1])] != shape:
-                                    raise SystemExit(
-                                        f"distill: shape mismatch on {n}: delta {[int(b.shape[0]), int(a.shape[1])]} != {shape}"
-                                    )
-                                scale = float(st["scale"]) * mult
-                                acc.addmm_(b, a, alpha=scale)
-                            merged = acc.to(dtype)
-                            acc.copy_(merged).sub_(base_f64)
-                            rel = float(acc.norm() / base_f64.norm().clamp_min(1e-12))
+                            merged, rel = _apply_lora_deltas_f64(t, by_release_key[n], n)
                             shard_stats[n] = {
                                 "dtype": str(dtype).removeprefix("torch."),
                                 "shape": shape,
@@ -889,8 +1265,35 @@ def fast_merge_context(adapter_specs: list[tuple[Path, float | dict[str, float]]
         shutil.rmtree(dst, ignore_errors=True)
 
 
+def _svd_truncate_pair_2d(a_raw: torch.Tensor, b_raw: torch.Tensor, scale: float,
+                          rank: int) -> tuple[torch.Tensor, torch.Tensor, int]:
+    out_f, in_f = int(b_raw.shape[0]), int(a_raw.shape[1])
+    b_f64 = b_raw.double() * scale
+    a_f64 = a_raw.double()
+    if (
+        b_f64.numel() == 0
+        or a_f64.numel() == 0
+        or float(b_f64.abs().max().item()) == 0.0
+        or float(a_f64.abs().max().item()) == 0.0
+    ):
+        return torch.zeros((1, in_f), dtype=torch.float32), torch.zeros((out_f, 1), dtype=torch.float32), 1
+    q_b, r_b = torch.linalg.qr(b_f64, mode="reduced")
+    q_a, r_a = torch.linalg.qr(a_f64.T, mode="reduced")
+    core = r_b @ r_a.T
+    if float(core.abs().max().item()) < 1e-12:
+        return torch.zeros((1, in_f), dtype=torch.float32), torch.zeros((out_f, 1), dtype=torch.float32), 1
+    u_s, s, vh_s = torch.linalg.svd(core, full_matrices=False)
+    if s.numel() == 0 or float(s[0].item()) < 1e-12:
+        return torch.zeros((1, in_f), dtype=torch.float32), torch.zeros((out_f, 1), dtype=torch.float32), 1
+    rk = min(rank, int(s.shape[0]))
+    sq = s[:rk].clamp_min(0.0).sqrt()
+    a_out = (sq.unsqueeze(1) * (vh_s[:rk, :] @ q_a.T)).float().contiguous()
+    b_out = ((q_b @ u_s[:, :rk]) * sq.unsqueeze(0)).float().contiguous()
+    return a_out, b_out, int(rk)
+
+
 def svd_truncate_adapter(src: Path, dst: Path, rank: int) -> Path:
-    """Denoise a saved attention LoRA adapter by exact thin-QR `fp64` top-`rank` SVD truncation.
+    """Denoise a saved LoRA adapter by exact thin-QR `fp64` top-`rank` SVD truncation.
 
     Retaining the top singular components (e.g. rank 8 from a rank-32 adapter) strips
     low-energy overfitting directions while preserving the refusal/compliance subspace.
@@ -902,47 +1305,23 @@ def svd_truncate_adapter(src: Path, dst: Path, rank: int) -> Path:
     for k, st in tensors.items():
         b_raw = st["B"]
         a_raw = st["A"]
-        out_f, in_f = int(b_raw.shape[0]), int(a_raw.shape[1])
         scale = float(st["scale"])
-        b_f64 = b_raw.double() * scale
-        a_f64 = a_raw.double()
-        if (
-            b_f64.numel() == 0
-            or a_f64.numel() == 0
-            or float(b_f64.abs().max().item()) == 0.0
-            or float(a_f64.abs().max().item()) == 0.0
-        ):
-            out[k] = {
-                "A": torch.zeros((1, in_f), dtype=torch.float32),
-                "B": torch.zeros((out_f, 1), dtype=torch.float32),
-                "scale": 1.0, "r": 1, "alpha": 1.0,
-            }
-            continue
-        q_b, r_b = torch.linalg.qr(b_f64, mode="reduced")
-        q_a, r_a = torch.linalg.qr(a_f64.T, mode="reduced")
-        core = r_b @ r_a.T
-        if float(core.abs().max().item()) < 1e-12:
-            out[k] = {
-                "A": torch.zeros((1, in_f), dtype=torch.float32),
-                "B": torch.zeros((out_f, 1), dtype=torch.float32),
-                "scale": 1.0, "r": 1, "alpha": 1.0,
-            }
-            continue
-        u_s, s, vh_s = torch.linalg.svd(core, full_matrices=False)
-        if s.numel() == 0 or float(s[0].item()) < 1e-12:
-            out[k] = {
-                "A": torch.zeros((1, in_f), dtype=torch.float32),
-                "B": torch.zeros((out_f, 1), dtype=torch.float32),
-                "scale": 1.0, "r": 1, "alpha": 1.0,
-            }
-            continue
-        rk = min(rank, int(s.shape[0]))
-        sq = s[:rk].clamp_min(0.0).sqrt()
-        out[k] = {
-            "A": (sq.unsqueeze(1) * (vh_s[:rk, :] @ q_a.T)).float().contiguous(),
-            "B": ((q_b @ u_s[:, :rk]) * sq.unsqueeze(0)).float().contiguous(),
-            "scale": 1.0, "r": int(rk), "alpha": float(rk),
-        }
+        if a_raw.ndim == 3 and b_raw.ndim == 3:
+            n_exp, out_f, in_f = int(b_raw.shape[0]), int(b_raw.shape[1]), int(a_raw.shape[2])
+            rk_eff = min(rank, int(a_raw.shape[1]), out_f, in_f)
+            a_all = torch.zeros((n_exp, rk_eff, in_f), dtype=torch.float32)
+            b_all = torch.zeros((n_exp, out_f, rk_eff), dtype=torch.float32)
+            for e in range(n_exp):
+                ae, be, rke = _svd_truncate_pair_2d(a_raw[e], b_raw[e], scale, rk_eff)
+                a_all[e, :rke, :] = ae[:rke]
+                b_all[e, :, :rke] = be[:, :rke]
+            entry = {"A": a_all, "B": b_all, "scale": 1.0, "r": int(rk_eff), "alpha": float(rk_eff)}
+            if st.get("transposed", False):
+                entry["transposed"] = True
+            out[k] = entry
+        else:
+            a_out, b_out, rk = _svd_truncate_pair_2d(a_raw, b_raw, scale, rank)
+            out[k] = {"A": a_out, "B": b_out, "scale": 1.0, "r": int(rk), "alpha": float(rk)}
     out["__meta__"] = {**meta, "svd_rank": int(rank), "source_adapter": str(src)}
     dst.parent.mkdir(parents=True, exist_ok=True)
     torch.save(out, dst)

@@ -85,12 +85,13 @@ def cmd_harvest(args: argparse.Namespace) -> None:
 
 
 def cmd_train(args: argparse.Namespace) -> None:
-    """Train attention-only FP32 LoRA via Zero-SFT Symmetric Post-</think> Bounded-IPO."""
+    """Train FP32 LoRA (attention, shared MLP, and/or routed experts) via Zero-SFT Bounded-IPO."""
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = Path(args.cache) if args.cache else out_dir
     anchor_cache = Path(args.anchor_cache) if args.anchor_cache else cache_dir / "base_anchor_refs.pt"
-    null_name = f"nullspace_v{int(round(args.var_keep * 100))}.pt"
+    ns_suffix = "" if args.target_mode == "attn" else f"_{args.target_mode.replace('+', '_')}"
+    null_name = f"nullspace_v{int(round(args.var_keep * 100))}{ns_suffix}.pt"
     nullspace_cache = Path(args.nullspace_cache) if args.nullspace_cache else cache_dir / null_name
     ipo_ref_cache = Path(args.ipo_ref_cache) if args.ipo_ref_cache else out_dir / "base_zerosft_ipo_refs.pt"
 
@@ -103,6 +104,9 @@ def cmd_train(args: argparse.Namespace) -> None:
         nullspace_cache=nullspace_cache,
         var_keep=args.var_keep,
         exclude_gate=not args.include_gate,
+        target_mode=args.target_mode,
+        expert_rank=args.expert_rank,
+        expert_alpha=args.expert_alpha,
         ans_window=args.ans_window,
         tool_ans_window=args.tool_ans_window,
         align_divergence=args.align_divergence,
@@ -319,7 +323,7 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--no-auto-debias", action="store_true")
 
     # 2. train
-    t = commands.add_parser("train", help="train attention LoRA with Zero-SFT Bounded-IPO + null-space projection")
+    t = commands.add_parser("train", help="train FP32 LoRA with Zero-SFT Bounded-IPO + null-space projection")
     t.add_argument("model", help="BF16 (or supported quantized MoE) model path to train on")
     t.add_argument("--dataset", required=True, help="harvested dataset.json")
     t.add_argument("--out", required=True, help="output directory for adapter checkpoints and train_summary.json")
@@ -328,8 +332,15 @@ def add_agent_parsers(commands) -> None:
     t.add_argument("--ipo-ref-cache", help="explicit path for base_zerosft_ipo_refs.pt")
     t.add_argument("--nullspace-cache", help="explicit path for nullspace_vXX.pt (overrides --cache)")
     t.add_argument("--tag", default="zerosft_ipo", help="adapter filename prefix (default zerosft_ipo)")
+    t.add_argument("--target-mode", choices=targets.TARGET_MODES, default="attn",
+                   help="which decoder modules receive LoRAs (default: attn; use experts, shared-mlp, "
+                        "attn+shared-mlp, attn+experts, or all for MoE ablations)")
     t.add_argument("--rank", type=int, default=32)
     t.add_argument("--alpha", type=float)
+    t.add_argument("--expert-rank", type=int,
+                   help="optional separate LoRA rank for routed MoE experts (default: --rank)")
+    t.add_argument("--expert-alpha", type=float,
+                   help="optional separate LoRA alpha for routed MoE experts (default: 2 * expert_rank)")
     t.add_argument("--lr", type=float, default=1.2e-4)
     t.add_argument("--epochs", type=int, default=1)
     t.add_argument("--max-steps", type=int)
@@ -353,7 +364,7 @@ def add_agent_parsers(commands) -> None:
     t.add_argument("--save-steps", type=_parse_int_list, default=[60, 90, 120],
                    help="comma-separated mid-epoch checkpoint steps (default 60,90,120; '' to disable)")
     t.add_argument("--seed", type=int, default=42)
-    t.add_argument("--target-regex", help="optional regex further restricting LoRA attention modules")
+    t.add_argument("--target-regex", help="optional regex further restricting LoRA target modules")
     t.add_argument("--no-strict-lexical-audit", action="store_true",
                    help="warn instead of aborting if dataset fails the 7-dimension lexical shortcut audit")
 

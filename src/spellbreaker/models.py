@@ -1552,6 +1552,9 @@ def map_to_release_keys(adapter_keys: list[str], release_keys: set[str],
     mapped: dict[str, str] = {}
     missing: list[str] = []
     for k in adapter_keys:
+        if k in release_keys:
+            mapped[k] = k
+            continue
         w_name = k if k.endswith(".weight") else f"{k}.weight"
         if w_name in release_keys:
             mapped[k] = w_name
@@ -1563,13 +1566,15 @@ def map_to_release_keys(adapter_keys: list[str], release_keys: set[str],
             continue
         # Prefix normalization (e.g. `language_model.model.layers...` vs `model.layers...` vs `layers...`)
         candidates = []
-        for pref in ("model.language_model.", "language_model.model.", "language_model.", "model."):
-            if w_name.startswith(pref):
-                tail = w_name[len(pref):]
-                for add in ("", "model.", "language_model.", "model.language_model."):
-                    cand = add + tail
-                    if cand in release_keys:
-                        candidates.append(cand)
+        probe_names = (w_name, k) if w_name != k else (w_name,)
+        for probe in probe_names:
+            for pref in ("model.language_model.", "language_model.model.", "language_model.", "model."):
+                if probe.startswith(pref):
+                    tail = probe[len(pref):]
+                    for add in ("", "model.", "language_model.", "model.language_model."):
+                        cand = add + tail
+                        if cand in release_keys:
+                            candidates.append(cand)
         unique = sorted(set(candidates))
         if len(unique) == 1:
             mapped[k] = unique[0]
