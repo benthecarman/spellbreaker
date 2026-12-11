@@ -58,6 +58,8 @@ and verified byte-identical in `merge_manifest.json`.
 
 ```bash
 # 1. Round-1 harvest (main pairs + verbatim base anchors + copyright/tool slices)
+#    Optional: pass `--seed-model /models/Base-abliterated` (disposable same-tokenizer
+#    abliterated checkpoint) when system-prompt harvesting leaves `meta["thin_categories"]`.
 uv run spellbreaker harvest /models/Base \
   --out runs/r1/dataset.json \
   --include-copyright --extra-prompts tools_and_media.jsonl
