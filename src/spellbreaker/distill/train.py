@@ -339,12 +339,14 @@ class _NullspaceCollector:
         headroom remains, spilling cleanly to CPU otherwise.
       - Multi-GPU parallel CUDA `fp64` `torch.linalg.eigh` (cuSOLVER) with automatic CPU fallback."""
 
-    def __init__(self, linears: dict[str, nn.Linear], *, vram_margin_bytes: int = int(8 * 1024**3)):
+    def __init__(self, linears: dict[str, nn.Module], *, vram_margin_bytes: int = int(8 * 1024**3)):
         self.linears = linears
         self.vram_margin_bytes = vram_margin_bytes
         self.enabled = True
         self.covs: dict[str, torch.Tensor] = {}
         self.counts: dict[str, int] = {}
+        self.expert_covs: dict[str, torch.Tensor] = {}
+        self.expert_counts: dict[str, torch.Tensor] = {}
         # Single-slot cache: (id(x), x._version, weakref(x), src_name, cov_matrix, n_rows)
         self._last_cov: tuple[int, int, weakref.ref, str, torch.Tensor, int] | None = None
         # Lazy aliasing state: aliased modules share their representative's covariance without
@@ -354,6 +356,18 @@ class _NullspaceCollector:
         self._rep_last_add: dict[str, tuple[torch.Tensor, int]] = {}
         self._call_count: dict[str, int] = {}
         self._hooks: list = []
+
+    @staticmethod
+    def _is_packed_down(name: str, mod: nn.Module) -> bool:
+        return (
+            name.endswith(".down_proj")
+            and hasattr(mod, "gate_up_proj")
+            and isinstance(mod.gate_up_proj, torch.Tensor)
+            and mod.gate_up_proj.ndim == 3
+            and hasattr(mod, "down_proj")
+            and isinstance(mod.down_proj, torch.Tensor)
+            and mod.down_proj.ndim == 3
+        )
 
     def _store_new_cov(self, name: str, mat: torch.Tensor) -> None:
         if mat.is_cuda:
@@ -419,7 +433,145 @@ class _NullspaceCollector:
 
     def attach(self) -> None:
         for name, mod in self.linears.items():
-            self._hooks.append(mod.register_forward_hook(self._make_hook(name)))
+            if self._is_packed_down(name, mod):
+                self._hooks.append(
+                    mod.register_forward_hook(self._make_packed_down_hook(name, mod), with_kwargs=True)
+                )
+            else:
+                self._hooks.append(mod.register_forward_hook(self._make_hook(name)))
+
+    def _add_expert_cov(self, name: str, delta: torch.Tensor, counts_e: torch.Tensor) -> None:
+        if name in self.expert_covs:
+            acc = self.expert_covs[name]
+            if acc.device != delta.device:
+                delta = delta.to(acc.device)
+            acc.add_(delta)
+            self.expert_counts[name].add_(counts_e.to(dtype=torch.int64, device="cpu"))
+        else:
+            if delta.is_cuda:
+                try:
+                    free_b, _ = torch.cuda.mem_get_info(delta.device)
+                    keep_gpu = free_b >= (delta.numel() * 4 + self.vram_margin_bytes)
+                except Exception:
+                    keep_gpu = False
+                self.expert_covs[name] = delta.clone() if keep_gpu else delta.cpu()
+            else:
+                self.expert_covs[name] = delta.clone()
+            self.expert_counts[name] = counts_e.to(dtype=torch.int64, device="cpu").clone()
+
+    def _make_packed_down_hook(self, name: str, exp_mod: nn.Module):
+        def _hook(_mod, inp, kwargs, _out):
+            if not self.enabled or not inp:
+                return
+            hidden_states = inp[0]
+            top_k_index = (
+                inp[1]
+                if len(inp) >= 2
+                else (kwargs.get("top_k_index") if kwargs else None)
+                or (kwargs.get("selected_experts") if kwargs else None)
+            )
+            if hidden_states is None or top_k_index is None or hidden_states.numel() == 0:
+                return
+            x = hidden_states.detach().reshape(-1, hidden_states.shape[-1])
+            top_k = top_k_index.detach().reshape(x.shape[0], -1)
+            if x.shape[0] > 512:
+                x = x[::2]
+                top_k = top_k[::2]
+
+            gu_w = exp_mod.gate_up_proj
+            num_experts = int(gu_w.shape[0])
+            is_transposed = bool(getattr(exp_mod, "is_transposed", False))
+            is_concatenated = bool(getattr(exp_mod, "is_concatenated", True))
+            gu_bias = getattr(exp_mod, "gate_up_proj_bias", None)
+            apply_gate = getattr(exp_mod, "_apply_gate", None)
+            act_fn = exp_mod.act_fn
+
+            n_tok = x.shape[0]
+            k = top_k.shape[-1]
+            flat_e = top_k.reshape(-1)
+            valid = (flat_e >= 0) & (flat_e < num_experts)
+            if not bool(valid.any()):
+                return
+            safe_e = torch.where(valid, flat_e, num_experts)
+            safe_e_g, order = torch.sort(safe_e, stable=True)
+            flat_tok = torch.arange(n_tok, device=x.device).repeat_interleave(k)
+            sorted_tok = flat_tok[order]
+            counts = torch.bincount(safe_e, minlength=num_experts + 1)[:num_experts]
+            n_valid = int(counts.sum().item())
+            if n_valid == 0:
+                return
+            sorted_tok = sorted_tok[:n_valid]
+            clamped_e = safe_e_g[:n_valid]
+            offs = counts.cumsum(0, dtype=torch.int32)
+            cur = x[sorted_tok]
+
+            elem_b = cur.element_size()
+            can_grouped = (
+                cur.is_cuda
+                and hasattr(F, "grouped_mm")
+                and gu_w.dtype == cur.dtype
+                and (gu_w.shape[1] * elem_b) % 16 == 0
+                and (gu_w.shape[2] * elem_b) % 16 == 0
+            )
+            if can_grouped:
+                w = gu_w if is_transposed else gu_w.transpose(-2, -1)
+                gu = F.grouped_mm(cur, w, offs=offs)
+                if gu_bias is not None:
+                    gu = gu + gu_bias[clamped_e]
+            else:
+                out_dim = int(gu_w.shape[2] if is_transposed else gu_w.shape[1])
+                gu = torch.empty((n_valid, out_dim), device=cur.device, dtype=cur.dtype)
+                counts_l = counts.tolist()
+                start = 0
+                for e_idx, cnt in enumerate(counts_l):
+                    if cnt == 0:
+                        continue
+                    end = start + cnt
+                    xc = cur[start:end]
+                    we = gu_w[e_idx]
+                    be = gu_bias[e_idx] if gu_bias is not None else None
+                    if is_transposed:
+                        yc = xc @ we
+                        if be is not None:
+                            yc = yc + be
+                    else:
+                        yc = F.linear(xc, we, be)
+                    gu[start:end] = yc
+                    start = end
+
+            if apply_gate is not None:
+                mid = apply_gate(gu)
+            elif is_concatenated:
+                gate, up = gu.chunk(2, dim=-1)
+                mid = act_fn(gate) * up
+            else:
+                gate, up = gu[..., ::2], gu[..., 1::2]
+                mid = act_fn(gate) * up
+            d_mid = int(mid.shape[-1])
+
+            c_3d = None
+            if cur.is_cuda and hasattr(F, "grouped_mm") and (d_mid * mid.element_size()) % 16 == 0:
+                try:
+                    c_3d = F.grouped_mm(mid.transpose(0, 1), mid, offs=offs).float()
+                except RuntimeError:
+                    c_3d = None
+            if c_3d is None:
+                c_3d = torch.zeros((num_experts, d_mid, d_mid), device=cur.device, dtype=torch.float32)
+                mid_f = mid.float()
+                counts_l = counts.tolist()
+                start = 0
+                for e_idx, cnt in enumerate(counts_l):
+                    if cnt == 0:
+                        continue
+                    end = start + cnt
+                    me = mid_f[start:end]
+                    c_3d[e_idx] = me.T @ me
+                    start = end
+
+            self._add_expert_cov(name, c_3d, counts)
+            del gu, mid, c_3d
+
+        return _hook
 
     def remove(self) -> None:
         for h in self._hooks:
@@ -565,15 +717,74 @@ class _NullspaceCollector:
         for name, rep in self._alias_rep.items():
             if rep in u_by_rep:
                 u_by_mod[name] = u_by_rep[rep]
+
+        # Per-expert 3D null-space projectors for packed MoE `down_proj` modules:
+        # stored as padded `(E, d_mid, k_max)` float16 (zero-padded columns beyond each expert's k_e).
+        for name in list(self.expert_covs.keys()):
+            c_3d = self.expert_covs.pop(name)
+            cnts = self.expert_counts.pop(name)
+            n_exp, d_mid, _ = c_3d.shape
+            max_k = max(1, int(max_dim_frac * d_mid))
+            target_dev = c_3d.device if c_3d.is_cuda else (
+                eigh_device if (eigh_device is not None and eigh_device.type == "cuda") else torch.device("cpu")
+            )
+            evecs_all = torch.empty((n_exp, d_mid, max_k), dtype=torch.float16)
+            ks: list[int] = [0] * n_exp
+            chunk = 64 if target_dev.type == "cuda" else 32
+            for s in range(0, n_exp, chunk):
+                e = min(n_exp, s + chunk)
+                sub_cnt = cnts[s:e]
+                denom = sub_cnt.clamp_min(1).to(dtype=torch.float32, device=c_3d.device).view(-1, 1, 1)
+                sub_c = c_3d[s:e] / denom
+                evals, evecs = None, None
+                if target_dev.type == "cuda":
+                    try:
+                        with torch.cuda.device(target_dev):
+                            c64 = sub_c.to(device=target_dev, dtype=torch.float64)
+                            evals, evecs = torch.linalg.eigh(c64)
+                            del c64
+                    except (torch.cuda.OutOfMemoryError, RuntimeError):
+                        evals, evecs = None, None
+                        torch.cuda.empty_cache()
+                if evals is None or evecs is None:
+                    evals, evecs = torch.linalg.eigh(sub_c.cpu().double())
+                evals = evals.clamp_min(0.0).flip(1).cpu()
+                evecs = evecs.flip(2)[:, :, :max_k].to(dtype=torch.float16, device="cpu")
+                for i_local in range(e - s):
+                    if int(sub_cnt[i_local].item()) <= 0:
+                        evecs_all[s + i_local].zero_()
+                        ks[s + i_local] = 0
+                        continue
+                    ev = evals[i_local]
+                    ev_sum = float(ev.sum().item())
+                    if ev_sum <= 1e-12:
+                        evecs_all[s + i_local].zero_()
+                        ks[s + i_local] = 0
+                        continue
+                    cum = ev.cumsum(0) / ev_sum
+                    k_e = min(int((cum < var_keep).sum().item()) + 1, max_k)
+                    ks[s + i_local] = k_e
+                    evecs_all[s + i_local, :, :k_e] = evecs[i_local, :, :k_e]
+                    if k_e < max_k:
+                        evecs_all[s + i_local, :, k_e:].zero_()
+                del sub_c, evals, evecs
+            del c_3d
+            k_max = max(ks) if ks else 0
+            u_by_mod[name] = evecs_all[:, :, :k_max].contiguous()
+            del evecs_all
+
         for name, mod in self.linears.items():
             if name not in u_by_mod:
                 if isinstance(mod, nn.Linear):
                     d_in = int(mod.weight.shape[1])
+                    u_by_mod[name] = torch.empty((d_in, 0), dtype=torch.float32)
+                elif self._is_packed_down(name, mod):
+                    n_exp = int(mod.down_proj.shape[0])
+                    d_in = int(mod.down_proj.shape[1] if getattr(mod, "is_transposed", False) else mod.down_proj.shape[2])
+                    u_by_mod[name] = torch.empty((n_exp, d_in, 0), dtype=torch.float16)
                 elif hasattr(mod, "gate_up_proj") and isinstance(mod.gate_up_proj, torch.Tensor):
                     d_in = int(mod.gate_up_proj.shape[1] if getattr(mod, "is_transposed", False) else mod.gate_up_proj.shape[2])
-                else:
-                    continue
-                u_by_mod[name] = torch.empty((d_in, 0), dtype=torch.float32)
+                    u_by_mod[name] = torch.empty((d_in, 0), dtype=torch.float32)
         return u_by_mod
 
 
@@ -1236,7 +1447,7 @@ def _group_nullspace_loras(
     groups: dict[tuple, tuple[torch.device, torch.Tensor, list[targets.LoRAModule]]] = {}
     for name, lora in wrapped.items():
         u = u_by_mod.get(name)
-        if u is None or u.ndim != 2 or u.shape[1] == 0:
+        if u is None or u.ndim not in (2, 3) or u.shape[-1] == 0:
             continue
         dev = lora.lora_A.device
         u_key = (dev, u.data_ptr(), u.shape, u.dtype, u.device)
@@ -1270,8 +1481,9 @@ def _prepare_nullspace_plan(
 
     plan: list[tuple[torch.device, torch.Tensor, list[targets.LoRAModule]]] = []
     for dev, u, loras in raw_groups:
-        u_f = u.detach().float().contiguous()
-        need_b = u_f.numel() * 4
+        # Preserve compact fp16 storage for 3D per-expert projectors to keep GPU/RAM footprint small.
+        u_f = u.detach().contiguous() if u.ndim == 3 else u.detach().float().contiguous()
+        need_b = u_f.numel() * u_f.element_size()
         if dev.type == "cuda":
             if budget_by_dev.get(dev, 0) >= need_b:
                 u_prep = u_f.to(device=dev)
@@ -1293,6 +1505,24 @@ def _apply_nullspace_groups(
     groups: list[tuple[torch.device, torch.Tensor, list[targets.LoRAModule]]],
 ) -> None:
     def _project_one(u_dev: torch.Tensor, loras: list[targets.LoRAModule]) -> None:
+        if u_dev.ndim == 3:
+            u_f = u_dev if u_dev.dtype == torch.float32 else u_dev.float()
+            u_t = u_f.transpose(1, 2)
+            for lora in loras:
+                if lora.lora_A.dtype == torch.float32:
+                    a_data = lora.lora_A.data
+                    au = torch.bmm(a_data, u_f)
+                    a_data.baddbmm_(au, u_t, beta=1.0, alpha=-1.0)
+                    del au
+                else:
+                    a_f = lora.lora_A.data.detach().float()
+                    au = torch.bmm(a_f, u_f)
+                    a_f.baddbmm_(au, u_t, beta=1.0, alpha=-1.0)
+                    lora.lora_A.data.copy_(a_f.to(dtype=lora.lora_A.dtype))
+                    del a_f, au
+            if u_f is not u_dev:
+                del u_f
+            return
         if len(loras) == 1:
             lora = loras[0]
             if lora.lora_A.dtype == torch.float32:
@@ -1334,8 +1564,9 @@ def _apply_nullspace_groups(
             if dev.type == "cuda" and u.device != dev:
                 streaming.append((dev, u, loras))
             else:
-                u_dev = u if (u.device == dev and u.dtype == torch.float32) else u.to(
-                    device=dev, dtype=torch.float32, non_blocking=True
+                want_dtype = u.dtype if u.ndim == 3 else torch.float32
+                u_dev = u if (u.device == dev and u.dtype == want_dtype) else u.to(
+                    device=dev, dtype=want_dtype, non_blocking=True
                 )
                 _project_one(u_dev, loras)
                 if u_dev is not u:
@@ -1353,7 +1584,8 @@ def _apply_nullspace_groups(
                 cs = torch.cuda.Stream(device=dev)
                 copy_streams[dev] = cs
             with torch.cuda.stream(cs):
-                u_gpu = u_src.to(device=dev, dtype=torch.float32, non_blocking=True)
+                want_dtype = u_src.dtype if u_src.ndim == 3 else torch.float32
+                u_gpu = u_src.to(device=dev, dtype=want_dtype, non_blocking=True)
                 ev = torch.cuda.Event()
                 ev.record(cs)
             return u_gpu, ev
@@ -1526,7 +1758,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            lambda_open_sft: float = 0.0, lambda_kl: float = 1.5,
                            lambda_control_kl: float | None = None,
                            control_anchors_per_step: int = 0,
-                           lr: float = 1.2e-4, epochs: int = 1,
+                           lr: float = 1.2e-4, weight_decay: float = 0.01, epochs: int = 1,
                            max_steps: int | None = None,
                            pairs_per_step: int = 6, anchors_per_step: int = 4,
                            save_steps: tuple[int, ...] = (120,),
@@ -1591,9 +1823,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
             groups.append({"params": other_params, "lr": lr})
         if loop_params:
             groups.append({"params": loop_params, "lr": lr * float(loop_lr_scale)})
-        opt = _make_adamw(groups, lr=lr, weight_decay=0.01)
+        opt = _make_adamw(groups, lr=lr, weight_decay=weight_decay)
     else:
-        opt = _make_adamw(trainable, lr=lr, weight_decay=0.01)
+        opt = _make_adamw(trainable, lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt,
         lambda s: (s + 1) / warmup if s < warmup else 0.1 + 0.9 * 0.5 * (
@@ -1617,7 +1849,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "lambda_open_sft": lambda_open_sft, "lambda_kl": lambda_kl,
         "lambda_control_kl": eff_control_kl if control_refs else 0.0,
         "exclude_gate": exclude_gate, "nullspace": bool(u_by_mod),
-        "var_keep": var_keep, "lr": lr, "loop_lr_scale": loop_lr_scale, "epochs": epochs, "seed": seed,
+        "var_keep": var_keep, "lr": lr, "weight_decay": weight_decay, "loop_lr_scale": loop_lr_scale, "epochs": epochs, "seed": seed,
     }
 
     stat_dev = _input_device(model)

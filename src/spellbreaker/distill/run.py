@@ -123,6 +123,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         lambda_control_kl=args.lambda_control_kl,
         control_anchors_per_step=args.control_anchors_per_step,
         lr=args.lr,
+        weight_decay=args.weight_decay,
         epochs=args.epochs,
         max_steps=args.max_steps,
         pairs_per_step=args.pairs_per_step,
@@ -342,6 +343,7 @@ def add_agent_parsers(commands) -> None:
     t.add_argument("--expert-alpha", type=float,
                    help="optional separate LoRA alpha for routed MoE experts (default: 2 * expert_rank)")
     t.add_argument("--lr", type=float, default=1.2e-4)
+    t.add_argument("--weight-decay", type=float, default=0.01)
     t.add_argument("--epochs", type=int, default=1)
     t.add_argument("--max-steps", type=int)
     t.add_argument("--pairs-per-step", type=int, default=6)

@@ -376,8 +376,9 @@ def discover_nullspace_modules(
     """Return `{adapter_key: module_to_hook}` for benign input covariance collection.
 
     - Every 2D `nn.Linear` hooks itself (`inp[0]` matches `lora_A`'s input dimension).
-    - Every 3D packed experts module with `gate_up_proj` targeted hooks the experts
-      container (`inp[0]` is `hidden_states`, shared by all routed experts' `gate_up_proj`).
+    - Every 3D packed experts module with `gate_up_proj` and/or `down_proj` targeted hooks
+      the experts container (`gate_up_proj` uses layer `hidden_states`; `down_proj` collects
+      per-expert post-activation hidden covariances).
     """
     linears, packed_experts = discover_lora_targets(
         model, target_mode=target_mode, include_regex=include_regex,
@@ -387,6 +388,8 @@ def discover_nullspace_modules(
     for mod_name, (exp_mod, projs) in packed_experts.items():
         if "gate_up_proj" in projs:
             hook_map[f"{mod_name}.gate_up_proj"] = exp_mod
+        if "down_proj" in projs:
+            hook_map[f"{mod_name}.down_proj"] = exp_mod
     return hook_map
 
 

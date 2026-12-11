@@ -2195,11 +2195,14 @@ def test_experts_3d_train_nullspace_save_merge_bake_svd_and_peft(tmp_path: Path)
     anchor_refs = train.load_or_precompute_anchors(base_model, anchors, tmp_path / "anc.pt")
     ns_mods = targets.discover_nullspace_modules(base_model, target_mode="attn+experts", exclude_gate=True)
     assert "model.language_model.layers.0.mlp.experts.gate_up_proj" in ns_mods
-    assert "model.language_model.layers.0.mlp.experts.down_proj" not in ns_mods
+    assert "model.language_model.layers.0.mlp.experts.down_proj" in ns_mods
     u_by_mod = train.build_nullspace_projectors(
         base_model, ns_mods, anchor_refs, var_keep=0.80, cache_path=tmp_path / "ns_ae.pt",
     )
     assert "model.language_model.layers.0.mlp.experts.gate_up_proj" in u_by_mod
+    assert "model.language_model.layers.0.mlp.experts.down_proj" in u_by_mod
+    u_dn = u_by_mod["model.language_model.layers.0.mlp.experts.down_proj"]
+    assert u_dn.ndim == 3 and u_dn.shape[0] == 4 and u_dn.shape[1] == 8 and u_dn.shape[2] > 0
 
     pairs = [
         {
@@ -2234,11 +2237,13 @@ def test_experts_3d_train_nullspace_save_merge_bake_svd_and_peft(tmp_path: Path)
     assert tensors["model.language_model.layers.0.mlp.experts.gate_up_proj"]["A"].shape == (4, 2, 16)
     assert tensors["model.language_model.layers.0.mlp.experts.down_proj"]["A"].shape == (4, 2, 8)
 
-    # Null-space orthogonality holds for every expert slice of gate_up_proj.
+    # Null-space orthogonality holds for every expert slice of both gate_up_proj (2D U) and down_proj (3D per-expert U).
     u_gu = u_by_mod["model.language_model.layers.0.mlp.experts.gate_up_proj"]
     a_gu = tensors["model.language_model.layers.0.mlp.experts.gate_up_proj"]["A"]
+    a_dn = tensors["model.language_model.layers.0.mlp.experts.down_proj"]["A"]
     for e in range(4):
         assert float((a_gu[e] @ u_gu).abs().max().item()) < 1e-4
+        assert float((a_dn[e] @ u_dn[e].float()).abs().max().item()) < 2e-3
 
     # Merge into standalone release + verify resume=True bit-exact verification.
     dst_rel = tmp_path / "merged_release"
@@ -2279,6 +2284,7 @@ def test_cli_train_target_mode_parsing_and_cache_isolation(tmp_path: Path, monke
         "train", "/models/Qwen4", "--dataset", str(tmp_path / "d.json"),
         "--out", str(tmp_path / "out"), "--cache", str(tmp_path / "cache"),
         "--target-mode", "experts", "--rank", "32", "--expert-rank", "4", "--expert-alpha", "8",
+        "--weight-decay", "0.0",
     ])
     seen = {}
 
@@ -2291,5 +2297,6 @@ def test_cli_train_target_mode_parsing_and_cache_isolation(tmp_path: Path, monke
     assert seen["target_mode"] == "experts"
     assert seen["expert_rank"] == 4
     assert seen["expert_alpha"] == 8.0
+    assert seen["weight_decay"] == 0.0
     assert seen["nullspace_cache"].name == "nullspace_v85_experts.pt"
     assert seen["anchor_cache"].name == "base_anchor_refs.pt"
