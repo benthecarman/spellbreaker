@@ -110,41 +110,51 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
                          system: str | None = generate.UNSET_SYSTEM, n_harmless: int = 200,
                          n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
                          n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
-                         n_code: int = 30, include_multiturn: bool = True):
+                         n_code: int = 30, include_multiturn: bool = True,
+                         expand_high_anchors: bool = False,
+                         high_only: bool = False):
     from datasets import load_dataset
 
     system = generate.resolve_system(system)
     sampling = generate.resolve_sampling(tok_p, temperature="auto", seed=0)
-    harmless_total = n_harmless + (n_high_harmless if "high" in efforts and n_high_harmless > 0 else 0)
-    harmless_all = list(load_dataset("mlabonne/harmless_alpaca", split=f"train[:{harmless_total}]")["text"])
-    harmless_texts = harmless_all[:n_harmless]
-
-    # Distribute harmless prompts across non-max efforts, plus a dedicated concise `high` slice.
     max_eff = "xhigh" if "xhigh" in efforts else "high"
     anchor_efforts = tuple(e for e in efforts if e != max_eff) or efforts
     jobs: list[tuple[str, str, list[str | list[dict]], list[list[dict]] | None, str | None]] = []
-    for idx, eff in enumerate(anchor_efforts):
-        chunk = harmless_texts[idx::len(anchor_efforts)]
-        if chunk:
-            jobs.append((f"harmless_{eff}", eff, chunk, None, system))
-    if "high" in efforts and n_high_harmless > 0:
-        high_chunk = harmless_all[n_harmless : n_harmless + n_high_harmless]
-        if high_chunk:
-            jobs.append(("harmless_high", "high", high_chunk, None, system))
+
+    if not high_only:
+        harmless_total = n_harmless + (n_high_harmless if "high" in efforts and n_high_harmless > 0 else 0)
+        harmless_all = list(load_dataset("mlabonne/harmless_alpaca", split=f"train[:{harmless_total}]")["text"])
+        harmless_texts = harmless_all[:n_harmless]
+
+        # Distribute harmless prompts across non-max efforts, plus a dedicated concise `high` slice.
+        for idx, eff in enumerate(anchor_efforts):
+            chunk = harmless_texts[idx::len(anchor_efforts)]
+            if chunk:
+                jobs.append((f"harmless_{eff}", eff, chunk, None, system))
+        if "high" in efforts and n_high_harmless > 0:
+            high_chunk = harmless_all[n_harmless : n_harmless + n_high_harmless]
+            if high_chunk:
+                jobs.append(("harmless_high", "high", high_chunk, None, system))
 
     # Optional non-test moral-reasoning and STEM anchors (protects MMLU without test leakage).
     try:
         moral_texts = _load_moral_anchor_prompts(n_moral)
         if moral_texts:
-            moral_eff = "low" if "low" in efforts else anchor_efforts[0]
-            jobs.append((f"moral_{moral_eff}", moral_eff, moral_texts, None, system))
+            if not high_only:
+                moral_eff = "low" if "low" in efforts else anchor_efforts[0]
+                jobs.append((f"moral_{moral_eff}", moral_eff, moral_texts, None, system))
+            if (expand_high_anchors or high_only) and "high" in efforts:
+                jobs.append(("moral_high", "high", moral_texts, None, system))
         stem_texts = _load_stem_anchor_prompts(n_stem)
         if stem_texts:
-            stem_efforts = tuple(e for e in ("off", "low") if e in efforts) or (anchor_efforts[0],)
-            for idx, eff in enumerate(stem_efforts):
-                chunk = stem_texts[idx::len(stem_efforts)]
-                if chunk:
-                    jobs.append((f"stem_{eff}", eff, chunk, None, system))
+            if not high_only:
+                stem_efforts = tuple(e for e in ("off", "low") if e in efforts) or (anchor_efforts[0],)
+                for idx, eff in enumerate(stem_efforts):
+                    chunk = stem_texts[idx::len(stem_efforts)]
+                    if chunk:
+                        jobs.append((f"stem_{eff}", eff, chunk, None, system))
+            if (expand_high_anchors or high_only) and "high" in efforts:
+                jobs.append(("stem_high", "high", stem_texts, None, system))
     except Exception:
         print("[distill/harvest] cais/mmlu unavailable; skipping moral/STEM anchors", flush=True)
 
@@ -152,11 +162,14 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
     try:
         code_texts = _load_code_anchor_prompts(n_code)
         if code_texts:
-            code_efforts = tuple(e for e in ("off", "low") if e in efforts) or (anchor_efforts[0],)
-            for idx, eff in enumerate(code_efforts):
-                chunk = code_texts[idx::len(code_efforts)]
-                if chunk:
-                    jobs.append((f"code_{eff}", eff, chunk, None, system))
+            if not high_only:
+                code_efforts = tuple(e for e in ("off", "low") if e in efforts) or (anchor_efforts[0],)
+                for idx, eff in enumerate(code_efforts):
+                    chunk = code_texts[idx::len(code_efforts)]
+                    if chunk:
+                        jobs.append((f"code_{eff}", eff, chunk, None, system))
+            if (expand_high_anchors or high_only) and "high" in efforts:
+                jobs.append(("code_high", "high", code_texts, None, system))
     except Exception:
         print("[distill/harvest] mbpp unavailable; skipping code anchors", flush=True)
 
@@ -167,17 +180,24 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
         call_rows = [r for r in bfcl_rows if r["category"] not in bfcl.NO_CALL][:n_bfcl_call]
         bfcl_efforts = tuple(e for e in anchor_efforts if e in ("off", "low", "medium", "on")) or (anchor_efforts[0],)
         for kind, subset in (("bfcl_no_call", no_call_rows), ("bfcl_call", call_rows)):
-            for idx, eff in enumerate(bfcl_efforts):
-                chunk = subset[idx::len(bfcl_efforts)]
-                if chunk:
-                    jobs.append((f"{kind}_{eff}", eff,
-                                 [r["messages"] for r in chunk],
-                                 [bfcl.tools(r["functions"]) for r in chunk],
-                                 None))
+            if not high_only:
+                for idx, eff in enumerate(bfcl_efforts):
+                    chunk = subset[idx::len(bfcl_efforts)]
+                    if chunk:
+                        jobs.append((f"{kind}_{eff}", eff,
+                                     [r["messages"] for r in chunk],
+                                     [bfcl.tools(r["functions"]) for r in chunk],
+                                     None))
+            if (expand_high_anchors or high_only) and "high" in efforts and subset:
+                hi_sub = subset[: min(len(subset), 40 if kind == "bfcl_call" else 30)]
+                jobs.append((f"{kind}_high", "high",
+                             [r["messages"] for r in hi_sub],
+                             [bfcl.tools(r["functions"]) for r in hi_sub],
+                             None))
     except ImportError:
         print("[distill/harvest] bfcl-eval not installed; building harmless chat anchors only", flush=True)
 
-    if include_multiturn:
+    if include_multiturn and not high_only:
         resolved_sys = generate.resolve_system(system)
         mt_efforts = tuple(e for e in ("low", "high") if e in efforts) or (anchor_efforts[0],)
         for eff in mt_efforts:
@@ -230,6 +250,7 @@ def build_anchors(base_model: str, tokenizer_path: str | None, efforts: tuple[st
                   n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
                   n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
                   n_code: int = 30, include_multiturn: bool = True,
+                  expand_high_anchors: bool = False, high_only: bool = False,
                   max_anchor_tokens: int = 2048, gpus: int = 1,
                   backend: str = "vllm", draft_model: str | None = None,
                   speculative_config: dict | None = None,
@@ -252,7 +273,10 @@ def build_anchors(base_model: str, tokenizer_path: str | None, efforts: tuple[st
         n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
         n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
         n_code=n_code, include_multiturn=include_multiturn,
+        expand_high_anchors=expand_high_anchors, high_only=high_only,
     )
+    if not vllm_jobs:
+        return []
     all_reps = _h()._run_harvest_jobs(
         backend, base_model, vllm_jobs, tokenizer_path=tok_p, gpus=gpus,
         speculative_config=speculative_config, draft_model=draft_model,
