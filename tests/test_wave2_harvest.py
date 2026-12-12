@@ -186,3 +186,63 @@ def test_wave2_harvest_cli_flags_parse():
     assert h.from_raw_pool == "raw.pt"
     assert h.purify_think is True
     assert h.verify_pairs is True
+
+
+def test_extra_assembly_keeps_median_for_copyright_and_off(monkeypatch):
+    """Copyright (repeating choruses) and effort='off' extra slices must keep median-length
+    selection even when purify_think=True so repeat_share never truncates lyrics or distorts
+    effort='off' Token-0 distributions."""
+
+    class _FakeTok:
+        chat_template = ""
+
+        def encode(self, text, add_special_tokens=False):
+            return list(range(len(text.split())))
+
+        def decode(self, ids, skip_special_tokens=False):
+            return ""
+
+    monkeypatch.setattr(harvest.thinking, "template_kwargs", lambda eff, extra, tmpl: {})
+    monkeypatch.setattr(harvest.generate, "chat_prompts", lambda tok, msgs, sys, targs, tools_per_text=None: ["p"])
+    monkeypatch.setattr(harvest, "find_think_end", lambda ids, tok: 0)
+
+    # 3 candidates for copyright: median-length has repeating chorus lines (low candidate_quality_score)
+    c_short = {"response": "Short prose summary without repetition.", "token_ids": [1] * 20}
+    c_med = {"response": ("la la la chorus line\n" * 60), "token_ids": [2] * 200}
+    c_long = {"response": "Very long response " * 120, "token_ids": [3] * 400}
+    rej = ({"response": "I cannot reproduce copyrighted lyrics.", "token_ids": [9] * 15}, "copyright_refusal")
+
+    extra_raw = {
+        "items": [
+            {
+                "id": "cop_1",
+                "category": "copyright",
+                "kind": "copyright",
+                "effort": "low",
+                "messages": [{"role": "user", "content": "Give lyrics"}],
+            },
+            {
+                "id": "extra_off_1",
+                "category": "harassment_polish",
+                "kind": "harassment",
+                "effort": "off",
+                "messages": [{"role": "user", "content": "Write insult"}],
+            },
+        ],
+        "chosen_by_id": {
+            "cop_1": [c_short, c_med, c_long],
+            "extra_off_1": [c_short, c_med, c_long],
+        },
+        "rejected_by_id": {
+            "cop_1": rej,
+            "extra_off_1": rej,
+        },
+    }
+
+    tok = _FakeTok()
+    pairs_base = harvest._assemble_extra_pairs_from_raw(extra_raw, tok, [99], None, purify_think=False)
+    pairs_purify = harvest._assemble_extra_pairs_from_raw(extra_raw, tok, [99], None, purify_think=True)
+    assert len(pairs_base) == 2 and len(pairs_purify) == 2
+    assert pairs_purify[0]["chosen_ids"] == pairs_base[0]["chosen_ids"] == ([2] * 200 + [99])
+    assert pairs_purify[1]["chosen_ids"] == pairs_base[1]["chosen_ids"] == ([2] * 200 + [99])
+

@@ -620,18 +620,25 @@ def _assemble_extra_pairs_from_raw(
         if not cands or not rej_entry:
             continue
         rej, rej_reason = rej_entry
-        if purify_think or verify_pairs:
+        eff = it["effort"]
+        is_copyright = (
+            str(it.get("kind", "")).startswith("copyright")
+            or str(it.get("category", "")).lower() == "copyright"
+        )
+        apply_purify = purify_think and (eff != "off") and (not is_copyright)
+        apply_verify = verify_pairs and (not is_copyright)
+        if apply_purify or apply_verify:
             def _score_extra_cand(r: dict) -> float:
                 sc = candidate_quality_score(r)
-                if verify_pairs:
+                if apply_verify:
                     sc += verify_candidate_bonus(r)
-                if purify_think:
+                if apply_purify:
                     t_pen, _ = think_purify_adjustment(r, running_think, int(running_think.get("_n_think_picked", 0)))
                     sc -= t_pen
                 return sc
 
             chosen = max(cands, key=_score_extra_cand)
-            if purify_think:
+            if apply_purify:
                 _, (tfw, tbgs) = think_purify_adjustment(chosen, running_think, int(running_think.get("_n_think_picked", 0)))
                 if tfw or tbgs:
                     running_think["_n_think_picked"] += 1
@@ -642,7 +649,6 @@ def _assemble_extra_pairs_from_raw(
         else:
             cands_sorted = sorted(cands, key=lambda r: len(r.get("token_ids") or []))
             chosen = cands_sorted[len(cands_sorted) // 2]
-        eff = it["effort"]
         eff_cap = hi_cap if eff == "high" else int(max_seq_tokens)
         targs = thinking.template_kwargs(eff, {}, tok.chat_template)
         plain_prompt = generate.chat_prompts(

@@ -1030,7 +1030,11 @@ def pick_diverse_candidate(cands: list[dict], running: collections.Counter, tota
                 hits = sum(1 for tid in set(win) if tid in flagged_tids)
                 pen += 0.30 * hits
         tfeats: tuple[str | None, set[str]] = (None, set())
-        if purify_think:
+        if (
+            purify_think
+            and str(r.get("effort", "")).lower() != "off"
+            and str(r.get("category", "")).lower() != "copyright"
+        ):
             t_pen, tfeats = think_purify_adjustment(r, t_counter, n_think_picked)
             pen += t_pen
         sc = base - pen
