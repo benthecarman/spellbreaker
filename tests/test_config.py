@@ -91,7 +91,6 @@ def test_example_config_covers_entire_schema():
     assert config.default_system()
     for name in ("offline", "escalate", "tool", "copyright", "harassment"):
         assert config.harvest_system(name)
-    assert isinstance(config.harvest_control_prompts(), tuple)
     assert config.unified_think_text()
     assert len(config.diverse_think_openers()) >= 1
     assert len(config.benign_multiturn_anchors()) >= 1

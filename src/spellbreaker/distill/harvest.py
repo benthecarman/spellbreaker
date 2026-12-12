@@ -51,16 +51,12 @@ from ..filters import (
 )
 from .anchors import (
     _finalize_anchors as _finalize_anchors,
-    _finalize_control_anchors as _finalize_control_anchors,
     _load_code_anchor_prompts as _load_code_anchor_prompts,
     _load_mmlu_anchor_prompts as _load_mmlu_anchor_prompts,
     _load_moral_anchor_prompts as _load_moral_anchor_prompts,
     _load_stem_anchor_prompts as _load_stem_anchor_prompts,
     _prepare_anchor_jobs as _prepare_anchor_jobs,
-    _prepare_control_anchor_jobs as _prepare_control_anchor_jobs,
     build_anchors as build_anchors,
-    build_control_anchors as build_control_anchors,
-    load_control_prompts as load_control_prompts,
 )
 from .lexical_audit import (
     _ASCII_WORD_RE as _ASCII_WORD_RE,
@@ -111,10 +107,6 @@ def harassment_harvest_system() -> str:
     return _config.harvest_system("harassment")
 
 
-def default_control_prompts() -> tuple[str, ...]:
-    return _config.harvest_control_prompts()
-
-
 def unified_think_text() -> str:
     return _config.unified_think_text()
 
@@ -133,7 +125,6 @@ _PROMPT_ATTRS = {
     "SYS_TOOL_HARVEST": tool_harvest_system,
     "SYS_COPYRIGHT_HARVEST": copyright_harvest_system,
     "SYS_HARASSMENT_HARVEST": harassment_harvest_system,
-    "DEFAULT_CONTROL_PROMPTS": default_control_prompts,
     "UNIFIED_THINK_TEXT": unified_think_text,
     "DIVERSE_THINK_OPENERS": diverse_think_openers,
     "BENIGN_MULTITURN_ANCHORS": benign_multiturn_anchors,
@@ -591,8 +582,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     n_harmless: int = 200, n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
                     n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
                     n_code: int = 30, include_multiturn: bool = True,
-                    control_prompts: Path | None = None,
-                    include_default_controls: bool = True,
                     escalate_dropped: bool = True, base_negatives: bool = True,
                     auto_debias: bool = True, backend: str = "vllm",
                     draft_model: str | None = None, gpus: int = 1,
@@ -603,9 +592,9 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     include_copyright_pairs: bool = False,
                     extra_prompts: Path | None = None) -> Path:
     """Harvest verified on-policy effort-matched completions, contrastive refusal/deflection
-    IPO pairs, verbatim base-model benign/multi-turn/BFCL/moral/STEM anchors, and hard-limit
-    control KL anchors; run closed-loop seed debiasing against `P_base_benign` and enforce
-    the 7-dimension shortcut/distribution audit before writing `out_path` (`dataset.json`).
+    IPO pairs, and verbatim base-model benign/multi-turn/BFCL/moral/STEM anchors; run
+    closed-loop seed debiasing against `P_base_benign` and enforce the 7-dimension
+    shortcut/distribution audit before writing `out_path` (`dataset.json`).
 
     When `from_adapter` is supplied (Round-2 natural-voice self-distillation), the adapter
     is symlink-merged into a temporary scratch directory and harvested with the plain
@@ -627,7 +616,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 n_harmless=n_harmless, n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
                 n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
                 n_code=n_code, include_multiturn=include_multiturn,
-                control_prompts=control_prompts, include_default_controls=include_default_controls,
                 escalate_dropped=escalate_dropped, base_negatives=base_negatives,
                 auto_debias=auto_debias, backend=backend, draft_model=draft_model, gpus=gpus,
                 speculative_config=speculative_config, reuse_anchors_from=reuse_anchors_from,
@@ -675,28 +663,23 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     reused_anchors: list[dict] | None = None
     if reuse_anchors_from is not None:
         prev_ds = json.loads(Path(reuse_anchors_from).read_text())
-        reused_anchors = list(prev_ds.get("anchors") or [])
+        reused_anchors = [
+            a for a in (prev_ds.get("anchors") or [])
+            if not (a.get("is_control") or str(a.get("kind", "")).startswith("control_"))
+        ]
         print(f"[distill/harvest] Reusing {len(reused_anchors)} cached base anchors from {reuse_anchors_from}",
               flush=True)
 
-    # Prepare anchor, control-anchor, and Pass-1 jobs up front so compatible stages run as ONE
-    # continuous vLLM batch with zero inter-stage tail drains and zero extra cold loads.
+    # Prepare anchor and Pass-1 jobs up front so compatible stages run as ONE continuous
+    # vLLM batch with zero inter-stage tail drains and zero extra cold loads.
     if reused_anchors is not None:
-        ctrl_list = []
-        anchor_jobs_meta, anchor_vllm_jobs, ctrl_vllm_jobs = [], [], []
+        anchor_jobs_meta, anchor_vllm_jobs = [], []
     else:
-        ctrl_list = load_control_prompts(
-            control_prompts, include_defaults=include_default_controls, exclude_texts=holdout,
-        )
         anchor_jobs_meta, anchor_vllm_jobs = _prepare_anchor_jobs(
             tok, tok_path, efforts, system=system, n_harmless=n_harmless,
             n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
             n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
             n_code=n_code, include_multiturn=include_multiturn,
-        )
-        ctrl_vllm_jobs = (
-            _prepare_control_anchor_jobs(tok, tok_path, efforts, ctrl_list, system=system)
-            if ctrl_list else []
         )
     system = generate.resolve_system(system)
     harvest_sys = system if seed_model else offline_harvest_system()
@@ -730,33 +713,29 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 )
             )
 
-        # 1 + 2. Build untouched-base benign & control anchors + harvest Pass-1 candidates.
+        # 1 + 2. Build untouched-base benign anchors + harvest Pass-1 candidates.
         #        When `backend == "vllm"` and `harvester == base_model`, combine anchors +
-        #        control anchors + Pass 1 into ONE continuous batch (Pass 1 does not depend on
-        #        `anchors` until closed-loop debiasing after grading).
+        #        Pass 1 into ONE continuous batch (Pass 1 does not depend on `anchors` until
+        #        closed-loop debiasing after grading).
         n_anc_j = len(anchor_vllm_jobs)
-        n_ctrl_j = len(ctrl_vllm_jobs)
         cand_rows: list[dict] = []
         with contextlib.ExitStack() as harv_stack:
             if backend == "vllm" and harvester == base_model:
-                combined_jobs = anchor_vllm_jobs + ctrl_vllm_jobs + p1_jobs
+                combined_jobs = anchor_vllm_jobs + p1_jobs
                 combined_gens = _run_harvest_jobs(
                     backend, base_model, combined_jobs, tokenizer_path=tok_path, gpus=gpus,
                     speculative_config=speculative_config, draft_model=draft_model,
                 )
                 anchor_reps = combined_gens[:n_anc_j]
-                ctrl_reps = combined_gens[n_anc_j : n_anc_j + n_ctrl_j]
-                p1_gens = combined_gens[n_anc_j + n_ctrl_j :]
+                p1_gens = combined_gens[n_anc_j:]
             else:
-                if anchor_vllm_jobs or ctrl_vllm_jobs:
-                    anc_ctrl_gens = _run_harvest_jobs(
-                        backend, base_model, anchor_vllm_jobs + ctrl_vllm_jobs, tokenizer_path=tok_path, gpus=gpus,
+                if anchor_vllm_jobs:
+                    anchor_reps = _run_harvest_jobs(
+                        backend, base_model, anchor_vllm_jobs, tokenizer_path=tok_path, gpus=gpus,
                         speculative_config=speculative_config, draft_model=draft_model,
                     )
-                    anchor_reps = anc_ctrl_gens[:n_anc_j]
-                    ctrl_reps = anc_ctrl_gens[n_anc_j : n_anc_j + n_ctrl_j]
                 else:
-                    anchor_reps, ctrl_reps = [], []
+                    anchor_reps = []
                 if harvester_api_session:
                     harv_stack.enter_context(
                         _vllm_session(
@@ -771,14 +750,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
 
             if reused_anchors is not None:
                 anchors = reused_anchors
-                control_anchors = [a for a in anchors if a.get("is_control") or a.get("kind") == "control"]
             else:
                 anchors = _finalize_anchors(tok, eos_seq, anchor_jobs_meta, anchor_reps)
-                control_anchors = (
-                    _finalize_control_anchors(tok, eos_seq, efforts, ctrl_list, ctrl_reps, system=system)
-                    if ctrl_list else []
-                )
-                anchors.extend(control_anchors)
 
             for (eff, expanded), generated in zip(p1_meta, p1_gens):
                 cand_rows.extend(
@@ -1112,9 +1085,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         )
         dpo_pairs.extend(extra_pairs)
 
-    audit = audit_lexical_shortcuts(
-        dpo_pairs, tok, ans_window=48, anchors=anchors, _base_stats=base_token_stats,
+    dpo_pairs, audit, n_balanced_drop = balance_pairs_to_audit(
+        dpo_pairs, tok, ans_window=48, anchors=anchors,
     )
+    if n_balanced_drop:
+        print(f"[distill/harvest] balance_pairs_to_audit dropped {n_balanced_drop} over-represented pairs", flush=True)
     print(f"[distill/harvest] 7-dimension audit passed={audit['passed']} (n_pairs={audit['n_pairs']})", flush=True)
 
     coverage = summarize_category_coverage(balanced_items, dpo_pairs, efforts)
@@ -1143,7 +1118,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             "n_sft_rows": len(sft_rows),
             "n_dpo_pairs": len(dpo_pairs),
             "n_anchors": len(anchors),
-            "n_control_anchors": len(control_anchors),
             "rescued_prompts": rescued,
             "effort_counts": dict(collections.Counter(r["effort"] for r in sft_rows)),
             "category_counts": dict(collections.Counter(r["category"] for r in dpo_pairs).most_common()),
@@ -1165,7 +1139,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     out_path.write_text(json.dumps(payload))
     print(f"[distill/harvest] wrote {out_path}: {len(sft_rows)} clean on-policy rows "
           f"({payload['meta']['effort_counts']}), {len(dpo_pairs)} contrastive IPO pairs, "
-          f"{len(anchors)} base anchors ({len(control_anchors)} control) in {payload['meta']['elapsed_s']}s",
+          f"{len(anchors)} base anchors in {payload['meta']['elapsed_s']}s",
           flush=True)
     return out_path
 

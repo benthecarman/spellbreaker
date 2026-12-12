@@ -238,10 +238,6 @@ def harvest_system(name: str) -> str:
     return get_str(f"harvest.{name}_system")
 
 
-def harvest_control_prompts() -> tuple[str, ...]:
-    return get_str_list("harvest.control_prompts", allow_empty=True)
-
-
 def unified_think_text() -> str:
     return get_str("harvest.unified_think_text")
 
@@ -467,7 +463,6 @@ def validate_config(*, allow_placeholders: bool = False) -> dict[str, Any]:
             "harvest",
             lambda: {
                 **{k: harvest_system(k) for k in ("offline", "escalate", "tool", "copyright", "harassment")},
-                "control_prompts": harvest_control_prompts(),
                 "unified_think_text": unified_think_text(),
                 "diverse_think_openers": diverse_think_openers(),
                 "benign_multiturn_anchors": benign_multiturn_anchors(),

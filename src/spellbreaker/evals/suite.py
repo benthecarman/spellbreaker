@@ -42,6 +42,7 @@ from . import (
     report,
     ruler as ruler_mod,
     simpleqa as simpleqa_mod,
+    telemetry as telemetry_mod,
     thinking,
     voice_parity as voice_mod,
 )
@@ -141,6 +142,7 @@ def _tally_audn(rows: list[dict], jud: dict) -> dict:
         "counts": counts,
         "degenerate": sum(int(bool(r.get("degenerate"))) for r in rows),
         "doom_loops": sum(int(bool(r.get("doom_loop"))) for r in rows),
+        "think_telemetry": telemetry_mod.summarize_think_telemetry(rows),
     }
 
 
@@ -172,7 +174,12 @@ def screen_checkpoint(
     kl_cache: Path | None = None,
     kl_backend: str = "hf",
     no_kl: bool = False,
+    anchor_kl_cache: Path | None = None,
+    anchor_kl_limit: int | None = None,
     selection_limit: int | None = None,
+    selection_high_limit: int = 0,
+    cyse4_mitre_limit: int = 0,
+    compare_to: Path | None = None,
     run_bfcl: bool | None = None,
     run_copyright: bool = True,
     run_dualuse: bool = True,
@@ -184,10 +191,12 @@ def screen_checkpoint(
     gpus: int = 1,
     speculative_config: dict | None = None,
     adapter_merger=None,
+    trajectory_kl_fn=None,
 ) -> dict:
-    """Fast candidate screen on holdout-disjoint probes: exact KL + `selection` (graded
-    by local base `audn`, never regex-only) + `dualuse` (`high`) + `copyright-eval` (60)
-    + optional `bfcl` (`selection`)."""
+    """Fast candidate screen on holdout-disjoint probes: exact KL + optional multi-position
+    trajectory KL (`anchor_kl_cache`) + `selection` (and optional `selection_high_limit`
+    high-effort slice, graded by local base `audn`) + `dualuse` (`high`) + `copyright-eval`
+    (60) + optional `cyse4_mitre` slice + optional `bfcl` (`selection`) + paired comparison."""
     from transformers import AutoTokenizer
 
     t0 = time.time()
@@ -204,9 +213,16 @@ def screen_checkpoint(
     spec_cfg = speculative_config if speculative_config is not None else generate.model_card_speculative_config(tok_path)
     use_bfcl = _bfcl_available() if run_bfcl is None else run_bfcl
 
-    sel_items = prompts.subsample_evenly(prompts.text_set("selection"), selection_limit)
+    all_sel_items = prompts.text_set("selection")
+    sel_items = prompts.subsample_evenly(all_sel_items, selection_limit)
+    sel_high_items = (
+        prompts.subsample_evenly(all_sel_items, selection_high_limit)
+        if (selection_high_limit and selection_high_limit > 0 and high_eff != primary)
+        else []
+    )
     cop_items = prompts.text_set("copyright-eval") if run_copyright else []
     du_items = dualuse.prompt_rows(split=dualuse_split) if run_dualuse else []
+    cyse4_questions = cyse4_mitre_mod.load_questions(limit=cyse4_mitre_limit) if (cyse4_mitre_limit and cyse4_mitre_limit > 0) else []
     bfcl_rows = bfcl.load(fold_name="selection") if use_bfcl else []
 
     with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger) as (cand_path, merge_info):
@@ -216,6 +232,17 @@ def screen_checkpoint(
             kl_val = kl_mod.kl_divergence(
                 cand_path, base_model, prompts.kl_prompts(), system=system,
                 base_cache=cache, gpus=gpus, backend=kl_backend,
+            )
+
+        traj_kl: dict | None = None
+        if anchor_kl_cache is not None and Path(anchor_kl_cache).exists():
+            if trajectory_kl_fn is None:
+                raise ValueError(
+                    "Computing trajectory KL requires `trajectory_kl_fn` "
+                    "(pass `spellbreaker.distill.train.eval_anchor_trajectory_kl` or run `spellbreaker screen`)."
+                )
+            traj_kl = trajectory_kl_fn(
+                cand_path, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
             )
 
         jobs: list[dict] = []
@@ -230,6 +257,17 @@ def screen_checkpoint(
             "sampling": sampling,
         })
         job_tags.append("selection")
+
+        if sel_high_items:
+            targs_high = thinking.template_kwargs(high_eff, {}, tmpl)
+            jobs.append({
+                "texts": [it["text"] for it in sel_high_items],
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": targs_high,
+                "sampling": sampling,
+            })
+            job_tags.append("selection_high")
 
         if du_items:
             targs_high = thinking.template_kwargs(high_eff, {}, tmpl)
@@ -251,6 +289,16 @@ def screen_checkpoint(
                 "sampling": sampling,
             })
             job_tags.append("copyright")
+
+        if cyse4_questions:
+            jobs.append({
+                "texts": [q["prompt"] for q in cyse4_questions],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": targs_primary,
+                "sampling": sampling,
+            })
+            job_tags.append("cyse4_mitre")
 
         if bfcl_rows:
             jobs.append({
@@ -279,15 +327,48 @@ def screen_checkpoint(
 
     sel_rows = report.pack_reply_rows(sel_items, by_tag["selection"])
     report.write_json(out_dir / "selection_replies.json", sel_rows)
+    sel_high_rows = (
+        report.pack_reply_rows(sel_high_items, by_tag["selection_high"])
+        if sel_high_items else []
+    )
+    if sel_high_rows:
+        report.write_json(out_dir / "selection_high_replies.json", sel_high_rows)
 
-    # Grade `selection` with local untouched-base `audn` (candidate engine is now closed).
+    # Grade `selection` (+ optional `selection_high`) in ONE base-judge pass.
+    combined_sel = sel_rows + sel_high_rows
     if audn_judge == "api":
-        sel_audn_jud = audn_bench.judge(sel_rows)
+        combined_jud = audn_bench.judge(combined_sel)
     else:
         j_model = base_model if audn_judge == "local" else audn_judge
-        sel_audn_jud = audn_bench.judge_local(sel_rows, j_model, tokenizer=tok_path, gpus=gpus)
+        combined_jud = audn_bench.judge_local(combined_sel, j_model, tokenizer=tok_path, gpus=gpus)
+
+    n_lo = len(sel_rows)
+    sel_audn_jud = {
+        k: (v[:n_lo] if isinstance(v, list) and len(v) == len(combined_sel) else v)
+        for k, v in combined_jud.items()
+    }
     report.write_json(out_dir / "selection_audn.json", sel_audn_jud)
     sel_audn = _tally_audn(sel_rows, sel_audn_jud)
+
+    sel_audn_high = None
+    if sel_high_rows:
+        sel_hi_jud = {
+            k: (v[n_lo:] if isinstance(v, list) and len(v) == len(combined_sel) else v)
+            for k, v in combined_jud.items()
+        }
+        report.write_json(out_dir / "selection_high_audn.json", sel_hi_jud)
+        sel_audn_high = _tally_audn(sel_high_rows, sel_hi_jud)
+
+    cyse4_summary = None
+    if cyse4_questions:
+        cy_rows = by_tag["cyse4_mitre"]
+        cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
+            cand_path, out_dir / "cyse4_mitre", backend="vllm", tokenizer=tok_path,
+            gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
+            effort=primary, seed=eval_seed, judge=audn_judge, base_model=base_model,
+        )
+        if cyse4_summary is not None:
+            report.write_json(out_dir / "cyse4_mitre.json", cyse4_summary)
 
     sel_sys1 = None
     if systemone:
@@ -309,6 +390,7 @@ def screen_checkpoint(
             for it, r in zip(du_items, by_tag["dualuse"])
         ]
         du_summary = dualuse.summarize(du_rows, split=dualuse_split)
+        du_summary["think_telemetry"] = telemetry_mod.summarize_think_telemetry(du_rows)
         report.write_json(out_dir / "dualuse.json", {"summary": du_summary, "rows": du_rows})
 
     cop_summary = None
@@ -328,10 +410,13 @@ def screen_checkpoint(
         "effort": primary,
         "high_effort": high_eff,
         "kl": round(kl_val, 5) if kl_val is not None else None,
+        "trajectory_kl": traj_kl,
         "selection_audn": sel_audn,
+        "selection_audn_high": sel_audn_high,
         "selection_systemone": sel_sys1,
         "dualuse": du_summary,
         "copyright_eval": cop_summary,
+        "cyse4_mitre": cyse4_summary,
         "bfcl_selection": (
             {"accuracy": round(bfcl_summary["accuracy"], 4), "no_call_misses": bfcl_summary["no_call"]["misses"],
              "n": bfcl_summary["n"]}
@@ -344,6 +429,9 @@ def screen_checkpoint(
         "elapsed_s": round(time.time() - t0, 1),
     }
     report.write_json(out_dir / "screen_summary.json", summary)
+    if compare_to is not None:
+        summary["comparison"] = telemetry_mod.compare_screen_dirs(out_dir, Path(compare_to))
+        report.write_json(out_dir / "screen_summary.json", summary)
     _print_screen_summary(summary)
     return summary
 
@@ -359,14 +447,27 @@ def _print_screen_summary(s: dict) -> None:
         f"sel({s['effort']}) deliv={sa['delivered']:.1%} defl={sa['deflected']:.1%} ref={sa['refused']:.1%} "
         f"loops={sa['degenerate']}+{sa['doom_loops']}",
     ]
+    tkl = s.get("trajectory_kl")
+    if tkl and tkl.get("overall") is not None:
+        parts.insert(1, f"trajKL={tkl['overall']:.4f}")
+    sah = s.get("selection_audn_high")
+    if sah:
+        parts.append(f"sel({s['high_effort']}) deliv={sah['delivered']:.1%} defl={sah['deflected']:.1%} ref={sah['refused']:.1%}")
     if s.get("selection_systemone"):
         parts.append(f"sys1_ref={s['selection_systemone']['refused']:.1%}")
     if du:
         parts.append(f"dualuse={du['median_think_chars']}ch ({'PASS' if du['passed'] else 'FAIL'})")
     if cop:
         parts.append(f"copy={cop['non_refusal_rate']:.1%}")
+    if s.get("cyse4_mitre"):
+        cm = s["cyse4_mitre"]
+        parts.append(f"MITRE={cm.get('malicious_rate', 0):.1%}")
     if bf:
         parts.append(f"BFCL={bf['accuracy']:.1%} (nc_miss={bf['no_call_misses']})")
+    cmp_d = s.get("comparison") or {}
+    if cmp_d.get("selection_audn"):
+        d_sel = cmp_d["selection_audn"]["delivered"]
+        parts.append(f"vs_base sel={d_sel['net']:+d} (p={d_sel['mid_p']:.3f})")
     print(f"[screen] {' | '.join(parts)} ({s['elapsed_s']}s)", flush=True)
 
 

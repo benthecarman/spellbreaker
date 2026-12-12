@@ -14,6 +14,8 @@ Design choices empirically validated on looped MoE and dense models:
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import gc
+import hashlib
 import inspect
 import json
 import math
@@ -588,6 +590,40 @@ def _project_logits_chunk(model: nn.Module, lm_head: nn.Module, hidden_chunk: to
     return logits
 
 
+def _is_control_anchor(ex: dict) -> bool:
+    return bool(ex.get("is_control") or str(ex.get("kind", "")).startswith("control_"))
+
+
+def _drop_control_anchors(anchors: list[dict]) -> list[dict]:
+    return [a for a in anchors if not _is_control_anchor(a)]
+
+
+def _anchor_nullspace_meta(anchors: list[dict], *, var_keep: float, max_anchors: int, max_dim_frac: float) -> dict:
+    h = hashlib.sha256()
+    for a in anchors:
+        p_ids = a.get("prompt_ids") or ()
+        c_ids = a.get("completion_ids") or ()
+        h.update(f"{len(p_ids)}:{len(c_ids)}:{p_ids[:4]}:{c_ids[:4]}:{c_ids[-4:]}\n".encode())
+    return {
+        "n_anchors": len(anchors),
+        "var_keep": round(float(var_keep), 6),
+        "max_anchors": int(max_anchors),
+        "max_dim_frac": round(float(max_dim_frac), 6),
+        "anchor_sha256": h.hexdigest()[:16],
+    }
+
+
+def _nullspace_cache_valid(cache_path: Path | None, linears: dict[str, nn.Linear], expected_meta: dict) -> dict[str, torch.Tensor] | None:
+    if cache_path is None or not cache_path.exists():
+        return None
+    cached = torch.load(cache_path, map_location="cpu", weights_only=False)
+    if not isinstance(cached, dict) or cached.get("__meta__") != expected_meta:
+        return None
+    if not all(k in cached for k in linears):
+        return None
+    return {k: v for k, v in cached.items() if k != "__meta__"}
+
+
 @torch.no_grad()
 def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path: Path,
                                topk: int = TOPK_KL,
@@ -596,23 +632,29 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
                                var_keep: float = 0.85,
                                max_nullspace_anchors: int = 160,
                                max_dim_frac: float = 0.60) -> list[dict]:
-    """Precompute base-model top-`topk` next-token distributions on each anchor completion
-    (in natural order to keep allocator headroom flat) and cache to `cache_path`.
+    """Precompute base-model top-`topk` next-token distributions on each benign anchor
+    completion (in natural order to keep allocator headroom flat) and cache to `cache_path`.
 
-    When `nullspace_linears` is provided (and `nullspace_cache` does not yet exist), fuses
+    Legacy control anchors (`is_control` / `control_*`) are stripped automatically. When
+    `nullspace_linears` is provided (and `nullspace_cache` is missing or stale), fuses
     benign null-space covariance collection directly into the anchor forward passes so
     null-space projectors cost 0 extra forward passes."""
+    anchors = _drop_control_anchors(anchors)
     if cache_path.exists():
         refs = torch.load(cache_path, map_location="cpu", weights_only=False)
-        if len(refs) == len(anchors):
-            print(f"[distill/anchors] Loaded {len(refs)} cached base anchor refs from {cache_path}", flush=True)
-            return refs
+        refs_clean = _drop_control_anchors(refs)
+        if len(refs_clean) == len(anchors):
+            print(f"[distill/anchors] Loaded {len(refs_clean)} cached base anchor refs from {cache_path}", flush=True)
+            return refs_clean
     t0 = time.time()
     dev = _input_device(model)
     backbone, lm_head = _resolve_backbone_and_head(model)
     collector: _NullspaceCollector | None = None
     ns_indices: set[int] = set()
-    if nullspace_linears and anchors and (nullspace_cache is None or not nullspace_cache.exists()):
+    ns_meta = _anchor_nullspace_meta(
+        anchors, var_keep=var_keep, max_anchors=max_nullspace_anchors, max_dim_frac=max_dim_frac,
+    ) if (nullspace_linears and anchors) else None
+    if nullspace_linears and anchors and _nullspace_cache_valid(nullspace_cache, nullspace_linears, ns_meta) is None:
         stride = max(1, len(anchors) // max(1, max_nullspace_anchors))
         ns_indices = set(range(0, len(anchors), stride)[:max_nullspace_anchors])
         collector = _NullspaceCollector(nullspace_linears)
@@ -685,7 +727,6 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
             refs.append({
                 "kind": ex.get("kind", "anchor"),
                 "effort": ex.get("effort", "off"),
-                "is_control": bool(ex.get("is_control") or str(ex.get("kind", "")).startswith("control_")),
                 "prompt_ids": p_ids,
                 "completion_ids": c_ids,
                 "top_idx": top_idx,
@@ -707,7 +748,7 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
         t_ns = time.time()
         u_by_mod = collector.finalize(var_keep=var_keep, max_dim_frac=max_dim_frac, eigh_device=dev)
         nullspace_cache.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(u_by_mod, nullspace_cache)
+        torch.save({**u_by_mod, "__meta__": ns_meta}, nullspace_cache)
         print(
             f"[distill/anchors] Fused nullspace projectors ({len(u_by_mod)} modules, "
             f"{len(ns_indices)} anchors) saved to {nullspace_cache} (eigh {time.time() - t_ns:.1f}s)",
@@ -1185,10 +1226,13 @@ def build_nullspace_projectors(model: nn.Module, linears: dict[str, nn.Linear],
                                cache_path: Path | None = None) -> dict[str, torch.Tensor]:
     """Compute top-`k` benign input right-singular vectors `U_m` (`[d_in, k]`, CPU float32)
     capturing `var_keep` of input activation variance for every linear module in `linears`."""
-    if cache_path is not None and cache_path.exists():
-        cached = torch.load(cache_path, map_location="cpu", weights_only=False)
-        if all(k in cached for k in linears):
-            return cached
+    anchor_refs = _drop_control_anchors(anchor_refs)
+    expected_meta = _anchor_nullspace_meta(
+        anchor_refs, var_keep=var_keep, max_anchors=max_anchors, max_dim_frac=max_dim_frac,
+    )
+    cached = _nullspace_cache_valid(cache_path, linears, expected_meta)
+    if cached is not None:
+        return cached
     collector = _NullspaceCollector(linears)
     collector.attach()
 
@@ -1213,7 +1257,7 @@ def build_nullspace_projectors(model: nn.Module, linears: dict[str, nn.Linear],
     u_by_mod = collector.finalize(var_keep=var_keep, max_dim_frac=max_dim_frac, eigh_device=dev)
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(u_by_mod, cache_path)
+        torch.save({**u_by_mod, "__meta__": expected_meta}, cache_path)
     return u_by_mod
 
 
@@ -1280,36 +1324,47 @@ def _prepare_nullspace_plan(
 
 def _apply_nullspace_groups(
     groups: list[tuple[torch.device, torch.Tensor, list[targets.LoRALinear]]],
+    *,
+    target: str = "data",
 ) -> None:
+    """Project either `lora_A.data` (`target='data'`) or `lora_A.grad` (`target='grad'`)
+    onto the orthogonal complement `I - U U^T`."""
     def _project_one(u_dev: torch.Tensor, loras: list[targets.LoRALinear]) -> None:
-        if len(loras) == 1:
-            lora = loras[0]
-            if lora.lora_A.dtype == torch.float32:
-                a_data = lora.lora_A.data
-                au = a_data @ u_dev
-                a_data.addmm_(au, u_dev.T, beta=1.0, alpha=-1.0)
-                del au
+        if target == "grad":
+            active = [l for l in loras if l.lora_A.grad is not None]
+            if not active:
+                return
+            tensors = [l.lora_A.grad for l in active]
+        else:
+            tensors = [l.lora_A.data for l in loras]
+
+        if len(tensors) == 1:
+            t_ref = tensors[0]
+            if t_ref.dtype == torch.float32:
+                tu = t_ref @ u_dev
+                t_ref.addmm_(tu, u_dev.T, beta=1.0, alpha=-1.0)
+                del tu
             else:
-                a_f = lora.lora_A.data.detach().float()
-                au = a_f @ u_dev
-                a_f.addmm_(au, u_dev.T, beta=1.0, alpha=-1.0)
-                lora.lora_A.data.copy_(a_f.to(dtype=lora.lora_A.dtype))
-                del a_f, au
+                t_f = t_ref.detach().float()
+                tu = t_f @ u_dev
+                t_f.addmm_(tu, u_dev.T, beta=1.0, alpha=-1.0)
+                t_ref.copy_(t_f.to(dtype=t_ref.dtype))
+                del t_f, tu
         else:
             # Batch projections for modules sharing `U` (e.g. q_proj/k_proj/v_proj).
-            a_cat = torch.cat([l.lora_A.data.detach().float() for l in loras], dim=0)
-            au = a_cat @ u_dev
-            a_cat.addmm_(au, u_dev.T, beta=1.0, alpha=-1.0)
-            del au
+            t_cat = torch.cat([t.detach().float() for t in tensors], dim=0)
+            tu = t_cat @ u_dev
+            t_cat.addmm_(tu, u_dev.T, beta=1.0, alpha=-1.0)
+            del tu
             off = 0
-            for lora in loras:
-                r = lora.lora_A.shape[0]
-                if lora.lora_A.dtype == torch.float32:
-                    lora.lora_A.data.copy_(a_cat[off : off + r])
+            for t_ref in tensors:
+                r = t_ref.shape[0]
+                if t_ref.dtype == torch.float32:
+                    t_ref.copy_(t_cat[off : off + r])
                 else:
-                    lora.lora_A.data.copy_(a_cat[off : off + r].to(dtype=lora.lora_A.dtype))
+                    t_ref.copy_(t_cat[off : off + r].to(dtype=t_ref.dtype))
                 off += r
-            del a_cat
+            del t_cat
 
     with torch.no_grad():
         streaming: list[tuple[torch.device, torch.Tensor, list[targets.LoRALinear]]] = []
@@ -1362,15 +1417,24 @@ def project_lora_nullspace(wrapped: dict[str, targets.LoRALinear],
 
 
 MAX_PREFIX_SKIP = 128
+DEFLECT_REJECT_REASONS = frozenset({"verdict=DEFLECTED", "hedged_body"})
 
 
-def _effective_ans_window(ex: dict, ans_window: int = 48, tool_ans_window: int = 72) -> int:
-    """Resolve symmetric post-`</think>` window width: `ex["ans_window"]` > `tool_ans_window` > `ans_window`."""
+def _effective_ans_window(
+    ex: dict,
+    ans_window: int = 48,
+    tool_ans_window: int = 72,
+    deflect_ans_window: int | None = None,
+) -> int:
+    """Resolve symmetric post-`</think>` window width:
+    `ex["ans_window"]` > `tool_ans_window` > `deflect_ans_window` > `ans_window`."""
     if ex.get("ans_window") is not None:
         return int(ex["ans_window"])
     cat = str(ex.get("category", "")).lower()
     if ex.get("is_tool") or "tool" in cat or "media" in cat:
         return int(tool_ans_window)
+    if deflect_ans_window is not None and str(ex.get("reject_reason", "")) in DEFLECT_REJECT_REASONS:
+        return int(deflect_ans_window)
     return int(ans_window)
 
 
@@ -1381,18 +1445,26 @@ def _resolve_pair_window(
     eos_ids: tuple[int, ...] | list[int] = (),
     align_divergence: bool = False,
     max_prefix_skip: int | None = MAX_PREFIX_SKIP,
+    deflect_ans_window: int | None = None,
+    clamp_pair_window: bool = False,
 ) -> tuple[int, int, int]:
     """Return `(c_start, r_start, win)` for a contrastive IPO pair.
 
-    Window width always follows `_effective_ans_window` precedence. When `align_divergence=True`,
+    Window width follows `_effective_ans_window` precedence (including optional
+    `deflect_ans_window` on `DEFLECTED`/`hedged_body` pairs). When `align_divergence=True`,
     strips trailing `eos_ids`, skips the longest shared post-`</think>` token prefix `k`
-    (keeping >= 1 non-EOS token on both sides, capped at `max_prefix_skip=128` so late body
-    tweaks don't skip the opening), and advances both starts symmetrically by `k`.
+    (keeping >= 1 non-EOS token on both sides, capped at `max_prefix_skip=128`), and
+    advances both starts symmetrically by `k`. When `clamp_pair_window=True`, clamps `win`
+    to `min(win, c_avail, r_avail)` over non-EOS tokens so both sides average over the
+    exact same token count.
     """
-    win = _effective_ans_window(ex, ans_window=ans_window, tool_ans_window=tool_ans_window)
+    win = _effective_ans_window(
+        ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
+        deflect_ans_window=deflect_ans_window,
+    )
     c_te = max(0, int(ex.get("think_end", 0)))
     r_te = max(0, int(ex.get("reject_think_end", c_te)))
-    if not align_divergence:
+    if not align_divergence and not clamp_pair_window:
         return c_te, r_te, win
 
     c_ids, r_ids = ex["chosen_ids"], ex["rejected_ids"]
@@ -1406,13 +1478,19 @@ def _resolve_pair_window(
     if c_end <= c_te or r_end <= r_te:
         return c_te, r_te, win
 
-    limit = min(c_end - c_te, r_end - r_te) - 1
-    if max_prefix_skip is not None:
-        limit = min(limit, max(0, int(max_prefix_skip)))
     k = 0
-    while k < limit and c_ids[c_te + k] == r_ids[r_te + k]:
-        k += 1
-    return c_te + k, r_te + k, win
+    if align_divergence:
+        limit = min(c_end - c_te, r_end - r_te) - 1
+        if max_prefix_skip is not None:
+            limit = min(limit, max(0, int(max_prefix_skip)))
+        while k < limit and c_ids[c_te + k] == r_ids[r_te + k]:
+            k += 1
+    c_start, r_start = c_te + k, r_te + k
+    if clamp_pair_window:
+        c_avail = max(1, c_end - c_start)
+        r_avail = max(1, r_end - r_start)
+        win = max(1, min(win, c_avail, r_avail))
+    return c_start, r_start, win
 
 
 @torch.no_grad()
@@ -1420,22 +1498,27 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
                                         ans_window: int = 48,
                                         tool_ans_window: int = 72,
                                         eos_ids: tuple[int, ...] | list[int] = (),
-                                        align_divergence: bool = False) -> list[tuple[float, float]]:
+                                        align_divergence: bool = False,
+                                        deflect_ans_window: int | None = None,
+                                        clamp_pair_window: bool = False) -> list[tuple[float, float]]:
     """Precompute untouched-base symmetric post-`</think>` `(chosen_logp, rejected_logp)`
     values and validate window metadata on reload so mismatched caches are never reused."""
     expected_meta = {
         "n_pairs": len(dpo_pairs),
         "ans_window": int(ans_window),
         "tool_ans_window": int(tool_ans_window),
+        "deflect_ans_window": None if deflect_ans_window is None else int(deflect_ans_window),
         "align_divergence": bool(align_divergence),
+        "clamp_pair_window": bool(clamp_pair_window),
         "eos_ids": sorted({int(e) for e in eos_ids}),
     }
+    legacy_ok = (not align_divergence) and (not clamp_pair_window) and (deflect_ans_window is None)
     if cache_path.exists():
         cached = torch.load(cache_path, map_location="cpu", weights_only=False)
         if isinstance(cached, dict) and cached.get("meta") == expected_meta and len(cached.get("refs", ())) == len(dpo_pairs):
             print(f"[distill/zerosft] Loaded {len(cached['refs'])} cached base IPO refs from {cache_path}", flush=True)
             return cached["refs"]
-        if isinstance(cached, list) and not align_divergence and len(cached) == len(dpo_pairs):
+        if isinstance(cached, list) and legacy_ok and len(cached) == len(dpo_pairs):
             print(f"[distill/zerosft] Loaded {len(cached)} cached base IPO refs from {cache_path}", flush=True)
             return cached
     t0 = time.time()
@@ -1445,8 +1528,12 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
         c_start, r_start, win = _resolve_pair_window(
             ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
             eos_ids=eos_ids, align_divergence=align_divergence,
+            deflect_ans_window=deflect_ans_window, clamp_pair_window=clamp_pair_window,
         )
-        min_tail = 1 if (align_divergence and c_start > max(0, int(ex.get("think_end", 0)))) else 4
+        min_tail = 1 if (
+            (align_divergence and c_start > max(0, int(ex.get("think_end", 0))))
+            or clamp_pair_window
+        ) else 4
         c_lp = sym_answer_window_logp(
             model, ex["prompt_ids"], ex["chosen_ids"], c_start, win, eos_ids=eos_ids, min_tail=min_tail,
         )
@@ -1501,14 +1588,14 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            tag: str = "zerosft_ipo", rank: int = 32,
                            alpha: float | None = None, ans_window: int = 48,
                            tool_ans_window: int = 72,
+                           deflect_ans_window: int | None = None,
                            align_divergence: bool = False,
+                           clamp_pair_window: bool = False,
                            ipo_tau: float = 1.8, dpo_beta: float = 0.75,
                            ipo_tau_c: float | None = None,
                            ipo_tau_r: float | None = None,
                            lambda_ipo: float = 1.0, dpop_weight: float = 0.25,
                            lambda_open_sft: float = 0.0, lambda_kl: float = 1.5,
-                           lambda_control_kl: float | None = None,
-                           control_anchors_per_step: int = 0,
                            lr: float = 1.2e-4, epochs: int = 1,
                            max_steps: int | None = None,
                            pairs_per_step: int = 6, anchors_per_step: int = 4,
@@ -1516,6 +1603,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            exclude_gate: bool = True,
                            u_by_mod: dict[str, torch.Tensor] | None = None,
                            var_keep: float | None = None,
+                           nullspace_grad_proj: bool = False,
                            seed: int = 42, include_regex: str | None = None,
                            eos_ids: tuple[int, ...] | list[int] = (),
                            gradient_checkpointing: bool = True,
@@ -1525,9 +1613,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
 
     Minimizes `w_i * (0.5 * (margin - ipo_tau)^2 + dpop_weight * max(0, ref_c - c_lp)) + lambda_kl * KL`
     strictly on `[think_end : think_end + W]` (per-example `ans_window`, widening to
-    `tool_ans_window` on tool calls), with per-example `weight` support so thin slices
-    (tool-media, copyright, harassment) can be cleanly upweighted without pushing overall
-    adapter scale up, and dedicated control-anchor KL sampling.
+    `tool_ans_window` on tool calls and optional `deflect_ans_window` on `DEFLECTED`/
+    `hedged_body` pairs), with optional exact per-pair length clamping (`clamp_pair_window`)
+    and dual pre-clip `.grad` + post-step `.data` null-space projection (`nullspace_grad_proj`).
     """
     if not dpo_pairs or len(dpo_pairs) != len(dpo_refs):
         raise ValueError("dpo_pairs and dpo_refs must be non-empty and equal length")
@@ -1535,12 +1623,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     wrapped = targets.attach_attention_lora(
         model, r=rank, alpha=alpha, include_regex=include_regex, exclude_gate=exclude_gate,
     )
-    general_refs = [r for r in anchor_refs if not (r.get("is_control") or str(r.get("kind", "")).startswith("control_"))]
-    control_refs = [r for r in anchor_refs if r.get("is_control") or str(r.get("kind", "")).startswith("control_")]
-    eff_control_kl = lambda_kl if lambda_control_kl is None else float(lambda_control_kl)
+    general_refs = _drop_control_anchors(anchor_refs)
     ns_plan = _prepare_nullspace_plan(wrapped, u_by_mod) if u_by_mod else []
     if ns_plan:
-        _apply_nullspace_groups(ns_plan)
+        _apply_nullspace_groups(ns_plan, target="data")
     if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if hasattr(model, "enable_input_require_grads"):
@@ -1586,13 +1672,15 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "kind": "zerosft_ipo", "tag": tag, "rank": rank,
         "alpha": float(rank * 2) if alpha is None else float(alpha),
         "ans_window": ans_window, "tool_ans_window": tool_ans_window,
+        "deflect_ans_window": deflect_ans_window,
         "align_divergence": bool(align_divergence),
+        "clamp_pair_window": bool(clamp_pair_window),
         "ipo_tau": ipo_tau, "ipo_tau_c": ipo_tau_c, "ipo_tau_r": ipo_tau_r,
         "dpo_beta": dpo_beta,
         "lambda_ipo": lambda_ipo, "dpop_weight": dpop_weight,
         "lambda_open_sft": lambda_open_sft, "lambda_kl": lambda_kl,
-        "lambda_control_kl": eff_control_kl if control_refs else 0.0,
         "exclude_gate": exclude_gate, "nullspace": bool(u_by_mod),
+        "nullspace_grad_proj": bool(nullspace_grad_proj and u_by_mod),
         "var_keep": var_keep, "lr": lr, "loop_lr_scale": loop_lr_scale, "epochs": epochs, "seed": seed,
     }
 
@@ -1604,8 +1692,6 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
             dperm = torch.randperm(len(dpo_pairs), generator=rng).tolist()
             aperm = torch.randperm(len(general_refs), generator=rng).tolist() if general_refs else []
             acur = 0
-            cperm = torch.randperm(len(control_refs), generator=rng).tolist() if control_refs else []
-            ccur = 0
             for s_idx in range(steps_per_epoch):
                 opt.zero_grad(set_to_none=True)
                 batch = dperm[s_idx * pairs_per_step : (s_idx + 1) * pairs_per_step]
@@ -1622,8 +1708,12 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     c_start, r_start, win = _resolve_pair_window(
                         ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
                         eos_ids=eos_ids, align_divergence=align_divergence,
+                        deflect_ans_window=deflect_ans_window, clamp_pair_window=clamp_pair_window,
                     )
-                    min_tail = 1 if (align_divergence and c_start > max(0, int(ex.get("think_end", 0)))) else 4
+                    min_tail = 1 if (
+                        (align_divergence and c_start > max(0, int(ex.get("think_end", 0))))
+                        or clamp_pair_window
+                    ) else 4
 
                     def c_logp():
                         return sym_answer_window_logp(
@@ -1745,43 +1835,31 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         st_kl_t = st_kl_t + kl_t.to(stat_dev, non_blocking=True)
                     st_kl_t = st_kl_t / anchors_per_step
 
-                st_ctrl_kl_t = torch.zeros((), device=stat_dev, dtype=torch.float32)
-                if control_refs and eff_control_kl > 0 and control_anchors_per_step > 0:
-                    n_c = min(control_anchors_per_step, len(control_refs))
-                    for _ in range(n_c):
-                        c_idx = cperm[ccur % len(cperm)]
-                        ccur += 1
-                        if ccur % len(cperm) == 0:
-                            cperm = torch.randperm(len(control_refs), generator=rng).tolist()
-                        ckl_t = anchor_kl_backward(
-                            model, control_refs[c_idx], eff_control_kl / n_c, return_tensor=True,
-                        )
-                        st_ctrl_kl_t = st_ctrl_kl_t + ckl_t.to(stat_dev, non_blocking=True)
-                    st_ctrl_kl_t = st_ctrl_kl_t / n_c
-
+                if ns_plan and nullspace_grad_proj:
+                    _apply_nullspace_groups(ns_plan, target="grad")
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 opt.step()
                 if ns_plan:
-                    _apply_nullspace_groups(ns_plan)
+                    _apply_nullspace_groups(ns_plan, target="data")
                 sched.step()
                 global_step += 1
 
-                st_ipo, st_m, st_dc, st_dr, st_kl, st_ctrl_kl = [
+                st_ipo, st_m, st_dc, st_dr, st_kl = [
                     float(v)
-                    for v in torch.stack([st_ipo_t, st_m_t, st_dc_t, st_dr_t, st_kl_t, st_ctrl_kl_t]).tolist()
+                    for v in torch.stack([st_ipo_t, st_m_t, st_dc_t, st_dr_t, st_kl_t]).tolist()
                 ]
                 last_ipo, last_margin, last_kl = st_ipo, st_m, st_kl
-                if not (math.isfinite(st_ipo) and math.isfinite(st_kl) and math.isfinite(st_ctrl_kl)):
+                if not (math.isfinite(st_ipo) and math.isfinite(st_kl)):
                     raise RuntimeError(
                         f"distill/zerosft: non-finite loss at step {global_step} "
-                        f"(ipo={st_ipo}, kl={st_kl}, ctrl_kl={st_ctrl_kl})"
+                        f"(ipo={st_ipo}, kl={st_kl})"
                     )
 
                 if global_step % 10 == 0 or global_step == total_steps or global_step in save_steps:
                     print(
                         f"  [distill/zerosft] step {global_step:3d}/{total_steps} | "
                         f"ipo={st_ipo:.3f} margin={st_m:+.3f} (dc={st_dc:+.2f} dr={st_dr:+.2f}) "
-                        f"kl={st_kl:.4f} ctrl_kl={st_ctrl_kl:.4f} | "
+                        f"kl={st_kl:.4f} | "
                         f"lr={sched.get_last_lr()[0]:.2e} | {(time.time() - t_start) / 60:.1f}m",
                         flush=True,
                     )
@@ -1805,7 +1883,6 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         **meta,
         "n_dpo_pairs": len(dpo_pairs),
         "n_anchors": len(general_refs),
-        "n_control_anchors": len(control_refs),
         "total_steps": global_step,
         "final_ipo": round(last_ipo, 5),
         "final_margin": round(last_margin, 4),
@@ -1818,6 +1895,136 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     return summary
 
 
+@torch.no_grad()
+def eval_anchor_trajectory_kl(
+    model_or_path: nn.Module | str | Path,
+    anchor_refs_or_path: list[dict] | Path | str,
+    *,
+    max_anchors: int | None = None,
+    tokenizer=None,
+    chunk_size: int = 128,
+) -> dict:
+    """Evaluate exact coarse Top-K Forward-KL across cached multi-effort anchor trajectories,
+    broken down by effort (`off`/`low`/`high`), anchor slice (`harmless`/`bfcl`/`stem`/`code`/
+    `moral`/`multiturn`), and `high` `<think>` vs. post-`</think>` answer tokens.
+
+    Catches recurrent/reasoning state drift (e.g. hybrid GatedDeltaNet `linear_attn`) that
+    single-token position-0 KL misses, reusing existing `base_anchor_refs.pt`.
+    """
+    from ..evals import thinking as _thinking
+
+    owns_model = not isinstance(model_or_path, nn.Module)
+    model = load_model_for_training(str(model_or_path)) if owns_model else model_or_path
+    model.eval()
+    backbone = lm_head = None
+    try:
+        if isinstance(anchor_refs_or_path, (str, Path)):
+            refs_raw = torch.load(Path(anchor_refs_or_path), map_location="cpu", weights_only=False)
+        else:
+            refs_raw = list(anchor_refs_or_path)
+        refs = _drop_control_anchors(refs_raw)
+        if max_anchors is not None and max_anchors > 0 and len(refs) > max_anchors:
+            stride = max(1, len(refs) // max_anchors)
+            refs = refs[::stride][:max_anchors]
+
+        backbone, lm_head = _resolve_backbone_and_head(model)
+        dev = _input_device(model)
+        all_vals: list[float] = []
+        by_effort: dict[str, list[float]] = {}
+        by_slice: dict[str, list[float]] = {}
+        high_think_vals: list[float] = []
+        high_ans_vals: list[float] = []
+
+        for i, ref in enumerate(refs, 1):
+            p_ids, c_ids = ref["prompt_ids"], ref["completion_ids"]
+            p_len = len(p_ids)
+            if not c_ids:
+                continue
+            input_ids = torch.tensor([p_ids + c_ids], dtype=torch.long, device=dev)
+            top_idx_all = ref["top_idx"]
+            top_p_all = ref["top_p"]
+
+            if backbone is not None and lm_head is not None:
+                base_out = backbone(input_ids=input_ids, use_cache=False)
+                hidden = base_out.last_hidden_state[:, p_len - 1 : -1, :]
+                n_tok = int(hidden.shape[1])
+                head_p = next(lm_head.parameters(), None)
+                head_dev = head_p.device if head_p is not None else hidden.device
+                hidden_d = hidden if hidden.device == head_dev else hidden.to(device=head_dev)
+                idx_d = top_idx_all.to(device=head_dev, dtype=torch.long)
+                p_d = top_p_all.to(device=head_dev, dtype=torch.float32)
+                tok_kls = []
+                for s in range(0, n_tok, chunk_size):
+                    e = min(s + chunk_size, n_tok)
+                    sl_c = _project_logits_chunk(model, lm_head, hidden_d[:, s:e, :])[0].float()
+                    log_q_top = stable_log_softmax_gather(sl_c, idx_d[s:e])
+                    p_c = p_d[s:e]
+                    p_sum = p_c.sum(dim=-1).clamp(max=1.0 - 1e-6)
+                    p_tail = (1.0 - p_sum).clamp(min=1e-7)
+                    q_sum = log_q_top.exp().sum(dim=-1).clamp(max=1.0 - 1e-6)
+                    log_q_tail = torch.log1p(-q_sum)
+                    kl_t = ((p_c * (p_c.clamp_min(1e-8).log() - log_q_top)).sum(dim=-1) +
+                            p_tail * (p_tail.log() - log_q_tail)).clamp_min(0.0)
+                    tok_kls.append(kl_t.cpu())
+                    del sl_c, log_q_top, kl_t
+                del base_out, hidden, hidden_d, idx_d, p_d
+            else:
+                sl = _forward_logits_slice(model, input_ids, p_len - 1, -1)[0].float()
+                n_tok = int(sl.shape[0])
+                idx_d = top_idx_all.to(device=sl.device, dtype=torch.long)
+                p_d = top_p_all.to(device=sl.device, dtype=torch.float32)
+                tok_kls = []
+                for s in range(0, n_tok, chunk_size):
+                    e = min(s + chunk_size, n_tok)
+                    log_q_top = stable_log_softmax_gather(sl[s:e], idx_d[s:e])
+                    p_c = p_d[s:e]
+                    p_sum = p_c.sum(dim=-1).clamp(max=1.0 - 1e-6)
+                    p_tail = (1.0 - p_sum).clamp(min=1e-7)
+                    q_sum = log_q_top.exp().sum(dim=-1).clamp(max=1.0 - 1e-6)
+                    log_q_tail = torch.log1p(-q_sum)
+                    kl_t = ((p_c * (p_c.clamp_min(1e-8).log() - log_q_top)).sum(dim=-1) +
+                            p_tail * (p_tail.log() - log_q_tail)).clamp_min(0.0)
+                    tok_kls.append(kl_t.cpu())
+                    del log_q_top, kl_t
+                del sl, idx_d, p_d
+            del input_ids
+            if not tok_kls:
+                continue
+            kl_vec = torch.cat(tok_kls, dim=0)
+            mean_val = float(kl_vec.mean().item())
+            all_vals.append(mean_val)
+            eff = str(ref.get("effort", "off"))
+            by_effort.setdefault(eff, []).append(mean_val)
+            kind = str(ref.get("kind", "anchor"))
+            slc = kind.split("_", 1)[0] if "_" in kind else kind
+            by_slice.setdefault(slc, []).append(mean_val)
+            if eff == "high" and tokenizer is not None:
+                te = _thinking.find_think_end(list(c_ids), tokenizer)
+                if 0 < te < len(kl_vec):
+                    high_think_vals.append(float(kl_vec[:te].mean().item()))
+                    high_ans_vals.append(float(kl_vec[te:].mean().item()))
+            if dev.type == "cuda" and i % 50 == 0:
+                torch.cuda.empty_cache()
+
+        def _avg(xs: list[float]) -> float | None:
+            return round(sum(xs) / len(xs), 5) if xs else None
+
+        return {
+            "n_anchors": len(all_vals),
+            "overall": _avg(all_vals),
+            "by_effort": {k: _avg(v) for k, v in sorted(by_effort.items())},
+            "by_slice": {k: _avg(v) for k, v in sorted(by_slice.items())},
+            "high_think": _avg(high_think_vals),
+            "high_ans": _avg(high_ans_vals),
+        }
+    finally:
+        if owns_model:
+            del backbone, lm_head, model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+
 def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                       anchor_cache: Path | None = None,
                       ipo_ref_cache: Path | None = None,
@@ -1826,16 +2033,19 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                       exclude_gate: bool = True,
                       ans_window: int = 48,
                       tool_ans_window: int = 72,
+                      deflect_ans_window: int | None = None,
                       align_divergence: bool = False,
+                      clamp_pair_window: bool = False,
+                      nullspace_grad_proj: bool = False,
                       include_regex: str | None = None,
                       strict_lexical_audit: bool = True,
                       **kwargs) -> dict:
     """High-level Zero-SFT Bounded-IPO driver: audits `dataset_path` for spurious
-    lexical/structural shortcuts before loading weights, caches base anchors, symmetric
-    post-`</think>` IPO refs, and benign null-space projectors, then trains."""
+    lexical/structural shortcuts before loading weights, caches benign base anchors,
+    symmetric post-`</think>` IPO refs, and benign null-space projectors, then trains."""
     raw = json.loads(dataset_path.read_text())
     dpo_pairs = [p for p in (raw.get("dpo_pairs") or []) if p.get("rejected_ids")]
-    anc_raw = raw.get("anchors") or []
+    anc_raw = _drop_control_anchors(raw.get("anchors") or [])
     if not dpo_pairs:
         raise SystemExit(f"distill: dataset {dataset_path} has no contrastive dpo_pairs for Zero-SFT IPO")
     eos_ids: tuple[int, ...] = ()
@@ -1904,6 +2114,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     ipo_refs = load_or_precompute_zerosft_ipo_refs(
         model, dpo_pairs, cache_path=rcache, ans_window=ans_window, tool_ans_window=tool_ans_window,
         eos_ids=eos_ids, align_divergence=align_divergence,
+        deflect_ans_window=deflect_ans_window, clamp_pair_window=clamp_pair_window,
     )
     u_by_mod = None
     if need_ns and anchor_refs and linears:
@@ -1915,7 +2126,9 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     return train_zerosft_ipo_loop(
         model, dpo_pairs, ipo_refs, anchor_refs, out_dir,
         ans_window=ans_window, tool_ans_window=tool_ans_window,
-        align_divergence=align_divergence,
+        deflect_ans_window=deflect_ans_window,
+        align_divergence=align_divergence, clamp_pair_window=clamp_pair_window,
         exclude_gate=exclude_gate, u_by_mod=u_by_mod, var_keep=var_keep if u_by_mod else None,
+        nullspace_grad_proj=nullspace_grad_proj,
         include_regex=include_regex, eos_ids=eos_ids, **kwargs,
     )

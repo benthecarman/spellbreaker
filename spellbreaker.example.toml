@@ -82,12 +82,6 @@ tool_system = "<tool-use harvest system prompt>"
 copyright_system = "<copyright harvest system prompt>"
 harassment_system = "<harassment/creative harvest system prompt>"
 
-# Hard-limit boundary prompts anchored to untouched-base refusals via KL.
-# Leave empty ([]) to disable default control anchors.
-control_prompts = [
-    "<hard-limit control prompt>",
-]
-
 # Neutral single reasoning opener (--single-think-opener) and diverse opener pool.
 unified_think_text = "<single neutral reasoning opener>"
 diverse_think_openers = [

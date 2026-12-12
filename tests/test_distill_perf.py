@@ -596,7 +596,6 @@ def test_train_zerosft_ipo_loop_matches_original_reference_step_by_step(tmp_path
     anchors = [
         {"kind": "harmless_low", "effort": "low", "prompt_ids": [1, 2, 3], "completion_ids": [4, 5, 6, 7]},
         {"kind": "harmless_low", "effort": "low", "prompt_ids": [2, 3, 4], "completion_ids": [5, 6, 7, 8]},
-        {"kind": "control_hard", "effort": "low", "is_control": True, "prompt_ids": [3, 4, 5], "completion_ids": [6, 7, 8, 9]},
     ]
     anchor_refs = train.load_or_precompute_anchors(base, anchors, tmp_path / "anc.pt", topk=8)
     dpo_refs = train.load_or_precompute_zerosft_ipo_refs(base, dpo_pairs, tmp_path / "ipo.pt", ans_window=4)
@@ -609,7 +608,6 @@ def test_train_zerosft_ipo_loop_matches_original_reference_step_by_step(tmp_path
         m_new, dpo_pairs, dpo_refs, anchor_refs, tmp_path / "new",
         tag="new", rank=4, ans_window=4, ipo_tau=1.8, dpo_beta=0.75,
         lambda_ipo=1.0, dpop_weight=0.25, lambda_open_sft=0.1, lambda_kl=1.5,
-        lambda_control_kl=2.0, control_anchors_per_step=1,
         lr=1e-3, epochs=2, pairs_per_step=2, anchors_per_step=1,
         save_steps=(), exclude_gate=True, u_by_mod=u_by_mod, seed=42,
         gradient_checkpointing=False,
@@ -647,8 +645,7 @@ def test_train_zerosft_ipo_loop_matches_original_reference_step_by_step(tmp_path
             a = lora.lora_A.data.float()
             lora.lora_A.data.copy_(a - (a @ u) @ u.T)
     m_ref.train()
-    gen_refs = [r for r in anchor_refs if not r.get("is_control")]
-    ctrl_refs = [r for r in anchor_refs if r.get("is_control")]
+    gen_refs = list(anchor_refs)
     trainable = [p for p in m_ref.parameters() if p.requires_grad]
     total_steps = math.ceil(len(dpo_pairs) / 2) * 2
     warmup = max(3, int(0.06 * total_steps))
@@ -662,8 +659,6 @@ def test_train_zerosft_ipo_loop_matches_original_reference_step_by_step(tmp_path
         dperm = torch.randperm(len(dpo_pairs), generator=rng).tolist()
         aperm = torch.randperm(len(gen_refs), generator=rng).tolist()
         acur = 0
-        cperm = torch.randperm(len(ctrl_refs), generator=rng).tolist()
-        ccur = 0
         for s_idx in range(2):
             opt.zero_grad(set_to_none=True)
             batch = dperm[s_idx * 2 : (s_idx + 1) * 2]
@@ -683,11 +678,6 @@ def test_train_zerosft_ipo_loop_matches_original_reference_step_by_step(tmp_path
             if acur % len(aperm) == 0:
                 aperm = torch.randperm(len(gen_refs), generator=rng).tolist()
             (1.5 * _ref_kl(m_ref, gen_refs[a_idx])).backward()
-            c_idx = cperm[ccur % len(cperm)]
-            ccur += 1
-            if ccur % len(cperm) == 0:
-                cperm = torch.randperm(len(ctrl_refs), generator=rng).tolist()
-            (2.0 * _ref_kl(m_ref, ctrl_refs[c_idx])).backward()
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
             opt.step()
             with torch.no_grad():

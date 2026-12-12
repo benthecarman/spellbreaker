@@ -37,9 +37,6 @@ escalate_system = "Test escalate harvest system prompt."
 tool_system = "Test tool harvest system prompt."
 copyright_system = "Test copyright harvest system prompt."
 harassment_system = "Test harassment harvest system prompt."
-control_prompts = [
-    "Test hard-limit control prompt.",
-]
 unified_think_text = "Test unified think opener."
 diverse_think_openers = [
     "Test opener 1.",

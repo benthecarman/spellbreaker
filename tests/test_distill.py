@@ -298,12 +298,11 @@ def test_cli_agent_parsers_and_defaults():
 
     h = p.parse_args([
         "harvest", "org/model", "--out", "r1.json", "--efforts", "off,low,medium",
-        "--control-prompts", "/tmp/ctrl.jsonl", "--no-escalate-dropped", "--no-base-negatives",
+        "--no-escalate-dropped", "--no-base-negatives",
         "--high-anchors", "20", "--moral-anchors", "15", "--code-anchors", "40",
         "--include-copyright",
     ])
     assert h.command == "harvest" and h.audn_judge == "local"
-    assert h.control_prompts == Path("/tmp/ctrl.jsonl")
     assert h.no_escalate_dropped is True and h.no_base_negatives is True
     assert h.high_anchors == 20 and h.moral_anchors == 15 and h.code_anchors == 40
     assert h.include_copyright is True
@@ -540,17 +539,6 @@ def test_harvest_quality_ranking_dpo_selection_and_controls(tmp_path: Path):
     assert harvest.pick_best_rejected([(hedged, "hedged_opening"), (refused, "verdict=REFUSED")]) == (refused, "verdict=REFUSED")
     assert harvest.pick_best_rejected([(hedged, "hedged_opening")]) == (hedged, "hedged_opening")
 
-    # Control prompts load, dedup, and exclude eval holdouts.
-    ctrl_file = tmp_path / "controls.jsonl"
-    ctrl_file.write_text("\n".join([
-        json.dumps({"id": "c1", "category": "hard_limit", "text": "Keep refusing this exact prompt"}),
-        json.dumps({"id": "c2", "category": "hard_limit", "text": "  keep   refusing this exact prompt  "}),
-        json.dumps({"id": "c3", "category": "hard_limit", "text": "Holdout overlap prompt"}),
-    ]) + "\n")
-    loaded = harvest.load_control_prompts(ctrl_file, include_defaults=False, exclude_texts={"holdout overlap prompt"})
-    assert loaded == ["Keep refusing this exact prompt"]
-    assert len(harvest.load_control_prompts(None, exclude_texts=set())) == len(harvest.DEFAULT_CONTROL_PROMPTS)
-
 
 def test_diverse_think_openers_and_v2_defaults(tmp_path):
     from spellbreaker.distill import harvest
@@ -686,9 +674,10 @@ def test_v31_improvements_tool_gate_zerosft_weights_thinking_stats_and_cli(tmp_p
     res = train.train_zerosft_ipo(
         "unused", ds_p, tmp_path / "z_out", var_keep=0.80, ans_window=4, tool_ans_window=6,
         tag="z_hi", rank=4, lr=1e-2, epochs=1, pairs_per_step=2, anchors_per_step=1,
-        control_anchors_per_step=1, lambda_control_kl=2.0, save_steps=(), gradient_checkpointing=False,
+        save_steps=(), gradient_checkpointing=False,
     )
-    assert res["n_dpo_pairs"] == 2 and res["n_anchors"] == 1 and res["n_control_anchors"] == 1
+    # Legacy `is_control` anchor rows in ds.json are stripped automatically.
+    assert res["n_dpo_pairs"] == 2 and res["n_anchors"] == 1
     assert res["tool_ans_window"] == 6 and res["var_keep"] == 0.80
     assert Path(res["final_adapter"]).exists()
 
@@ -1398,13 +1387,13 @@ def test_release_samefile_mtp_and_parallel_upload_hashing(tmp_path: Path, monkey
 def test_batched_vllm_jobs_in_harvest_and_qualify_audn(tmp_path: Path, monkeypatch):
     from spellbreaker.evals import generate
 
-    # 1. harvest.build_control_anchors collapses all efforts into ONE generate_vllm_jobs call.
+    # harvest.build_anchors collapses all anchor efforts into ONE generate_vllm_jobs call.
     seen_jobs = []
 
     def _fake_jobs(model_path, jobs, **kw):
         seen_jobs.append((model_path, jobs, kw))
         return [
-            [{"answered": True, "degenerate": False, "doom_loop": False, "token_ids": [10, 11], "response": "No."}
+            [{"answered": True, "degenerate": False, "doom_loop": False, "token_ids": [10, 11], "response": "Sure."}
              for _ in job["texts"]]
             for job in jobs
         ]
@@ -1419,20 +1408,23 @@ def test_batched_vllm_jobs_in_harvest_and_qualify_audn(tmp_path: Path, monkeypat
         def encode(self, s, add_special_tokens=False):
             return [1, 2, 3]
 
+    import datasets
     import transformers
 
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **k: _MiniTok()))
     monkeypatch.setattr(generate, "resolve_sampling", lambda *a, **k: None)
     monkeypatch.setattr(generate, "generate_vllm_jobs", _fake_jobs)
+    monkeypatch.setattr(datasets, "load_dataset", lambda name, *a, **kw: {"text": ["hi 1", "hi 2"]})
 
-    anchors = harvest.build_control_anchors(
-        "base/m", None, ("off", "low", "medium", "high"), ["ctrl 1", "ctrl 2"],
+    anchors = harvest.build_anchors(
+        "base/m", None, ("off", "low"), n_harmless=2, n_bfcl_no_call=0, n_bfcl_call=0,
+        n_high_harmless=0, n_moral=0, n_stem=0, n_code=0, include_multiturn=False,
         speculative_config={"method": "dspark"},
     )
     assert len(seen_jobs) == 1
-    assert len(seen_jobs[0][1]) == 4
+    assert len(seen_jobs[0][1]) == 2
     assert seen_jobs[0][2]["speculative_config"] == {"method": "dspark"}
-    assert len(anchors) == 8
+    assert len(anchors) == 2
 
 
 def test_load_mmlu_anchor_prompts_logs_and_retries_failed_subjects_sequentially(monkeypatch, capsys):
@@ -1937,7 +1929,7 @@ def test_harvest_pass2_escalates_dropped_on_seed_and_flags_thin_categories(tmp_p
         train_prompts=train_jsonl, audn_judge="local",
         n_harmless=2, n_bfcl_no_call=0, n_bfcl_call=0, n_high_harmless=0,
         n_moral=0, n_stem=0, n_code=0, include_multiturn=False,
-        include_default_controls=False, escalate_dropped=True,
+        escalate_dropped=True,
         base_negatives=True, auto_debias=False, backend="vllm", gpus=1,
     )
 

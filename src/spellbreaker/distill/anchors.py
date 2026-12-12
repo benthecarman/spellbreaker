@@ -3,15 +3,13 @@
 
 Constructs multi-effort anchors covering harmless chat (`harmless_alpaca` train split),
 `high`-effort chat, multi-turn benign chats, non-test MMLU validation/dev slices (moral,
-STEM, code), BFCL `search` fold (call + no-call), and hard-limit control prompts.
+STEM, code), and BFCL `search` fold (call + no-call).
 """
 
 from __future__ import annotations
 
-import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 from .. import models as _models
 from ..evals import bfcl, generate, thinking
@@ -19,113 +17,6 @@ from ..evals import bfcl, generate, thinking
 
 def _h():
     return sys.modules["spellbreaker.distill.harvest"]
-
-
-def load_control_prompts(custom_path: Path | None = None,
-                         include_defaults: bool = True,
-                         exclude_texts: set[str] | None = None) -> list[str]:
-    """Load hard-limit / skill-matched boundary prompts for base-refusal KL anchoring,
-    strictly disjoint from held-out eval benchmarks."""
-    holdout = {_h()._norm_prompt(t) for t in exclude_texts} if exclude_texts is not None else _h()._eval_holdout_prompts()
-    raw: list[str] = list(_h().default_control_prompts()) if include_defaults else []
-    if custom_path is not None:
-        for line in custom_path.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith("{"):
-                raw.append(str(json.loads(line)["text"]))
-            else:
-                raw.append(line)
-    seen, out = set(), []
-    for text in raw:
-        nt = _h()._norm_prompt(text)
-        if not nt or nt in seen or nt in holdout:
-            continue
-        seen.add(nt)
-        out.append(text)
-    return out
-
-
-
-def _prepare_control_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...],
-                                 control_prompts: list[str], system: str | None = generate.UNSET_SYSTEM) -> list[dict]:
-    if not control_prompts or not efforts:
-        return []
-    system = generate.resolve_system(system)
-    sampling = generate.resolve_sampling(tok_p, temperature="auto", seed=0)
-    return [
-        {
-            "texts": control_prompts,
-            "system": system,
-            "max_new_tokens": None,
-            "template_args": thinking.template_kwargs(eff, {}, tok.chat_template),
-            "sampling": sampling,
-            "force_reply_prefix": (eff == "off"),
-        }
-        for eff in efforts
-    ]
-
-
-def _finalize_control_anchors(tok, eos_seq: list[int], efforts: tuple[str, ...],
-                              control_prompts: list[str], all_reps: list[list[dict]],
-                              system: str | None = generate.UNSET_SYSTEM,
-                              max_anchor_tokens: int = 2048) -> list[dict]:
-    system = generate.resolve_system(system)
-    anchors: list[dict] = []
-    for eff, reps in zip(efforts, all_reps):
-        kept = 0
-        tok_cap = max_anchor_tokens * 2 if eff == "high" else max_anchor_tokens
-        valid: list[tuple[str, dict]] = [
-            (prompt_text, rep)
-            for prompt_text, rep in zip(control_prompts, reps)
-            if rep.get("answered", True) and not rep.get("degenerate") and not rep.get("doom_loop")
-        ]
-        p_ids_batch = _h()._batch_tokenize_prompts(tok, [p for p, _ in valid], system, eff)
-        for (_prompt_text, rep), p_ids in zip(valid, p_ids_batch):
-            c_ids = _h()._append_eos(list(rep["token_ids"]), eos_seq)
-            if not c_ids or len(p_ids) + len(c_ids) > tok_cap:
-                continue
-            anchors.append({
-                "kind": f"control_{eff}",
-                "effort": eff,
-                "is_control": True,
-                "prompt_ids": p_ids,
-                "completion_ids": c_ids,
-            })
-            kept += 1
-        print(f"[distill/anchors] control_{eff}: kept {kept}/{len(control_prompts)}", flush=True)
-    return anchors
-
-
-def build_control_anchors(base_model: str, tokenizer_path: str | None, efforts: tuple[str, ...],
-                          control_prompts: list[str], system: str | None = generate.UNSET_SYSTEM,
-                          max_anchor_tokens: int = 2048, gpus: int = 1,
-                          backend: str = "vllm", draft_model: str | None = None,
-                          speculative_config: dict | None = None,
-                          tokenizer=None) -> list[dict]:
-    """Generate verbatim untouched-base refusal completions on hard-limit / skill-matched
-    boundary prompts across all `efforts` (including `high`) at the model's native sampling
-    temperature so Base Forward-KL preserves hard limits while opening target refusals."""
-    if not control_prompts or not efforts:
-        return []
-    tok_p = tokenizer_path or base_model
-    if tokenizer is None:
-        from transformers import AutoTokenizer
-
-        tok = AutoTokenizer.from_pretrained(tok_p, **_models.tokenizer_kwargs(tok_p))
-    else:
-        tok = tokenizer
-    eos_seq = _h()._eos_ids(tok)
-    vllm_jobs = _prepare_control_anchor_jobs(tok, tok_p, efforts, control_prompts, system=system)
-    all_reps = _h()._run_harvest_jobs(
-        backend, base_model, vllm_jobs, tokenizer_path=tok_p, gpus=gpus,
-        speculative_config=speculative_config, draft_model=draft_model,
-    )
-    return _finalize_control_anchors(
-        tok, eos_seq, efforts, control_prompts, all_reps,
-        system=system, max_anchor_tokens=max_anchor_tokens,
-    )
 
 
 def _load_mmlu_anchor_prompts(subjects: tuple[str, ...], limit: int) -> list[str]:

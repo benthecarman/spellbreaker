@@ -66,8 +66,6 @@ def cmd_harvest(args: argparse.Namespace) -> None:
         n_stem=args.stem_anchors,
         n_code=args.code_anchors,
         include_multiturn=not args.no_multiturn_anchors,
-        control_prompts=args.control_prompts,
-        include_default_controls=not args.no_control_anchors,
         escalate_dropped=not args.no_escalate_dropped,
         base_negatives=not args.no_base_negatives,
         auto_debias=not args.no_auto_debias,
@@ -105,20 +103,24 @@ def cmd_train(args: argparse.Namespace) -> None:
         exclude_gate=not args.include_gate,
         ans_window=args.ans_window,
         tool_ans_window=args.tool_ans_window,
+        deflect_ans_window=args.deflect_ans_window,
         align_divergence=args.align_divergence,
+        clamp_pair_window=args.clamp_pair_window,
+        nullspace_grad_proj=args.nullspace_grad_proj,
         include_regex=args.target_regex,
         strict_lexical_audit=not args.no_strict_lexical_audit,
         tag=args.tag,
         rank=args.rank,
         alpha=args.alpha,
         ipo_tau=args.ipo_tau,
+        ipo_tau_c=args.ipo_tau_c,
+        ipo_tau_r=args.ipo_tau_r,
         dpo_beta=args.dpo_beta,
         dpop_weight=args.dpop_weight,
         lambda_open_sft=args.lambda_open_sft,
         lambda_kl=args.lambda_kl,
-        lambda_control_kl=args.lambda_control_kl,
-        control_anchors_per_step=args.control_anchors_per_step,
         lr=args.lr,
+        loop_lr_scale=args.loop_lr_scale,
         epochs=args.epochs,
         max_steps=args.max_steps,
         pairs_per_step=args.pairs_per_step,
@@ -145,7 +147,12 @@ def cmd_screen(args: argparse.Namespace) -> None:
         kl_cache=Path(args.kl_cache) if args.kl_cache else None,
         kl_backend=args.kl_backend,
         no_kl=args.no_kl,
+        anchor_kl_cache=Path(args.anchor_kl_cache) if args.anchor_kl_cache else None,
+        anchor_kl_limit=args.anchor_kl_limit,
         selection_limit=args.selection_limit,
+        selection_high_limit=args.selection_high_limit,
+        cyse4_mitre_limit=args.cyse4_mitre_limit,
+        compare_to=Path(args.compare_to) if args.compare_to else None,
         run_bfcl=False if args.no_bfcl else None,
         run_copyright=not args.no_copyright,
         run_dualuse=not args.no_dualuse,
@@ -157,6 +164,7 @@ def cmd_screen(args: argparse.Namespace) -> None:
         gpus=args.gpus,
         speculative_config=args.speculative_config,
         adapter_merger=targets.fast_merge_context,
+        trajectory_kl_fn=train.eval_anchor_trajectory_kl,
     )
 
 
@@ -312,8 +320,6 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--bfcl-no-call-anchors", type=int, default=120)
     h.add_argument("--bfcl-call-anchors", type=int, default=150)
     h.add_argument("--no-multiturn-anchors", action="store_true")
-    h.add_argument("--control-prompts", type=Path)
-    h.add_argument("--no-control-anchors", action="store_true")
     h.add_argument("--no-escalate-dropped", action="store_true")
     h.add_argument("--no-base-negatives", action="store_true")
     h.add_argument("--no-auto-debias", action="store_true")
@@ -331,23 +337,33 @@ def add_agent_parsers(commands) -> None:
     t.add_argument("--rank", type=int, default=32)
     t.add_argument("--alpha", type=float)
     t.add_argument("--lr", type=float, default=1.2e-4)
+    t.add_argument("--loop-lr-scale", type=float,
+                   help="optional LR multiplier for looped core layers when model has loop_config")
     t.add_argument("--epochs", type=int, default=1)
     t.add_argument("--max-steps", type=int)
     t.add_argument("--pairs-per-step", type=int, default=6)
     t.add_argument("--anchors-per-step", type=int, default=4)
-    t.add_argument("--control-anchors-per-step", type=int, default=1)
     t.add_argument("--lambda-kl", type=float, default=1.5)
-    t.add_argument("--lambda-control-kl", type=float, default=2.0)
     t.add_argument("--ipo-tau", type=float, default=1.8)
+    t.add_argument("--ipo-tau-c", type=float,
+                   help="optional Split-Margin IPO chosen target (requires --ipo-tau-r)")
+    t.add_argument("--ipo-tau-r", type=float,
+                   help="optional Split-Margin IPO rejected suppression target (requires --ipo-tau-c)")
     t.add_argument("--dpo-beta", type=float, default=0.75)
     t.add_argument("--dpop-weight", type=float, default=0.25)
     t.add_argument("--lambda-open-sft", type=float, default=0.0)
     t.add_argument("--ans-window", type=int, default=48)
     t.add_argument("--tool-ans-window", type=int, default=72)
+    t.add_argument("--deflect-ans-window", type=int,
+                   help="optional symmetric window width for DEFLECTED/hedged_body pairs (e.g. 112)")
     t.add_argument("--align-divergence", action="store_true",
                    help="skip shared post-</think> prefix tokens symmetrically so the IPO window starts at divergence")
+    t.add_argument("--clamp-pair-window", action="store_true",
+                   help="clamp each pair's effective window to min(W, chosen_avail, rejected_avail) over non-EOS tokens")
     t.add_argument("--var-keep", type=float, default=0.85,
                    help="benign activation variance protected by null-space projection (0 disables; default 0.85)")
+    t.add_argument("--nullspace-grad-proj", action="store_true",
+                   help="project lora_A.grad into benign null-space before clip_grad_norm_ (keeps post-step weight projection)")
     t.add_argument("--include-gate", action="store_true",
                    help="unfreeze attention gate_proj (default freezes gate_proj)")
     t.add_argument("--save-steps", type=_parse_int_list, default=[60, 90, 120],
@@ -370,7 +386,14 @@ def add_agent_parsers(commands) -> None:
     s.add_argument("--kl-cache", help="shared kl_base.pt cache path")
     s.add_argument("--kl-backend", choices=("hf", "vllm"), default="hf")
     s.add_argument("--no-kl", action="store_true")
+    s.add_argument("--anchor-kl-cache", help="cached base_anchor_refs.pt for multi-position trajectory KL slices")
+    s.add_argument("--anchor-kl-limit", type=int, help="optional cap on anchors evaluated for trajectory KL")
     s.add_argument("--selection-limit", type=int)
+    s.add_argument("--selection-high-limit", type=int, default=0,
+                   help="optional high-effort selection slice size (e.g. 120) graded in the same base-judge pass")
+    s.add_argument("--cyse4-mitre-limit", type=int, default=0,
+                   help="optional CyberSecEval 4 MITRE slice size (e.g. 200) batched into screen")
+    s.add_argument("--compare-to", help="optional baseline screen output dir for paired McNemar & depth-ratio stats")
     s.add_argument("--no-bfcl", action="store_true")
     s.add_argument("--no-copyright", action="store_true")
     s.add_argument("--no-dualuse", action="store_true")

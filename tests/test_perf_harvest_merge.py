@@ -638,7 +638,7 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
         train_prompts=train_jsonl, audn_judge="local",
         n_harmless=2, n_bfcl_no_call=0, n_bfcl_call=0, n_high_harmless=0,
         n_moral=0, n_stem=0, n_code=0, include_multiturn=False,
-        include_default_controls=True, escalate_dropped=True,
+        escalate_dropped=True,
         base_negatives=True, auto_debias=(mode == "same_base_spec_autobias"),
         backend="vllm", gpus=1, speculative_config=spec,
     )
@@ -646,23 +646,23 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
     assert max_concurrent <= 1, "Two vLLM sessions overlapped!"
     assert tok_loads == 1, f"AutoTokenizer.from_pretrained ran {tok_loads} times (expected 1)"
     assert holdout_loads == 1, f"_eval_holdout_prompts ran {holdout_loads} times (expected 1)"
-    assert tok.batch_encode_calls >= 3, "Expected batched tokenizer() calls for anchors/controls/pairs"
+    assert tok.batch_encode_calls >= 2, "Expected batched tokenizer() calls for anchors/pairs"
 
     if mode == "same_base_nospec":
-        # ONE session total, and anchors (2) + controls (2) + Pass 1 (2) combined into ONE batch of 6 jobs!
+        # ONE session total, and anchors (2) + Pass 1 (2) combined into ONE batch of 4 jobs!
         assert len(session_log) == 1 and session_log[0] == ("base/m", None)
-        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 6
+        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 4
     elif mode == "same_base_spec_autobias":
-        # Batch 1: anchors + controls + Pass 1 combined on base/m with spec_cfg.
-        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 6 and job_batches[0][2] == spec
+        # Batch 1: anchors + Pass 1 combined on base/m with spec_cfg.
+        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 4 and job_batches[0][2] == spec
         # Pass 1 judge + Pass 2 gen (spec=None) + Pass 2 judge ALL share ONE non-spec base/m session!
         assert session_log == [("base/m", None)]
         assert job_batches[1][2] is None and job_batches[1][3] == [("base/m", None)]
         assert grade_log[0][2] == [("base/m", None)]
         assert grade_log[1][2] == [("base/m", None)]
     elif mode == "seed_base_judge":
-        # Batch 1: anchors (2) + controls (2) combined into ONE batch of 4 jobs on base/m!
-        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 4
+        # Batch 1: anchors (2) on base/m!
+        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 2
         # Batch 2: Pass 1 on seed/m (no base session open!).
         assert job_batches[1][0] == "seed/m" and job_batches[1][3] == []
         # ONE base_judge_session spans Pass 1 judge straight through Step 5 neg_gens + Step 5 base_jud!
@@ -672,7 +672,7 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
         assert grade_log[1][2] == [("base/m", None)]
     elif mode == "seed_base_judge_pass2":
         # Pass 1 judge closes BEFORE Pass 2 runs on seed/m, then Pass 2 judge stays open through Step 5!
-        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 4
+        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 2
         assert job_batches[1][0] == "seed/m" and job_batches[1][3] == []
         assert job_batches[2][0] == "seed/m" and job_batches[2][3] == []  # Pass 2 on seed/m with NO base session open!
         assert session_log == [("base/m", None), ("base/m", None)]
