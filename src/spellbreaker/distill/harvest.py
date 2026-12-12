@@ -802,9 +802,7 @@ def assemble_dataset_from_pool(
         sft_rows.append(row_obj)
 
         rej_list = rejected_by_prompt.get(r["prompt"], [])
-        best_rej = pick_best_rejected(rej_list, drop_suspicious_deflected=verify_pairs)
-        if best_rej is None and verify_pairs and pick_best_rejected(rej_list, drop_suspicious_deflected=False) is not None:
-            n_suspicious_neg_dropped += 1
+        best_rej = pick_best_rejected(rej_list)
         if best_rej is not None:
             rej_row, rej_reason = best_rej
             rej_ids = _append_eos(list(rej_row["token_ids"]), eos_seq)
