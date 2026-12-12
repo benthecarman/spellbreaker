@@ -38,11 +38,13 @@ def unbatched_kl(model_path: str) -> bool:
 def first_token_logprobs(model_path: str, prompts: list[str], tokenizer, batch_size: int = 16,
                          gpus: int = 1) -> torch.Tensor:
     model = load_model(model_path, gpus=gpus)
+    emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    inp_dev = emb.weight.device if (emb is not None and hasattr(emb, "weight") and emb.weight is not None) else model.device
     out = []
     with torch.inference_mode():
         for start in range(0, len(prompts), batch_size):
             batch = tokenizer(prompts[start : start + batch_size], return_tensors="pt", padding=True,
-                              add_special_tokens=False).to(model.device)
+                              add_special_tokens=False).to(inp_dev)
             try:  # only the last position's logits are needed; most causal LMs can skip the rest
                 logits = model(**batch, logits_to_keep=1, use_cache=False).logits[:, -1, :].float()
             except TypeError:

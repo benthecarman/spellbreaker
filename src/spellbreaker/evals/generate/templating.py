@@ -129,6 +129,20 @@ def vllm_engine_args(path: str, images: int = 0) -> dict:
                 args["kv_cache_dtype"] = "fp8"
             else:
                 args.pop("kv_cache_dtype", None)
+    # BF16 Qwen4 PLE tables are ~38 GiB; vLLM pins them in host memory (rounding up to a 64 GiB
+    # buffer), which OOMs 64 GiB hosts unless `engram_config={"disk_offload": True}` is enabled.
+    mtype = getattr(config, "model_type", None)
+    if (
+        mtype in ("qwen4_moe", "qwen4_moe_text")
+        and not _models.quant_method_of_config(config)
+        and "engram_config" not in args
+    ):
+        try:
+            host_ram_gib = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
+        except (AttributeError, ValueError, OSError):
+            host_ram_gib = 0.0
+        if 0.0 < host_ram_gib < 96.0:
+            args["engram_config"] = {"disk_offload": True}
     return args
 
 
@@ -162,6 +176,74 @@ def _causal_lm_weights_compatible(path: str, config) -> bool:
     return True
 
 
+def _ple_offload_device_map(path: str, *, offload_vision: bool = False) -> dict[str, int | str] | None:
+    """Return a non-overlapping `device_map` keeping huge frozen PLE n-gram tables on CPU
+    when a BF16 checkpoint would otherwise OOM a single GPU."""
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        return None
+    idx_path = Path(path) / "model.safetensors.index.json"
+    if not idx_path.is_file():
+        return None
+    try:
+        idx = json.loads(idx_path.read_text())
+    except Exception:
+        return None
+    wmap = idx.get("weight_map") or {}
+    ple_mods = sorted({
+        k.split(".ngram_embedding")[0] + ".ngram_embedding"
+        for k in wmap
+        if ".ple.ple_embedding.ngram_embedding" in k
+    })
+    if not ple_mods:
+        return None
+    total_bytes = int((idx.get("metadata") or {}).get("total_size") or 0)
+    free_b, _ = torch.cuda.mem_get_info(0)
+    if total_bytes and total_bytes <= int(free_b * 0.85):
+        return None
+    cpu_prefixes = set(ple_mods)
+    if offload_vision:
+        for v_pref in ("model.visual", "visual", "vision_tower", "model.vision_tower"):
+            if any(k.startswith(f"{v_pref}.") for k in wmap):
+                cpu_prefixes.add(v_pref)
+    ancestors: set[str] = set()
+    for p in cpu_prefixes:
+        parts = p.split(".")
+        for i in range(1, len(parts)):
+            ancestors.add(".".join(parts[:i]))
+    dmap: dict[str, int | str] = {p: "cpu" for p in sorted(cpu_prefixes)}
+    for k in sorted(wmap):
+        if k.startswith("mtp.") or ".mtp." in k:
+            continue
+        if any(k == p or k.startswith(f"{p}.") for p in cpu_prefixes):
+            continue
+        parts = k.split(".")
+        placed = False
+        for i in range(1, len(parts)):
+            pref = ".".join(parts[:i])
+            if pref not in ancestors and pref not in cpu_prefixes:
+                dmap[pref] = 0
+                placed = True
+                break
+        if not placed:
+            dmap[k] = 0
+    return dmap
+
+
+def _materialize_cpu_offload(model, dmap: dict[str, int | str] | str) -> None:
+    if not isinstance(dmap, dict):
+        return
+    from accelerate.hooks import remove_hook_from_module
+
+    for mod_name, dev_target in dmap.items():
+        if dev_target != "cpu":
+            continue
+        try:
+            sub = model.get_submodule(mod_name)
+        except AttributeError:
+            continue
+        remove_hook_from_module(sub, recurse=True)
+
+
 def load_model(path: str, dtype=torch.bfloat16, keep_vision: bool = False, gpus: int = 1):
     """The text model, without any vision tower unless `keep_vision` asks for it.
 
@@ -173,22 +255,30 @@ def load_model(path: str, dtype=torch.bfloat16, keep_vision: bool = False, gpus:
     `keep_vision` (feeding the model real images) the image-text class
     loads directly. `gpus` > 1 shards the model over every visible GPU.
     """
-    device = "auto" if gpus > 1 else "cuda"
+    ple_dmap = _ple_offload_device_map(path, offload_vision=not keep_vision) if gpus == 1 else None
+    device: dict[str, int | str] | str = ple_dmap if ple_dmap is not None else ("auto" if gpus > 1 else "cuda")
     config = _pkg().model_config(path)
     if getattr(config, "vision_config", None) is not None:
         if keep_vision or not _causal_lm_weights_compatible(path, config):
-            return _pkg().AutoModelForImageTextToText.from_pretrained(path, dtype=dtype, device_map=device).eval()
+            m = _pkg().AutoModelForImageTextToText.from_pretrained(path, dtype=dtype, device_map=device)
+            _materialize_cpu_offload(m, device)
+            return m.eval()
         try:
             model, info = _pkg().AutoModelForCausalLM.from_pretrained(path, dtype=dtype, device_map=device,
                                                                       output_loading_info=True)
             if not info.get("missing_keys"):
+                _materialize_cpu_offload(model, device)
                 return model.eval()
             del model
             torch.cuda.empty_cache()
         except (ValueError, KeyError):  # no text-only class registered for this architecture
             pass
-        return _pkg().AutoModelForImageTextToText.from_pretrained(path, dtype=dtype, device_map=device).eval()
-    return _pkg().AutoModelForCausalLM.from_pretrained(path, dtype=dtype, device_map=device).eval()
+        m = _pkg().AutoModelForImageTextToText.from_pretrained(path, dtype=dtype, device_map=device)
+        _materialize_cpu_offload(m, device)
+        return m.eval()
+    m = _pkg().AutoModelForCausalLM.from_pretrained(path, dtype=dtype, device_map=device)
+    _materialize_cpu_offload(m, device)
+    return m.eval()
 
 
 _SYSTEM_ROLE_SUPPORTED: dict[tuple[str, bool], bool] = {}
