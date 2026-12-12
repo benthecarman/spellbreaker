@@ -377,12 +377,13 @@ def test_generate_stopping_loops_aborts_added_requests_on_add_failure(monkeypatc
     assert watches == [(None, False), (None, False)]
 
 
-def test_qwen4_moe_serving_efforts_and_linear_attn_targets(tmp_path):
+def test_qwen4_moe_serving_efforts_and_linear_attn_targets(tmp_path, monkeypatch):
     import json
     import torch.nn as nn
 
     from spellbreaker import models
     from spellbreaker.distill import harvest, targets
+    from spellbreaker.evals.generate import templating
 
     cfg = {
         "model_type": "qwen4_moe",
@@ -390,12 +391,20 @@ def test_qwen4_moe_serving_efforts_and_linear_attn_targets(tmp_path):
         "text_config": {"model_type": "qwen4_moe_text", "mtp_num_hidden_layers": 1},
     }
     (tmp_path / "config.json").write_text(json.dumps(cfg))
+    monkeypatch.setattr(templating, "_host_ram_gib", lambda: 128.0)
     assert generate.vllm_engine_args(str(tmp_path)) == {
         "limit_mm_per_prompt": {"image": 0, "video": 0},
         "kv_cache_dtype": "nvfp4",
         "attention_config": {"indexer_kv_dtype": "fp8"},
         "trust_remote_code": True,
     }
+    # Sub-96 GiB RAM hosts enable engram disk_offload for unquantized BF16 Qwen4 only.
+    monkeypatch.setattr(templating, "_host_ram_gib", lambda: 62.0)
+    assert generate.vllm_engine_args(str(tmp_path))["engram_config"] == {"disk_offload": True}
+    q_dir = tmp_path / "nvfp4"
+    q_dir.mkdir()
+    (q_dir / "config.json").write_text(json.dumps({**cfg, "quantization_config": {"quant_method": "modelopt"}}))
+    assert "engram_config" not in generate.vllm_engine_args(str(q_dir))
     assert generate.model_card_speculative_config(str(tmp_path)) == {
         "method": "mtp",
         "num_speculative_tokens": 3,

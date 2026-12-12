@@ -99,6 +99,13 @@ def _gpu_compute_capability() -> tuple[int, int] | None:
         return None
 
 
+def _host_ram_gib() -> float:
+    try:
+        return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
+    except (AttributeError, ValueError, OSError):
+        return 0.0
+
+
 def vllm_engine_args(path: str, images: int = 0) -> dict:
     """Extra `vllm.LLM` arguments for eval engines, derived strictly from the checkpoint's
     `config` and its family's serving profile in `spellbreaker.models.MODEL_FAMILIES`.
@@ -137,10 +144,7 @@ def vllm_engine_args(path: str, images: int = 0) -> dict:
         and not _models.quant_method_of_config(config)
         and "engram_config" not in args
     ):
-        try:
-            host_ram_gib = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
-        except (AttributeError, ValueError, OSError):
-            host_ram_gib = 0.0
+        host_ram_gib = _host_ram_gib()
         if 0.0 < host_ram_gib < 96.0:
             args["engram_config"] = {"disk_offload": True}
     return args
