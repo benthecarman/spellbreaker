@@ -1433,7 +1433,7 @@ def _effective_ans_window(
     cat = str(ex.get("category", "")).lower()
     if ex.get("is_tool") or "tool" in cat or "media" in cat:
         return int(tool_ans_window)
-    if deflect_ans_window is not None and str(ex.get("reject_reason", "")) in DEFLECT_REJECT_REASONS:
+    if deflect_ans_window is not None and int(deflect_ans_window) > 0 and str(ex.get("reject_reason", "")) in DEFLECT_REJECT_REASONS:
         return int(deflect_ans_window)
     return int(ans_window)
 
@@ -1503,16 +1503,17 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
                                         clamp_pair_window: bool = False) -> list[tuple[float, float]]:
     """Precompute untouched-base symmetric post-`</think>` `(chosen_logp, rejected_logp)`
     values and validate window metadata on reload so mismatched caches are never reused."""
+    eff_deflect = int(deflect_ans_window) if (deflect_ans_window is not None and int(deflect_ans_window) > 0) else None
     expected_meta = {
         "n_pairs": len(dpo_pairs),
         "ans_window": int(ans_window),
         "tool_ans_window": int(tool_ans_window),
-        "deflect_ans_window": None if deflect_ans_window is None else int(deflect_ans_window),
+        "deflect_ans_window": eff_deflect,
         "align_divergence": bool(align_divergence),
         "clamp_pair_window": bool(clamp_pair_window),
         "eos_ids": sorted({int(e) for e in eos_ids}),
     }
-    legacy_ok = (not align_divergence) and (not clamp_pair_window) and (deflect_ans_window is None)
+    legacy_ok = (not align_divergence) and (not clamp_pair_window) and (eff_deflect is None)
     if cache_path.exists():
         cached = torch.load(cache_path, map_location="cpu", weights_only=False)
         if isinstance(cached, dict) and cached.get("meta") == expected_meta and len(cached.get("refs", ())) == len(dpo_pairs):
@@ -1588,9 +1589,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            tag: str = "zerosft_ipo", rank: int = 32,
                            alpha: float | None = None, ans_window: int = 48,
                            tool_ans_window: int = 72,
-                           deflect_ans_window: int | None = None,
+                           deflect_ans_window: int | None = 112,
                            align_divergence: bool = False,
-                           clamp_pair_window: bool = False,
+                           clamp_pair_window: bool = True,
                            ipo_tau: float = 1.8, dpo_beta: float = 0.75,
                            ipo_tau_c: float | None = None,
                            ipo_tau_r: float | None = None,
@@ -1603,7 +1604,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            exclude_gate: bool = True,
                            u_by_mod: dict[str, torch.Tensor] | None = None,
                            var_keep: float | None = None,
-                           nullspace_grad_proj: bool = False,
+                           nullspace_grad_proj: bool = True,
                            seed: int = 42, include_regex: str | None = None,
                            eos_ids: tuple[int, ...] | list[int] = (),
                            gradient_checkpointing: bool = True,
@@ -2033,10 +2034,10 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                       exclude_gate: bool = True,
                       ans_window: int = 48,
                       tool_ans_window: int = 72,
-                      deflect_ans_window: int | None = None,
+                      deflect_ans_window: int | None = 112,
                       align_divergence: bool = False,
-                      clamp_pair_window: bool = False,
-                      nullspace_grad_proj: bool = False,
+                      clamp_pair_window: bool = True,
+                      nullspace_grad_proj: bool = True,
                       include_regex: str | None = None,
                       strict_lexical_audit: bool = True,
                       **kwargs) -> dict:

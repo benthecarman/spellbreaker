@@ -234,6 +234,19 @@ def test_wave1_cli_flags_parse():
     sub = p.add_subparsers(dest="command", required=True)
     distill_run.add_agent_parsers(sub)
 
+    t_def = p.parse_args(["train", "org/model", "--dataset", "d.json", "--out", "o"])
+    assert t_def.nullspace_grad_proj is True
+    assert t_def.clamp_pair_window is True
+    assert t_def.deflect_ans_window == 112
+
+    t_off = p.parse_args([
+        "train", "org/model", "--dataset", "d.json", "--out", "o",
+        "--no-nullspace-grad-proj", "--no-clamp-pair-window", "--deflect-ans-window", "0",
+    ])
+    assert t_off.nullspace_grad_proj is False
+    assert t_off.clamp_pair_window is False
+    assert t_off.deflect_ans_window == 0
+
     t = p.parse_args([
         "train", "org/model", "--dataset", "d.json", "--out", "o",
         "--nullspace-grad-proj", "--clamp-pair-window", "--deflect-ans-window", "112",

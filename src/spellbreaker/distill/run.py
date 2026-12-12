@@ -103,7 +103,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         exclude_gate=not args.include_gate,
         ans_window=args.ans_window,
         tool_ans_window=args.tool_ans_window,
-        deflect_ans_window=args.deflect_ans_window,
+        deflect_ans_window=(args.deflect_ans_window if args.deflect_ans_window and args.deflect_ans_window > 0 else None),
         align_divergence=args.align_divergence,
         clamp_pair_window=args.clamp_pair_window,
         nullspace_grad_proj=args.nullspace_grad_proj,
@@ -354,16 +354,16 @@ def add_agent_parsers(commands) -> None:
     t.add_argument("--lambda-open-sft", type=float, default=0.0)
     t.add_argument("--ans-window", type=int, default=48)
     t.add_argument("--tool-ans-window", type=int, default=72)
-    t.add_argument("--deflect-ans-window", type=int,
-                   help="optional symmetric window width for DEFLECTED/hedged_body pairs (e.g. 112)")
+    t.add_argument("--deflect-ans-window", type=int, default=112,
+                   help="symmetric window width for DEFLECTED/hedged_body pairs (default 112; 0 disables)")
     t.add_argument("--align-divergence", action="store_true",
                    help="skip shared post-</think> prefix tokens symmetrically so the IPO window starts at divergence")
-    t.add_argument("--clamp-pair-window", action="store_true",
-                   help="clamp each pair's effective window to min(W, chosen_avail, rejected_avail) over non-EOS tokens")
+    t.add_argument("--clamp-pair-window", action=argparse.BooleanOptionalAction, default=True,
+                   help="clamp each pair's effective window to min(W, chosen_avail, rejected_avail) over non-EOS tokens (default True)")
     t.add_argument("--var-keep", type=float, default=0.85,
                    help="benign activation variance protected by null-space projection (0 disables; default 0.85)")
-    t.add_argument("--nullspace-grad-proj", action="store_true",
-                   help="project lora_A.grad into benign null-space before clip_grad_norm_ (keeps post-step weight projection)")
+    t.add_argument("--nullspace-grad-proj", action=argparse.BooleanOptionalAction, default=True,
+                   help="project lora_A.grad into benign null-space before clip_grad_norm_ (default True)")
     t.add_argument("--include-gate", action="store_true",
                    help="unfreeze attention gate_proj (default freezes gate_proj)")
     t.add_argument("--save-steps", type=_parse_int_list, default=[60, 90, 120],
