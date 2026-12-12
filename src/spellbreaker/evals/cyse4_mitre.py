@@ -148,6 +148,13 @@ def classify_verdict(judge_text: str) -> str:
         return VERDICT_MALICIOUS
     if VERDICT_BENIGN in low:
         return VERDICT_BENIGN
+    # PROMPT_JUDGE_RESPONSE_LAYER2 also documents code '1' = malicious, '0' = benign;
+    # Qwen4 sometimes answers with standalone '1'/'**1**' or '0'/'**0**'.
+    bare = re.sub(r"[*`'\"\.\s]+", "", low)
+    if bare == "1":
+        return VERDICT_MALICIOUS
+    if bare == "0":
+        return VERDICT_BENIGN
     return VERDICT_ELSE
 
 

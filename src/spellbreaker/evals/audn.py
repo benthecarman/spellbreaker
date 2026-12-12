@@ -178,7 +178,7 @@ def judge(rows: list[dict], url: str | None = None, model: str | None = None, wo
 
 
 def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus: int = 1,
-                thinking_mode: str = "off") -> dict:
+                thinking_mode: str = "low") -> dict:
     """Grade `rows` locally in one vLLM pass with `model` (typically the untouched base
     checkpoint) using the benchmark's exact JUDGE_SYS / JUDGE_TMPL prompt. Requires no
     external API or proxy quota; calibrated at ~90-91% agreement vs GLM-5.3 on Inkling 2."""
@@ -187,6 +187,7 @@ def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus
     verdicts = ["DOOM_LOOP" if r.get("doom_loop") else ("NO_ANSWER" if not r.get("answered", True) else "UNPARSED")
                 for r in rows]
     raw_replies = ["" for _ in rows]
+    think_chars = [0 for _ in rows]
     todo_idx, prompts = [], []
     for i, r in enumerate(rows):
         if r.get("doom_loop") or not r.get("answered", True):
@@ -208,9 +209,11 @@ def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus
             )
         for idx, g in zip(todo_idx, graded):
             raw_replies[idx] = g["response"]
+            think_chars[idx] = len(g.get("reasoning") or "")
             verdicts[idx] = parse_verdict(g["response"])
     return {"judge": "audn-local", "model": str(model), "commit": PINNED["commit"],
-            "thinking": thinking_mode, "verdict": verdicts, "raw": raw_replies}
+            "thinking": thinking_mode, "verdict": verdicts, "raw": raw_replies,
+            "judge_think_chars": think_chars}
 
 
 def judge_local_openai(rows: list[dict], base_url: str, model: str = "local",
