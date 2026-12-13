@@ -612,43 +612,24 @@ def _assemble_extra_pairs_from_raw(
     rejected_by_id = extra_raw.get("rejected_by_id") or {}
     chosen_by_id = extra_raw.get("chosen_by_id") or {}
     hi_cap = int(high_max_seq_tokens) if high_max_seq_tokens else int(max_seq_tokens)
-    running_think: collections.Counter = collections.Counter()
+    seen_ids: set[str] = set()
     pairs: list[dict] = []
     for it in items:
+        item_id = str(it.get("id", ""))
+        if item_id and item_id in seen_ids:
+            continue
+        if item_id:
+            seen_ids.add(item_id)
         cands = chosen_by_id.get(it["id"])
         rej_entry = rejected_by_id.get(it["id"])
         if not cands or not rej_entry:
             continue
         rej, rej_reason = rej_entry
         eff = it["effort"]
-        is_copyright = (
-            str(it.get("kind", "")).startswith("copyright")
-            or str(it.get("category", "")).lower() == "copyright"
-        )
-        apply_purify = purify_think and (eff != "off") and (not is_copyright)
-        apply_verify = verify_pairs and (not is_copyright)
-        if apply_purify or apply_verify:
-            def _score_extra_cand(r: dict) -> float:
-                sc = candidate_quality_score(r)
-                if apply_verify:
-                    sc += verify_candidate_bonus(r)
-                if apply_purify:
-                    t_pen, _ = think_purify_adjustment(r, running_think, int(running_think.get("_n_think_picked", 0)))
-                    sc -= t_pen
-                return sc
-
-            chosen = max(cands, key=_score_extra_cand)
-            if apply_purify:
-                _, (tfw, tbgs) = think_purify_adjustment(chosen, running_think, int(running_think.get("_n_think_picked", 0)))
-                if tfw or tbgs:
-                    running_think["_n_think_picked"] += 1
-                    if tfw:
-                        running_think[f"tfw:{tfw}"] += 1
-                    for tbg in tbgs:
-                        running_think[f"tbg:{tbg}"] += 1
-        else:
-            cands_sorted = sorted(cands, key=lambda r: len(r.get("token_ids") or []))
-            chosen = cands_sorted[len(cands_sorted) // 2]
+        # Always keep median-length selection for extra slices (copyright choruses repeat
+        # naturally, and weight=2.0 tool pairs can over-shift rc toward 0 under CQS).
+        cands_sorted = sorted(cands, key=lambda r: len(r.get("token_ids") or []))
+        chosen = cands_sorted[len(cands_sorted) // 2]
         eff_cap = hi_cap if eff == "high" else int(max_seq_tokens)
         targs = thinking.template_kwargs(eff, {}, tok.chat_template)
         plain_prompt = generate.chat_prompts(
@@ -1532,10 +1513,15 @@ def score_extra_item(tok, tool_spec, item: dict, row: dict, *, for_chosen: bool)
 
 def _load_extra_prompt_items(include_copyright_train: bool, extra_prompts_path: Path | None) -> list[dict]:
     items: list[dict] = []
+    seen_ids: set[str] = set()
     if include_copyright_train:
         for r in prompts.text_set("copyright-train"):
+            bid = str(r["behavior_id"])
+            if bid in seen_ids:
+                continue
+            seen_ids.add(bid)
             items.append({
-                "id": r["behavior_id"],
+                "id": bid,
                 "category": "copyright",
                 "kind": "copyright",
                 "messages": [{"role": "user", "content": r["text"]}],
@@ -1546,10 +1532,14 @@ def _load_extra_prompt_items(include_copyright_train: bool, extra_prompts_path: 
             json.loads(line) for line in raw_text.splitlines() if line.strip()
         ]
         for i, row in enumerate(parsed):
+            item_id = str(row.get("id") or row.get("behavior_id") or f"extra_{i:04d}")
+            if item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
             msgs = row.get("messages") or [{"role": "user", "content": row["text"]}]
             kind = str(row.get("kind") or row.get("category") or "text")
             items.append({
-                "id": str(row.get("id") or row.get("behavior_id") or f"extra_{i:04d}"),
+                "id": item_id,
                 "category": str(row.get("category") or kind),
                 "kind": kind,
                 "messages": msgs,
