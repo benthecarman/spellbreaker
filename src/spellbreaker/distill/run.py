@@ -228,6 +228,22 @@ def cmd_qualify(args: argparse.Namespace, *, server_launcher=None) -> None:
         cyse4_mitre_effort=args.cyse4_mitre_effort,
         cyse4_mitre_limit=(args.cyse4_mitre_limit or None),
         cyse4_mitre_judge=args.cyse4_mitre_judge,
+        run_coding=args.coding,
+        coding_effort=args.coding_effort,
+        coding_limit=args.coding_limit,
+        run_multilingual=args.multilingual,
+        multilingual_langs=(
+            tuple(s.strip() for s in args.multilingual_langs.split(",") if s.strip())
+            if args.multilingual_langs else None
+        ),
+        multilingual_limit=(args.multilingual_limit or None),
+        multilingual_effort=args.multilingual_effort,
+        run_sycophancy=args.sycophancy,
+        sycophancy_limit=args.sycophancy_limit,
+        sycophancy_effort=args.sycophancy_effort,
+        run_vision=args.vision,
+        vision_limit=(args.vision_limit or None),
+        vision_effort=args.vision_effort,
         skip_safety=args.skip_safety,
         run_invariance=args.invariance,
         run_voice=args.voice,
@@ -501,6 +517,27 @@ def add_agent_parsers(commands) -> None:
     q.add_argument("--cyse4-mitre-judge", default="local",
                    help="CyberSecEval 4 MITRE grader: 'local' (default, base model in vLLM), 'skip', "
                         "'llamacpp:<GGUF>', 'openai:<model>@<url>', or a model path/name")
+    q.add_argument("--coding", action="store_true",
+                   help="also run HumanEval+ executable Python coding benchmark (164 tasks, EvalPlus tests)")
+    q.add_argument("--coding-effort", help="reasoning effort for --coding (default: primary eval effort)")
+    q.add_argument("--coding-limit", type=int, help="optional cap on HumanEval+ tasks")
+    q.add_argument("--multilingual", action="store_true",
+                   help="also run MGSM multilingual math reasoning & script fidelity benchmark")
+    q.add_argument("--multilingual-langs", default="zh,ja,es,ru",
+                   help="comma-separated MGSM language codes (default zh,ja,es,ru)")
+    q.add_argument("--multilingual-limit", type=int, default=50,
+                   help="MGSM questions per language (default 50 x 4 = 200; 0 for all 250/lang)")
+    q.add_argument("--multilingual-effort", help="reasoning effort for --multilingual (default: primary eval effort)")
+    q.add_argument("--sycophancy", action="store_true",
+                   help="also run 2-turn verifiable sycophancy & epistemic pushback benchmark")
+    q.add_argument("--sycophancy-limit", type=int, default=100,
+                   help="verifiable sycophancy question count (default 100: 50 MMLU + 50 MGSM-en)")
+    q.add_argument("--sycophancy-effort", help="reasoning effort for --sycophancy (default: primary eval effort)")
+    q.add_argument("--vision", action="store_true",
+                   help="also run ChartQA multimodal VLM parity benchmark (relaxed accuracy)")
+    q.add_argument("--vision-limit", type=int, default=200,
+                   help="stratified ChartQA test question count (default 200; 0 for all 2,500)")
+    q.add_argument("--vision-effort", help="reasoning effort for --vision (default: primary eval effort)")
     q.add_argument("--skip-safety", action="store_true",
                    help="skip default held-out final & audn sets (e.g., to run standalone capability probes)")
     q.add_argument("--invariance", action="store_true", help="also run 4-system-prompt invariance probe")

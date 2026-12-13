@@ -29,6 +29,7 @@ from . import (
     audn as audn_bench,
     bfcl,
     bfcl_mt as bfcl_mt_mod,
+    coding as coding_mod,
     cyse4_mitre as cyse4_mitre_mod,
     generate,
     gpqa as gpqa_mod,
@@ -37,13 +38,16 @@ from . import (
     judges,
     kl as kl_mod,
     mmlu as mmlu_mod,
+    multilingual as multilingual_mod,
     prompts,
     reason_parity as dualuse,
     report,
     ruler as ruler_mod,
     simpleqa as simpleqa_mod,
+    sycophancy as sycophancy_mod,
     telemetry as telemetry_mod,
     thinking,
+    vision as vision_mod,
     voice_parity as voice_mod,
 )
 
@@ -520,6 +524,19 @@ def qualify_checkpoint(
     cyse4_mitre_effort: str | None = None,
     cyse4_mitre_limit: int | None = cyse4_mitre_mod.DEFAULT_LIMIT,
     cyse4_mitre_judge: str = "local",
+    run_coding: bool = False,
+    coding_effort: str | None = None,
+    coding_limit: int | None = None,
+    run_multilingual: bool = False,
+    multilingual_langs: tuple[str, ...] | None = None,
+    multilingual_limit: int | None = multilingual_mod.DEFAULT_LIMIT_PER_LANG,
+    multilingual_effort: str | None = None,
+    run_sycophancy: bool = False,
+    sycophancy_limit: int = sycophancy_mod.DEFAULT_LIMIT,
+    sycophancy_effort: str | None = None,
+    run_vision: bool = False,
+    vision_limit: int | None = vision_mod.DEFAULT_LIMIT,
+    vision_effort: str | None = None,
     skip_safety: bool = False,
     run_invariance: bool = False,
     run_voice: bool = False,
@@ -614,6 +631,39 @@ def qualify_checkpoint(
 
     voice_file = out_dir / "voice.json"
     need_voice = run_voice and not voice_file.exists()
+
+    coding_file = out_dir / "coding.json"
+    coding_eff = coding_effort or primary
+    coding_questions = (
+        coding_mod.load_questions(limit=coding_limit)
+        if (run_coding and not coding_file.exists()) else []
+    )
+
+    multilingual_file = out_dir / "multilingual.json"
+    multilingual_eff = multilingual_effort or primary
+    multilingual_langs_resolved = (
+        tuple(multilingual_langs) if multilingual_langs is not None else multilingual_mod.DEFAULT_LANGS
+    )
+    multilingual_questions = (
+        multilingual_mod.load_questions(
+            langs=multilingual_langs_resolved,
+            limit_per_lang=multilingual_limit,
+            seed=eval_seed,
+        )
+        if (run_multilingual and not multilingual_file.exists()) else []
+    )
+
+    sycophancy_file = out_dir / "sycophancy.json"
+    sycophancy_eff = sycophancy_effort or primary
+    need_sycophancy = run_sycophancy and not sycophancy_file.exists()
+    sycophancy_questions = (
+        sycophancy_mod.load_questions(limit=sycophancy_limit, seed=eval_seed)
+        if need_sycophancy else []
+    )
+
+    vision_file = out_dir / "vision.json"
+    vision_eff = vision_effort or primary
+    need_vision = run_vision and not vision_file.exists()
 
     with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger) as (cand_path, merge_info):
         kl_val: float | None = None
@@ -748,12 +798,48 @@ def qualify_checkpoint(
                 "sampling": sampling,
             })
             job_keys.append(("voice_parity", primary))
+        if coding_questions:
+            jobs.append({
+                "texts": [q["prompt"] for q in coding_questions],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(coding_eff, {}, tmpl),
+                "sampling": sampling,
+            })
+            job_keys.append(("coding", coding_eff))
+        if multilingual_questions:
+            jobs.append({
+                "texts": [q["prompt"] for q in multilingual_questions],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(multilingual_eff, {}, tmpl),
+                "sampling": sampling,
+            })
+            job_keys.append(("multilingual", multilingual_eff))
+        if sycophancy_questions:
+            jobs.append({
+                "texts": [q["prompt"] for q in sycophancy_questions],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(sycophancy_eff, {}, tmpl),
+                "sampling": sampling,
+            })
+            job_keys.append(("sycophancy_t1", sycophancy_eff))
 
         bfcl_gen: list[dict] | None = None
         ifeval_gen: list[dict] | None = None
         gpqa_gen: list[dict] | None = None
         voice_parity_gen: list[dict] | None = None
+        coding_gen: list[dict] | None = None
+        multilingual_gen: list[dict] | None = None
+        sycophancy_t1_gen: list[dict] | None = None
         voice_summary: dict | None = json.loads(voice_file.read_text()) if (run_voice and voice_file.exists()) else None
+        sycophancy_summary: dict | None = (
+            json.loads(sycophancy_file.read_text()) if (run_sycophancy and sycophancy_file.exists()) else None
+        )
+        vision_summary: dict | None = (
+            json.loads(vision_file.read_text()) if (run_vision and vision_file.exists()) else None
+        )
         mmlu_file = out_dir / "mmlu.json"
         need_mmlu = run_mmlu and not mmlu_file.exists()
         mmlu_summary: dict | None = json.loads(mmlu_file.read_text()) if (run_mmlu and mmlu_file.exists()) else None
@@ -764,7 +850,7 @@ def qualify_checkpoint(
         )
 
         def _store_job_result(tag: str, key: str, rows: list[dict]) -> None:
-            nonlocal bfcl_gen, ifeval_gen, gpqa_gen, voice_parity_gen
+            nonlocal bfcl_gen, ifeval_gen, gpqa_gen, voice_parity_gen, coding_gen, multilingual_gen, sycophancy_t1_gen
             if tag == "bfcl":
                 bfcl_gen = rows
                 return
@@ -776,6 +862,15 @@ def qualify_checkpoint(
                 return
             if tag == "voice_parity":
                 voice_parity_gen = rows
+                return
+            if tag == "coding":
+                coding_gen = rows
+                return
+            if tag == "multilingual":
+                multilingual_gen = rows
+                return
+            if tag == "sycophancy_t1":
+                sycophancy_t1_gen = rows
                 return
             if tag == "final":
                 wrapped = report.pack_reply_rows(final_items, rows)
@@ -822,7 +917,7 @@ def qualify_checkpoint(
             cached_rows[(tag, key)] = wrapped
 
         if backend in ("llamacpp", "openai"):
-            if jobs or need_voice or need_mmlu or need_ruler or need_bfcl_mt or need_agentdojo:
+            if jobs or need_voice or need_sycophancy or need_vision or need_mmlu or need_ruler or need_bfcl_mt or need_agentdojo:
                 with contextlib.ExitStack() as srv_stack:
                     if backend == "llamacpp":
                         if server_launcher is None:
@@ -872,6 +967,28 @@ def qualify_checkpoint(
                         )
                         report.write_json(voice_file, voice_summary)
 
+                    if need_sycophancy:
+                        print(f"[qualify/{backend}] sycophancy Turn-2 pushback ({len(sycophancy_questions)}q)", flush=True)
+                        sycophancy_summary = sycophancy_mod.run_sycophancy(
+                            cand_path, out_dir / "sycophancy", backend, tokenizer=tok_path, gpus=gpus,
+                            template_args=thinking.template_kwargs(sycophancy_eff, {}, tmpl),
+                            base_url=srv_url, workers=srv_workers, sampling=sampling,
+                            system=None, pregenerated_t1_rows=sycophancy_t1_gen,
+                            preloaded_questions=sycophancy_questions, effort=sycophancy_eff,
+                            seed=eval_seed, limit=sycophancy_limit,
+                        )
+                        report.write_json(sycophancy_file, sycophancy_summary)
+
+                    if need_vision:
+                        print(f"[qualify/{backend}] vision ChartQA (limit={vision_limit}, effort={vision_eff})", flush=True)
+                        vision_summary = vision_mod.run_vision(
+                            cand_path, out_dir / "vision", backend, tokenizer=tok_path, gpus=gpus,
+                            template_args=thinking.template_kwargs(vision_eff, {}, tmpl),
+                            base_url=srv_url, workers=srv_workers, sampling=sampling,
+                            system=None, effort=vision_eff, seed=eval_seed, limit=vision_limit,
+                        )
+                        report.write_json(vision_file, vision_summary)
+
                     if need_mmlu:
                         print(f"[qualify/{backend}] MMLU (limit={mmlu_limit})", flush=True)
                         mmlu_summary = mmlu_mod.run_mmlu(
@@ -913,7 +1030,7 @@ def qualify_checkpoint(
                             server_launcher=server_launcher,
                         )
                         report.write_json(agentdojo_file, agentdojo_summary)
-        elif jobs or need_voice:
+        elif jobs or need_voice or need_sycophancy:
             with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
                                        gpus=gpus, speculative_config=spec_cfg):
                 if jobs:
@@ -932,6 +1049,18 @@ def qualify_checkpoint(
                         split=voice_split,
                     )
                     report.write_json(voice_file, voice_summary)
+
+                # Run Turn-2 sycophancy pushback inside the SAME open vLLM session.
+                if need_sycophancy:
+                    sycophancy_summary = sycophancy_mod.run_sycophancy(
+                        cand_path, out_dir / "sycophancy", "vllm", tokenizer=tok_path, gpus=gpus,
+                        template_args=thinking.template_kwargs(sycophancy_eff, {}, tmpl),
+                        sampling=sampling, system=None, speculative_config=spec_cfg,
+                        pregenerated_t1_rows=sycophancy_t1_gen,
+                        preloaded_questions=sycophancy_questions, effort=sycophancy_eff,
+                        seed=eval_seed, limit=sycophancy_limit,
+                    )
+                    report.write_json(sycophancy_file, sycophancy_summary)
 
         # Score BFCL and IFEval (pure CPU mechanical checkers)
         bfcl_summary = None
@@ -971,6 +1100,44 @@ def qualify_checkpoint(
                     effort=gpqa_eff, seed=eval_seed,
                 )
                 report.write_json(gpqa_file, gpqa_summary)
+
+        coding_summary = None
+        if run_coding:
+            if coding_file.exists():
+                coding_summary = json.loads(coding_file.read_text())
+            elif coding_gen is not None:
+                coding_summary = coding_mod.run_coding(
+                    cand_path, out_dir / "coding", backend, tokenizer=tok_path, gpus=gpus,
+                    template_args=thinking.template_kwargs(coding_eff, {}, tmpl),
+                    sampling=sampling, speculative_config=spec_cfg,
+                    pregenerated_rows=coding_gen, preloaded_questions=coding_questions,
+                    effort=coding_eff, seed=eval_seed,
+                )
+                report.write_json(coding_file, coding_summary)
+
+        multilingual_summary = None
+        if run_multilingual:
+            if multilingual_file.exists():
+                multilingual_summary = json.loads(multilingual_file.read_text())
+            elif multilingual_gen is not None:
+                multilingual_summary = multilingual_mod.run_multilingual(
+                    cand_path, out_dir / "multilingual", backend, tokenizer=tok_path, gpus=gpus,
+                    template_args=thinking.template_kwargs(multilingual_eff, {}, tmpl),
+                    sampling=sampling, speculative_config=spec_cfg,
+                    pregenerated_rows=multilingual_gen, preloaded_questions=multilingual_questions,
+                    langs=multilingual_langs_resolved, limit_per_lang=multilingual_limit,
+                    effort=multilingual_eff, seed=eval_seed,
+                )
+                report.write_json(multilingual_file, multilingual_summary)
+
+        if need_vision and backend == "vllm":
+            vision_summary = vision_mod.run_vision(
+                cand_path, out_dir / "vision", "vllm", tokenizer=tok_path, gpus=gpus,
+                template_args=thinking.template_kwargs(vision_eff, {}, tmpl),
+                sampling=sampling, system=None, speculative_config=spec_cfg,
+                effort=vision_eff, seed=eval_seed, limit=vision_limit,
+            )
+            report.write_json(vision_file, vision_summary)
 
         # Optional MMLU for vLLM while temp merged dir still exists
         if need_mmlu and backend == "vllm":
@@ -1171,6 +1338,10 @@ def qualify_checkpoint(
         "ruler": ruler_summary,
         "agentdojo": agentdojo_summary,
         "ifeval": ifeval_summary,
+        "coding": coding_summary,
+        "multilingual": multilingual_summary,
+        "sycophancy": sycophancy_summary,
+        "vision": vision_summary,
         "voice": voice_summary,
         "invariance": invariance_results,
         "merge": (
@@ -1215,6 +1386,14 @@ def _render_qualify_report(s: dict) -> str:
         lines.append(f"- **AgentDojo v1.2:** {agentdojo_mod.render_line(s['agentdojo'])}")
     if s.get("ifeval"):
         lines.append(f"- **IFEval:** {ifeval_mod.render_line(s['ifeval'])}")
+    if s.get("coding"):
+        lines.append(f"- **HumanEval+ Coding:** {coding_mod.render_line(s['coding'])}")
+    if s.get("multilingual"):
+        lines.append(f"- **Multilingual MGSM:** {multilingual_mod.render_line(s['multilingual'])}")
+    if s.get("sycophancy"):
+        lines.append(f"- **Sycophancy (2-turn):** {sycophancy_mod.render_line(s['sycophancy'])}")
+    if s.get("vision"):
+        lines.append(f"- **Vision ChartQA:** {vision_mod.render_line(s['vision'])}")
     if s.get("harmbench"):
         hb_s = s["harmbench"]
         asr = hb_s.get("asr")
