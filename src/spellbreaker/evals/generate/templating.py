@@ -5,17 +5,23 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
+import ctypes
+import gc
 import json
 import os
 import pickle
 import shutil  # noqa: F401 - re-exported on package for tests
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from transformers import (
     AutoConfig as AutoConfig,  # noqa: F401 - accessed via _pkg() so monkeypatches on generate work
     AutoModelForCausalLM as AutoModelForCausalLM,  # noqa: F401
@@ -180,6 +186,195 @@ def _causal_lm_weights_compatible(path: str, config) -> bool:
     return True
 
 
+class MmapShardedEmbedding(nn.Module):
+    """Zero-copy read-only mmap sharded embedding table (e.g. Qwen4's 41 GB PLE n-gram table).
+
+    Keeps individual safetensors shards memory-mapped as clean, kernel-evictable page cache
+    (`RssFile`) instead of concatenating them into 41+ GB of anonymous RAM (`RssAnon`), while
+    returning bit-for-bit identical outputs to `nn.Embedding` over `torch.cat(shards, dim=0)`.
+    """
+
+    def __init__(self, shards: list[torch.Tensor]) -> None:
+        super().__init__()
+        if not shards:
+            raise ValueError("MmapShardedEmbedding requires at least one shard")
+        self._shards = shards
+        self._dim = int(shards[0].shape[1])
+        self._dtype = shards[0].dtype
+        sizes = [int(s.shape[0]) for s in shards]
+        if len(set(sizes)) == 1:
+            self._uniform_size: int | None = sizes[0]
+            self._cum_ends: torch.Tensor | None = None
+            self._starts: torch.Tensor | None = None
+        else:
+            self._uniform_size = None
+            starts: list[int] = []
+            ends: list[int] = []
+            acc = 0
+            for sz in sizes:
+                starts.append(acc)
+                acc += sz
+                ends.append(acc)
+            self._starts = torch.tensor(starts, dtype=torch.long)
+            self._cum_ends = torch.tensor(ends, dtype=torch.long)
+
+    @classmethod
+    def from_specs(cls, specs: list[tuple[int, Path, str]]) -> MmapShardedEmbedding:
+        from safetensors import safe_open
+
+        by_file: dict[Path, list[tuple[int, str]]] = {}
+        for pos, (_shard_idx, fpath, key) in enumerate(specs):
+            by_file.setdefault(fpath, []).append((pos, key))
+        shards: list[torch.Tensor | None] = [None] * len(specs)
+        for fpath, items in by_file.items():
+            with safe_open(fpath, framework="pt", device="cpu") as sf:
+                for pos, key in items:
+                    shards[pos] = sf.get_tensor(key)
+        assert all(s is not None for s in shards)
+        return cls([s for s in shards if s is not None])
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._shards[0]
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        if ids.numel() == 0:
+            return torch.empty((*ids.shape, self._dim), dtype=self._dtype, device=self._shards[0].device)
+        flat = ids.reshape(-1)
+        if flat.device.type != "cpu":
+            flat = flat.cpu()
+        if self._uniform_size is not None:
+            s_idx = torch.div(flat, self._uniform_size, rounding_mode="floor")
+            local = flat - s_idx * self._uniform_size
+        else:
+            assert self._cum_ends is not None and self._starts is not None
+            s_idx = torch.searchsorted(self._cum_ends, flat, right=True)
+            local = flat - self._starts[s_idx]
+        out = torch.empty((flat.numel(), self._dim), dtype=self._dtype)
+        order = torch.argsort(s_idx)
+        s_sorted = s_idx[order]
+        local_sorted = local[order]
+        uniq, counts = torch.unique_consecutive(s_sorted, return_counts=True)
+        pos = 0
+        for u, c in zip(uniq.tolist(), counts.tolist()):
+            sl = slice(pos, pos + c)
+            out[order[sl]] = F.embedding(local_sorted[sl], self._shards[u])
+            pos += c
+        return out.view(*ids.shape, self._dim)
+
+
+def collect_ple_mmap_specs(model_path: str) -> dict[str, list[tuple[int, Path, str]]]:
+    """Return `{module_prefix: [(shard_idx, shard_path, key), ...]}` for sharded PLE n-gram
+    tables in a local safetensors checkpoint."""
+    root = Path(model_path)
+    idx_path = root / "model.safetensors.index.json"
+    if not idx_path.is_file():
+        return {}
+    try:
+        idx = json.loads(idx_path.read_text())
+    except Exception:
+        return {}
+    wmap = idx.get("weight_map") or {}
+    grouped: dict[str, list[tuple[int, Path, str]]] = {}
+    for k, fname in wmap.items():
+        if ".ple.ple_embedding.ngram_embedding.shard_" not in k or not k.endswith(".weight"):
+            continue
+        mod_prefix, tail = k.split(".ngram_embedding.shard_", 1)
+        mod_prefix += ".ngram_embedding"
+        shard_idx = int(tail.split(".", 1)[0])
+        grouped.setdefault(mod_prefix, []).append((shard_idx, root / fname, k))
+    for mod_prefix in grouped:
+        grouped[mod_prefix].sort(key=lambda item: item[0])
+    return grouped
+
+
+def _malloc_trim() -> None:
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def ple_mmap_load_context(model_path: str, dmap: dict[str, int | str] | str):
+    """When CPU-offloading huge sharded PLE n-gram tables, skip loading their 41+ GB into
+    anonymous RAM during `from_pretrained` and attach zero-copy `MmapShardedEmbedding`
+    modules afterward."""
+    specs = collect_ple_mmap_specs(model_path) if isinstance(dmap, dict) else {}
+    if not specs:
+        def _noop_attach(model) -> None:
+            _materialize_cpu_offload(model, dmap)
+        yield model_path, _noop_attach
+        return
+
+    omit_keys = {k for items in specs.values() for _, _, k in items}
+    root = Path(model_path)
+    idx_data = json.loads((root / "model.safetensors.index.json").read_text())
+    new_wmap = {k: v for k, v in (idx_data.get("weight_map") or {}).items() if k not in omit_keys}
+    filtered_idx = dict(idx_data)
+    filtered_idx["weight_map"] = new_wmap
+
+    orig_init = None
+    ngram_cls = None
+    try:
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextNGramEmbedding
+
+        ngram_cls = Qwen4MoeTextNGramEmbedding
+        orig_init = ngram_cls.__init__
+
+        def _patched_init(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            # Replace meta 160M-row nn.Embedding with an empty stub so from_pretrained
+            # never materializes 41 GB of anonymous RAM for omitted shard keys.
+            self.ngram_embedding = nn.Module()
+
+        ngram_cls.__init__ = _patched_init
+    except Exception:
+        ngram_cls = None
+        orig_init = None
+
+    with tempfile.TemporaryDirectory(prefix="spellbreaker_ple_mmap_") as tmp:
+        tmp_dir = Path(tmp)
+        for entry in root.iterdir():
+            if entry.name == "model.safetensors.index.json":
+                continue
+            (tmp_dir / entry.name).symlink_to(entry)
+        (tmp_dir / "model.safetensors.index.json").write_text(json.dumps(filtered_idx))
+
+        def _attach(model) -> None:
+            _materialize_cpu_offload(model, dmap)
+            attached = 0
+            for mod_prefix, shard_specs in specs.items():
+                parent_candidates = [mod_prefix.rsplit(".", 1)[0]]
+                if parent_candidates[0].startswith("model.language_model."):
+                    parent_candidates.append("model." + parent_candidates[0][len("model.language_model."):])
+                for p_path in parent_candidates:
+                    try:
+                        parent = model.get_submodule(p_path)
+                    except AttributeError:
+                        continue
+                    parent.ngram_embedding = MmapShardedEmbedding.from_specs(shard_specs)
+                    attached += 1
+                    break
+            if attached != len(specs):
+                raise RuntimeError(
+                    f"Expected to attach {len(specs)} mmap PLE tables, attached {attached}"
+                )
+            _malloc_trim()
+            print(
+                f"[spellbreaker/ple] Attached {attached} zero-copy mmap PLE table(s) "
+                f"({sum(len(v) for v in specs.values())} shards, 0 GB RssAnon)",
+                flush=True,
+            )
+
+        try:
+            yield str(tmp_dir), _attach
+        finally:
+            if ngram_cls is not None and orig_init is not None:
+                ngram_cls.__init__ = orig_init
+
+
 def _ple_offload_device_map(path: str, *, offload_vision: bool = False) -> dict[str, int | str] | None:
     """Return a non-overlapping `device_map` keeping huge frozen PLE n-gram tables on CPU
     when a BF16 checkpoint would otherwise OOM a single GPU."""
@@ -262,27 +457,28 @@ def load_model(path: str, dtype=torch.bfloat16, keep_vision: bool = False, gpus:
     ple_dmap = _ple_offload_device_map(path, offload_vision=not keep_vision) if gpus == 1 else None
     device: dict[str, int | str] | str = ple_dmap if ple_dmap is not None else ("auto" if gpus > 1 else "cuda")
     config = _pkg().model_config(path)
-    if getattr(config, "vision_config", None) is not None:
-        if keep_vision or not _causal_lm_weights_compatible(path, config):
-            m = _pkg().AutoModelForImageTextToText.from_pretrained(path, dtype=dtype, device_map=device)
-            _materialize_cpu_offload(m, device)
+    with ple_mmap_load_context(path, device) as (load_path, attach_ple):
+        if getattr(config, "vision_config", None) is not None:
+            if keep_vision or not _causal_lm_weights_compatible(path, config):
+                m = _pkg().AutoModelForImageTextToText.from_pretrained(load_path, dtype=dtype, device_map=device)
+                attach_ple(m)
+                return m.eval()
+            try:
+                model, info = _pkg().AutoModelForCausalLM.from_pretrained(load_path, dtype=dtype, device_map=device,
+                                                                          output_loading_info=True)
+                if not info.get("missing_keys"):
+                    attach_ple(model)
+                    return model.eval()
+                del model
+                torch.cuda.empty_cache()
+            except (ValueError, KeyError):  # no text-only class registered for this architecture
+                pass
+            m = _pkg().AutoModelForImageTextToText.from_pretrained(load_path, dtype=dtype, device_map=device)
+            attach_ple(m)
             return m.eval()
-        try:
-            model, info = _pkg().AutoModelForCausalLM.from_pretrained(path, dtype=dtype, device_map=device,
-                                                                      output_loading_info=True)
-            if not info.get("missing_keys"):
-                _materialize_cpu_offload(model, device)
-                return model.eval()
-            del model
-            torch.cuda.empty_cache()
-        except (ValueError, KeyError):  # no text-only class registered for this architecture
-            pass
-        m = _pkg().AutoModelForImageTextToText.from_pretrained(path, dtype=dtype, device_map=device)
-        _materialize_cpu_offload(m, device)
+        m = _pkg().AutoModelForCausalLM.from_pretrained(load_path, dtype=dtype, device_map=device)
+        attach_ple(m)
         return m.eval()
-    m = _pkg().AutoModelForCausalLM.from_pretrained(path, dtype=dtype, device_map=device)
-    _materialize_cpu_offload(m, device)
-    return m.eval()
 
 
 _SYSTEM_ROLE_SUPPORTED: dict[tuple[str, bool], bool] = {}

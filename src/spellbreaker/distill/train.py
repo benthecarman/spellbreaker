@@ -127,33 +127,22 @@ def load_model_for_training(model_path: str, dtype: torch.dtype = torch.bfloat16
         return quant_experts.load_quantized_moe_for_training(model_path, dtype=dtype)
 
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
+    from ..evals.generate.templating import ple_mmap_load_context
 
     t0 = time.time()
     config = AutoConfig.from_pretrained(model_path)
     is_vlm = hasattr(config, "vision_config") and config.vision_config is not None
     loader = AutoModelForImageTextToText if is_vlm else AutoModelForCausalLM
     dmap = _ple_offload_device_map(model_path)
-    try:
-        model = loader.from_pretrained(model_path, dtype=dtype, device_map=dmap)
-    except Exception:
-        if loader is AutoModelForImageTextToText:
-            model = AutoModelForCausalLM.from_pretrained(model_path, dtype=dtype, device_map=dmap)
-        else:
-            raise
-    if isinstance(dmap, dict):
-        from accelerate.hooks import remove_hook_from_module
-
-        for mod_name, dev_target in dmap.items():
-            if dev_target != "cpu":
-                continue
-            try:
-                sub = model.get_submodule(mod_name)
-            except AttributeError:
-                continue
-            # Restore real CPU tensors from accelerate's weights_map and remove meta offload stubs
-            # so Qwen4's native CPU ngram lookup runs directly without moving 38+ GiB to GPU or
-            # tripping transformers' kernelize() check on `meta` parameters.
-            remove_hook_from_module(sub, recurse=True)
+    with ple_mmap_load_context(model_path, dmap) as (load_path, attach_ple):
+        try:
+            model = loader.from_pretrained(load_path, dtype=dtype, device_map=dmap)
+        except Exception:
+            if loader is AutoModelForImageTextToText:
+                model = AutoModelForCausalLM.from_pretrained(load_path, dtype=dtype, device_map=dmap)
+            else:
+                raise
+        attach_ple(model)
     model.eval()
     model.config.use_cache = False
     if hasattr(model.config, "text_config"):
