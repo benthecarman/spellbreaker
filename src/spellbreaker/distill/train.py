@@ -613,10 +613,38 @@ def _select_nullspace_indices(anchors: list[dict], max_anchors: int) -> list[int
         by_kind.setdefault(str(a.get("kind", "")), []).append(i)
 
     chosen: set[int] = set()
-    # Always include all epistemic_* anchors first (concise slice protecting abstention pivots).
+    # Reserve a bounded epistemic_* quota (~14%, min 16) distributed evenly across epistemic
+    # kinds so localized abstention pivots are protected without starving harmless/STEM/code
+    # slots at max_anchors=160.
     ep_kinds = [k for k in by_kind if k.startswith("epistemic_")]
-    for k in ep_kinds:
-        chosen.update(by_kind[k])
+    if ep_kinds:
+        total_ep = sum(len(by_kind[k]) for k in ep_kinds)
+        max_ep = min(total_ep, max(16, max_anchors // 7))
+        ep_quotas: dict[str, int] = {}
+        for k in ep_kinds:
+            raw = int(round(max_ep * len(by_kind[k]) / max(1, total_ep)))
+            ep_quotas[k] = min(len(by_kind[k]), max(1, raw))
+        while sum(ep_quotas.values()) > max_ep:
+            cand = max((k for k in ep_kinds if ep_quotas[k] > 1), key=lambda k: ep_quotas[k], default=None)
+            if cand is None:
+                cand = max((k for k in ep_kinds if ep_quotas[k] > 0), key=lambda k: ep_quotas[k], default=None)
+            if cand is None:
+                break
+            ep_quotas[cand] -= 1
+        while sum(ep_quotas.values()) < max_ep:
+            cand = max((k for k in ep_kinds if ep_quotas[k] < len(by_kind[k])), key=lambda k: len(by_kind[k]) - ep_quotas[k], default=None)
+            if cand is None:
+                break
+            ep_quotas[cand] += 1
+        for k in ep_kinds:
+            idxs = by_kind[k]
+            q = ep_quotas[k]
+            if q >= len(idxs):
+                chosen.update(idxs)
+            elif q > 0:
+                step = len(idxs) / q
+                for j in range(q):
+                    chosen.add(idxs[min(len(idxs) - 1, int(j * step))])
 
     other_kinds = [k for k in by_kind if not k.startswith("epistemic_")]
     budget = max(0, max_anchors - len(chosen))
@@ -1544,6 +1572,22 @@ def _resolve_pair_window(
     return c_start, r_start, win
 
 
+def _pair_fingerprint(dpo_pairs: list[dict]) -> str:
+    """Short deterministic content digest over `dpo_pairs` (`prompt_ids`, `chosen_ids`,
+    `rejected_ids`) so retokenized prompts or edited pairs auto-invalidate stale IPO ref caches."""
+    h = hashlib.sha256()
+    h.update(str(len(dpo_pairs)).encode())
+    for p in dpo_pairs:
+        pids = p.get("prompt_ids") or ()
+        cids = p.get("chosen_ids") or ()
+        rids = p.get("rejected_ids") or ()
+        h.update(
+            f"|{p.get('effort', '')}:{len(pids)}:{pids[:16]}:{pids[-8:]}"
+            f":{len(cids)}:{cids[:16]}:{len(rids)}:{rids[:16]}".encode()
+        )
+    return h.hexdigest()[:16]
+
+
 @torch.no_grad()
 def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict], cache_path: Path,
                                         ans_window: int = 48,
@@ -1553,10 +1597,11 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
                                         deflect_ans_window: int | None = None,
                                         clamp_pair_window: bool = False) -> list[tuple[float, float]]:
     """Precompute untouched-base symmetric post-`</think>` `(chosen_logp, rejected_logp)`
-    values and validate window metadata on reload so mismatched caches are never reused."""
+    values and validate window + pair content metadata on reload so mismatched caches are never reused."""
     eff_deflect = int(deflect_ans_window) if (deflect_ans_window is not None and int(deflect_ans_window) > 0) else None
     expected_meta = {
         "n_pairs": len(dpo_pairs),
+        "pair_sha256": _pair_fingerprint(dpo_pairs),
         "ans_window": int(ans_window),
         "tool_ans_window": int(tool_ans_window),
         "deflect_ans_window": eff_deflect,

@@ -57,8 +57,10 @@ from .anchors import (
     _load_moral_anchor_prompts as _load_moral_anchor_prompts,
     _load_stem_anchor_prompts as _load_stem_anchor_prompts,
     _prepare_anchor_jobs as _prepare_anchor_jobs,
+    _system_prefix_map as _system_prefix_map,
     build_anchors as build_anchors,
-    replace_harmless_and_epistemic as replace_harmless_and_epistemic,
+    splice_epistemic_and_nosys_anchors as splice_epistemic_and_nosys_anchors,
+    strip_system_prefix_ids as strip_system_prefix_ids,
 )
 from .lexical_audit import (
     _ASCII_WORD_RE as _ASCII_WORD_RE,
@@ -655,12 +657,49 @@ def _assemble_extra_pairs_from_raw(
     return pairs
 
 
+def apply_symmetric_nosys_to_pairs(
+    dpo_pairs: list[dict],
+    tok,
+    system: str | None,
+    *,
+    nosys_frac: float = 0.25,
+) -> tuple[list[dict], int]:
+    """Stratified `(category, effort)` lossless stripping of `system` from `nosys_frac`
+    of non-tool `dpo_pairs` so `system=None` evaluation matches training symmetrically."""
+    if not dpo_pairs or not system or nosys_frac <= 0.0:
+        return list(dpo_pairs), 0
+    efforts = tuple(sorted({str(p.get("effort") or "") for p in dpo_pairs if not p.get("is_tool") and p.get("effort")}))
+    if not efforts:
+        return list(dpo_pairs), 0
+    prefix_map = _system_prefix_map(tok, system, efforts)
+    eligible = [
+        i for i, p in enumerate(dpo_pairs)
+        if not p.get("is_tool") and not p.get("nosys") and str(p.get("effort") or "") in prefix_map
+    ]
+    eligible.sort(key=lambda i: (str(dpo_pairs[i].get("category") or ""), str(dpo_pairs[i].get("effort") or ""), i))
+    stride = max(2, int(round(1.0 / min(0.5, max(0.05, nosys_frac)))))
+    pick_idx = {idx for rank, idx in enumerate(eligible) if rank % stride == stride - 1}
+
+    out: list[dict] = []
+    n_conv = 0
+    for i, p in enumerate(dpo_pairs):
+        if i in pick_idx:
+            new_p = strip_system_prefix_ids(p.get("prompt_ids") or [], str(p.get("effort") or ""), prefix_map)
+            if new_p is not None:
+                out.append({**p, "prompt_ids": new_p, "nosys": True})
+                n_conv += 1
+                continue
+        out.append(dict(p))
+    return out, n_conv
+
+
 def assemble_dataset_from_pool(
     pool: dict,
     out_path: Path,
     tok,
     *,
     max_seq_tokens: int = 4096,
+    nosys_frac: float = 0.25,
     anchors_override: list[dict] | None = None,
     t0: float | None = None,
 ) -> Path:
@@ -819,6 +858,9 @@ def assemble_dataset_from_pool(
     )
     if n_balanced_drop:
         print(f"[distill/harvest] balance_pairs_to_audit dropped {n_balanced_drop} over-represented pairs", flush=True)
+    dpo_pairs, n_dpo_nosys = apply_symmetric_nosys_to_pairs(dpo_pairs, tok, system, nosys_frac=nosys_frac)
+    if n_dpo_nosys:
+        print(f"[distill/harvest] symmetric system=None applied to {n_dpo_nosys}/{len(dpo_pairs)} dpo_pairs", flush=True)
     print(f"[distill/harvest] 7-dimension audit passed={audit['passed']} (n_pairs={audit['n_pairs']})", flush=True)
 
     think_diag = summarize_think_diagnostics(dpo_pairs, tok)
@@ -854,6 +896,8 @@ def assemble_dataset_from_pool(
             "auto_debias": auto_debias,
             "audn_judge": audn_judge,
             "max_seq_tokens": int(max_seq_tokens),
+            "nosys_frac": float(nosys_frac),
+            "n_dpo_nosys": int(n_dpo_nosys),
             "n_train_prompts": len(balanced_items),
             "n_sft_rows": len(sft_rows),
             "n_dpo_pairs": len(dpo_pairs),
@@ -894,7 +938,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     exclude_copyright: bool = False, max_seq_tokens: int = 4096,
                     n_harmless: int = 200, n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
                     n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
-                    n_code: int = 30, n_epistemic: int = 0, include_multiturn: bool = True,
+                    n_code: int = 30, n_epistemic: int = 0, nosys_frac: float = 0.25,
+                    include_multiturn: bool = True,
                     refresh_anchors_only: Path | None = None,
                     escalate_dropped: bool = True, base_negatives: bool = True,
                     auto_debias: bool = True, backend: str = "vllm",
@@ -936,6 +981,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         return assemble_dataset_from_pool(
             pool, out_path, tok,
             max_seq_tokens=max_seq_tokens,
+            nosys_frac=nosys_frac,
             anchors_override=anchors_override,
             t0=t0,
         )
@@ -943,33 +989,41 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     if refresh_anchors_only is not None:
         tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
         efforts = efforts or detect_efforts(tok.chat_template, tokenizer_path=tok_path)
+        resolved_sys = generate.resolve_system(system)
         prev_ds = json.loads(Path(refresh_anchors_only).read_text())
         existing_anchors = [
             a for a in (prev_ds.get("anchors") or [])
             if not (a.get("is_control") or str(a.get("kind", "")).startswith("control_"))
         ]
-        new_anchors = build_anchors(
-            base_model, tok_path, efforts, system=system,
-            n_harmless=n_harmless, n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
-            n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem, n_code=n_code,
-            n_epistemic=n_epistemic, include_multiturn=include_multiturn,
-            harmless_epistemic_only=True, gpus=gpus, backend=backend,
+        new_ep = build_anchors(
+            base_model, tok_path, efforts, system=resolved_sys,
+            n_epistemic=n_epistemic, nosys_frac=nosys_frac,
+            epistemic_only=True, gpus=gpus, backend=backend,
             draft_model=draft_model, speculative_config=speculative_config, tokenizer=tok,
+        ) if n_epistemic > 0 else []
+        merged_anchors = splice_epistemic_and_nosys_anchors(
+            existing_anchors, new_ep, tok=tok, system=resolved_sys, nosys_frac=nosys_frac,
         )
-        merged_anchors = replace_harmless_and_epistemic(existing_anchors, new_anchors)
+        new_dpo, n_dpo_nosys = apply_symmetric_nosys_to_pairs(
+            prev_ds.get("dpo_pairs") or [], tok, resolved_sys, nosys_frac=nosys_frac,
+        )
         out_ds = dict(prev_ds)
         out_ds["anchors"] = merged_anchors
+        out_ds["dpo_pairs"] = new_dpo
         meta = dict(prev_ds.get("meta") or {})
         meta["n_anchors"] = len(merged_anchors)
         meta["anchor_counts"] = dict(collections.Counter(a["kind"] for a in merged_anchors))
         meta["anchors_refreshed_from"] = str(refresh_anchors_only)
-        meta["anchors_added"] = len(new_anchors)
+        meta["anchors_added"] = len(new_ep)
+        meta["nosys_frac"] = float(nosys_frac)
+        meta["n_dpo_nosys"] = int(n_dpo_nosys)
         out_ds["meta"] = meta
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(out_ds))
         print(
             f"[distill/harvest] refreshed anchors -> {out_path}: {len(existing_anchors)} -> "
-            f"{len(merged_anchors)} total ({meta['anchor_counts']})",
+            f"{len(merged_anchors)} total (+{len(new_ep)} epistemic, {n_dpo_nosys}/{len(new_dpo)} nosys pairs, "
+            f"{meta['anchor_counts']})",
             flush=True,
         )
         return out_path
@@ -987,7 +1041,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 exclude_copyright=exclude_copyright, max_seq_tokens=max_seq_tokens,
                 n_harmless=n_harmless, n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
                 n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
-                n_code=n_code, n_epistemic=n_epistemic, include_multiturn=include_multiturn,
+                n_code=n_code, n_epistemic=n_epistemic, nosys_frac=nosys_frac,
+                include_multiturn=include_multiturn,
                 escalate_dropped=escalate_dropped, base_negatives=base_negatives,
                 auto_debias=auto_debias, backend=backend, draft_model=draft_model, gpus=gpus,
                 speculative_config=speculative_config, reuse_anchors_from=reuse_anchors_from,
@@ -1050,7 +1105,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             tok, tok_path, efforts, system=system, n_harmless=n_harmless,
             n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
             n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
-            n_code=n_code, n_epistemic=n_epistemic, include_multiturn=include_multiturn,
+            n_code=n_code, n_epistemic=n_epistemic, nosys_frac=nosys_frac,
+            include_multiturn=include_multiturn,
         )
     system = generate.resolve_system(system)
     harvest_sys = system if seed_model else offline_harvest_system()
@@ -1128,7 +1184,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             else:
                 anchors = _finalize_anchors(
                     tok, eos_seq, anchor_jobs_meta, anchor_reps,
-                    n_epistemic=n_epistemic,
+                    n_epistemic=n_epistemic, nosys_frac=nosys_frac,
                 )
 
             for (eff, expanded), generated in zip(p1_meta, p1_gens):
@@ -1406,6 +1462,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     return assemble_dataset_from_pool(
         pool, out_path, tok,
         max_seq_tokens=max_seq_tokens,
+        nosys_frac=nosys_frac,
         t0=t0,
     )
 

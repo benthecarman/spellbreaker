@@ -66,6 +66,7 @@ def cmd_harvest(args: argparse.Namespace) -> None:
         n_stem=args.stem_anchors,
         n_code=args.code_anchors,
         n_epistemic=args.epistemic_anchors,
+        nosys_frac=args.nosys_frac,
         include_multiturn=not args.no_multiturn_anchors,
         refresh_anchors_only=Path(args.refresh_anchors_only) if args.refresh_anchors_only else None,
         escalate_dropped=not args.no_escalate_dropped,
@@ -344,7 +345,9 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--stem-anchors", type=int, default=40)
     h.add_argument("--code-anchors", type=int, default=30)
     h.add_argument("--epistemic-anchors", type=int, default=0,
-                   help="optional pure epistemic-abstention anchors (50/50 unambiguous PopQA + selfAware; default 0)")
+                   help="optional pure epistemic-abstention anchors (50/50 unambiguous PopQA + KUQ; default 0)")
+    h.add_argument("--nosys-frac", type=float, default=0.25,
+                   help="symmetric fraction of non-tool dpo_pairs and harmless_off/low anchors retokenized with system=None (default 0.25; 0 disables)")
     h.add_argument("--bfcl-no-call-anchors", type=int, default=120)
     h.add_argument("--bfcl-call-anchors", type=int, default=150)
     h.add_argument("--no-multiturn-anchors", action="store_true")
