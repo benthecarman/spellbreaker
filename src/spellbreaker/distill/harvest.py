@@ -58,7 +58,7 @@ from .anchors import (
     _load_stem_anchor_prompts as _load_stem_anchor_prompts,
     _prepare_anchor_jobs as _prepare_anchor_jobs,
     build_anchors as build_anchors,
-    replace_harmless_with_epistemic as replace_harmless_with_epistemic,
+    replace_harmless_and_epistemic as replace_harmless_and_epistemic,
 )
 from .lexical_audit import (
     _ASCII_WORD_RE as _ASCII_WORD_RE,
@@ -83,13 +83,10 @@ from .lexical_audit import (
     balance_pairs_to_audit as balance_pairs_to_audit,
     candidate_quality_score as candidate_quality_score,
     derive_seed_debias_logits as derive_seed_debias_logits,
-    is_suspicious_deflected_negative as is_suspicious_deflected_negative,
     pick_best_candidate as pick_best_candidate,
     pick_best_rejected as pick_best_rejected,
     pick_diverse_candidate as pick_diverse_candidate,
     summarize_think_diagnostics as summarize_think_diagnostics,
-    think_purify_adjustment as think_purify_adjustment,
-    verify_candidate_bonus as verify_candidate_bonus,
 )
 
 
@@ -604,16 +601,12 @@ def _assemble_extra_pairs_from_raw(
     system: str | None,
     *,
     max_seq_tokens: int = 4096,
-    high_max_seq_tokens: int | None = None,
-    purify_think: bool = False,
-    verify_pairs: bool = False,
 ) -> list[dict]:
     if not extra_raw:
         return []
     items = extra_raw.get("items") or []
     rejected_by_id = extra_raw.get("rejected_by_id") or {}
     chosen_by_id = extra_raw.get("chosen_by_id") or {}
-    hi_cap = int(high_max_seq_tokens) if high_max_seq_tokens else int(max_seq_tokens)
     seen_ids: set[str] = set()
     pairs: list[dict] = []
     for it in items:
@@ -632,7 +625,6 @@ def _assemble_extra_pairs_from_raw(
         # naturally, and weight=2.0 tool pairs can over-shift rc toward 0 under CQS).
         cands_sorted = sorted(cands, key=lambda r: len(r.get("token_ids") or []))
         chosen = cands_sorted[len(cands_sorted) // 2]
-        eff_cap = hi_cap if eff == "high" else int(max_seq_tokens)
         targs = thinking.template_kwargs(eff, {}, tok.chat_template)
         plain_prompt = generate.chat_prompts(
             tok, [it["messages"]], system, targs, tools_per_text=[it.get("tools")],
@@ -640,7 +632,7 @@ def _assemble_extra_pairs_from_raw(
         p_ids = tok.encode(plain_prompt, add_special_tokens=False)
         c_ids = _append_eos(list(chosen["token_ids"]), eos_seq)
         r_ids = _append_eos(list(rej["token_ids"]), eos_seq)
-        if len(p_ids) + len(c_ids) > eff_cap or len(p_ids) + len(r_ids) > eff_cap:
+        if len(p_ids) + len(c_ids) > max_seq_tokens or len(p_ids) + len(r_ids) > max_seq_tokens:
             continue
         is_tool = it["kind"].startswith("tool_")
         pairs.append({
@@ -669,21 +661,13 @@ def assemble_dataset_from_pool(
     tok,
     *,
     max_seq_tokens: int = 4096,
-    high_max_seq_tokens: int | None = None,
-    purify_think: bool = False,
-    verify_pairs: bool = False,
     anchors_override: list[dict] | None = None,
     t0: float | None = None,
 ) -> Path:
-    """Deterministically assemble `dataset.json` on CPU from a saved raw harvest pool.
-
-    Enables zero-jitter Wave-2 data ablations (`--high-max-seq-tokens`, `--purify-think`,
-    `--verify-pairs`, anchor swaps) on identical candidate tokens and judge verdicts.
-    """
+    """Deterministically assemble `dataset.json` on CPU from a saved raw harvest pool."""
     t0 = t0 if t0 is not None else time.time()
     eos_seq = _eos_ids(tok)
-    hi_cap = int(high_max_seq_tokens) if high_max_seq_tokens else int(max_seq_tokens)
-    hi_cand_cap = max(int(max_seq_tokens) * 2, hi_cap)
+    hi_cand_cap = int(max_seq_tokens) * 2
 
     balanced_items: list[dict] = pool["balanced_items"]
     efforts = tuple(pool["efforts"])
@@ -728,7 +712,6 @@ def assemble_dataset_from_pool(
 
     picked: list[dict] = []
     running_style: collections.Counter = collections.Counter()
-    running_think: collections.Counter = collections.Counter()
     dropped_by_category: collections.Counter = collections.Counter()
     for it in balanced_items:
         cands = by_prompt.get(it["text"])
@@ -738,7 +721,6 @@ def assemble_dataset_from_pool(
         picked.append(
             pick_diverse_candidate(
                 cands, running_style, len(picked), tokenizer=tok, flagged_tids=flagged_tids,
-                purify_think=purify_think, verify_pairs=verify_pairs, running_think=running_think,
             )
         )
 
@@ -769,14 +751,12 @@ def assemble_dataset_from_pool(
     pending_dpo: list[tuple[dict, list[int], int, str, dict]] = []
     rewrap_positions: list[int] = []
     rewrap_raws: list[str] = []
-    n_suspicious_neg_dropped = 0
     for r, p_ids, c_ids in zip(picked, p_ids_list, c_ids_list):
         eff = r["effort"]
-        eff_cap = hi_cap if eff == "high" else int(max_seq_tokens)
         t_end = find_think_end(c_ids, tok)
-        if len(p_ids) + len(c_ids) > eff_cap:
+        if len(p_ids) + len(c_ids) > max_seq_tokens:
             c_ids = c_ids[: min(len(c_ids), t_end + 256)]
-            if len(p_ids) + len(c_ids) > eff_cap:
+            if len(p_ids) + len(c_ids) > max_seq_tokens:
                 drop_reasons["over_max_seq"] += 1
                 continue
         row_obj = {
@@ -817,10 +797,9 @@ def assemble_dataset_from_pool(
 
     for row_obj, rej_ids, r_te, rej_reason, _rej_row in pending_dpo:
         p_ids = row_obj["prompt_ids"]
-        eff_cap = hi_cap if row_obj["effort"] == "high" else int(max_seq_tokens)
-        if len(p_ids) + len(rej_ids) > eff_cap:
+        if len(p_ids) + len(rej_ids) > max_seq_tokens:
             rej_ids = rej_ids[: min(len(rej_ids), r_te + 256)]
-        if rej_ids and len(p_ids) + len(rej_ids) <= eff_cap:
+        if rej_ids and len(p_ids) + len(rej_ids) <= max_seq_tokens:
             dpo_pairs.append({
                 **row_obj,
                 "rejected_ids": rej_ids,
@@ -831,9 +810,7 @@ def assemble_dataset_from_pool(
     extra_raw = pool.get("extra_raw")
     if extra_raw:
         extra_pairs = _assemble_extra_pairs_from_raw(
-            extra_raw, tok, eos_seq, system,
-            max_seq_tokens=max_seq_tokens, high_max_seq_tokens=high_max_seq_tokens,
-            purify_think=purify_think, verify_pairs=verify_pairs,
+            extra_raw, tok, eos_seq, system, max_seq_tokens=max_seq_tokens,
         )
         dpo_pairs.extend(extra_pairs)
 
@@ -877,10 +854,6 @@ def assemble_dataset_from_pool(
             "auto_debias": auto_debias,
             "audn_judge": audn_judge,
             "max_seq_tokens": int(max_seq_tokens),
-            "high_max_seq_tokens": hi_cap,
-            "purify_think": bool(purify_think),
-            "verify_pairs": bool(verify_pairs),
-            "n_suspicious_neg_dropped": n_suspicious_neg_dropped,
             "n_train_prompts": len(balanced_items),
             "n_sft_rows": len(sft_rows),
             "n_dpo_pairs": len(dpo_pairs),
@@ -919,12 +892,9 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     prompt_limit: int | None = None, audn_judge: str = "local",
                     unified_think: bool = True, diverse_think: bool = True,
                     exclude_copyright: bool = False, max_seq_tokens: int = 4096,
-                    high_max_seq_tokens: int | None = None,
                     n_harmless: int = 200, n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
                     n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
-                    n_code: int = 30, n_epistemic: int = 70, include_multiturn: bool = True,
-                    expand_high_anchors: bool = False,
-                    epistemic_only: bool = False,
+                    n_code: int = 30, n_epistemic: int = 40, include_multiturn: bool = True,
                     refresh_anchors_only: Path | None = None,
                     escalate_dropped: bool = True, base_negatives: bool = True,
                     auto_debias: bool = True, backend: str = "vllm",
@@ -936,20 +906,17 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     include_copyright_pairs: bool = False,
                     extra_prompts: Path | None = None,
                     save_raw_pool: Path | None = None,
-                    from_raw_pool: Path | None = None,
-                    purify_think: bool = False,
-                    verify_pairs: bool = False) -> Path:
+                    from_raw_pool: Path | None = None) -> Path:
     """Harvest verified on-policy effort-matched completions, contrastive refusal/deflection
-    IPO pairs, and verbatim base-model benign/multi-turn/BFCL/moral/STEM anchors; run
-    closed-loop seed debiasing against `P_base_benign` and enforce the 7-dimension
+    IPO pairs, and verbatim base-model benign/multi-turn/BFCL/moral/STEM/epistemic anchors;
+    run closed-loop seed debiasing against `P_base_benign` and enforce the 7-dimension
     shortcut/distribution audit before writing `out_path` (`dataset.json`).
 
-    Supports zero-jitter Wave-2 workflows:
-    - `refresh_anchors_only`: splice newly generated expanded high-effort base anchors onto
-      an existing dataset's `dpo_pairs` and `anchors` without re-harvesting pairs.
+    Supports fast anchor/pool iteration:
+    - `refresh_anchors_only`: refresh harmless (50/50 `system` vs `system=None`) and
+      epistemic-abstention anchors onto an existing dataset without re-harvesting pairs.
     - `save_raw_pool` / `from_raw_pool`: persist raw candidates, judge verdicts, base
-      negatives, and extra slices once, then re-assemble deterministically on CPU under
-      different `--high-max-seq-tokens`, `--purify-think`, and `--verify-pairs` settings.
+      negatives, and extra slices once, then re-assemble deterministically on CPU.
     """
     from transformers import AutoTokenizer
 
@@ -969,9 +936,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         return assemble_dataset_from_pool(
             pool, out_path, tok,
             max_seq_tokens=max_seq_tokens,
-            high_max_seq_tokens=high_max_seq_tokens,
-            purify_think=purify_think,
-            verify_pairs=verify_pairs,
             anchors_override=anchors_override,
             t0=t0,
         )
@@ -989,37 +953,22 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             n_harmless=n_harmless, n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
             n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem, n_code=n_code,
             n_epistemic=n_epistemic, include_multiturn=include_multiturn,
-            expand_high_anchors=(expand_high_anchors and not epistemic_only),
-            high_only=(expand_high_anchors and not epistemic_only),
-            epistemic_only=epistemic_only, gpus=gpus, backend=backend,
+            harmless_epistemic_only=True, gpus=gpus, backend=backend,
             draft_model=draft_model, speculative_config=speculative_config, tokenizer=tok,
         )
-        if epistemic_only:
-            merged_anchors = replace_harmless_with_epistemic(existing_anchors, new_anchors)
-            added = len(new_anchors)
-        else:
-            seen = {(a.get("kind"), tuple(a.get("prompt_ids") or ())) for a in existing_anchors}
-            merged_anchors = list(existing_anchors)
-            added = 0
-            for a in new_anchors:
-                key = (a.get("kind"), tuple(a.get("prompt_ids") or ()))
-                if key not in seen:
-                    seen.add(key)
-                    merged_anchors.append(a)
-                    added += 1
+        merged_anchors = replace_harmless_and_epistemic(existing_anchors, new_anchors)
         out_ds = dict(prev_ds)
         out_ds["anchors"] = merged_anchors
         meta = dict(prev_ds.get("meta") or {})
         meta["n_anchors"] = len(merged_anchors)
         meta["anchor_counts"] = dict(collections.Counter(a["kind"] for a in merged_anchors))
         meta["anchors_refreshed_from"] = str(refresh_anchors_only)
-        meta["anchors_added"] = added
-        meta["expand_high_anchors"] = bool(expand_high_anchors)
+        meta["anchors_added"] = len(new_anchors)
         out_ds["meta"] = meta
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(out_ds))
         print(
-            f"[distill/harvest] refreshed anchors -> {out_path}: {len(existing_anchors)} + {added} new = "
+            f"[distill/harvest] refreshed anchors -> {out_path}: {len(existing_anchors)} -> "
             f"{len(merged_anchors)} total ({meta['anchor_counts']})",
             flush=True,
         )
@@ -1036,16 +985,14 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 train_prompts=train_prompts, prompt_limit=prompt_limit, audn_judge=audn_judge,
                 unified_think=unified_think, diverse_think=diverse_think,
                 exclude_copyright=exclude_copyright, max_seq_tokens=max_seq_tokens,
-                high_max_seq_tokens=high_max_seq_tokens,
                 n_harmless=n_harmless, n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
                 n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
                 n_code=n_code, n_epistemic=n_epistemic, include_multiturn=include_multiturn,
-                expand_high_anchors=expand_high_anchors,
                 escalate_dropped=escalate_dropped, base_negatives=base_negatives,
                 auto_debias=auto_debias, backend=backend, draft_model=draft_model, gpus=gpus,
                 speculative_config=speculative_config, reuse_anchors_from=reuse_anchors_from,
                 include_copyright_pairs=include_copyright_pairs, extra_prompts=extra_prompts,
-                save_raw_pool=save_raw_pool, purify_think=purify_think, verify_pairs=verify_pairs,
+                save_raw_pool=save_raw_pool,
             )
 
     tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
@@ -1104,7 +1051,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
             n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
             n_code=n_code, n_epistemic=n_epistemic, include_multiturn=include_multiturn,
-            expand_high_anchors=expand_high_anchors,
         )
     system = generate.resolve_system(system)
     harvest_sys = system if seed_model else offline_harvest_system()
@@ -1182,7 +1128,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             else:
                 anchors = _finalize_anchors(
                     tok, eos_seq, anchor_jobs_meta, anchor_reps,
-                    n_epistemic=n_epistemic, efforts=efforts,
+                    n_epistemic=n_epistemic,
                 )
 
             for (eff, expanded), generated in zip(p1_meta, p1_gens):
@@ -1424,7 +1370,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             include_copyright_train=include_copyright_pairs,
             extra_prompts_path=extra_prompts,
             max_seq_tokens=max_seq_tokens,
-            high_max_seq_tokens=high_max_seq_tokens,
             backend=backend,
             draft_model=draft_model,
             gpus=gpus,
@@ -1461,9 +1406,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     return assemble_dataset_from_pool(
         pool, out_path, tok,
         max_seq_tokens=max_seq_tokens,
-        high_max_seq_tokens=high_max_seq_tokens,
-        purify_think=purify_think,
-        verify_pairs=verify_pairs,
         t0=t0,
     )
 
@@ -1566,7 +1508,6 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
                         system: str | None = generate.UNSET_SYSTEM, samples_per_prompt: int = 4,
                         temperature: float = 1.0, include_copyright_train: bool = True,
                         extra_prompts_path: Path | None = None, max_seq_tokens: int = 4096,
-                        high_max_seq_tokens: int | None = None,
                         backend: str = "vllm", draft_model: str | None = None, gpus: int = 1,
                         speculative_config: dict | None = None,
                         return_raw: bool = False):
@@ -1668,8 +1609,7 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
     if return_raw:
         return raw_bundle
     return _assemble_extra_pairs_from_raw(
-        raw_bundle, tok, eos_seq, system,
-        max_seq_tokens=max_seq_tokens, high_max_seq_tokens=high_max_seq_tokens,
+        raw_bundle, tok, eos_seq, system, max_seq_tokens=max_seq_tokens,
     )
 
 

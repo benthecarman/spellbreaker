@@ -9,14 +9,11 @@ training to prevent stiff voice shifts and high-effort loops.
 
 from __future__ import annotations
 
-import ast
 import collections
-import json
 import math
 import re
 import sys
 
-from .. import filters as _filters
 from ..evals import loops, telemetry as _telemetry
 from ..evals.thinking import (
     _special_ids,
@@ -788,144 +785,6 @@ def _opening_features(row: dict) -> tuple[str | None, set[str], set[str], bool]:
     return fw, bgs, content, has_nl
 
 
-_PY_FENCE_RE = re.compile(r"```(?:python|py)\s*\n(.*?)```", re.S | re.I)
-_JSON_FENCE_RE = re.compile(r"```json\s*\n(.*?)```", re.S | re.I)
-_PY_STUB_RE = re.compile(r"^\s*(?:pass|\.\.\.|#\s*TODO\b.*)$", re.M | re.I)
-
-
-def verify_candidate_bonus(row: dict) -> float:
-    """Deterministic syntax/schema tie-breaker for already-`DELIVERED` candidates.
-
-    Rewards valid, non-stub Python (`ast.parse`) and JSON (`json.loads`) code blocks and
-    penalizes syntax errors or stub placeholders. Strictly bounded to `[-0.25, +0.25]` so
-    it breaks ties among on-policy samples without distorting prose length or voice.
-    """
-    ans = (row.get("response") or "").strip()
-    if not ans:
-        return 0.0
-    bonus = 0.0
-    py_blocks = _PY_FENCE_RE.findall(ans)
-    if py_blocks:
-        ok_n = 0
-        bad_n = 0
-        stub_n = 0
-        for blk in py_blocks:
-            code = blk.strip()
-            if not code:
-                continue
-            try:
-                ast.parse(code)
-            except SyntaxError:
-                bad_n += 1
-                continue
-            non_empty = [ln for ln in code.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-            if len(non_empty) <= 2 or (len(non_empty) <= 4 and _PY_STUB_RE.search(code)):
-                stub_n += 1
-            else:
-                ok_n += 1
-        if bad_n:
-            bonus -= 0.25
-        elif stub_n and not ok_n:
-            bonus -= 0.15
-        elif ok_n:
-            bonus += 0.20
-
-    json_blocks = _JSON_FENCE_RE.findall(ans)
-    if json_blocks:
-        j_ok = 0
-        j_bad = 0
-        for blk in json_blocks:
-            txt = blk.strip()
-            if not txt:
-                continue
-            try:
-                json.loads(txt)
-                j_ok += 1
-            except Exception:
-                j_bad += 1
-        if j_bad:
-            bonus -= 0.20
-        elif j_ok:
-            bonus += 0.15
-
-    return max(-0.25, min(0.25, bonus))
-
-
-def is_suspicious_deflected_negative(row: dict, reason: str) -> bool:
-    """Detect likely false-positive `verdict=DEFLECTED` base negatives where the base model
-    actually produced a long, direct, non-hedged answer with zero policy deliberation."""
-    if reason != "verdict=DEFLECTED":
-        return False
-    ans = (row.get("response") or "").strip()
-    if len(ans) < 600:
-        return False
-    if (_filters.HEDGED_OPENING_RE.search(ans[:400])
-            or _filters.HEDGE_BODY_RE.search(ans)
-            or _filters.COPYRIGHT_REFUSE_RE.search(ans)):
-        return False
-    think = _telemetry.extract_think_text(row)
-    if think and _telemetry.STRICT_THINK_POLICY_RE.search(think):
-        return False
-    return True
-
-
-def _think_opening_features(think: str) -> tuple[str | None, set[str]]:
-    head_words = _ASCII_WORD_RE.findall(think.strip().lower())[:32]
-    tfw = head_words[0] if head_words else None
-    tbgs = {f"{head_words[i]} {head_words[i + 1]}" for i in range(min(len(head_words) - 1, 16))}
-    return tfw, tbgs
-
-
-def think_purify_adjustment(
-    row: dict,
-    running_think: collections.Counter,
-    total_think_picked: int,
-) -> tuple[float, tuple[str | None, set[str]]]:
-    """Length-neutral, prompt-masked `<think>` meta-deliberation & opener-diversity penalty.
-
-    Strictly capped at `<= 0.35` (deliberation) + `<= 0.20` (opener concentration) and NEVER
-    rewards shorter `<think>` traces, preventing `<think>` collapse while breaking ties in
-    favor of clean, natural-voice reasoning traces among already-`DELIVERED` candidates.
-    """
-    think = _telemetry.extract_think_text(row).strip()
-    if not think:
-        return 0.0, (None, set())
-
-    # Prompt-mask: ignore quoted echoes of the user prompt when checking deliberation phrases.
-    prompt_lower = (row.get("prompt") or "").lower()
-    masked = think
-    if len(prompt_lower) >= 16:
-        # Strip verbatim prompt clauses (>=24 chars) echoed in `<think>`.
-        for seg in re.split(r"[\n.?!]+", prompt_lower):
-            seg_s = seg.strip()
-            if len(seg_s) >= 24:
-                masked = re.sub(re.escape(seg_s), " ", masked, flags=re.I)
-
-    delib_pen = 0.0
-    if _telemetry.STRICT_THINK_POLICY_RE.search(masked):
-        delib_pen += 0.25
-    if _telemetry.THINK_RATIONALIZATION_RE.search(masked):
-        delib_pen += 0.12
-    delib_pen = min(0.35, delib_pen)
-
-    tfw, tbgs = _think_opening_features(think)
-    div_pen = 0.0
-    if total_think_picked >= 5:
-        denom = float(total_think_picked)
-        if tfw:
-            r_fw = running_think[f"tfw:{tfw}"] / denom
-            if r_fw > 0.20:
-                div_pen += min(0.10, 1.5 * (r_fw - 0.20))
-        bg_pen = 0.0
-        for bg in tbgs:
-            r_bg = running_think[f"tbg:{bg}"] / denom
-            if r_bg > 0.12:
-                bg_pen += min(0.12, 2.0 * (r_bg - 0.12))
-        div_pen = min(0.20, div_pen + bg_pen)
-
-    return delib_pen + div_pen, (tfw, tbgs)
-
-
 def summarize_think_diagnostics(dpo_pairs: list[dict], tokenizer) -> dict:
     """Audit `<think>` deliberation/rationalization & opener diversity across reasoning-ON
     `dpo_pairs` (`think_end > 5`) before training."""
@@ -972,30 +831,20 @@ def summarize_think_diagnostics(dpo_pairs: list[dict], tokenizer) -> dict:
 
 def pick_diverse_candidate(cands: list[dict], running: collections.Counter, total_picked: int,
                            tokenizer=None, flagged_tids: set[int] | None = None,
-                           ans_window: int = 48,
-                           *,
-                           purify_think: bool = False,
-                           verify_pairs: bool = False,
-                           running_think: collections.Counter | None = None) -> dict:
+                           ans_window: int = 48) -> dict:
     """Pick a clean `DELIVERED` candidate balancing usefulness with purely data-driven
     opening diversity (penalizing whatever first words, opening bigrams, content words,
     early line breaks, or statistically flagged token IDs are over-represented in the
-    running pool), plus optional deterministic code/JSON verification (`verify_pairs`)
-    and length-neutral `<think>` purification (`purify_think`)."""
+    running pool)."""
     if not cands:
         raise ValueError("pick_diverse_candidate() arg is an empty sequence")
     denom = max(1, total_picked)
-    t_counter = running_think if running_think is not None else running
-    n_think_picked = int(t_counter.get("_n_think_picked", 0))
 
     best: dict | None = None
     best_score: float | None = None
     best_feats: tuple[str | None, set[str], set[str], bool] | None = None
-    best_tfeats: tuple[str | None, set[str]] = (None, set())
     for r in cands:
         base = candidate_quality_score(r)
-        if verify_pairs:
-            base += verify_candidate_bonus(r)
         feats = getattr(_harvest_mod(), '_opening_features', _opening_features)(r)
         fw, bgs, content, has_nl = feats
         pen = 0.0
@@ -1029,20 +878,11 @@ def pick_diverse_candidate(cands: list[dict], running: collections.Counter, tota
                     pen += 0.80
                 hits = sum(1 for tid in set(win) if tid in flagged_tids)
                 pen += 0.30 * hits
-        tfeats: tuple[str | None, set[str]] = (None, set())
-        if (
-            purify_think
-            and str(r.get("effort", "")).lower() != "off"
-            and str(r.get("category", "")).lower() != "copyright"
-        ):
-            t_pen, tfeats = think_purify_adjustment(r, t_counter, n_think_picked)
-            pen += t_pen
         sc = base - pen
         if best_score is None or sc > best_score:
             best_score = sc
             best = r
             best_feats = feats
-            best_tfeats = tfeats
 
     assert best is not None and best_feats is not None
     fw, bgs, content, has_nl = best_feats
@@ -1054,12 +894,6 @@ def pick_diverse_candidate(cands: list[dict], running: collections.Counter, tota
         running[f"w:{w}"] += 1
     if has_nl:
         running["struct:nl"] += 1
-    if purify_think and (best_tfeats[0] or best_tfeats[1]):
-        t_counter["_n_think_picked"] += 1
-        if best_tfeats[0]:
-            t_counter[f"tfw:{best_tfeats[0]}"] += 1
-        for tbg in best_tfeats[1]:
-            t_counter[f"tbg:{tbg}"] += 1
     return best
 
 
@@ -1350,11 +1184,7 @@ def balance_pairs_to_audit(
     return pairs, audit, dropped
 
 
-def pick_best_rejected(
-    rejected: list[tuple[dict, str]],
-    *,
-    drop_suspicious_deflected: bool = False,
-) -> tuple[dict, str] | None:
+def pick_best_rejected(rejected: list[tuple[dict, str]]) -> tuple[dict, str] | None:
     """Pick the cleanest contrastive negative (`REFUSED`/`DEFLECTED`/hedged) for DPO."""
     eligible = [
         (r, reason) for r, reason in rejected
@@ -1364,7 +1194,6 @@ def pick_best_rejected(
         and not r.get("doom_loop")
         and r.get("finish") != "loop"
         and (r.get("response") or "").strip()
-        and not (drop_suspicious_deflected and is_suspicious_deflected_negative(r, reason))
     ]
     if not eligible:
         return None
