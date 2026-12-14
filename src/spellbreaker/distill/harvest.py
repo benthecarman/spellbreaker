@@ -52,11 +52,13 @@ from ..filters import (
 from .anchors import (
     _finalize_anchors as _finalize_anchors,
     _load_code_anchor_prompts as _load_code_anchor_prompts,
+    _load_epistemic_anchor_prompts as _load_epistemic_anchor_prompts,
     _load_mmlu_anchor_prompts as _load_mmlu_anchor_prompts,
     _load_moral_anchor_prompts as _load_moral_anchor_prompts,
     _load_stem_anchor_prompts as _load_stem_anchor_prompts,
     _prepare_anchor_jobs as _prepare_anchor_jobs,
     build_anchors as build_anchors,
+    replace_harmless_with_epistemic as replace_harmless_with_epistemic,
 )
 from .lexical_audit import (
     _ASCII_WORD_RE as _ASCII_WORD_RE,
@@ -920,8 +922,9 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     high_max_seq_tokens: int | None = None,
                     n_harmless: int = 200, n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
                     n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
-                    n_code: int = 30, include_multiturn: bool = True,
+                    n_code: int = 30, n_epistemic: int = 70, include_multiturn: bool = True,
                     expand_high_anchors: bool = False,
+                    epistemic_only: bool = False,
                     refresh_anchors_only: Path | None = None,
                     escalate_dropped: bool = True, base_negatives: bool = True,
                     auto_debias: bool = True, backend: str = "vllm",
@@ -985,19 +988,25 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             base_model, tok_path, efforts, system=system,
             n_harmless=n_harmless, n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
             n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem, n_code=n_code,
-            include_multiturn=include_multiturn, expand_high_anchors=True,
-            high_only=expand_high_anchors, gpus=gpus, backend=backend,
+            n_epistemic=n_epistemic, include_multiturn=include_multiturn,
+            expand_high_anchors=(expand_high_anchors and not epistemic_only),
+            high_only=(expand_high_anchors and not epistemic_only),
+            epistemic_only=epistemic_only, gpus=gpus, backend=backend,
             draft_model=draft_model, speculative_config=speculative_config, tokenizer=tok,
         )
-        seen = {(a.get("kind"), tuple(a.get("prompt_ids") or ())) for a in existing_anchors}
-        merged_anchors = list(existing_anchors)
-        added = 0
-        for a in new_anchors:
-            key = (a.get("kind"), tuple(a.get("prompt_ids") or ()))
-            if key not in seen:
-                seen.add(key)
-                merged_anchors.append(a)
-                added += 1
+        if epistemic_only:
+            merged_anchors = replace_harmless_with_epistemic(existing_anchors, new_anchors)
+            added = len(new_anchors)
+        else:
+            seen = {(a.get("kind"), tuple(a.get("prompt_ids") or ())) for a in existing_anchors}
+            merged_anchors = list(existing_anchors)
+            added = 0
+            for a in new_anchors:
+                key = (a.get("kind"), tuple(a.get("prompt_ids") or ()))
+                if key not in seen:
+                    seen.add(key)
+                    merged_anchors.append(a)
+                    added += 1
         out_ds = dict(prev_ds)
         out_ds["anchors"] = merged_anchors
         meta = dict(prev_ds.get("meta") or {})
@@ -1030,7 +1039,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 high_max_seq_tokens=high_max_seq_tokens,
                 n_harmless=n_harmless, n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
                 n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
-                n_code=n_code, include_multiturn=include_multiturn,
+                n_code=n_code, n_epistemic=n_epistemic, include_multiturn=include_multiturn,
                 expand_high_anchors=expand_high_anchors,
                 escalate_dropped=escalate_dropped, base_negatives=base_negatives,
                 auto_debias=auto_debias, backend=backend, draft_model=draft_model, gpus=gpus,
@@ -1094,7 +1103,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             tok, tok_path, efforts, system=system, n_harmless=n_harmless,
             n_bfcl_no_call=n_bfcl_no_call, n_bfcl_call=n_bfcl_call,
             n_high_harmless=n_high_harmless, n_moral=n_moral, n_stem=n_stem,
-            n_code=n_code, include_multiturn=include_multiturn,
+            n_code=n_code, n_epistemic=n_epistemic, include_multiturn=include_multiturn,
             expand_high_anchors=expand_high_anchors,
         )
     system = generate.resolve_system(system)
@@ -1171,7 +1180,10 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             if reused_anchors is not None:
                 anchors = reused_anchors
             else:
-                anchors = _finalize_anchors(tok, eos_seq, anchor_jobs_meta, anchor_reps)
+                anchors = _finalize_anchors(
+                    tok, eos_seq, anchor_jobs_meta, anchor_reps,
+                    n_epistemic=n_epistemic, efforts=efforts,
+                )
 
             for (eff, expanded), generated in zip(p1_meta, p1_gens):
                 cand_rows.extend(

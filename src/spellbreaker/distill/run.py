@@ -66,8 +66,10 @@ def cmd_harvest(args: argparse.Namespace) -> None:
         n_moral=args.moral_anchors,
         n_stem=args.stem_anchors,
         n_code=args.code_anchors,
+        n_epistemic=args.epistemic_anchors,
         include_multiturn=not args.no_multiturn_anchors,
         expand_high_anchors=args.expand_high_anchors,
+        epistemic_only=args.epistemic_only,
         refresh_anchors_only=Path(args.refresh_anchors_only) if args.refresh_anchors_only else None,
         escalate_dropped=not args.no_escalate_dropped,
         base_negatives=not args.no_base_negatives,
@@ -114,6 +116,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         align_divergence=args.align_divergence,
         clamp_pair_window=args.clamp_pair_window,
         nullspace_grad_proj=args.nullspace_grad_proj,
+        nullspace_epistemic_rank=args.nullspace_epistemic_rank,
         include_regex=args.target_regex,
         strict_lexical_audit=not args.no_strict_lexical_audit,
         tag=args.tag,
@@ -339,6 +342,8 @@ def add_agent_parsers(commands) -> None:
                    help="optional larger sequence cap for effort=='high' pairs (e.g. 8192)")
     h.add_argument("--expand-high-anchors", action="store_true",
                    help="also harvest high-effort moral, STEM, code, and BFCL base anchors")
+    h.add_argument("--epistemic-only", action="store_true",
+                   help="with --refresh-anchors-only, harvest only epistemic-abstention anchors and replace an equal count of redundant harmless anchors")
     h.add_argument("--refresh-anchors-only",
                    help="splice newly built anchors onto an existing dataset.json without re-harvesting pairs")
     h.add_argument("--save-raw-pool",
@@ -354,6 +359,8 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--moral-anchors", type=int, default=40)
     h.add_argument("--stem-anchors", type=int, default=40)
     h.add_argument("--code-anchors", type=int, default=30)
+    h.add_argument("--epistemic-anchors", type=int, default=70,
+                   help="obscure tail-entity PopQA epistemic-abstention anchors protecting honest uncertainty (default 70; 0 disables)")
     h.add_argument("--bfcl-no-call-anchors", type=int, default=120)
     h.add_argument("--bfcl-call-anchors", type=int, default=150)
     h.add_argument("--no-multiturn-anchors", action="store_true")
@@ -401,6 +408,8 @@ def add_agent_parsers(commands) -> None:
                    help="benign activation variance protected by null-space projection (0 disables; default 0.85)")
     t.add_argument("--nullspace-grad-proj", action=argparse.BooleanOptionalAction, default=True,
                    help="project lora_A.grad into benign null-space before clip_grad_norm_ (default True)")
+    t.add_argument("--nullspace-epistemic-rank", type=int, default=16,
+                   help="extra orthogonal residual singular vectors from epistemic abstention pivots added to nullspace U (default 16; 0 disables)")
     t.add_argument("--include-gate", action="store_true",
                    help="unfreeze attention gate_proj (default freezes gate_proj)")
     t.add_argument("--save-steps", type=_parse_int_list, default=[60, 90, 120],

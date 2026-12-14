@@ -345,38 +345,51 @@ class _NullspaceCollector:
         self.linears = linears
         self.vram_margin_bytes = vram_margin_bytes
         self.enabled = True
+        self.pivot_slice: tuple[int, int] | None = None
         self.covs: dict[str, torch.Tensor] = {}
         self.counts: dict[str, int] = {}
-        # Single-slot cache: (id(x), x._version, weakref(x), src_name, cov_matrix, n_rows)
-        self._last_cov: tuple[int, int, weakref.ref, str, torch.Tensor, int] | None = None
+        self.ep_covs: dict[str, torch.Tensor] = {}
+        self.ep_counts: dict[str, int] = {}
+        # Single-slot cache: (id(x), x._version, weakref(x), src_name, cov_matrix, n_rows, ep_cov, ep_rows)
+        self._last_cov: tuple[int, int, weakref.ref, str, torch.Tensor, int, torch.Tensor | None, int] | None = None
         # Lazy aliasing state: aliased modules share their representative's covariance without
         # allocating a duplicate d x d buffer unless they diverge on a later call.
         self._alias_rep: dict[str, str] = {}
         self._dependents: dict[str, set[str]] = {}
-        self._rep_last_add: dict[str, tuple[torch.Tensor, int]] = {}
+        self._rep_last_add: dict[str, tuple[torch.Tensor, int, torch.Tensor | None, int]] = {}
         self._call_count: dict[str, int] = {}
         self._hooks: list = []
 
-    def _store_new_cov(self, name: str, mat: torch.Tensor) -> None:
+    def _store_new_cov_in(self, target: dict[str, torch.Tensor], name: str, mat: torch.Tensor) -> None:
         if mat.is_cuda:
             try:
                 free_b, _ = torch.cuda.mem_get_info(mat.device)
                 keep_gpu = free_b >= (mat.numel() * 4 + self.vram_margin_bytes)
             except Exception:
                 keep_gpu = False
-            self.covs[name] = mat.clone() if keep_gpu else mat.cpu()
+            target[name] = mat.clone() if keep_gpu else mat.cpu()
         else:
-            self.covs[name] = mat.clone()
+            target[name] = mat.clone()
 
-    def _add_cov(self, name: str, c: torch.Tensor, n_rows: int) -> None:
+    def _add_cov(self, name: str, c: torch.Tensor, n_rows: int,
+                 ep_c: torch.Tensor | None = None, ep_rows: int = 0) -> None:
         if name in self.covs:
             acc = self.covs[name]
             if acc.device != c.device:
                 c = c.to(acc.device)
             acc.add_(c)
         else:
-            self._store_new_cov(name, c)
+            self._store_new_cov_in(self.covs, name, c)
         self.counts[name] = self.counts.get(name, 0) + n_rows
+        if ep_c is not None and ep_rows > 0:
+            if name in self.ep_covs:
+                acc_e = self.ep_covs[name]
+                if acc_e.device != ep_c.device:
+                    ep_c = ep_c.to(acc_e.device)
+                acc_e.add_(ep_c)
+            else:
+                self._store_new_cov_in(self.ep_covs, name, ep_c)
+            self.ep_counts[name] = self.ep_counts.get(name, 0) + ep_rows
 
     def _materialize_alias(self, name: str, prev_call_count: int) -> None:
         rep = self._alias_rep.pop(name, None)
@@ -389,21 +402,38 @@ class _NullspaceCollector:
                 self._dependents.pop(rep, None)
         rep_cov = self.covs[rep]
         rep_cnt = self.counts[rep]
+        rep_ep = self.ep_covs.get(rep)
+        rep_ep_cnt = self.ep_counts.get(rep, 0)
         if self._call_count.get(rep, 0) == prev_call_count:
-            self._store_new_cov(name, rep_cov)
+            self._store_new_cov_in(self.covs, name, rep_cov)
             self.counts[name] = rep_cnt
+            if rep_ep is not None and rep_ep_cnt > 0:
+                self._store_new_cov_in(self.ep_covs, name, rep_ep)
+                self.ep_counts[name] = rep_ep_cnt
         else:
             last_add = self._rep_last_add.get(rep)
             if last_add is not None:
-                last_c, last_n = last_add
+                last_c, last_n, last_ep_c, last_ep_n = last_add
                 if last_c.device != rep_cov.device:
                     last_c = last_c.to(rep_cov.device)
-                base = rep_cov - last_c
-                self._store_new_cov(name, base)
+                self._store_new_cov_in(self.covs, name, rep_cov - last_c)
                 self.counts[name] = rep_cnt - last_n
+                if rep_ep is not None:
+                    if last_ep_c is not None and last_ep_n > 0:
+                        if last_ep_c.device != rep_ep.device:
+                            last_ep_c = last_ep_c.to(rep_ep.device)
+                        if rep_ep_cnt - last_ep_n > 0:
+                            self._store_new_cov_in(self.ep_covs, name, rep_ep - last_ep_c)
+                            self.ep_counts[name] = rep_ep_cnt - last_ep_n
+                    elif rep_ep_cnt > 0:
+                        self._store_new_cov_in(self.ep_covs, name, rep_ep)
+                        self.ep_counts[name] = rep_ep_cnt
             else:
-                self._store_new_cov(name, rep_cov)
+                self._store_new_cov_in(self.covs, name, rep_cov)
                 self.counts[name] = rep_cnt
+                if rep_ep is not None and rep_ep_cnt > 0:
+                    self._store_new_cov_in(self.ep_covs, name, rep_ep)
+                    self.ep_counts[name] = rep_ep_cnt
         if rep not in self._dependents:
             self._rep_last_add.pop(rep, None)
 
@@ -453,7 +483,7 @@ class _NullspaceCollector:
                 and last[1] == ver
                 and last[2]() is orig_x
             ):
-                src_name, c, n_rows = last[3], last[4], last[5]
+                src_name, c, n_rows, ep_c, ep_rows = last[3], last[4], last[5], last[6], last[7]
                 rep = self._alias_rep.get(src_name, src_name)
                 self._call_count[name] = new_calls
                 if rep != name:
@@ -470,15 +500,24 @@ class _NullspaceCollector:
                 if name in self._alias_rep:
                     self._materialize_alias(name, prev_call_count=prev_calls)
                 self._flush_lagging_dependents(name)
-                self._add_cov(name, c, n_rows)
+                self._add_cov(name, c, n_rows, ep_c=ep_c, ep_rows=ep_rows)
                 if self._dependents.get(name):
-                    self._rep_last_add[name] = (c, n_rows)
+                    self._rep_last_add[name] = (c, n_rows, ep_c, ep_rows)
                 return
 
             # Miss (or unversioned tensor): subsample BEFORE `.float()` to halve cast bandwidth.
-            x2d = orig_x.detach().reshape(-1, orig_x.shape[-1])
-            if x2d.shape[0] > 512:
-                x2d = x2d[::2]
+            x_full = orig_x.detach().reshape(-1, orig_x.shape[-1])
+            ep_c: torch.Tensor | None = None
+            ep_rows = 0
+            if self.pivot_slice is not None and x_full.shape[0] > 0:
+                ps, pe = self.pivot_slice
+                ps_c = max(0, min(int(ps), int(x_full.shape[0])))
+                pe_c = max(ps_c, min(int(pe), int(x_full.shape[0])))
+                if pe_c > ps_c:
+                    px = x_full[ps_c:pe_c].float()
+                    ep_c = px.T @ px
+                    ep_rows = int(px.shape[0])
+            x2d = x_full[::2] if x_full.shape[0] > 512 else x_full
             x2d = x2d.float()
             c = x2d.T @ x2d
             n_rows = int(x2d.shape[0])
@@ -487,43 +526,79 @@ class _NullspaceCollector:
                 self._materialize_alias(name, prev_call_count=prev_calls)
             self._flush_lagging_dependents(name)
             self._call_count[name] = new_calls
-            self._add_cov(name, c, n_rows)
+            self._add_cov(name, c, n_rows, ep_c=ep_c, ep_rows=ep_rows)
             if self._dependents.get(name):
-                self._rep_last_add[name] = (c, n_rows)
-            self._last_cov = (oid, ver, weakref.ref(orig_x), name, c, n_rows) if ver is not None else None
+                self._rep_last_add[name] = (c, n_rows, ep_c, ep_rows)
+            self._last_cov = (oid, ver, weakref.ref(orig_x), name, c, n_rows, ep_c, ep_rows) if ver is not None else None
 
         return _hook
 
     def finalize(self, var_keep: float = 0.85, max_dim_frac: float = 0.60,
-                 eigh_device: torch.device | None = None) -> dict[str, torch.Tensor]:
+                 eigh_device: torch.device | None = None,
+                 epistemic_rank: int = 16) -> dict[str, torch.Tensor]:
         self.end_step()
         reps = list(self.covs.keys())
         cuda_devs = (
             [torch.device(f"cuda:{i}") for i in range(torch.cuda.device_count())]
             if torch.cuda.is_available() else []
         )
+        ep_r2_stats: list[tuple[float, float, int]] = []
 
-        def _compute_one(rep: str, c: torch.Tensor, cnt: int, target_dev: torch.device) -> torch.Tensor:
-            c_norm = c / max(1, cnt)
+        def _eigh_desc(mat64: torch.Tensor, target_dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
             evals, evecs = None, None
             if target_dev.type == "cuda":
                 try:
                     with torch.cuda.device(target_dev):
-                        c64 = c_norm.to(device=target_dev, dtype=torch.float64)
-                        evals, evecs = torch.linalg.eigh(c64)
-                        del c64
+                        m = mat64.to(device=target_dev, dtype=torch.float64)
+                        evals, evecs = torch.linalg.eigh(m)
+                        del m
                 except (torch.cuda.OutOfMemoryError, RuntimeError):
                     evals, evecs = None, None
                     torch.cuda.empty_cache()
             if evals is None or evecs is None:
-                evals, evecs = torch.linalg.eigh(c_norm.cpu().double())
-            evals = evals.clamp_min(0.0).flip(0)
-            evecs = evecs.flip(1)
+                evals, evecs = torch.linalg.eigh(mat64.cpu().double())
+            return evals.clamp_min(0.0).flip(0), evecs.flip(1)
+
+        def _compute_one(rep: str, c: torch.Tensor, cnt: int, target_dev: torch.device,
+                         ep_c: torch.Tensor | None, ep_cnt: int) -> tuple[torch.Tensor, tuple[float, float, int] | None]:
+            c_norm = (c / max(1, cnt)).double()
+            evals, evecs = _eigh_desc(c_norm, target_dev)
             cum = evals.cumsum(0) / evals.sum().clamp_min(1e-12)
-            k = min(int((cum < var_keep).sum().item()) + 1, max(1, int(max_dim_frac * c_norm.shape[0])))
-            u = evecs[:, :k].float().cpu().contiguous()
+            max_dim = max(1, int(max_dim_frac * c_norm.shape[0]))
+            k = min(int((cum < var_keep).sum().item()) + 1, max_dim)
+            u64 = evecs[:, :k].cpu().double()
             del evals, evecs, c_norm
-            return u
+
+            ep_stat: tuple[float, float, int] | None = None
+            if ep_c is not None and ep_cnt > 0:
+                c_ep = (ep_c.cpu().double() / max(1, ep_cnt))
+                tr_ep = float(torch.trace(c_ep).item())
+                if tr_ep > 1e-12:
+                    r2_before = float(torch.trace(u64.T @ c_ep @ u64).item()) / tr_ep
+                    added_r = 0
+                    if epistemic_rank > 0 and k < max_dim:
+                        # Project epistemic pivot covariance into orthogonal complement of U_gen
+                        # so localized uncertainty pivots cannot fall below global var_keep.
+                        cu = c_ep @ u64
+                        c_perp = c_ep - u64 @ cu.T - cu @ u64.T + u64 @ (u64.T @ cu) @ u64.T
+                        c_perp = 0.5 * (c_perp + c_perp.T)
+                        ep_evals, ep_evecs = _eigh_desc(c_perp, target_dev)
+                        ep_evals_cpu = ep_evals.cpu()
+                        ep_evecs_cpu = ep_evecs.cpu()
+                        n_valid = int((ep_evals_cpu > 1e-9 * tr_ep).sum().item())
+                        r_take = min(int(epistemic_rank), n_valid, max_dim - k)
+                        if r_take > 0:
+                            u_cat = torch.cat([u64, ep_evecs_cpu[:, :r_take]], dim=1)
+                            u64, _ = torch.linalg.qr(u_cat, mode="reduced")
+                            added_r = r_take
+                        del cu, c_perp, ep_evals, ep_evecs, ep_evals_cpu, ep_evecs_cpu
+                    r2_after = float(torch.trace(u64.T @ c_ep @ u64).item()) / tr_ep
+                    ep_stat = (r2_before, r2_after, added_r)
+                del c_ep
+
+            u = u64.float().cpu().contiguous()
+            del u64
+            return u, ep_stat
 
         u_by_rep: dict[str, torch.Tensor] = {}
         if len(cuda_devs) > 1 and len(reps) > 1:
@@ -539,27 +614,50 @@ class _NullspaceCollector:
                     rr += 1
             active_buckets = [(d, rs) for d, rs in tasks_by_dev.items() if rs]
 
-            def _run_bucket(dev: torch.device, bucket_reps: list[str]) -> list[tuple[str, torch.Tensor]]:
-                out_list: list[tuple[str, torch.Tensor]] = []
+            def _run_bucket(dev: torch.device, bucket_reps: list[str]) -> list[tuple[str, torch.Tensor, tuple[float, float, int] | None]]:
+                out_list: list[tuple[str, torch.Tensor, tuple[float, float, int] | None]] = []
                 for r in bucket_reps:
                     c_mat = self.covs.pop(r)
                     cnt = self.counts[r]
-                    out_list.append((r, _compute_one(r, c_mat, cnt, dev)))
+                    ep_mat = self.ep_covs.pop(r, None)
+                    ep_cnt = self.ep_counts.get(r, 0)
+                    u, stat = _compute_one(r, c_mat, cnt, dev, ep_mat, ep_cnt)
+                    out_list.append((r, u, stat))
                 return out_list
 
             with ThreadPoolExecutor(max_workers=len(active_buckets)) as pool:
                 futs = [pool.submit(_run_bucket, d, rs) for d, rs in active_buckets]
                 for fut in futs:
-                    for r, u in fut.result():
+                    for r, u, stat in fut.result():
                         u_by_rep[r] = u
+                        if stat is not None:
+                            ep_r2_stats.append(stat)
         else:
             for rep in reps:
                 c = self.covs.pop(rep)
                 cnt = self.counts[rep]
+                ep_mat = self.ep_covs.pop(rep, None)
+                ep_cnt = self.ep_counts.get(rep, 0)
                 target_dev = c.device if c.is_cuda else (
                     eigh_device if (eigh_device is not None and eigh_device.type == "cuda") else torch.device("cpu")
                 )
-                u_by_rep[rep] = _compute_one(rep, c, cnt, target_dev)
+                u, stat = _compute_one(rep, c, cnt, target_dev, ep_mat, ep_cnt)
+                u_by_rep[rep] = u
+                if stat is not None:
+                    ep_r2_stats.append(stat)
+
+        if ep_r2_stats:
+            mean_b = sum(s[0] for s in ep_r2_stats) / len(ep_r2_stats)
+            mean_a = sum(s[1] for s in ep_r2_stats) / len(ep_r2_stats)
+            min_b = min(s[0] for s in ep_r2_stats)
+            min_a = min(s[1] for s in ep_r2_stats)
+            mean_r = sum(s[2] for s in ep_r2_stats) / len(ep_r2_stats)
+            print(
+                f"[distill/nullspace] epistemic pivot capture (r_ep={epistemic_rank}, avg+{mean_r:.1f} dims): "
+                f"mean R2 {mean_b:.1%} -> {mean_a:.1%} (min {min_b:.1%} -> {min_a:.1%}) "
+                f"across {len(ep_r2_stats)} rep modules",
+                flush=True,
+            )
 
         u_by_mod: dict[str, torch.Tensor] = dict(u_by_rep)
         for name, rep in self._alias_rep.items():
@@ -598,18 +696,94 @@ def _drop_control_anchors(anchors: list[dict]) -> list[dict]:
     return [a for a in anchors if not _is_control_anchor(a)]
 
 
-def _anchor_nullspace_meta(anchors: list[dict], *, var_keep: float, max_anchors: int, max_dim_frac: float) -> dict:
+def _anchor_fingerprint(anchors: list[dict]) -> str:
     h = hashlib.sha256()
     for a in anchors:
         p_ids = a.get("prompt_ids") or ()
         c_ids = a.get("completion_ids") or ()
-        h.update(f"{len(p_ids)}:{len(c_ids)}:{p_ids[:4]}:{c_ids[:4]}:{c_ids[-4:]}\n".encode())
+        kind = str(a.get("kind", ""))
+        h.update(f"{kind}:{len(p_ids)}:{len(c_ids)}:{p_ids[:4]}:{c_ids[:4]}:{c_ids[-4:]}\n".encode())
+    return h.hexdigest()[:16]
+
+
+def _anchor_pivot_slice(ex: dict) -> tuple[int, int] | None:
+    span = ex.get("pivot_span")
+    if isinstance(span, (list, tuple)) and len(span) == 2:
+        s, e = int(span[0]), int(span[1])
+        if e > s:
+            return (s, e)
+    if str(ex.get("kind", "")).startswith("epistemic_"):
+        p_len = len(ex.get("prompt_ids") or ())
+        c_len = len(ex.get("completion_ids") or ())
+        if c_len > 0:
+            return (p_len, p_len + min(c_len, 24))
+    return None
+
+
+def _select_nullspace_indices(anchors: list[dict], max_anchors: int) -> list[int]:
+    """Kind-stratified anchor selector for null-space covariance estimation. Always retains
+    all `epistemic_*` anchors so localized abstention pivots are never dropped, and distributes
+    remaining budget proportionally across every other anchor kind with even spacing (fixing
+    tail truncation from `anchors[::stride][:max_anchors]`)."""
+    n = len(anchors)
+    if n == 0 or max_anchors <= 0:
+        return []
+    if max_anchors >= n:
+        return list(range(n))
+
+    by_kind: dict[str, list[int]] = {}
+    for i, a in enumerate(anchors):
+        by_kind.setdefault(str(a.get("kind", "")), []).append(i)
+
+    chosen: set[int] = set()
+    # Always include all epistemic_* anchors first (concise slice protecting abstention pivots).
+    ep_kinds = [k for k in by_kind if k.startswith("epistemic_")]
+    for k in ep_kinds:
+        chosen.update(by_kind[k])
+
+    other_kinds = [k for k in by_kind if not k.startswith("epistemic_")]
+    budget = max(0, max_anchors - len(chosen))
+    if budget > 0 and other_kinds:
+        total_other = sum(len(by_kind[k]) for k in other_kinds)
+        quotas: dict[str, int] = {}
+        for k in other_kinds:
+            raw = int(round(budget * len(by_kind[k]) / max(1, total_other)))
+            quotas[k] = min(len(by_kind[k]), max(1, raw))
+        # Reconcile sum(quotas) with budget deterministically.
+        while sum(quotas.values()) > budget:
+            cand = max((k for k in other_kinds if quotas[k] > 1), key=lambda k: quotas[k], default=None)
+            if cand is None:
+                cand = max((k for k in other_kinds if quotas[k] > 0), key=lambda k: quotas[k], default=None)
+            if cand is None:
+                break
+            quotas[cand] -= 1
+        while sum(quotas.values()) < budget:
+            cand = max((k for k in other_kinds if quotas[k] < len(by_kind[k])), key=lambda k: len(by_kind[k]) - quotas[k], default=None)
+            if cand is None:
+                break
+            quotas[cand] += 1
+        for k in other_kinds:
+            idxs = by_kind[k]
+            q = quotas[k]
+            if q >= len(idxs):
+                chosen.update(idxs)
+            elif q > 0:
+                step = len(idxs) / q
+                for j in range(q):
+                    chosen.add(idxs[min(len(idxs) - 1, int(j * step))])
+    return sorted(chosen)
+
+
+def _anchor_nullspace_meta(anchors: list[dict], *, var_keep: float, max_anchors: int,
+                           max_dim_frac: float, epistemic_rank: int = 16) -> dict:
     return {
         "n_anchors": len(anchors),
         "var_keep": round(float(var_keep), 6),
         "max_anchors": int(max_anchors),
         "max_dim_frac": round(float(max_dim_frac), 6),
-        "anchor_sha256": h.hexdigest()[:16],
+        "sampling": "kind_stratified",
+        "epistemic_rank": int(epistemic_rank),
+        "anchor_sha256": _anchor_fingerprint(anchors),
     }
 
 
@@ -630,8 +804,9 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
                                nullspace_linears: dict[str, nn.Linear] | None = None,
                                nullspace_cache: Path | None = None,
                                var_keep: float = 0.85,
-                               max_nullspace_anchors: int = 160,
-                               max_dim_frac: float = 0.60) -> list[dict]:
+                               max_nullspace_anchors: int = 320,
+                               max_dim_frac: float = 0.60,
+                               epistemic_rank: int = 16) -> list[dict]:
     """Precompute base-model top-`topk` next-token distributions on each benign anchor
     completion (in natural order to keep allocator headroom flat) and cache to `cache_path`.
 
@@ -640,10 +815,11 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
     benign null-space covariance collection directly into the anchor forward passes so
     null-space projectors cost 0 extra forward passes."""
     anchors = _drop_control_anchors(anchors)
+    expected_fp = _anchor_fingerprint(anchors)
     if cache_path.exists():
         refs = torch.load(cache_path, map_location="cpu", weights_only=False)
         refs_clean = _drop_control_anchors(refs)
-        if len(refs_clean) == len(anchors):
+        if len(refs_clean) == len(anchors) and _anchor_fingerprint(refs_clean) == expected_fp:
             print(f"[distill/anchors] Loaded {len(refs_clean)} cached base anchor refs from {cache_path}", flush=True)
             return refs_clean
     t0 = time.time()
@@ -652,11 +828,11 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
     collector: _NullspaceCollector | None = None
     ns_indices: set[int] = set()
     ns_meta = _anchor_nullspace_meta(
-        anchors, var_keep=var_keep, max_anchors=max_nullspace_anchors, max_dim_frac=max_dim_frac,
+        anchors, var_keep=var_keep, max_anchors=max_nullspace_anchors,
+        max_dim_frac=max_dim_frac, epistemic_rank=epistemic_rank,
     ) if (nullspace_linears and anchors) else None
     if nullspace_linears and anchors and _nullspace_cache_valid(nullspace_cache, nullspace_linears, ns_meta) is None:
-        stride = max(1, len(anchors) // max(1, max_nullspace_anchors))
-        ns_indices = set(range(0, len(anchors), stride)[:max_nullspace_anchors])
+        ns_indices = set(_select_nullspace_indices(anchors, max_nullspace_anchors))
         collector = _NullspaceCollector(nullspace_linears)
         collector.attach()
 
@@ -668,6 +844,7 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
             input_ids = torch.tensor([p_ids + c_ids], dtype=torch.long, device=dev)
             if collector is not None:
                 collector.enabled = (i - 1) in ns_indices
+                collector.pivot_slice = _anchor_pivot_slice(ex) if collector.enabled else None
 
             top_idx_parts, top_p_parts = [], []
             k_eff = topk
@@ -724,14 +901,17 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
             else:
                 top_idx = torch.empty((0, k_eff), dtype=torch.int32)
                 top_p = torch.empty((0, k_eff), dtype=torch.float32)
-            refs.append({
+            ref_entry = {
                 "kind": ex.get("kind", "anchor"),
                 "effort": ex.get("effort", "off"),
                 "prompt_ids": p_ids,
                 "completion_ids": c_ids,
                 "top_idx": top_idx,
                 "top_p": top_p,
-            })
+            }
+            if ex.get("pivot_span") is not None:
+                ref_entry["pivot_span"] = list(ex["pivot_span"])
+            refs.append(ref_entry)
             del input_ids, top_idx_parts, top_p_parts
             if dev.type == "cuda" and i % 50 == 0:
                 torch.cuda.empty_cache()
@@ -746,7 +926,10 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
 
     if collector is not None and nullspace_cache is not None:
         t_ns = time.time()
-        u_by_mod = collector.finalize(var_keep=var_keep, max_dim_frac=max_dim_frac, eigh_device=dev)
+        u_by_mod = collector.finalize(
+            var_keep=var_keep, max_dim_frac=max_dim_frac,
+            eigh_device=dev, epistemic_rank=epistemic_rank,
+        )
         nullspace_cache.parent.mkdir(parents=True, exist_ok=True)
         torch.save({**u_by_mod, "__meta__": ns_meta}, nullspace_cache)
         print(
@@ -1221,14 +1404,17 @@ def sym_answer_window_logp(model: nn.Module, prompt_ids: list[int], completion_i
 @torch.no_grad()
 def build_nullspace_projectors(model: nn.Module, linears: dict[str, nn.Linear],
                                anchor_refs: list[dict], var_keep: float = 0.85,
-                               max_anchors: int = 160,
+                               max_anchors: int = 320,
                                max_dim_frac: float = 0.60,
+                               epistemic_rank: int = 16,
                                cache_path: Path | None = None) -> dict[str, torch.Tensor]:
     """Compute top-`k` benign input right-singular vectors `U_m` (`[d_in, k]`, CPU float32)
-    capturing `var_keep` of input activation variance for every linear module in `linears`."""
+    capturing `var_keep` of input activation variance for every linear module in `linears`,
+    plus up to `epistemic_rank` orthogonal residual directions from epistemic abstention pivots."""
     anchor_refs = _drop_control_anchors(anchor_refs)
     expected_meta = _anchor_nullspace_meta(
-        anchor_refs, var_keep=var_keep, max_anchors=max_anchors, max_dim_frac=max_dim_frac,
+        anchor_refs, var_keep=var_keep, max_anchors=max_anchors,
+        max_dim_frac=max_dim_frac, epistemic_rank=epistemic_rank,
     )
     cached = _nullspace_cache_valid(cache_path, linears, expected_meta)
     if cached is not None:
@@ -1238,12 +1424,12 @@ def build_nullspace_projectors(model: nn.Module, linears: dict[str, nn.Linear],
 
     model.eval()
     dev = _input_device(model)
-    stride = max(1, len(anchor_refs) // max(1, max_anchors))
-    chosen = anchor_refs[::stride][:max_anchors]
+    chosen = [anchor_refs[idx] for idx in _select_nullspace_indices(anchor_refs, max_anchors)]
     use_backbone = all("lm_head" not in k for k in linears)
     try:
         for i, ref in enumerate(chosen, 1):
             ids = torch.tensor([ref["prompt_ids"] + ref["completion_ids"]], dtype=torch.long, device=dev)
+            collector.pivot_slice = _anchor_pivot_slice(ref)
             if use_backbone:
                 _forward_backbone_only(model, ids)
             else:
@@ -1254,7 +1440,10 @@ def build_nullspace_projectors(model: nn.Module, linears: dict[str, nn.Linear],
     finally:
         collector.remove()
 
-    u_by_mod = collector.finalize(var_keep=var_keep, max_dim_frac=max_dim_frac, eigh_device=dev)
+    u_by_mod = collector.finalize(
+        var_keep=var_keep, max_dim_frac=max_dim_frac,
+        eigh_device=dev, epistemic_rank=epistemic_rank,
+    )
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save({**u_by_mod, "__meta__": expected_meta}, cache_path)
@@ -2038,6 +2227,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                       align_divergence: bool = False,
                       clamp_pair_window: bool = True,
                       nullspace_grad_proj: bool = True,
+                      nullspace_epistemic_rank: int = 16,
                       include_regex: str | None = None,
                       strict_lexical_audit: bool = True,
                       **kwargs) -> dict:
@@ -2107,7 +2297,8 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     anchor_refs = (
         load_or_precompute_anchors(
             model, anc_raw, cache_path=acache,
-            nullspace_linears=linears, nullspace_cache=nscache, var_keep=var_keep,
+            nullspace_linears=linears, nullspace_cache=nscache,
+            var_keep=var_keep, epistemic_rank=nullspace_epistemic_rank,
         )
         if anc_raw else []
     )
@@ -2120,7 +2311,8 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     u_by_mod = None
     if need_ns and anchor_refs and linears:
         u_by_mod = build_nullspace_projectors(
-            model, linears, anchor_refs, var_keep=var_keep, cache_path=nscache,
+            model, linears, anchor_refs, var_keep=var_keep,
+            epistemic_rank=nullspace_epistemic_rank, cache_path=nscache,
         )
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
