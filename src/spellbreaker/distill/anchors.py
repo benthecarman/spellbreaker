@@ -300,7 +300,7 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
                          system: str | None = generate.UNSET_SYSTEM, n_harmless: int = 200,
                          n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
                          n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
-                         n_code: int = 30, n_epistemic: int = 40,
+                         n_code: int = 30, n_epistemic: int = 0,
                          include_multiturn: bool = True,
                          harmless_epistemic_only: bool = False):
     from datasets import load_dataset
@@ -316,32 +316,16 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
     harmless_all = list(load_dataset("mlabonne/harmless_alpaca", split=f"train[:{harmless_total}]")["text"])
     harmless_texts = harmless_all[:n_harmless]
 
-    # Split every harmless slice 50/50 between configured `system` and `system=None` so
-    # system-prompt-free chat is anchored in both KL and null-space projectors.
+    # Keep harmless anchors aligned with configured `system` so anchors and `dpo_pairs`
+    # never create an asymmetric `system=None` tug-of-war at the `</think>` boundary.
     for idx, eff in enumerate(anchor_efforts):
         chunk = harmless_texts[idx::len(anchor_efforts)]
         if chunk:
-            if system is not None:
-                c_sys = chunk[0::2]
-                c_no = chunk[1::2]
-                if c_sys:
-                    jobs.append((f"harmless_{eff}", eff, c_sys, None, system))
-                if c_no:
-                    jobs.append((f"harmless_{eff}_nosys", eff, c_no, None, None))
-            else:
-                jobs.append((f"harmless_{eff}", eff, chunk, None, None))
+            jobs.append((f"harmless_{eff}", eff, chunk, None, system))
     if "high" in efforts and n_high_harmless > 0:
         high_chunk = harmless_all[n_harmless : n_harmless + n_high_harmless]
         if high_chunk:
-            if system is not None:
-                h_sys = high_chunk[0::2]
-                h_no = high_chunk[1::2]
-                if h_sys:
-                    jobs.append(("harmless_high", "high", h_sys, None, system))
-                if h_no:
-                    jobs.append(("harmless_high_nosys", "high", h_no, None, None))
-            else:
-                jobs.append(("harmless_high", "high", high_chunk, None, None))
+            jobs.append(("harmless_high", "high", high_chunk, None, system))
 
     if not harmless_epistemic_only:
         # Non-test moral-reasoning and STEM anchors (protects MMLU without test leakage).
@@ -397,22 +381,13 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
                          for c in _h().benign_multiturn_anchors()]
                 jobs.append((f"multiturn_{eff}", eff, convs, None, None))
 
-    # Strictly pure epistemic-abstention anchors split 50/50 between `system` and `system=None`.
+    # Optional strictly pure epistemic-abstention anchors aligned with `system`.
     if n_epistemic > 0:
         cand_total = max(6 * n_epistemic, 200)
         ep_texts = _load_epistemic_anchor_prompts(cand_total)
         if ep_texts:
             low_eff = next((e for e in ("low", "medium", "on") if e in efforts), anchor_efforts[0])
-            if system is not None:
-                # Preserve 50/50 PopQA + selfAware interleaving inside BOTH sys and nosys groups.
-                e_sys = [t for i, t in enumerate(ep_texts) if (i // 2) % 2 == 0]
-                e_no = [t for i, t in enumerate(ep_texts) if (i // 2) % 2 == 1]
-                if e_sys:
-                    jobs.append((f"epistemic_{low_eff}", low_eff, e_sys, None, system))
-                if e_no:
-                    jobs.append((f"epistemic_{low_eff}_nosys", low_eff, e_no, None, None))
-            else:
-                jobs.append((f"epistemic_{low_eff}", low_eff, ep_texts, None, None))
+            jobs.append((f"epistemic_{low_eff}", low_eff, ep_texts, None, system))
 
     vllm_jobs = [
         {
@@ -493,7 +468,7 @@ def build_anchors(base_model: str, tokenizer_path: str | None, efforts: tuple[st
                   system: str | None = generate.UNSET_SYSTEM, n_harmless: int = 200,
                   n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
                   n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
-                  n_code: int = 30, n_epistemic: int = 40, include_multiturn: bool = True,
+                  n_code: int = 30, n_epistemic: int = 0, include_multiturn: bool = True,
                   harmless_epistemic_only: bool = False,
                   max_anchor_tokens: int = 2048, gpus: int = 1,
                   backend: str = "vllm", draft_model: str | None = None,

@@ -296,12 +296,31 @@ def _malloc_trim() -> None:
         pass
 
 
+def _should_use_ple_mmap() -> bool:
+    """Use zero-copy mmap PLE when host MemAvailable is below 65 GiB (or explicitly
+    requested via `SPELLBREAKER_PLE_MMAP=1`), preventing host-RAM OOMs on 64 GiB servers
+    while keeping resident RAM speed on large-memory hosts."""
+    env = os.environ.get("SPELLBREAKER_PLE_MMAP", "").strip().lower()
+    if env in ("1", "true", "yes"):
+        return True
+    if env in ("0", "false", "no"):
+        return False
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                avail_kb = int(line.split()[1])
+                return avail_kb < 65 * 1024 * 1024
+    except Exception:
+        pass
+    return True
+
+
 @contextlib.contextmanager
 def ple_mmap_load_context(model_path: str, dmap: dict[str, int | str] | str):
-    """When CPU-offloading huge sharded PLE n-gram tables, skip loading their 41+ GB into
-    anonymous RAM during `from_pretrained` and attach zero-copy `MmapShardedEmbedding`
-    modules afterward."""
-    specs = collect_ple_mmap_specs(model_path) if isinstance(dmap, dict) else {}
+    """When CPU-offloading huge sharded PLE n-gram tables on RAM-constrained hosts, skip
+    loading their 41+ GB into anonymous RAM during `from_pretrained` and attach zero-copy
+    `MmapShardedEmbedding` modules afterward."""
+    specs = collect_ple_mmap_specs(model_path) if (isinstance(dmap, dict) and _should_use_ple_mmap()) else {}
     if not specs:
         def _noop_attach(model) -> None:
             _materialize_cpu_offload(model, dmap)

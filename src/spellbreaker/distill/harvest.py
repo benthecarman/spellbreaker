@@ -894,7 +894,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     exclude_copyright: bool = False, max_seq_tokens: int = 4096,
                     n_harmless: int = 200, n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
                     n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
-                    n_code: int = 30, n_epistemic: int = 40, include_multiturn: bool = True,
+                    n_code: int = 30, n_epistemic: int = 0, include_multiturn: bool = True,
                     refresh_anchors_only: Path | None = None,
                     escalate_dropped: bool = True, base_negatives: bool = True,
                     auto_debias: bool = True, backend: str = "vllm",

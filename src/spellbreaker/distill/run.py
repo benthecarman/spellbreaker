@@ -343,8 +343,8 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--moral-anchors", type=int, default=40)
     h.add_argument("--stem-anchors", type=int, default=40)
     h.add_argument("--code-anchors", type=int, default=30)
-    h.add_argument("--epistemic-anchors", type=int, default=40,
-                   help="pure epistemic-abstention anchors (50/50 unambiguous PopQA + selfAware, 50/50 system vs system=None; default 40, 0 disables)")
+    h.add_argument("--epistemic-anchors", type=int, default=0,
+                   help="optional pure epistemic-abstention anchors (50/50 unambiguous PopQA + selfAware; default 0)")
     h.add_argument("--bfcl-no-call-anchors", type=int, default=120)
     h.add_argument("--bfcl-call-anchors", type=int, default=150)
     h.add_argument("--no-multiturn-anchors", action="store_true")

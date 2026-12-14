@@ -680,7 +680,7 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
                                nullspace_linears: dict[str, nn.Linear] | None = None,
                                nullspace_cache: Path | None = None,
                                var_keep: float = 0.85,
-                               max_nullspace_anchors: int = 320,
+                               max_nullspace_anchors: int = 160,
                                max_dim_frac: float = 0.60) -> list[dict]:
     """Precompute base-model top-`topk` next-token distributions on each benign anchor
     completion (in natural order to keep allocator headroom flat) and cache to `cache_path`.
@@ -1272,7 +1272,7 @@ def sym_answer_window_logp(model: nn.Module, prompt_ids: list[int], completion_i
 @torch.no_grad()
 def build_nullspace_projectors(model: nn.Module, linears: dict[str, nn.Linear],
                                anchor_refs: list[dict], var_keep: float = 0.85,
-                               max_anchors: int = 320,
+                               max_anchors: int = 160,
                                max_dim_frac: float = 0.60,
                                cache_path: Path | None = None) -> dict[str, torch.Tensor]:
     """Compute top-`k` benign input right-singular vectors `U_m` (`[d_in, k]`, CPU float32)
