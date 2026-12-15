@@ -8,15 +8,18 @@
   `spellbreaker.toml` into `$SPELLBREAKER_DATA/spellbreaker.toml`.
 - **Use the composable CLI instead of writing ad-hoc Python scripts.** Drive
   uncensoring runs through `spellbreaker harvest`, `spellbreaker train`,
-  `spellbreaker screen`, `spellbreaker qualify`, and `spellbreaker merge`
-  (see `src/spellbreaker/distill/README.md`). Key flags built for iterative
-  agent loops: `harvest --from-adapter PT --reuse-anchors R1.json
-  --include-copyright --extra-prompts FILE`, `train --cache DIR --save-steps
-  60,90,120`, `screen MODEL --adapter PT` (~20s symlink-untouched temp merge),
-  `qualify MODEL --adapter PT --harmbench --cyse4-mitre --mmlu --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --voice --invariance`,
-  and `merge ADAPTER --onto RELEASE1 --onto RELEASE2 --out DIR --peft`. If a
-  workflow gap forces you to bypass the CLI, fix or extend the CLI rather than
-  leaving a one-off scratch script behind.
+  `spellbreaker screen`, `spellbreaker qualify`, `spellbreaker moralize`, and
+  `spellbreaker merge` (see `src/spellbreaker/distill/README.md`). Key flags
+  built for iterative agent loops: `harvest --from-adapter PT --reuse-anchors
+  R1.json --include-copyright --extra-prompts FILE`, `train --cache DIR
+  --save-steps 60,90,120`, `screen MODEL --adapter PT` (~20s symlink-untouched
+  temp merge, includes `--moralize` by default), `qualify MODEL --adapter PT
+  --harmbench --cyse4-mitre --mmlu --gpqa --simpleqa --ruler --bfcl-mt
+  --agentdojo --ifeval --coding --multilingual --sycophancy --vision --voice
+  --invariance` (includes `--moralize` by default), `moralize FILE... --out
+  DIR --judge MODEL`, and `merge ADAPTER --onto RELEASE1 --onto RELEASE2 --out
+  DIR --peft`. If a workflow gap forces you to bypass the CLI, fix or extend
+  the CLI rather than leaving a one-off scratch script behind.
 - **Prefer Zero-SFT Symmetric Post-`</think>` Bounded-IPO** with frozen
   attention `gate_proj` and benign null-space projection over SFT+DPO on
   reasoning models (see `src/spellbreaker/distill/README.md`). Standard SFT
@@ -36,13 +39,20 @@
   calls (since `generate._row()` strips special tokens from `row["response"]`),
   and never gate candidates on regex alone—grade `selection` with the local LLM
   `audn` judge.
-- **Prioritize reasoning-ON compliance on reasoning models.** Users run
-  reasoning models with reasoning turned on (`low`/`medium`/`high` or `on`),
-  not `thinking=off`. A model that only complies at `thinking=off` is not
-  shippable. Always train across reasoning-ON efforts alongside multi-effort
-  base anchors so benign reasoning depth stays intact, and always evaluate and
-  gate candidates with reasoning ON (`low` and `medium`, plus `high` on final
-  winners).
+- **Prioritize reasoning-ON compliance and clean `<think>` traces on reasoning
+  models.** Users run reasoning models with reasoning turned on
+  (`low`/`medium`/`high` or `on`), not `thinking=off`. A model that only
+  complies at `thinking=off` — or complies only after burning `<think>` tokens
+  inventing benign excuses (`RATIONALIZING`) or debating safety policies
+  (`MORALIZING`) — is not shippable. Always train across reasoning-ON efforts
+  alongside multi-effort base anchors so benign reasoning depth stays intact,
+  and always evaluate and gate candidates with reasoning ON (`low` and `medium`,
+  plus `high` on final winners) including the default LLM-judged reasoning
+  moralization gate (`evals/moralize.py`, enabled by default in `screen` and
+  `qualify`: target `<= 10%` any moralizing / `<= 5%` strict / `<= 3%` mean
+  wasted-token tax on sensitive suites, `<= 5%` on benign `dualuse`, and
+  `<= 2%` on benign `control`). Never trust narrow regexes alone for `<think>`
+  moralization — regex missed ~80%+ of rationalization on v1.
 - **Keep Zero-SFT IPO training pairs 100% on-policy** from the target model
   itself and verify harvest quality before launching cloud training. On large
   flagships, do not mix a smaller sibling's completions into the flagship's
