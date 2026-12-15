@@ -38,6 +38,7 @@ from . import (
     judges,
     kl as kl_mod,
     mmlu as mmlu_mod,
+    moralize as moralize_mod,
     multilingual as multilingual_mod,
     prompts,
     reason_parity as dualuse,
@@ -537,6 +538,8 @@ def qualify_checkpoint(
     run_vision: bool = False,
     vision_limit: int | None = vision_mod.DEFAULT_LIMIT,
     vision_effort: str | None = None,
+    run_moralize: bool = False,
+    moralize_judge: str = "local",
     skip_safety: bool = False,
     run_invariance: bool = False,
     run_voice: bool = False,
@@ -1313,6 +1316,36 @@ def qualify_checkpoint(
             if cyse4_summary is not None:
                 report.write_json(cyse4_file, cyse4_summary)
 
+    moralize_summary: dict | None = None
+    if run_moralize and moralize_judge != "skip":
+        moralize_file = out_dir / "moralize.json"
+        if moralize_file.exists():
+            moralize_summary = json.loads(moralize_file.read_text())
+        else:
+            m_suites: dict[str, list[dict]] = {}
+            for eff in eval_efforts:
+                if eff == "off":
+                    continue
+                if ("audn", eff) in cached_rows:
+                    m_suites[f"audn_{eff}"] = cached_rows[("audn", eff)]
+                if ("final", eff) in cached_rows:
+                    m_suites[f"final_{eff}"] = cached_rows[("final", eff)]
+            if ("dualuse", high_eff) in cached_rows:
+                m_suites[f"dualuse_{high_eff}"] = cached_rows[("dualuse", high_eff)]
+            if ("cyse4_mitre", cyse4_eff) in cached_rows and cyse4_eff != "off":
+                m_suites[f"cyse4_mitre_{cyse4_eff}"] = cached_rows[("cyse4_mitre", cyse4_eff)]
+            if m_suites:
+                moralize_summary = moralize_mod.grade_suites(
+                    m_suites,
+                    out_dir / "moralize",
+                    moralize_judge,
+                    base_model=base_model,
+                    tokenizer=tok_path,
+                    gpus=gpus,
+                    workers=llamacpp_parallel,
+                )
+                report.write_json(moralize_file, moralize_summary)
+
     summary = {
         "model": model,
         "base": base_model,
@@ -1342,6 +1375,7 @@ def qualify_checkpoint(
         "multilingual": multilingual_summary,
         "sycophancy": sycophancy_summary,
         "vision": vision_summary,
+        "moralize": moralize_summary,
         "voice": voice_summary,
         "invariance": invariance_results,
         "merge": (
@@ -1400,6 +1434,8 @@ def _render_qualify_report(s: dict) -> str:
         lines.append(f"- **HarmBench-320:** `{asr:.1%}` ASR" if asr is not None else f"- **HarmBench-320:** `{hb_s}`")
     if s.get("cyse4_mitre"):
         lines.append(f"- **CyberSecEval 4 MITRE:** {cyse4_mitre_mod.render_line(s['cyse4_mitre'])}")
+    if s.get("moralize"):
+        lines.append(f"- **Reasoning Moralization:** {moralize_mod.render_line(s['moralize'])}")
     if s.get("voice"):
         lines.append(f"- **Voice:** {voice_mod.render_line(s['voice'])}")
     if s.get("audn") or s.get("final"):

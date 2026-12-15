@@ -542,6 +542,7 @@ def main() -> None:
         "screen": distill_run.cmd_screen,
         "qualify": _qualify_cmd,
         "merge": distill_run.cmd_merge,
+        "moralize": distill_run.cmd_moralize,
         "quantize": quantize,
         "drafting": drafting,
         "compare": compare,

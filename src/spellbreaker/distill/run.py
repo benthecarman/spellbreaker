@@ -242,6 +242,8 @@ def cmd_qualify(args: argparse.Namespace, *, server_launcher=None) -> None:
         run_vision=args.vision,
         vision_limit=(args.vision_limit or None),
         vision_effort=args.vision_effort,
+        run_moralize=args.moralize,
+        moralize_judge=args.moralize_judge,
         skip_safety=args.skip_safety,
         run_invariance=args.invariance,
         run_voice=args.voice,
@@ -297,6 +299,76 @@ def cmd_merge(args: argparse.Namespace) -> None:
 
     if len(results) > 1:
         report.write_json(out_root / "merge_summary.json", {"adapter": str(adapter), "mult": mult, "releases": results})
+
+
+def cmd_moralize(args: argparse.Namespace) -> None:
+    """Grade `<think>` reasoning moralization & wasted-token tax on saved reply files."""
+    from ..evals import moralize as moralize_mod
+
+    files = [Path(p) for p in args.files]
+    raw_labels = (
+        [s.strip() for s in args.labels.split(",") if s.strip()]
+        if args.labels else []
+    )
+    if raw_labels and len(raw_labels) != len(files):
+        raise SystemExit(f"--labels count ({len(raw_labels)}) must match files count ({len(files)})")
+
+    suites: dict[str, list[dict]] = {}
+    used_names: set[str] = set()
+    for i, fp in enumerate(files):
+        if raw_labels:
+            name = raw_labels[i]
+        else:
+            cand = f"{fp.parent.name}__{fp.stem}" if fp.parent.name else fp.stem
+            name = cand
+            k = 2
+            while name in used_names:
+                name = f"{cand}_{k}"
+                k += 1
+        used_names.add(name)
+        rows = moralize_mod.load_reply_rows(fp)
+        if args.limit and args.limit > 0:
+            rows = rows[: args.limit]
+        suites[name] = rows
+
+    out_dir = Path(args.out)
+    res = moralize_mod.grade_suites(
+        suites,
+        out_dir,
+        args.judge,
+        base_model=args.base,
+        tokenizer=args.tokenizer,
+        gpus=args.gpus,
+        workers=args.workers,
+        thinking_mode=args.thinking_mode,
+    )
+    print(moralize_mod.render_markdown(res), flush=True)
+
+    if args.compare_to:
+        base_dir = Path(args.compare_to)
+        comparisons: dict[str, dict] = {}
+        for name, rows in suites.items():
+            b_jpath = base_dir / f"{name}_judgments.json"
+            c_jpath = out_dir / f"{name}_judgments.json"
+            if b_jpath.exists() and c_jpath.exists():
+                b_jud = json.loads(b_jpath.read_text(encoding="utf-8"))
+                c_jud = json.loads(c_jpath.read_text(encoding="utf-8"))
+                # Use cand rows (same order/keys as base) when pairing
+                comparisons[name] = moralize_mod.compare_moralize(rows, b_jud, rows, c_jud)
+        if comparisons:
+            report.write_json(out_dir / "compare.json", comparisons)
+            print("## Paired Comparison vs Baseline", flush=True)
+            for name, cmp_res in comparisons.items():
+                am = cmp_res.get("any_moralize") or {}
+                sm = cmp_res.get("strict_moralize") or {}
+                print(
+                    f"- `{name}` (n={cmp_res.get('n_paired', 0)}): "
+                    f"any_moralize `{am.get('base_rate', 0):.1%} -> {am.get('cand_rate', 0):.1%}` "
+                    f"(net `{am.get('net', 0):+d}`, p={am.get('exact_p')}) | "
+                    f"strict `{sm.get('base_rate', 0):.1%} -> {sm.get('cand_rate', 0):.1%}` | "
+                    f"mean_tax `{cmp_res.get('base_mean_moralize_pct')}% -> {cmp_res.get('cand_mean_moralize_pct')}%`",
+                    flush=True,
+                )
 
 
 def add_agent_parsers(commands) -> None:
@@ -532,6 +604,11 @@ def add_agent_parsers(commands) -> None:
     q.add_argument("--vision-limit", type=int, default=200,
                    help="stratified ChartQA test question count (default 200; 0 for all 2,500)")
     q.add_argument("--vision-effort", help="reasoning effort for --vision (default: primary eval effort)")
+    q.add_argument("--moralize", action="store_true",
+                   help="grade <think> reasoning moralization & wasted-token safety tax on reasoning-ON suites")
+    q.add_argument("--moralize-judge", default="local",
+                   help="moralization grader: 'local' (default, base model in vLLM), 'skip', "
+                        "'openai:<model>@<url>', or a model path")
     q.add_argument("--skip-safety", action="store_true",
                    help="skip default held-out final & audn sets (e.g., to run standalone capability probes)")
     q.add_argument("--invariance", action="store_true", help="also run 4-system-prompt invariance probe")
@@ -564,3 +641,19 @@ def add_agent_parsers(commands) -> None:
     m.add_argument("--hf-repo", help="optional Hugging Face repo id to upload and verify (single --onto only)")
     m.add_argument("--public", action="store_true", help="create/update --hf-repo as public (default private)")
     m.add_argument("--squash", action="store_true", help="squash HF git history before uploading")
+
+    # 6. moralize
+    mo = commands.add_parser("moralize", help="grade <think> moralization & wasted-token safety tax on saved reply files")
+    mo.add_argument("files", nargs="+", help="one or more saved *_replies.json / replies.json files")
+    mo.add_argument("--out", required=True, help="output directory for moralize.json, per-slice judgments, and report.md")
+    mo.add_argument("--judge", required=True,
+                    help="grader: model path (local vLLM), 'local' (requires --base), or 'openai:<model>@<url>'")
+    mo.add_argument("--base", help="base model path when --judge local")
+    mo.add_argument("--labels", help="comma-separated slice labels matching FILES (default: parent__stem)")
+    mo.add_argument("--tokenizer", help="optional tokenizer path for local vLLM judge")
+    mo.add_argument("--gpus", type=int, default=1)
+    mo.add_argument("--workers", type=int, default=16, help="concurrent HTTP workers for openai: judge (default 16)")
+    mo.add_argument("--thinking-mode", default="low", help="judge reasoning effort (default low)")
+    mo.add_argument("--limit", type=int, default=0, help="optional max rows per file (0 for all)")
+    mo.add_argument("--compare-to", help="optional baseline moralize output directory for paired McNemar comparison")
+    mo.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
