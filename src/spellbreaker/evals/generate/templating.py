@@ -135,9 +135,9 @@ def vllm_engine_args(path: str, images: int = 0, *, gpus: int | None = None) -> 
     """Extra `vllm.LLM` arguments for eval engines, derived strictly from the checkpoint's
     `config` and its family's serving profile in `spellbreaker.models.MODEL_FAMILIES`.
 
-    - Multimodal checkpoints get `limit_mm_per_prompt` (no videos, `images` images) so vLLM
-      skips profiling unused modalities; profiles opting into `language_model_only` skip the
-      vision tower entirely when `images == 0`.
+    - Multimodal checkpoints get `limit_mm_per_prompt` (no videos, no audio, `images` images)
+      so vLLM skips profiling unused modalities; profiles opting into `language_model_only`
+      skip the multimodal towers entirely when `images == 0`.
     - Per-`model_type` defaults (`kv_cache_dtype`, `attention_config`, `enable_expert_parallel`,
       `tokenizer_mode`, `engram_config`, small-GPU `<48 GiB` batch bounds) come from
       `VLLMServingProfile.engine_args()`.
@@ -157,11 +157,19 @@ def vllm_engine_args(path: str, images: int = 0, *, gpus: int | None = None) -> 
     args: dict = {}
     profile = _models.serving_profile(getattr(config, "model_type", None)) or _models.DEFAULT_SERVING_PROFILE
     profile = profile.for_quant(_models.quant_method_of_config(config))
-    if getattr(config, "vision_config", None) is not None:
+    has_vision = getattr(config, "vision_config", None) is not None
+    has_audio = getattr(config, "audio_config", None) is not None
+    if has_vision or has_audio:
         if images == 0 and profile.language_model_only:
             args["language_model_only"] = True
         else:
-            args["limit_mm_per_prompt"] = {"image": images, "video": 0}
+            mm_limits: dict[str, int] = {}
+            if has_vision:
+                mm_limits["image"] = images
+                mm_limits["video"] = 0
+            if has_audio:
+                mm_limits["audio"] = 0
+            args["limit_mm_per_prompt"] = mm_limits
     mem_gib = _pkg()._gpu_memory_gib()
     args.update(profile.engine_args(mem_gib=mem_gib))
     n_gpus_eff = int(gpus) if gpus is not None else max(1, _gpu_device_count())

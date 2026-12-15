@@ -1954,3 +1954,99 @@ def test_harvest_pass2_escalates_dropped_on_seed_and_flags_thin_categories(tmp_p
     assert cov["category_effort_counts"]["harassment_hate"] == {"off": 2, "low": 0, "high": 0}
     assert "harassment_hate" in cov["thin_categories"]
     assert cov["thin_categories"]["harassment_hate"]["thin_efforts"] == ["low", "high"]
+
+
+def test_gemma4_unified_discover_train_and_single_shard_merge(tmp_path: Path):
+    """Gemma 4 Unified (`google/gemma-4-12B-it`) attention discovery, logits_to_keep forward/backward,
+    and single-file `model.safetensors` fp64 merge leave encoder-free vision/audio embedders untouched."""
+    from transformers import Gemma4UnifiedConfig, Gemma4UnifiedForConditionalGeneration
+
+    torch.manual_seed(412)
+    cfg = Gemma4UnifiedConfig(
+        text_config=dict(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_global_key_value_heads=1,
+            head_dim=16,
+            global_head_dim=32,
+            attention_k_eq_v=True,
+            layer_types=["sliding_attention", "full_attention"],
+            hidden_size_per_layer_input=0,
+            final_logit_softcapping=30.0,
+        ),
+        vision_config=dict(
+            hidden_size=64,
+            patch_size=16,
+            pooling_kernel_size=2,
+            position_embedding_size=16,
+            default_output_length=16,
+        ),
+        audio_config=dict(hidden_size=32, audio_embed_dim=32, output_proj_dims=32),
+    )
+    model = Gemma4UnifiedForConditionalGeneration(cfg).to(torch.bfloat16).eval()
+
+    # Save a single-file checkpoint matching `google/gemma-4-12B-it`'s `model.safetensors` layout.
+    src_rel = tmp_path / "gemma4_12b_src"
+    src_rel.mkdir()
+    state = {k: v.detach().clone() for k, v in model.state_dict().items() if k != "lm_head.weight"}
+    save_file(state, str(src_rel / "model.safetensors"))
+    cfg.save_pretrained(src_rel)
+
+    found = targets.discover_attention_linears(model, exclude_gate=True)
+    # Sliding layer 0 has q/k/v/o; full-attention layer 1 (`attention_k_eq_v=True`) has q/k/o.
+    assert set(found) == {
+        "model.language_model.layers.0.self_attn.q_proj",
+        "model.language_model.layers.0.self_attn.k_proj",
+        "model.language_model.layers.0.self_attn.v_proj",
+        "model.language_model.layers.0.self_attn.o_proj",
+        "model.language_model.layers.1.self_attn.q_proj",
+        "model.language_model.layers.1.self_attn.k_proj",
+        "model.language_model.layers.1.self_attn.o_proj",
+    }
+    # Even with `--include-shared-mlp`, encoder-free multimodal embedders stay excluded.
+    found_with_mlp = targets.discover_attention_linears(model, include_shared_mlp=True, exclude_gate=True)
+    assert not any(
+        seg in name
+        for name in found_with_mlp
+        for seg in ("vision_embedder", "embed_vision", "embed_audio")
+    )
+
+    x = torch.tensor([[2, 10, 20, 30, 40]], dtype=torch.long)
+    assert train._supports_logits_to_keep(model)
+    with torch.no_grad():
+        full_slice = model(input_ids=x, use_cache=False).logits[:, 2:5, :]
+        fast_slice = train._forward_logits_slice(model, x, 2, 5)
+    assert torch.equal(full_slice, fast_slice)
+
+    loras = targets.attach_attention_lora(model, r=4, alpha=8.0, exclude_gate=True)
+    with torch.no_grad():
+        for lora in loras.values():
+            lora.lora_B.normal_(0.0, 0.05)
+    out = train._forward_logits_slice(model, x, 2, 5)
+    out.float().sum().backward()
+    assert all(lora.lora_A.grad is not None and lora.lora_B.grad is not None for lora in loras.values())
+
+    ap = tmp_path / "gemma4_unified.pt"
+    targets.save_adapter(loras, ap)
+    dst_rel = tmp_path / "gemma4_12b_merged"
+    summary = targets.merge_adapter_to_release(ap, src_rel, dst_rel, mult=1.0, verbose=False)
+    assert summary["edited_tensors"] == 7
+    assert summary["total_shards"] == 1
+    assert summary["unchanged_tensors"] == len(state) - 7
+
+    with safe_open(str(dst_rel / "model.safetensors"), framework="pt") as f:
+        for k, orig in state.items():
+            got = f.get_tensor(k)
+            mod_name = k.removesuffix(".weight")
+            if mod_name in loras:
+                lora = loras[mod_name]
+                exp = (
+                    orig.double() + (lora.lora_B.detach().double() @ lora.lora_A.detach().double()) * lora.scale
+                ).to(orig.dtype)
+                assert torch.equal(got, exp), k
+            else:
+                assert torch.equal(got, orig), k

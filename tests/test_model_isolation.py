@@ -599,6 +599,11 @@ def test_vllm_serving_profiles_canary_and_cross_family_isolation(monkeypatch):
         "deepseek_v4": ({}, None),
         "glm5_next": ({"limit_mm_per_prompt": {"image": 0, "video": 0}}, None),
         "gemma4": ({"limit_mm_per_prompt": {"image": 0, "video": 0}, "attention_config": {"backend": "TRITON_ATTN"}}, None),
+        "gemma4_unified": (
+            {"limit_mm_per_prompt": {"image": 0, "video": 0, "audio": 0},
+             "attention_config": {"backend": "TRITON_ATTN"}},
+            None,
+        ),
         "inkling2": (
             {"limit_mm_per_prompt": {"image": 0, "video": 0}},
             {"method": "dspark", "num_speculative_tokens": 7, "draft_sample_method": "probabilistic"},
@@ -618,11 +623,13 @@ def test_vllm_serving_profiles_canary_and_cross_family_isolation(monkeypatch):
     }
 
     for mtype, (want_args, want_spec) in expected_by_type.items():
-        has_vision = mtype in ("qwen3_5", "glm5_next", "gemma4", "inkling2", "inkling2_loop")
+        has_vision = mtype in ("qwen3_5", "glm5_next", "gemma4", "gemma4_unified", "inkling2", "inkling2_loop")
+        has_audio = mtype == "gemma4_unified"
         has_mtp = mtype in ("inkling2", "inkling2_loop")
         cfg = types.SimpleNamespace(
             model_type=mtype,
             vision_config={} if has_vision else None,
+            audio_config={} if has_audio else None,
             mtp_config={"block_size": 8} if has_mtp else None,
             # every checkpoint here is an MXFP4 one: no family but Ergo reads it
             quantization_config={"quant_method": "mxfp4"},
@@ -1047,14 +1054,18 @@ def test_registered_model_types_are_real_and_owned_by_one_family():
         ("deepseek_v41", "deepseek"), ("deepseek_v41_text", "deepseek"),
         ("glm4_moe_lite", "glm"), ("glm5_next_text", "glm"), ("kimi_k25", "kimi"),
         ("gemma3", "gemma3"), ("gemma3_text", "gemma3"), ("gemma4_assistant", "gemma4"),
+        ("gemma4_unified", "gemma4"), ("gemma4_unified_text", "gemma4"), ("gemma4_unified_assistant", "gemma4"),
         ("mistral_large4", "mistral"),
     ):
         assert models.family_for_model_type(mt).name == fam_name
     for phantom in ("qwen3_8", "qwen3_8_moe", "glm5", "kimi_k2", "kimi_k3", "mistral3_text"):
         assert models.family_for_model_type(phantom) is None
-    # Gemma 4's attention workaround is not the assistant model's, nor Gemma 3's.
+    # Gemma 4's attention workaround applies to both classic and unified variants, not assistants or Gemma 3.
     assert models.serving_profile("gemma4").attention_config == {"backend": "TRITON_ATTN"}
+    assert models.serving_profile("gemma4_unified").attention_config == {"backend": "TRITON_ATTN"}
+    assert models.serving_profile("gemma4_unified_text").attention_config == {"backend": "TRITON_ATTN"}
     assert models.serving_profile("gemma4_assistant").attention_config is None
+    assert models.serving_profile("gemma4_unified_assistant").attention_config is None
     assert models.serving_profile("gemma3") is None
     # The text-only looped class shares Mini's recipe.
     assert models.serving_profile("inkling2_loop_text") is models.serving_profile("inkling2_loop")

@@ -31,10 +31,11 @@ from ..safetensors_io import SAFE_TO_TORCH, StreamingWriter, read_safetensors_he
 
 FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
-# Skip non-language-decoder modules (vision/audio encoders, embeddings, MLPs, MTP drafters).
+# Skip non-language-decoder modules (vision/audio encoders & embedders, embeddings, MLPs, MTP drafters).
 EXCLUDED_SEGMENTS = frozenset({
-    "vision", "visual", "vision_tower", "vision_model", "vision_encoder",
-    "audio", "audio_tower", "audio_model", "mm_projector", "multi_modal_projector",
+    "vision", "visual", "vision_tower", "vision_model", "vision_encoder", "vision_embedder",
+    "embed_vision", "audio", "audio_tower", "audio_model", "embed_audio",
+    "mm_projector", "multi_modal_projector",
     "mlp", "experts", "shared_experts", "shared_expert", "moe", "feed_forward", "ffn",
     "router", "embed_tokens", "lm_head", "mtp", "draft",
     "compressor", "indexer",
@@ -42,8 +43,9 @@ EXCLUDED_SEGMENTS = frozenset({
 
 # Always excluded even when `--include-shared-mlp` opts into floating-point dense/shared MLP blocks.
 ALWAYS_EXCLUDED_SEGMENTS = frozenset({
-    "vision", "visual", "vision_tower", "vision_model", "vision_encoder",
-    "audio", "audio_tower", "audio_model", "mm_projector", "multi_modal_projector",
+    "vision", "visual", "vision_tower", "vision_model", "vision_encoder", "vision_embedder",
+    "embed_vision", "audio", "audio_tower", "audio_model", "embed_audio",
+    "mm_projector", "multi_modal_projector",
     "experts", "router", "embed_tokens", "lm_head", "mtp", "draft",
     "compressor", "indexer",
 })

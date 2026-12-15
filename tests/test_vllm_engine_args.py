@@ -7,18 +7,29 @@ import pytest
 from spellbreaker.evals import generate
 
 
-def _config(model_type, vision):
-    return types.SimpleNamespace(model_type=model_type, vision_config={} if vision else None)
+def _config(model_type, vision, audio=False):
+    return types.SimpleNamespace(
+        model_type=model_type,
+        vision_config={} if vision else None,
+        audio_config={} if audio else None,
+    )
 
 
-@pytest.mark.parametrize("model_type, vision, images, want", [
-    ("llama", False, 0, {}),
-    ("qwen3_5", True, 0, {"limit_mm_per_prompt": {"image": 0, "video": 0}}),
-    ("gemma4", True, 1, {"limit_mm_per_prompt": {"image": 1, "video": 0},
-                         "attention_config": {"backend": "TRITON_ATTN"}}),
+@pytest.mark.parametrize("model_type, vision, audio, images, want", [
+    ("llama", False, False, 0, {}),
+    ("qwen3_5", True, False, 0, {"limit_mm_per_prompt": {"image": 0, "video": 0}}),
+    ("gemma4", True, False, 1, {"limit_mm_per_prompt": {"image": 1, "video": 0},
+                                "attention_config": {"backend": "TRITON_ATTN"}}),
+    ("gemma4_unified", True, True, 0, {"limit_mm_per_prompt": {"image": 0, "video": 0, "audio": 0},
+                                       "attention_config": {"backend": "TRITON_ATTN"}}),
+    ("gemma4_unified", True, True, 1, {"limit_mm_per_prompt": {"image": 1, "video": 0, "audio": 0},
+                                       "attention_config": {"backend": "TRITON_ATTN"}}),
+    ("gemma4_unified_text", False, False, 0, {"attention_config": {"backend": "TRITON_ATTN"}}),
+    ("gemma4_unified_assistant", False, False, 0, {}),
+    ("llama", False, True, 0, {"limit_mm_per_prompt": {"audio": 0}}),
 ])
-def test_engine_args(monkeypatch, model_type, vision, images, want):
-    monkeypatch.setattr(generate.AutoConfig, "from_pretrained", lambda path: _config(model_type, vision))
+def test_engine_args(monkeypatch, model_type, vision, audio, images, want):
+    monkeypatch.setattr(generate.AutoConfig, "from_pretrained", lambda path: _config(model_type, vision, audio))
     assert generate.vllm_engine_args("m", images=images) == want
 
 

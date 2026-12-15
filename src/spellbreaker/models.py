@@ -912,10 +912,16 @@ MODEL_FAMILIES: list[ModelFamily] = [
     ),
     ModelFamily(
         name="gemma4",
-        model_types=("gemma4", "gemma4_text", "gemma4_assistant"),
+        model_types=(
+            "gemma4", "gemma4_text", "gemma4_assistant",
+            "gemma4_unified", "gemma4_unified_text", "gemma4_unified_assistant",
+        ),
         serving=VLLMServingProfile(attention_config={"backend": "TRITON_ATTN"}),
-        # The assistant (draft) model has no 512-wide full-attention heads to work around.
-        serving_overrides={"gemma4_assistant": DEFAULT_SERVING_PROFILE},
+        # The assistant (draft) models have no 512-wide full-attention heads to work around.
+        serving_overrides={
+            "gemma4_assistant": DEFAULT_SERVING_PROFILE,
+            "gemma4_unified_assistant": DEFAULT_SERVING_PROFILE,
+        },
         thinking=ThinkingSpec(
             open_tag="<|channel>",
             close_tags=("<channel|>",),
