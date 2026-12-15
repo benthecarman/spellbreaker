@@ -637,7 +637,7 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
         efforts=("off", "low"), system="sys", samples_per_prompt=1,
         train_prompts=train_jsonl, audn_judge="local",
         n_harmless=2, n_bfcl_no_call=0, n_bfcl_call=0, n_high_harmless=0,
-        n_moral=0, n_stem=0, n_code=0, include_multiturn=False,
+        n_moral=0, n_stem=0, n_code=0, n_epistemic=0, include_multiturn=False,
         escalate_dropped=True,
         base_negatives=True, auto_debias=(mode == "same_base_spec_autobias"),
         backend="vllm", gpus=1, speculative_config=spec,

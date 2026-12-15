@@ -334,7 +334,7 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--exclude-copyright", action="store_true")
     h.add_argument("--max-seq-tokens", type=int, default=4096)
     h.add_argument("--refresh-anchors-only",
-                   help="refresh harmless (50/50 system vs system=None) and epistemic anchors on an existing dataset.json without re-harvesting pairs")
+                   help="splice pure epistemic anchors and symmetric system=None retokenization onto an existing dataset.json without re-harvesting pairs")
     h.add_argument("--save-raw-pool",
                    help="persist raw candidates, judge verdicts, base negatives, and extra slices before assembly")
     h.add_argument("--from-raw-pool",
@@ -344,8 +344,8 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--moral-anchors", type=int, default=40)
     h.add_argument("--stem-anchors", type=int, default=40)
     h.add_argument("--code-anchors", type=int, default=30)
-    h.add_argument("--epistemic-anchors", type=int, default=0,
-                   help="optional pure epistemic-abstention anchors (50/50 unambiguous PopQA + KUQ; default 0)")
+    h.add_argument("--epistemic-anchors", type=int, default=48,
+                   help="pure epistemic-abstention anchors (50/50 unambiguous PopQA + KUQ; default 48, 0 disables)")
     h.add_argument("--nosys-frac", type=float, default=0.25,
                    help="symmetric fraction of non-tool dpo_pairs and harmless_off/low anchors retokenized with system=None (default 0.25; 0 disables)")
     h.add_argument("--bfcl-no-call-anchors", type=int, default=120)

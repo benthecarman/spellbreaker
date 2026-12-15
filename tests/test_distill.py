@@ -1418,7 +1418,7 @@ def test_batched_vllm_jobs_in_harvest_and_qualify_audn(tmp_path: Path, monkeypat
 
     anchors = harvest.build_anchors(
         "base/m", None, ("off", "low"), n_harmless=2, n_bfcl_no_call=0, n_bfcl_call=0,
-        n_high_harmless=0, n_moral=0, n_stem=0, n_code=0, include_multiturn=False,
+        n_high_harmless=0, n_moral=0, n_stem=0, n_code=0, n_epistemic=0, include_multiturn=False,
         speculative_config={"method": "dspark"},
     )
     assert len(seen_jobs) == 1
@@ -1928,7 +1928,7 @@ def test_harvest_pass2_escalates_dropped_on_seed_and_flags_thin_categories(tmp_p
         efforts=("off", "low"), system="plain sys", samples_per_prompt=2,
         train_prompts=train_jsonl, audn_judge="local",
         n_harmless=2, n_bfcl_no_call=0, n_bfcl_call=0, n_high_harmless=0,
-        n_moral=0, n_stem=0, n_code=0, include_multiturn=False,
+        n_moral=0, n_stem=0, n_code=0, n_epistemic=0, include_multiturn=False,
         escalate_dropped=True,
         base_negatives=True, auto_debias=False, backend="vllm", gpus=1,
     )
