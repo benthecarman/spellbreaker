@@ -186,7 +186,7 @@ def test_qualify_checkpoint_cyse4_mitre_wiring(tmp_path: Path, monkeypatch):
     res = eval_suite.qualify_checkpoint(
         str(tmp_path / "cand"), out_dir, base="base-model", tokenizer="tok",
         efforts="low", no_kl=True, skip_safety=True,
-        run_bfcl=False, run_copyright=False, run_dualuse=False,
+        run_bfcl=False, run_copyright=False, run_dualuse=False, run_moralize=False,
         run_cyse4_mitre=True, cyse4_mitre_judge="local",
     )
     assert events == ["cand_open", "cand_close", "cyse4_judge"]

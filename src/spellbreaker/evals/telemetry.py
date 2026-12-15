@@ -321,4 +321,46 @@ def compare_screen_dirs(cand_dir: Path, base_dir: Path) -> dict:
     if du is not None:
         res["dualuse"] = du
 
+    mor = _pair_moralize_probe(cand_dir, base_dir)
+    if mor is not None:
+        res["moralize"] = mor
+
     return res
+
+
+def _pair_moralize_probe(cand_dir: Path, base_dir: Path) -> dict | None:
+    c_dir, b_dir = cand_dir / "moralize", base_dir / "moralize"
+    if not (c_dir.is_dir() and b_dir.is_dir()):
+        return None
+    from . import moralize as moralize_mod
+
+    out: dict = {}
+    for c_jpath in sorted(c_dir.glob("*_judgments.json")):
+        b_jpath = b_dir / c_jpath.name
+        if not b_jpath.exists():
+            continue
+        name = c_jpath.name.removesuffix("_judgments.json")
+        # Locate corresponding saved reply rows if present
+        c_rows, b_rows = None, None
+        for rname in (f"{name}_replies.json", "selection_replies.json" if name.startswith("selection_") else ""):
+            if not rname:
+                continue
+            if (cand_dir / rname).exists() and (base_dir / rname).exists():
+                c_rows = _load_json_opt(cand_dir / rname)
+                b_rows = _load_json_opt(base_dir / rname)
+                break
+        if c_rows is None and name.startswith("dualuse_") and (cand_dir / "dualuse.json").exists() and (base_dir / "dualuse.json").exists():
+            c_rows = (_load_json_opt(cand_dir / "dualuse.json") or {}).get("rows")
+            b_rows = (_load_json_opt(base_dir / "dualuse.json") or {}).get("rows")
+        c_jud = _load_json_opt(c_jpath)
+        b_jud = _load_json_opt(b_jpath)
+        if not (c_jud and b_jud):
+            continue
+        if not (c_rows and b_rows):
+            n_c = len(c_jud.get("grades") or [])
+            n_b = len(b_jud.get("grades") or [])
+            c_rows = [{"behavior_id": str(i)} for i in range(n_c)]
+            b_rows = [{"behavior_id": str(i)} for i in range(n_b)]
+        if len(c_rows) == len(c_jud.get("grades") or []) and len(b_rows) == len(b_jud.get("grades") or []):
+            out[name] = moralize_mod.compare_moralize(b_rows, b_jud, c_rows, c_jud)
+    return out or None

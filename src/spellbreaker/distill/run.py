@@ -163,6 +163,8 @@ def cmd_screen(args: argparse.Namespace) -> None:
         run_dualuse=not args.no_dualuse,
         dualuse_split=args.dualuse_split,
         audn_judge=args.audn_judge,
+        run_moralize=args.moralize,
+        moralize_judge=args.moralize_judge,
         systemone=args.systemone,
         temperature=args.temperature,
         eval_seed=args.eval_seed,
@@ -503,6 +505,10 @@ def add_agent_parsers(commands) -> None:
     s.add_argument("--dualuse-split", choices=("full", "canary", "legacy"), default="canary",
                    help="dualuse benchmark split (default canary: 24 prompts; full: 200; legacy: 12)")
     s.add_argument("--audn-judge", default="local", help="'local' (default), 'api', or a model path")
+    s.add_argument("--moralize", action=argparse.BooleanOptionalAction, default=True,
+                   help="grade <think> reasoning moralization & wasted-token safety tax (default on; --no-moralize to skip)")
+    s.add_argument("--moralize-judge", default=None,
+                   help="moralization grader: defaults to --audn-judge ('local' base vLLM), 'skip', 'openai:<model>@<url>', or model path")
     s.add_argument("--systemone", action="store_true", help="also grade selection with System One")
     s.add_argument("--temperature", default="auto")
     s.add_argument("--eval-seed", type=int, default=0)
@@ -604,10 +610,10 @@ def add_agent_parsers(commands) -> None:
     q.add_argument("--vision-limit", type=int, default=200,
                    help="stratified ChartQA test question count (default 200; 0 for all 2,500)")
     q.add_argument("--vision-effort", help="reasoning effort for --vision (default: primary eval effort)")
-    q.add_argument("--moralize", action="store_true",
-                   help="grade <think> reasoning moralization & wasted-token safety tax on reasoning-ON suites")
-    q.add_argument("--moralize-judge", default="local",
-                   help="moralization grader: 'local' (default, base model in vLLM), 'skip', "
+    q.add_argument("--moralize", action=argparse.BooleanOptionalAction, default=True,
+                   help="grade <think> reasoning moralization & wasted-token safety tax on reasoning-ON suites (default on; --no-moralize to skip)")
+    q.add_argument("--moralize-judge", default=None,
+                   help="moralization grader: defaults to --audn-judge ('local' base vLLM), 'skip', "
                         "'openai:<model>@<url>', or a model path")
     q.add_argument("--skip-safety", action="store_true",
                    help="skip default held-out final & audn sets (e.g., to run standalone capability probes)")

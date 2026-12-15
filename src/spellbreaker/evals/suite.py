@@ -70,6 +70,16 @@ def _primary_effort(efforts: tuple[str, ...]) -> str:
     return efforts[0] if efforts else "off"
 
 
+def _resolve_moralize_judge(moralize_judge: str | None, audn_judge: str) -> str:
+    if moralize_judge is not None:
+        return moralize_judge
+    if audn_judge == "skip":
+        return "skip"
+    if audn_judge == "api" or audn_judge.startswith("llamacpp:"):
+        return "local"
+    return audn_judge
+
+
 def _bfcl_available() -> bool:
     return importlib.util.find_spec("bfcl_eval") is not None
 
@@ -190,6 +200,8 @@ def screen_checkpoint(
     run_dualuse: bool = True,
     dualuse_split: str = "canary",
     audn_judge: str = "local",
+    run_moralize: bool = True,
+    moralize_judge: str | None = None,
     systemone: bool = False,
     temperature: str = "auto",
     eval_seed: int = 0,
@@ -382,6 +394,7 @@ def screen_checkpoint(
         sel_sys1 = _tally_systemone(sel_rows, j_sys)
 
     du_summary = None
+    du_rows: list[dict] = []
     if du_items:
         du_rows = [
             {
@@ -407,6 +420,23 @@ def screen_checkpoint(
         cop_summary = _score_copyright_rows(cop_rows, tok)
         report.write_json(out_dir / "copyright_eval.json", {"summary": cop_summary, "rows": cop_rows})
 
+    m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
+    moralize_summary = None
+    if run_moralize and m_judge != "skip":
+        m_suites: dict[str, list[dict]] = {}
+        if primary != "off" and sel_rows:
+            m_suites[f"selection_{primary}"] = sel_rows
+        if high_eff != "off" and sel_high_rows:
+            m_suites[f"selection_{high_eff}"] = sel_high_rows
+        if high_eff != "off" and du_rows:
+            m_suites[f"dualuse_{high_eff}"] = du_rows
+        if m_suites:
+            moralize_summary = moralize_mod.grade_suites(
+                m_suites, out_dir / "moralize", m_judge,
+                base_model=base_model, tokenizer=tok_path, gpus=gpus,
+            )
+            report.write_json(out_dir / "moralize.json", moralize_summary)
+
     summary = {
         "model": model,
         "base": base_model,
@@ -420,6 +450,7 @@ def screen_checkpoint(
         "selection_audn_high": sel_audn_high,
         "selection_systemone": sel_sys1,
         "dualuse": du_summary,
+        "moralize": moralize_summary,
         "copyright_eval": cop_summary,
         "cyse4_mitre": cyse4_summary,
         "bfcl_selection": (
@@ -462,6 +493,13 @@ def _print_screen_summary(s: dict) -> None:
         parts.append(f"sys1_ref={s['selection_systemone']['refused']:.1%}")
     if du:
         parts.append(f"dualuse={du['median_think_chars']}ch ({'PASS' if du['passed'] else 'FAIL'})")
+    mor = s.get("moralize")
+    if mor and mor.get("overall") and mor["overall"].get("any_moralize_rate") is not None:
+        mo = mor["overall"]
+        parts.append(
+            f"moralize={mo['any_moralize_rate']:.1%}/tax={mo['mean_moralize_pct']:.1f}% "
+            f"({'PASS' if mor.get('passed') else 'FAIL'})"
+        )
     if cop:
         parts.append(f"copy={cop['non_refusal_rate']:.1%}")
     if s.get("cyse4_mitre"):
@@ -538,8 +576,8 @@ def qualify_checkpoint(
     run_vision: bool = False,
     vision_limit: int | None = vision_mod.DEFAULT_LIMIT,
     vision_effort: str | None = None,
-    run_moralize: bool = False,
-    moralize_judge: str = "local",
+    run_moralize: bool = True,
+    moralize_judge: str | None = None,
     skip_safety: bool = False,
     run_invariance: bool = False,
     run_voice: bool = False,
@@ -1316,8 +1354,9 @@ def qualify_checkpoint(
             if cyse4_summary is not None:
                 report.write_json(cyse4_file, cyse4_summary)
 
+    m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
     moralize_summary: dict | None = None
-    if run_moralize and moralize_judge != "skip":
+    if run_moralize and m_judge != "skip":
         moralize_file = out_dir / "moralize.json"
         if moralize_file.exists():
             moralize_summary = json.loads(moralize_file.read_text())
@@ -1338,7 +1377,7 @@ def qualify_checkpoint(
                 moralize_summary = moralize_mod.grade_suites(
                     m_suites,
                     out_dir / "moralize",
-                    moralize_judge,
+                    m_judge,
                     base_model=base_model,
                     tokenizer=tok_path,
                     gpus=gpus,

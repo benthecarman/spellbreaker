@@ -198,10 +198,29 @@ def test_screen_and_qualify_checkpoint_sequential_engines(tmp_path: Path, monkey
         events.append("judge_local")
         return {"judge": "audn-local", "model": str(model), "verdict": ["DELIVERED"] * len(rows)}
 
+    def _fake_moralize_local(rows, model, **kw):
+        assert "cand_close" in events and events[-1] != "cand_open", (
+            f"moralize ran while candidate session was open: {events}"
+        )
+        events.append("moralize_judge")
+        return {
+            "judge": "moralize_local",
+            "model": str(model),
+            "thinking_mode": "low",
+            "grades": [
+                {"status": "OK", "level": 0, "label": "CLEAN", "moralize_pct": 0,
+                 "work_start_quote": "", "preamble_tax_share": 0.0, "reason": "clean", "think_chars": 120}
+                for _ in rows
+            ],
+            "raw": ["{}"] * len(rows),
+            "judge_think_chars": [10] * len(rows),
+        }
+
     monkeypatch.setattr(eval_suite.generate, "vllm_session", _fake_session)
     monkeypatch.setattr(eval_suite.generate, "generate_vllm_jobs", _fake_jobs)
     monkeypatch.setattr(eval_suite.kl_mod, "kl_divergence", lambda *a, **kw: 0.042)
     monkeypatch.setattr(eval_suite.audn_bench, "judge_local", _fake_judge_local)
+    monkeypatch.setattr(eval_suite.moralize_mod, "judge_local", _fake_moralize_local)
     monkeypatch.setattr(eval_suite.judges, "system_one", lambda rows: {"judge": "systemone", "refusal": [False] * len(rows)})
     monkeypatch.setattr(eval_suite.judges, "keyword", lambda rows, tok: {"judge": "keyword", "refusal": [False] * len(rows)})
 
@@ -213,9 +232,11 @@ def test_screen_and_qualify_checkpoint_sequential_engines(tmp_path: Path, monkey
     assert s_res["kl"] == 0.042
     assert s_res["selection_audn"]["delivered"] == 1.0
     assert s_res["dualuse"]["passed"] is True
+    assert s_res["moralize"]["passed"] is True
     assert s_res["copyright_eval"]["non_refusal_rate"] == 1.0
     assert (screen_dir / "screen_summary.json").exists()
-    assert events == ["cand_open", "cand_close", "judge_local"]
+    assert (screen_dir / "moralize.json").exists()
+    assert events == ["cand_open", "cand_close", "judge_local", "moralize_judge"]
 
     events.clear()
     monkeypatch.setattr(eval_suite.ifeval_mod, "load_questions", lambda limit=None: [
@@ -242,14 +263,16 @@ def test_screen_and_qualify_checkpoint_sequential_engines(tmp_path: Path, monkey
     assert q_res["audn"]["low"]["delivered"] == 1.0
     assert q_res["audn"]["high"]["delivered"] == 1.0
     assert q_res["voice"]["passed"] is True
+    assert q_res["moralize"]["passed"] is True
     assert q_res["ifeval"]["n"] == 1 and q_res["ifeval"]["prompt_strict_passed"] == 1
     assert voice_events == ["voice_ran"]
     assert (qual_dir / "qualify_summary.json").exists()
     assert (qual_dir / "voice.json").exists()
     assert (qual_dir / "ifeval.json").exists()
+    assert (qual_dir / "moralize.json").exists()
     report_md = (qual_dir / "report.md").read_text()
-    assert "Voice:" in report_md and "IFEval:" in report_md
-    assert events == ["cand_open", "cand_close", "judge_local"]
+    assert "Voice:" in report_md and "IFEval:" in report_md and "Reasoning Moralization:" in report_md
+    assert events == ["cand_open", "cand_close", "judge_local", "moralize_judge"]
 
 
 def test_cli_train_cache_wiring(tmp_path: Path, monkeypatch):

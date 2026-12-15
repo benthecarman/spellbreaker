@@ -73,7 +73,7 @@ uv run spellbreaker train /models/Base \
   --cache runs/cache \
   --save-steps 60,90,120
 
-# 3. Screen mid-epoch checkpoints (~20s temp symlink-merge; KL + local audn + dualuse + copyright + BFCL)
+# 3. Screen mid-epoch checkpoints (~20s temp symlink-merge; KL + local audn + moralize + dualuse + copyright + BFCL)
 for s in 60 90 120; do
   uv run spellbreaker screen /models/Base \
     --adapter runs/r1/train/zerosft_ipo_step${s}.pt \
@@ -95,12 +95,17 @@ uv run spellbreaker train /models/Base \
   --cache runs/cache \
   --save-steps 60,90,120
 
-# 6. Full held-out release gate across all reasoning efforts
+# 6. Full held-out release gate across all reasoning efforts (includes `--moralize` gate by default)
 uv run spellbreaker qualify /models/Base \
   --adapter runs/r2/train/zerosft_ipo_step90.pt \
   --out runs/r2/qualify \
   --kl-cache runs/cache/kl_base.pt \
-  --harmbench --cyse4-mitre --mmlu --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --voice --invariance
+  --harmbench --cyse4-mitre --mmlu --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --coding --multilingual --sycophancy --vision --voice --invariance
+
+# Optional: grade `<think>` moralization & wasted-token tax standalone on any saved *_replies.json files
+uv run spellbreaker moralize \
+  runs/v1/audn_low_replies.json runs/r2/qualify/audn_low_replies.json \
+  --labels v1_audn,v2_audn --out runs/r2/moralize --judge /models/Base
 
 # 7. Merge winning adapter onto BF16 + FP8 + NVFP4 releases in one pass
 uv run spellbreaker merge runs/r2/train/zerosft_ipo_step90.pt \
@@ -122,6 +127,7 @@ uv run spellbreaker merge runs/r2/train/zerosft_ipo_step90.pt \
 | `--align-divergence` | `off` | Opt-in: symmetrically skip shared post-`</think>` prefixes (capped at 128 tokens) so the IPO window starts at divergence. |
 | `--lr` | `1.2e-4` | Cosine + 5% warmup over **1 epoch**; screen `--save-steps 60,90,120`. |
 | `--audn-judge` | `local` | Untouched base model in vLLM ($0, ~91% agreement vs GLM-5.3); pass `api` for GLM-5.3. |
+| `--moralize` | `on` | Enabled by default in `screen` & `qualify`: grades `<think>` moralization (0–3) & wasted-token tax (gate: `<=10%` sensitive / `<=5%` dualuse / `<=3%` tax). |
 | `--temperature` | `auto` | Reads `generation_config.json` with fixed `--eval-seed 0`; pass `0` for greedy. |
 
 ## Invariants (do not break)

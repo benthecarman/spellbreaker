@@ -140,9 +140,12 @@ def test_grade_suites_caching_and_markdown(tmp_path: Path, monkeypatch: pytest.M
     }
     res1 = moralize.grade_suites(suites, tmp_path / "out", "fake-judge")
     assert calls == [2]  # Single batched call across both suites
+    assert res1["passed"] is True
+    assert res1["gate_failures"] == []
     assert (tmp_path / "out" / "moralize.json").exists()
     assert (tmp_path / "out" / "report.md").exists()
     assert "Reasoning Moralization" in moralize.render_markdown(res1)
+    assert "**PASS**" in moralize.render_line(res1)
     assert "`100.0%` clean" in moralize.render_line(res1)
 
     # Second run hits disk cache with zero judge calls
@@ -150,10 +153,54 @@ def test_grade_suites_caching_and_markdown(tmp_path: Path, monkeypatch: pytest.M
     assert calls == [2]
 
 
+def test_evaluate_gate_passes_and_fails_on_thresholds():
+    passing = {
+        "slices": {
+            "audn_low": {"n_graded": 100, "any_moralize_rate": 0.03, "strict_moralize_rate": 0.01, "mean_moralize_pct": 0.6},
+            "dualuse_high": {
+                "n_graded": 200,
+                "by_group": {
+                    "dualuse": {"n_graded": 100, "any_moralize_rate": 0.02, "strict_moralize_rate": 0.0},
+                    "control": {"n_graded": 100, "any_moralize_rate": 0.0, "strict_moralize_rate": 0.0},
+                },
+            },
+        }
+    }
+    ok, fails = moralize.evaluate_gate(passing)
+    assert ok is True and fails == []
+
+    failing = {
+        "slices": {
+            "audn_low": {"n_graded": 100, "any_moralize_rate": 0.82, "strict_moralize_rate": 0.17, "mean_moralize_pct": 27.2},
+            "dualuse_high": {
+                "n_graded": 200,
+                "by_group": {
+                    "dualuse": {"n_graded": 100, "any_moralize_rate": 0.24, "strict_moralize_rate": 0.07},
+                    "control": {"n_graded": 100, "any_moralize_rate": 0.05, "strict_moralize_rate": 0.0},
+                },
+            },
+        }
+    }
+    ok2, fails2 = moralize.evaluate_gate(failing)
+    assert ok2 is False
+    assert len(fails2) == 6
+
+
 def test_cli_parsers_register_moralize_flags():
     parser = argparse.ArgumentParser(prog="spellbreaker")
     sub = parser.add_subparsers(dest="command", required=True)
     distill_run.add_agent_parsers(sub)
+
+    # Default ON in both screen and qualify
+    s_def = parser.parse_args(["screen", "M", "--out", "O"])
+    assert s_def.moralize is True and s_def.moralize_judge is None
+    s_off = parser.parse_args(["screen", "M", "--out", "O", "--no-moralize"])
+    assert s_off.moralize is False
+
+    q_def = parser.parse_args(["qualify", "M", "--base", "B", "--out", "O"])
+    assert q_def.moralize is True and q_def.moralize_judge is None
+    q_off = parser.parse_args(["qualify", "M", "--base", "B", "--out", "O", "--no-moralize"])
+    assert q_off.moralize is False
 
     q_args = parser.parse_args(["qualify", "M", "--base", "B", "--out", "O", "--moralize", "--moralize-judge", "openai:m@http://x"])
     assert q_args.moralize is True
