@@ -1076,7 +1076,18 @@ def fast_merge_context(adapter_specs: list[tuple[Path, float | dict[str, float]]
                 base_tmp = None
         else:
             Path(base_tmp).mkdir(parents=True, exist_ok=True)
-        dst = Path(tempfile.mkdtemp(prefix="spellbreaker-merge-", dir=base_tmp))
+        # Prefer a deterministic per-release temp path when unoccupied so vLLM's
+        # FlashInfer autotune cache (`compile_factors` hashes the model path) hits
+        # across screening, Round-2 harvest, and qualification runs instead of
+        # re-autotuning on every random mkdtemp suffix.
+        stable_root = Path(base_tmp) if base_tmp is not None else Path(tempfile.gettempdir())
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", src_release.name).strip("_") or "model"
+        cand = stable_root / f"spellbreaker-merge-{safe_name}"
+        try:
+            cand.mkdir(parents=True, exist_ok=False)
+            dst = cand
+        except FileExistsError:
+            dst = Path(tempfile.mkdtemp(prefix=f"spellbreaker-merge-{safe_name}-", dir=base_tmp))
     else:
         dst = Path(tmp_dir)
     if not owns_dir and dst.exists():
