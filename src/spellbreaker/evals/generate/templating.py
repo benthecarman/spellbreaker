@@ -105,6 +105,16 @@ def _gpu_compute_capability() -> tuple[int, int] | None:
         return None
 
 
+def _mem_available_gib() -> float:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / (1024 * 1024)
+    except Exception:
+        pass
+    return 0.0
+
+
 def _host_ram_gib() -> float:
     try:
         return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024**3)
@@ -142,16 +152,15 @@ def vllm_engine_args(path: str, images: int = 0) -> dict:
                 args["kv_cache_dtype"] = "fp8"
             else:
                 args.pop("kv_cache_dtype", None)
-    # BF16 Qwen4 PLE tables are ~38 GiB; vLLM pins them in host memory (rounding up to a 64 GiB
-    # buffer), which OOMs 64 GiB hosts unless `engram_config={"disk_offload": True}` is enabled.
+    # Qwen4 PLE tables are ~32-38 GiB; vLLM pins them in host memory, which OOMs 64 GiB hosts
+    # on BF16 (rounds up to a 64 GiB buffer) or on NVFP4 when another Qwen4 instance is already
+    # resident on a second GPU (MemAvailable < 45 GiB). Use `disk_offload: True` in either case.
     mtype = getattr(config, "model_type", None)
-    if (
-        mtype in ("qwen4_moe", "qwen4_moe_text")
-        and not _models.quant_method_of_config(config)
-        and "engram_config" not in args
-    ):
+    if mtype in ("qwen4_moe", "qwen4_moe_text") and "engram_config" not in args:
         host_ram_gib = _host_ram_gib()
-        if 0.0 < host_ram_gib < 96.0:
+        if 0.0 < host_ram_gib < 96.0 and (
+            not _models.quant_method_of_config(config) or 0.0 < _mem_available_gib() < 45.0
+        ):
             args["engram_config"] = {"disk_offload": True}
     return args
 

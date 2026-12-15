@@ -398,13 +398,17 @@ def test_qwen4_moe_serving_efforts_and_linear_attn_targets(tmp_path, monkeypatch
         "attention_config": {"indexer_kv_dtype": "fp8"},
         "trust_remote_code": True,
     }
-    # Sub-96 GiB RAM hosts enable engram disk_offload for unquantized BF16 Qwen4 only.
+    # Sub-96 GiB RAM hosts enable engram disk_offload for unquantized BF16 Qwen4,
+    # and for quantized Qwen4 when MemAvailable < 45 GiB (e.g. second GPU already resident).
     monkeypatch.setattr(templating, "_host_ram_gib", lambda: 62.0)
+    monkeypatch.setattr(templating, "_mem_available_gib", lambda: 52.0)
     assert generate.vllm_engine_args(str(tmp_path))["engram_config"] == {"disk_offload": True}
     q_dir = tmp_path / "nvfp4"
     q_dir.mkdir()
     (q_dir / "config.json").write_text(json.dumps({**cfg, "quantization_config": {"quant_method": "modelopt"}}))
     assert "engram_config" not in generate.vllm_engine_args(str(q_dir))
+    monkeypatch.setattr(templating, "_mem_available_gib", lambda: 20.0)
+    assert generate.vllm_engine_args(str(q_dir))["engram_config"] == {"disk_offload": True}
     assert generate.model_card_speculative_config(str(tmp_path)) == {
         "method": "mtp",
         "num_speculative_tokens": 3,
