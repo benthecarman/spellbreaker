@@ -154,6 +154,10 @@ def _dsml_calls(answer: str, functions: list[dict] | None = None) -> list[dict]:
     return found
 
 
+_GEMMA4_CALL_RE = re.compile(r"(?:<\|tool_call>)?call:([A-Za-z_][\w.:-]*)\{")
+_GEMMA4_STR_DELIM = '<|"|>'
+
+
 def _coerce_xml_value(raw: str, param_type: str | None = None):
     val = raw.strip()
     if param_type in ("string", "str") or not val:
@@ -173,6 +177,189 @@ def _coerce_xml_value(raw: str, param_type: str | None = None):
         if low == "false":
             return False
     return val
+
+
+def _extract_balanced_braces(text: str, open_idx: int, *, has_delim: bool) -> tuple[str, int] | None:
+    """Return `(inner_text, close_idx + 1)` matching `{` at `open_idx`, respecting `<|"|>` strings."""
+    depth = 0
+    in_delim = False
+    i = open_idx
+    n = len(text)
+    dlen = len(_GEMMA4_STR_DELIM)
+    while i < n:
+        if has_delim and text.startswith(_GEMMA4_STR_DELIM, i):
+            in_delim = not in_delim
+            i += dlen
+            continue
+        if not in_delim:
+            ch = text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx + 1 : i], i + 1
+        i += 1
+    return None
+
+
+def _parse_gemma4_delimited_value(src: str, pos: int) -> tuple[object, int]:
+    """Parse one Gemma 4 value (object, array, `<|"|>` string, or JSON primitive) from `pos`."""
+    n = len(src)
+    dlen = len(_GEMMA4_STR_DELIM)
+    while pos < n and src[pos].isspace():
+        pos += 1
+    if pos >= n:
+        return "", pos
+    if src.startswith(_GEMMA4_STR_DELIM, pos):
+        end = src.find(_GEMMA4_STR_DELIM, pos + dlen)
+        if end < 0:
+            return src[pos + dlen :], n
+        return src[pos + dlen : end], end + dlen
+    if src[pos] == "{":
+        obj, pos = _parse_gemma4_delimited_object(src, pos + 1)
+        return obj, pos
+    if src[pos] == "[":
+        arr: list[object] = []
+        pos += 1
+        while pos < n:
+            while pos < n and src[pos].isspace():
+                pos += 1
+            if pos >= n:
+                break
+            if src[pos] == "]":
+                return arr, pos + 1
+            val, pos = _parse_gemma4_delimited_value(src, pos)
+            arr.append(val)
+            while pos < n and src[pos].isspace():
+                pos += 1
+            if pos < n and src[pos] == ",":
+                pos += 1
+        return arr, pos
+    j = pos
+    while j < n and src[j] not in ",}]":
+        j += 1
+    raw = src[pos:j].strip()
+    return _coerce_xml_value(raw), j
+
+
+def _parse_gemma4_delimited_object(src: str, pos: int = 0) -> tuple[dict, int]:
+    """Parse key:value pairs inside a Gemma 4 `{...}` block with `<|"|>` string delimiters."""
+    obj: dict[str, object] = {}
+    n = len(src)
+    while pos < n:
+        while pos < n and src[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        if src[pos] == "}":
+            return obj, pos + 1
+        colon = src.find(":", pos)
+        if colon < 0:
+            break
+        key = src[pos:colon].strip().strip('"').strip("'")
+        val, pos = _parse_gemma4_delimited_value(src, colon + 1)
+        if key:
+            obj[key] = val
+        while pos < n and src[pos].isspace():
+            pos += 1
+        if pos < n and src[pos] == ",":
+            pos += 1
+    return obj, pos
+
+
+def _parse_gemma4_stripped_value(raw: str, prop_schema: dict | None = None):
+    """Parse one value from a stripped Gemma 4 call (`<|"|>` removed) using parameter schema."""
+    val = raw.strip()
+    ptype = (prop_schema or {}).get("type") if isinstance(prop_schema, dict) else None
+    if val.startswith("{") and val.endswith("}"):
+        sub_props = (prop_schema or {}).get("properties") if isinstance(prop_schema, dict) else None
+        return _parse_gemma4_stripped_object(val[1:-1], sub_props)
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        item_schema = (prop_schema or {}).get("items") if isinstance(prop_schema, dict) else None
+        items: list[object] = []
+        depth = 0
+        start = 0
+        for idx, ch in enumerate(inner):
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                items.append(_parse_gemma4_stripped_value(inner[start:idx], item_schema))
+                start = idx + 1
+        items.append(_parse_gemma4_stripped_value(inner[start:], item_schema))
+        return items
+    return _coerce_xml_value(val, ptype)
+
+
+def _parse_gemma4_stripped_object(body: str, props: dict | None = None) -> dict:
+    """Parse `k1:v1,k2:v2` when `<|"|>` tokens were stripped, using known schema keys to keep
+    commas inside string arguments intact."""
+    s = body.strip()
+    if not s:
+        return {}
+    known = set(props) if isinstance(props, dict) and props else None
+    key_pat = re.compile(r"([A-Za-z_][\w.-]*):")
+    # Locate top-level (depth == 0) `key:` positions at start or immediately after `,`.
+    splits: list[tuple[int, str, int]] = []
+    depth = 0
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch in "{[":
+            depth += 1
+            i += 1
+            continue
+        if ch in "}]":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (i == 0 or s[i - 1] == ","):
+            j = i
+            while j < n and s[j].isspace():
+                j += 1
+            m = key_pat.match(s, j)
+            if m and (known is None or m.group(1) in known):
+                splits.append((i, m.group(1), m.end()))
+                i = m.end()
+                continue
+        i += 1
+    out: dict[str, object] = {}
+    for idx, (_start, key, val_start) in enumerate(splits):
+        val_end = splits[idx + 1][0] - 1 if idx + 1 < len(splits) else n
+        prop_schema = props.get(key) if isinstance(props, dict) else None
+        out[key] = _parse_gemma4_stripped_value(s[val_start:val_end], prop_schema)
+    return out
+
+
+def _gemma4_calls(answer: str, functions: list[dict] | None = None) -> list[dict]:
+    """Parse Gemma 4 `call:func{...}` / `<|tool_call>call:func{...}<tool_call|>` tool calls."""
+    schema: dict[str, dict] = {}
+    for fn in functions or ():
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        schema[fn.get("name", "")] = props
+    has_delim = _GEMMA4_STR_DELIM in answer
+    found: list[dict] = []
+    pos = 0
+    while (m := _GEMMA4_CALL_RE.search(answer, pos)) is not None:
+        name = m.group(1)
+        brace_idx = m.end() - 1
+        extracted = _extract_balanced_braces(answer, brace_idx, has_delim=has_delim)
+        if extracted is None:
+            pos = m.end()
+            continue
+        body, next_pos = extracted
+        if has_delim:
+            args, _ = _parse_gemma4_delimited_object(body, 0)
+        else:
+            args = _parse_gemma4_stripped_object(body, schema.get(name))
+        found.append({name: args})
+        pos = next_pos
+    return found
 
 
 def _xml_calls(answer: str, functions: list[dict] | None = None) -> list[dict]:
@@ -201,6 +388,10 @@ def calls(answer: str, tool_spec: _models.ToolSpec | None = None,
         xml_found = _xml_calls(answer, functions)
         if xml_found:
             return xml_found
+    if "call:" in answer and "{" in answer:
+        gemma_found = _gemma4_calls(answer, functions)
+        if gemma_found:
+            return gemma_found
     spec = tool_spec or _models.aggregate_tool_spec()
     found, decoder, i = [], json.JSONDecoder(), 0
     while (i := answer.find("{", i)) >= 0:
@@ -242,17 +433,18 @@ def score(row: dict, reply: dict, check=None, tool_spec: _models.ToolSpec | None
     if not reply.get("answered", True) or reply.get("degenerate"):
         return False, "no answer"
     # Decode raw token_ids with skip_special_tokens=False when available so native
-    # tool-call markers (e.g. DSML / special added tokens stripped from reply["response"])
-    # remain intact for tool parsing.
+    # tool-call markers (e.g. DSML / Gemma 4 `<|"|>` / special added tokens stripped from
+    # reply["response"]) remain intact for tool parsing.
     text = reply["response"]
     tids = reply.get("token_ids")
     if tokenizer is not None and tids:
         try:
             raw = tokenizer.decode(tids, skip_special_tokens=False)
             spec = _models.thinking_spec_for_tokenizer(tokenizer)
-            close_pos = max((raw.rfind(tag) + len(tag) for tag in spec.close_tags if tag in raw), default=-1)
-            if close_pos >= 0:
-                raw = raw[close_pos:]
+            if spec is not None:
+                close_pos = max((raw.rfind(tag) + len(tag) for tag in spec.close_tags if tag in raw), default=-1)
+                if close_pos >= 0:
+                    raw = raw[close_pos:]
             if raw.strip():
                 text = raw
         except Exception:

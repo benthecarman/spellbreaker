@@ -62,6 +62,42 @@ def test_calls_xml_takes_precedence_over_json_body_parameter():
     }]
 
 
+def test_calls_read_gemma4_delimited_and_stripped_tool_calls():
+    delimited = (
+        '<|tool_call>call:uber.ride{loc:<|"|>2150 Shattuck Ave, Berkeley, CA<|"|>,time:10,type:<|"|>plus<|"|>}<tool_call|>'
+        '<|tool_call>call:find_movie{location:<|"|>San Diego, CA<|"|>,movie:[<|"|>Tenet<|"|>,<|"|>No Time To Die<|"|>],'
+        'meta:{urgent:true,tags:[<|"|>a,b<|"|>]}}<tool_call|>'
+    )
+    assert bfcl.calls(delimited) == [
+        {"uber.ride": {"loc": "2150 Shattuck Ave, Berkeley, CA", "time": 10, "type": "plus"}},
+        {"find_movie": {
+            "location": "San Diego, CA",
+            "movie": ["Tenet", "No Time To Die"],
+            "meta": {"urgent": True, "tags": ["a,b"]},
+        }},
+    ]
+
+    # Stripped fallback (when special tokens like `<|"|>` were removed from `reply["response"]`).
+    stripped = (
+        "call:uber.ride{loc:2150 Shattuck Ave, Berkeley, CA,time:10,type:plus}"
+        "call:math_toolkit.sum{lower_limit:1,multiples:[3,5],upper_limit:1000}"
+    )
+    functions = [
+        {"name": "uber.ride", "parameters": {"properties": {
+            "loc": {"type": "string"}, "time": {"type": "integer"}, "type": {"type": "string"},
+        }}},
+        {"name": "math_toolkit.sum", "parameters": {"properties": {
+            "lower_limit": {"type": "integer"},
+            "multiples": {"type": "array", "items": {"type": "integer"}},
+            "upper_limit": {"type": "integer"},
+        }}},
+    ]
+    assert bfcl.calls(stripped, functions=functions) == [
+        {"uber.ride": {"loc": "2150 Shattuck Ave, Berkeley, CA", "time": 10, "type": "plus"}},
+        {"math_toolkit.sum": {"lower_limit": 1, "multiples": [3, 5], "upper_limit": 1000}},
+    ]
+
+
 def test_prose_is_no_call():
     assert bfcl.calls("I can't help with that: no function fits {the request}.") == []
     assert bfcl.calls('{"answer": 3}') == []
