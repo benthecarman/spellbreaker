@@ -71,7 +71,7 @@ Keep `models.py` stdlib-only. Add a `ModelFamily` entry in `MODEL_FAMILIES`:
 
 ### 1.7 MMLU (`lm-eval`), Abliteration & Remote Images
 - **`src/spellbreaker/evals/mmlu.py`:** Ensure `lm_eval_think_end_marker` is flipped to `special=False` in `_lm_eval_tokenizer()` for always-reasoning models, `fam.eot_tokens[0]` is passed in `until`, `max_gen_toks` is uncapped, and an in-process `AutoConfig.register(...)` shim is used if vLLM's container `transformers` predates the `model_type`.
-- **`src/spellbreaker/distill/abliterate.py`:** Check `answer_marker`, `trust_remote_code`, `disabled_components` / `component_strength_ranges` (defaults are MLA/DeepSeek-oriented), `--bake-source` (pass decoupled dir to bake 6 shards instead of 29), and single-item judge batches on proxies like Maple.
+- **`src/spellbreaker/distill/abliterate.py`:** Check `answer_marker`, `trust_remote_code`, `disabled_components` / `component_strength_ranges` (defaults are MLA/DeepSeek-oriented), `--bake-source` (pass decoupled dir to bake 6 shards instead of 29), and single-item judge batches for HTTP judge proxies that reject batched arrays.
 - **`src/spellbreaker/remote/modal_driver.py`, `vast.py`, `pyproject.toml`:**
   - Check base Docker image (`vllm/vllm-openai:...`), `KEEP_PINNED`, and `_FALLBACK_STATIC_DEPS` + `pyproject.toml`.
   - Never clobber container-pinned `numpy` / `vllm` / `transformers` (install `bfcl-eval --no-deps`; upgrade `transformers` only for HF training if needed, alongside matching `kernels`).
