@@ -2612,6 +2612,15 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         )
     elif fp8_qat == "auto":
         fp8_qat_spec = targets.detect_fp8_attention_spec(model_path)
+    else:
+        detected_fp8 = targets.detect_fp8_attention_spec(model_path)
+        if detected_fp8 is not None:
+            print(
+                f"[distill/train] NOTE: {Path(model_path).name} stores attention weights in native "
+                f"blockwise FP8 ({detected_fp8}); training with --fp8-qat off will require BF16 "
+                f"promotion + ignored_layers at merge time (pass --fp8-qat auto to keep native FP8).",
+                flush=True,
+            )
 
     with timer.phase("train_loop"):
         summary = train_zerosft_ipo_loop(

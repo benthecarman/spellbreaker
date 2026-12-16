@@ -659,9 +659,13 @@ def test_deepseek_v41_fp8_ste_qat_bit_exact_native_merge_and_warning(tmp_path, c
 
     # 3. Auto native FP8 merge (`keep_fp8=None` picks up `fp8_qat` metadata!)
     merged_fp8 = tmp_path / "merged_fp8"
-    summary = targets.merge_adapter_to_release(qat_adapter, src, merged_fp8, workers=2)
+    summary = targets.merge_adapter_to_release(qat_adapter, src, merged_fp8, workers=2, strict_schema=True)
     assert summary["kept_fp8_tensors"] == 8
     assert summary["promoted_bf16_tensors"] == 0
+    assert summary["schema_diff"]["identical"] is True
+    assert summary["schema_diff"]["dtype_changes_count"] == 0
+    assert summary["schema_diff"]["dropped_keys_count"] == 0
+    assert summary["schema_diff"]["weight_bytes_delta"] == 0
     # config.json and model.safetensors.index.json remain completely untouched (zero ignored_layers!)
     assert json.loads((merged_fp8 / "config.json").read_text()) == json.loads((src / "config.json").read_text())
     assert json.loads((merged_fp8 / "model.safetensors.index.json").read_text()) == json.loads(
@@ -681,13 +685,32 @@ def test_deepseek_v41_fp8_ste_qat_bit_exact_native_merge_and_warning(tmp_path, c
     summary_res = targets.merge_adapter_to_release(qat_adapter, src, merged_fp8, resume=True, workers=2)
     assert summary_res["kept_fp8_tensors"] == 8
 
-    # 4. Non-FP8-QAT BF16 promotion emits a clear serving-kernel warning
+    # 4. Non-FP8-QAT BF16 promotion emits a clear serving-kernel warning, records schema_diff,
+    #    updates index metadata.total_size, and is rejected by strict_schema=True
+    idx_p = src / "model.safetensors.index.json"
+    idx_data = json.loads(idx_p.read_text())
+    idx_data["metadata"] = {"total_size": 100000}
+    idx_p.write_text(json.dumps(idx_data, indent=2))
+
     capsys.readouterr()
     merged_bf16 = tmp_path / "merged_bf16"
-    targets.merge_adapter_to_release(qat_adapter, src, merged_bf16, keep_fp8=False, workers=2)
+    bf16_summary = targets.merge_adapter_to_release(qat_adapter, src, merged_bf16, keep_fp8=False, workers=2)
     out = capsys.readouterr().out
     assert "WARNING: promoted 8 FP8 attention tensors to BF16" in out
     assert "--fp8-qat" in out
+    assert bf16_summary["schema_diff"]["identical"] is False
+    assert bf16_summary["schema_diff"]["dtype_changes_count"] == 8
+    assert bf16_summary["schema_diff"]["dropped_keys_count"] == 8
+    assert bf16_summary["schema_diff"]["weight_bytes_delta"] > 0
+    bf16_idx = json.loads((merged_bf16 / "model.safetensors.index.json").read_text())
+    assert bf16_idx["metadata"]["total_size"] == 100000 + bf16_summary["schema_diff"]["weight_bytes_delta"]
+
+    import pytest
+
+    with pytest.raises(SystemExit, match="strict-schema"):
+        targets.merge_adapter_to_release(
+            qat_adapter, src, tmp_path / "merged_strict_fail", keep_fp8=False, strict_schema=True, workers=2,
+        )
 
 
 def test_train_and_merge_cli_fp8_qat_flags(tmp_path, monkeypatch):
@@ -720,7 +743,6 @@ def test_train_and_merge_cli_fp8_qat_flags(tmp_path, monkeypatch):
         "train", "/models/dsv41",
         "--dataset", str(tmp_path / "ds.json"),
         "--out", str(tmp_path / "out2"),
-        "--fp8-qat", "auto",
     ])
     distill_run.cmd_train(args_auto)
     assert seen_train["fp8_qat"] == "auto"
@@ -729,6 +751,7 @@ def test_train_and_merge_cli_fp8_qat_flags(tmp_path, monkeypatch):
 
     def _fake_merge(specs, src, dst, **kw):
         seen_merge["keep_fp8"] = kw.get("keep_fp8")
+        seen_merge["strict_schema"] = kw.get("strict_schema")
         return {"edited_tensors": 1, "max_rel_delta": 0.01}
 
     monkeypatch.setattr(targets, "merge_adapters_to_release", _fake_merge)
@@ -737,6 +760,7 @@ def test_train_and_merge_cli_fp8_qat_flags(tmp_path, monkeypatch):
         "--onto", str(tmp_path / "rel"),
         "--out", str(tmp_path / "dst"),
         "--keep-fp8",
+        "--strict-schema",
     ])
     distill_run.cmd_merge(m_args)
-    assert seen_merge["keep_fp8"] is True
+    assert seen_merge == {"keep_fp8": True, "strict_schema": True}

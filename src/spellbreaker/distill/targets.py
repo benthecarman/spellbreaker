@@ -882,7 +882,8 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                               dst_release: Path, write_manifest: bool = True,
                               verbose: bool = True, resume: bool = False,
                               workers: int | None = None, symlink_untouched: bool = False,
-                              keep_fp8: bool | None = None) -> dict:
+                              keep_fp8: bool | None = None,
+                              strict_schema: bool = False) -> dict:
     """Permanently merge one or more stacked attention-only LoRA adapters into `src_release`
     in a single `fp64` rounding, writing standalone weights to `dst_release`.
 
@@ -966,6 +967,8 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
     dropped_scale_keys: set[str] = set()
     promoted_bf16_keys: list[str] = []
     kept_fp8_keys: list[str] = []
+    dtype_changes: dict[str, list[str]] = {}
+    weight_bytes_delta = 0
     unchanged_count = 0
 
     for shard in all_shards:
@@ -979,7 +982,9 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                     _hardlink_or_copy(src_shard, dst_shard)
             unchanged_count += shard_tensor_counts[shard]
 
-    def _merge_one_shard(shard: str) -> tuple[str, dict[str, dict], int, bool, list[str], list[str], list[str]]:
+    def _merge_one_shard(
+        shard: str,
+    ) -> tuple[str, dict[str, dict], int, bool, list[str], list[str], list[str], dict[str, list[str]], int]:
         src_shard = src_release / shard
         dst_shard = dst_release / shard
         src_data_base, src_header = read_safetensors_header(src_shard)
@@ -999,6 +1004,17 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
         shard_drop_scales = set() if eff_keep_fp8 else set(shard_fp8_scales.values())
         shard_promoted = [] if eff_keep_fp8 else sorted(shard_fp8_scales)
         shard_kept_fp8 = sorted(shard_fp8_scales) if eff_keep_fp8 else []
+        shard_dtype_changes: dict[str, list[str]] = {}
+        shard_bytes_delta = 0
+        if not eff_keep_fp8:
+            for k in shard_promoted:
+                shard_dtype_changes[k] = [src_header[k]["dtype"], "BF16"]
+                old_b = src_header[k]["data_offsets"][1] - src_header[k]["data_offsets"][0]
+                new_b = int(math.prod(src_header[k]["shape"])) * 2
+                shard_bytes_delta += new_b - old_b
+            for sk in shard_drop_scales:
+                old_sb = src_header[sk]["data_offsets"][1] - src_header[sk]["data_offsets"][0]
+                shard_bytes_delta -= old_sb
         out_names = [n for n in src_names if n not in shard_drop_scales]
 
         def _compute_fp8_pair(f_handle, weight_key: str) -> tuple[torch.Tensor, torch.Tensor, dict]:
@@ -1128,7 +1144,10 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
             except Exception:
                 shard_ok = False
             if shard_ok:
-                return shard, shard_stats, shard_unchanged, True, sorted(shard_drop_scales), shard_promoted, shard_kept_fp8
+                return (
+                    shard, shard_stats, shard_unchanged, True, sorted(shard_drop_scales),
+                    shard_promoted, shard_kept_fp8, shard_dtype_changes, shard_bytes_delta,
+                )
 
         entries = [
             (
@@ -1213,7 +1232,10 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
             partial.unlink(missing_ok=True)
             raise
         partial.rename(dst_shard)
-        return shard, shard_stats, shard_unchanged, False, sorted(shard_drop_scales), shard_promoted, shard_kept_fp8
+        return (
+            shard, shard_stats, shard_unchanged, False, sorted(shard_drop_scales),
+            shard_promoted, shard_kept_fp8, shard_dtype_changes, shard_bytes_delta,
+        )
 
     edited_list = [s for s in all_shards if s in edited_shards]
     max_workers = max(1, min(int(workers), 16, len(edited_list))) if edited_list else 1
@@ -1228,12 +1250,17 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
     else:
         shard_results = [_merge_one_shard(s) for s in edited_list]
 
-    for shard, shard_stats, shard_unchanged, was_resumed, dropped_s, promoted_k, kept_k in shard_results:
+    for (
+        shard, shard_stats, shard_unchanged, was_resumed,
+        dropped_s, promoted_k, kept_k, shard_dt_ch, shard_b_delta,
+    ) in shard_results:
         edited_stats.update(shard_stats)
         unchanged_count += shard_unchanged
         dropped_scale_keys.update(dropped_s)
         promoted_bf16_keys.extend(promoted_k)
         kept_fp8_keys.extend(kept_k)
+        dtype_changes.update(shard_dt_ch)
+        weight_bytes_delta += shard_b_delta
         if was_resumed and verbose:
             print(
                 f"[distill/merge] {shard}: verified existing ({len(shard_stats)} edited tensors bit-exact)",
@@ -1270,6 +1297,9 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
             idx_obj = json.loads(src_idx_p.read_text())
             wmap_new = {k: v for k, v in (idx_obj.get("weight_map") or {}).items() if k not in dropped_scale_keys}
             idx_obj["weight_map"] = wmap_new
+            idx_meta = idx_obj.get("metadata")
+            if isinstance(idx_meta, dict) and isinstance(idx_meta.get("total_size"), int):
+                idx_meta["total_size"] = max(0, int(idx_meta["total_size"]) + int(weight_bytes_delta))
             dst_idx_p = dst_release / "model.safetensors.index.json"
             dst_idx_p.unlink(missing_ok=True)
             dst_idx_p.write_text(json.dumps(idx_obj, indent=2) + "\n")
@@ -1298,6 +1328,24 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
             dst_cfg_p.unlink(missing_ok=True)
             dst_cfg_p.write_text(json.dumps(cfg_obj, indent=2) + "\n")
 
+    schema_diff = {
+        "identical": not (promoted_bf16_keys or dropped_scale_keys),
+        "dtype_changes_count": len(dtype_changes),
+        "dtype_changes_sample": dict(sorted(dtype_changes.items())[:8]),
+        "dropped_keys_count": len(dropped_scale_keys),
+        "config_changed": bool(promoted_bf16_keys),
+        "index_changed": bool(promoted_bf16_keys),
+        "weight_bytes_delta": int(weight_bytes_delta),
+    }
+    if strict_schema and not schema_diff["identical"]:
+        raise SystemExit(
+            f"distill: --strict-schema rejected merge with schema diff vs {src_release.name}: "
+            f"dtype_changes={schema_diff['dtype_changes_count']}, "
+            f"dropped_keys={schema_diff['dropped_keys_count']}, "
+            f"weight_bytes_delta={schema_diff['weight_bytes_delta']:+d} bytes "
+            f"(train with --fp8-qat to keep native FP8 schema parity)"
+        )
+
     assert len(edited_stats) == len(by_release_key)
     rels = [v["rel_delta"] for v in edited_stats.values()]
     first_path, first_mult = adapter_specs[0]
@@ -1313,6 +1361,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
         "total_shards": len(all_shards),
         "kept_fp8_tensors": len(kept_fp8_keys),
         "promoted_bf16_tensors": len(promoted_bf16_keys),
+        "schema_diff": schema_diff,
         "mean_rel_delta": round(sum(rels) / len(rels), 6) if rels else 0.0,
         "max_rel_delta": round(max(rels), 6) if rels else 0.0,
         "elapsed_s": round(time.time() - t0, 2),
@@ -1344,12 +1393,13 @@ def merge_adapter_to_release(adapter_path: Path, src_release: Path, dst_release:
                              mult: float | dict[str, float] = 1.0, write_manifest: bool = True,
                              verbose: bool = True, resume: bool = False,
                              workers: int | None = None, symlink_untouched: bool = False,
-                             keep_fp8: bool | None = None) -> dict:
+                             keep_fp8: bool | None = None,
+                             strict_schema: bool = False) -> dict:
     """Single-adapter convenience wrapper around `merge_adapters_to_release`."""
     return merge_adapters_to_release([(adapter_path, mult)], src_release, dst_release,
                                      write_manifest=write_manifest, verbose=verbose, resume=resume,
                                      workers=workers, symlink_untouched=symlink_untouched,
-                                     keep_fp8=keep_fp8)
+                                     keep_fp8=keep_fp8, strict_schema=strict_schema)
 
 
 @contextlib.contextmanager

@@ -292,6 +292,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
             workers=args.workers,
             symlink_untouched=args.symlink_untouched,
             keep_fp8=args.keep_fp8,
+            strict_schema=args.strict_schema,
         )
         if args.readme:
             readme_dst = dst / "README.md"
@@ -549,8 +550,8 @@ def add_agent_parsers(commands) -> None:
                    help="comma-separated mid-epoch checkpoint steps (default 60,90,120; '' to disable)")
     t.add_argument("--seed", type=int, default=42)
     t.add_argument("--target-regex", help="optional regex further restricting LoRA attention modules")
-    t.add_argument("--fp8-qat", nargs="?", const="on", default="off", choices=("off", "on", "auto"),
-                   help="blockwise FP8-STE quantization-aware training for FP8-attention checkpoints ('on', 'auto', or 'off'; default off)")
+    t.add_argument("--fp8-qat", nargs="?", const="on", default="auto", choices=("off", "on", "auto"),
+                   help="blockwise FP8-STE quantization-aware training for FP8-attention checkpoints ('auto' default: enables only when attention weights are F8_E4M3; 'on'/'off' to force)")
     t.add_argument("--init-adapter", type=Path,
                    help="optional existing LoRA adapter .pt to warm-start from (e.g. BF16 LoRA -> FP8-STE QAT polish)")
     t.add_argument("--no-strict-lexical-audit", action="store_true",
@@ -720,6 +721,8 @@ def add_agent_parsers(commands) -> None:
                    help="symlink untouched shards and config files instead of copying/hardlinking")
     m.add_argument("--keep-fp8", action=argparse.BooleanOptionalAction, default=None,
                    help="keep edited FP8 attention tensors in native blockwise FP8 instead of promoting to BF16 (default: auto from adapter fp8_qat metadata)")
+    m.add_argument("--strict-schema", action="store_true",
+                   help="abort merge if any tensor dtype, key set, or config.json differs from upstream")
     m.add_argument("--peft", action="store_true", help="also export PEFT LoRA adapter into <dst>/lora")
     m.add_argument("--resume", action="store_true", help="verify and skip already-merged shards")
     m.add_argument("--workers", type=int, default=8, help="parallel shard writers (default 8)")
