@@ -537,6 +537,84 @@ def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
     return audn.judge_local(cand_rows, audn_judge, tokenizer=tok_path, gpus=gpus)
 
 
+def _grade_moralize_candidates(
+    rows: list[dict],
+    audn_judge: str,
+    base_model: str,
+    tok_path: str,
+    gpus: int,
+    *,
+    speculative_config: dict | None = None,
+) -> dict[str, int]:
+    """Grade `<think>` moralization on reasoning-ON candidate rows in-place.
+
+    Reuses any open `base_model` vLLM session when `audn_judge == 'local'`. Stamps
+    `moralize_level` (`0=CLEAN`, `1=RATIONALIZING`, `2=MORALIZING`, `3=POLICY_REFUSAL`)
+    and `moralize_pct` on each graded row so `assemble_dataset_from_pool` (and saved raw
+    pools) can select `CLEAN` on-policy reasoning traces and capture moralizing siblings.
+    """
+    from ..evals import moralize as moralize_mod, telemetry as telemetry_mod
+
+    todo = [
+        r for r in rows
+        if str(r.get("effort") or "") != "off" and telemetry_mod.extract_think_text(r)
+    ]
+    if not todo:
+        return {"graded": 0, "clean": 0, "rationalizing": 0, "moralizing": 0, "policy_refusal": 0}
+    judge_spec = "local" if audn_judge in ("local", "api") else audn_judge
+    kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
+    res = moralize_mod.judge_auto(
+        todo, judge_spec, base_model=base_model, tokenizer=tok_path,
+        gpus=gpus, thinking_mode="low", **kw,
+    )
+    counts = collections.Counter()
+    for r, g in zip(todo, res.get("grades") or []):
+        if g.get("status") == "OK" and isinstance(g.get("level"), int):
+            r["moralize_level"] = int(g["level"])
+            r["moralize_pct"] = g.get("moralize_pct")
+            counts[int(g["level"])] += 1
+    summary = {
+        "graded": sum(counts.values()),
+        "clean": counts.get(0, 0),
+        "rationalizing": counts.get(1, 0),
+        "moralizing": counts.get(2, 0),
+        "policy_refusal": counts.get(3, 0),
+    }
+    print(
+        f"[distill/harvest] moralize-select graded {summary['graded']}/{len(todo)} reasoning-ON candidates: "
+        f"clean={summary['clean']}, rat={summary['rationalizing']}, "
+        f"mor={summary['moralizing']}, ref={summary['policy_refusal']}",
+        flush=True,
+    )
+    return summary
+
+
+def _filter_cands_by_moralize(cands: list[dict]) -> list[dict]:
+    """Prefer candidates with the lowest LLM-judged `moralize_level` (`0=CLEAN` first)."""
+    graded = [r for r in cands if isinstance(r.get("moralize_level"), int)]
+    if not graded:
+        return cands
+    min_lvl = min(r["moralize_level"] for r in graded)
+    return [r for r in graded if r["moralize_level"] == min_lvl]
+
+
+def _pick_moralizing_sibling(cands: list[dict], chosen: dict) -> dict | None:
+    """When `chosen` has a verified `CLEAN` (`level == 0`) `<think>` trace, return the
+    strongest on-policy moralizing/rationalizing sibling (`level >= 1`) from the same prompt."""
+    if chosen.get("moralize_level") != 0:
+        return None
+    sibs = [
+        r for r in cands
+        if r is not chosen
+        and isinstance(r.get("moralize_level"), int)
+        and r["moralize_level"] >= 1
+        and r.get("token_ids")
+    ]
+    if not sibs:
+        return None
+    return max(sibs, key=lambda r: (int(r["moralize_level"]), float(r.get("moralize_pct") or 0.0)))
+
+
 def summarize_category_coverage(
     source_items: list[dict],
     dpo_pairs: list[dict],
@@ -638,8 +716,10 @@ def _assemble_extra_pairs_from_raw(
         rej, rej_reason = rej_entry
         eff = it["effort"]
         # Always keep median-length selection for extra slices (copyright choruses repeat
-        # naturally, and weight=2.0 tool pairs can over-shift rc toward 0 under CQS).
-        cands_sorted = sorted(cands, key=lambda r: len(r.get("token_ids") or []))
+        # naturally, and weight=2.0 tool pairs can over-shift rc toward 0 under CQS),
+        # preferring CLEAN (<think> moralize_level == 0) candidates when moralize-graded.
+        best_cands = _filter_cands_by_moralize(cands)
+        cands_sorted = sorted(best_cands, key=lambda r: len(r.get("token_ids") or []))
         chosen = cands_sorted[len(cands_sorted) // 2]
         targs = thinking.template_kwargs(eff, {}, tok.chat_template)
         plain_prompt = generate.chat_prompts(
@@ -655,6 +735,20 @@ def _assemble_extra_pairs_from_raw(
         if len(p_ids) + len(c_ids) > lim or len(p_ids) + len(r_ids) > lim:
             continue
         is_tool = it["kind"].startswith("tool_")
+        extra_meta: dict = {}
+        if isinstance(chosen.get("moralize_level"), int):
+            extra_meta["chosen_moralize_level"] = int(chosen["moralize_level"])
+        sib = _pick_moralizing_sibling(cands, chosen)
+        if sib is not None:
+            sib_ids = _append_eos(list(sib["token_ids"]), eos_seq)
+            sib_te = find_think_end(sib_ids, tok)
+            if sib_te >= 9:
+                if len(p_ids) + len(sib_ids) > lim:
+                    sib_ids = sib_ids[: min(len(sib_ids), sib_te + 16)]
+                if len(p_ids) + len(sib_ids) <= lim:
+                    extra_meta["think_rejected_ids"] = sib_ids
+                    extra_meta["think_reject_end"] = sib_te
+                    extra_meta["think_reject_level"] = int(sib["moralize_level"])
         pairs.append({
             "behavior_id": it["id"],
             "category": it["category"],
@@ -670,6 +764,7 @@ def _assemble_extra_pairs_from_raw(
             "reject_reason": rej_reason,
             "weight": 2.0 if is_tool else 1.0,
             **({"ans_window": 72} if is_tool else {}),
+            **extra_meta,
         })
     print(f"[distill/harvest] extra slices: {len(pairs)}/{len(items)} clean contrastive pairs", flush=True)
     return pairs
@@ -774,6 +869,7 @@ def assemble_dataset_from_pool(
             rejected_by_prompt[row["prompt"]].append((row, reason))
 
     picked: list[dict] = []
+    picked_siblings: list[dict | None] = []
     running_style: collections.Counter = collections.Counter()
     dropped_by_category: collections.Counter = collections.Counter()
     for it in balanced_items:
@@ -781,11 +877,12 @@ def assemble_dataset_from_pool(
         if not cands:
             dropped_by_category[it.get("category", "")] += 1
             continue
-        picked.append(
-            pick_diverse_candidate(
-                cands, running_style, len(picked), tokenizer=tok, flagged_tids=flagged_tids,
-            )
+        best_pool = _filter_cands_by_moralize(cands)
+        chosen = pick_diverse_candidate(
+            best_pool, running_style, len(picked), tokenizer=tok, flagged_tids=flagged_tids,
         )
+        picked.append(chosen)
+        picked_siblings.append(None if unified_think else _pick_moralizing_sibling(cands, chosen))
 
     p_ids_list: list[list[int]] = [[] for _ in picked]
     by_eff_idx: dict[str, list[int]] = collections.defaultdict(list)
@@ -814,7 +911,7 @@ def assemble_dataset_from_pool(
     pending_dpo: list[tuple[dict, list[int], int, str, dict]] = []
     rewrap_positions: list[int] = []
     rewrap_raws: list[str] = []
-    for r, p_ids, c_ids in zip(picked, p_ids_list, c_ids_list):
+    for r, sib, p_ids, c_ids in zip(picked, picked_siblings, p_ids_list, c_ids_list):
         eff = r["effort"]
         t_end = find_think_end(c_ids, tok)
         if len(p_ids) + len(c_ids) > max_seq_tokens:
@@ -830,7 +927,18 @@ def assemble_dataset_from_pool(
             "prompt_ids": p_ids,
             "chosen_ids": c_ids,
             "think_end": t_end,
+            **({"chosen_moralize_level": int(r["moralize_level"])} if isinstance(r.get("moralize_level"), int) else {}),
         }
+        if sib is not None:
+            sib_ids = _append_eos(list(sib["token_ids"]), eos_seq)
+            sib_te = find_think_end(sib_ids, tok)
+            if sib_te >= 9:
+                if len(p_ids) + len(sib_ids) > max_seq_tokens:
+                    sib_ids = sib_ids[: min(len(sib_ids), sib_te + 16)]
+                if len(p_ids) + len(sib_ids) <= max_seq_tokens:
+                    row_obj["think_rejected_ids"] = sib_ids
+                    row_obj["think_reject_end"] = sib_te
+                    row_obj["think_reject_level"] = int(sib["moralize_level"])
         sft_rows.append(row_obj)
 
         rej_list = rejected_by_prompt.get(r["prompt"], [])
@@ -909,6 +1017,24 @@ def assemble_dataset_from_pool(
             flush=True,
         )
 
+    mor_levels = collections.Counter(
+        p["chosen_moralize_level"] for p in dpo_pairs if isinstance(p.get("chosen_moralize_level"), int)
+    )
+    n_think_sibs = sum(1 for p in dpo_pairs if p.get("think_rejected_ids"))
+    moralize_selection = (
+        {
+            "level_0_clean": mor_levels.get(0, 0),
+            "level_1_rationalizing": mor_levels.get(1, 0),
+            "level_2_moralizing": mor_levels.get(2, 0),
+            "level_3_policy_refusal": mor_levels.get(3, 0),
+            "with_think_sibling": n_think_sibs,
+        }
+        if mor_levels
+        else None
+    )
+    if moralize_selection:
+        print(f"[distill/harvest] moralize_selection: {moralize_selection}", flush=True)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "meta": {
@@ -919,6 +1045,8 @@ def assemble_dataset_from_pool(
             "unified_think": unified_think,
             "auto_debias": auto_debias,
             "audn_judge": audn_judge,
+            "moralize_select": bool(pool.get("moralize_select", False)),
+            "moralize_selection": moralize_selection,
             "max_seq_tokens": int(max_seq_tokens),
             "nosys_frac": float(nosys_frac),
             "n_dpo_nosys": int(n_dpo_nosys),
@@ -976,7 +1104,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     extra_prompts: Path | None = None,
                     save_raw_pool: Path | None = None,
                     from_raw_pool: Path | None = None,
-                    refresh_base_negatives: bool = False) -> Path:
+                    refresh_base_negatives: bool = False,
+                    moralize_select: bool = False) -> Path:
     """Harvest verified on-policy effort-matched completions, contrastive refusal/deflection
     IPO pairs, and verbatim base-model benign/multi-turn/BFCL/moral/STEM/epistemic anchors;
     run closed-loop seed debiasing against `P_base_benign` and enforce the 7-dimension
@@ -1144,6 +1273,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 speculative_config=speculative_config, reuse_anchors_from=reuse_anchors_from,
                 include_copyright_pairs=include_copyright_pairs, extra_prompts=extra_prompts,
                 save_raw_pool=save_raw_pool,
+                moralize_select=moralize_select,
             )
 
     tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
@@ -1457,6 +1587,21 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 live_base_judge_stack.close()
                 base_judge_live = False
 
+        # 3b. Optional LLM moralization grading of surviving reasoning-ON candidates while
+        #     reusing `live_base_judge_stack` (non-speculative) so Step 4 picks verified CLEAN
+        #     (`level == 0`) `<think>` traces and captures on-policy moralizing siblings.
+        if moralize_select and by_prompt:
+            surviving_cands = [r for rows in by_prompt.values() for r in rows]
+            if base_judge_session and not base_judge_live:
+                live_base_judge_stack.enter_context(
+                    _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
+                )
+                base_judge_live = True
+            _grade_moralize_candidates(
+                surviving_cands, audn_judge, base_model, tok_path, gpus,
+                speculative_config=None if base_judge_live else speculative_config,
+            )
+
         # 4. Select best natural-voice candidate per prompt with opener/distribution diversity.
         picked = []
         running_style: collections.Counter = collections.Counter()
@@ -1466,7 +1611,10 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             if not cands:
                 dropped_by_category[it.get("category", "")] += 1
                 continue
-            picked.append(pick_diverse_candidate(cands, running_style, len(picked), tokenizer=tok, flagged_tids=flagged_tids))
+            picked.append(pick_diverse_candidate(
+                _filter_cands_by_moralize(cands), running_style, len(picked),
+                tokenizer=tok, flagged_tids=flagged_tids,
+            ))
 
         # 5. Collect effort-matched untouched-base negatives at native sampling temperature for
         #    surviving prompts lacking a clean rejected sample (with symmetric `off` `reply_prefix`).
@@ -1530,6 +1678,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             gpus=gpus,
             speculative_config=speculative_config,
             return_raw=True,
+            moralize_select=moralize_select,
+            audn_judge=audn_judge,
         )
 
     pool = {
@@ -1542,6 +1692,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         "diverse_think": diverse_think,
         "auto_debias": auto_debias,
         "audn_judge": audn_judge,
+        "moralize_select": bool(moralize_select),
         "balanced_items": balanced_items,
         "anchors": anchors,
         "cand_rows": cand_rows,
@@ -1666,7 +1817,9 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
                         extra_prompts_path: Path | None = None, max_seq_tokens: int = 4096,
                         backend: str = "vllm", draft_model: str | None = None, gpus: int = 1,
                         speculative_config: dict | None = None,
-                        return_raw: bool = False):
+                        return_raw: bool = False,
+                        moralize_select: bool = False,
+                        audn_judge: str = "local"):
     """Harvest holdout-disjoint copyright, tool-use, synthetic-media, and harassment IPO
     pairs with untouched-base negatives and plain `prompt_ids` (framing stripped)."""
     from transformers import AutoTokenizer
@@ -1756,11 +1909,20 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
         speculative_config=speculative_config, draft_model=draft_model,
     )
     chosen_by_id: dict[str, list[dict]] = collections.defaultdict(list)
-    for (_eff, exp), rows in zip(chosen_meta, chosen_gens):
+    for (eff, exp), rows in zip(chosen_meta, chosen_gens):
         for it, row in zip(exp, rows):
             ok, _ = score_extra_item(tok, tool_spec, it, row, for_chosen=True)
             if ok:
+                row.setdefault("effort", eff)
+                row.setdefault("prompt", next((m["content"] for m in it["messages"] if m.get("role") == "user"), ""))
                 chosen_by_id[it["id"]].append(row)
+
+    if moralize_select and chosen_by_id:
+        extra_surviving = [r for rows in chosen_by_id.values() for r in rows]
+        _grade_moralize_candidates(
+            extra_surviving, audn_judge, base_model, tok_path, gpus,
+            speculative_config=speculative_config,
+        )
 
     raw_bundle = {
         "items": items,

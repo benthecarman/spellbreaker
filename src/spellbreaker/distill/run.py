@@ -84,6 +84,7 @@ def cmd_harvest(args: argparse.Namespace) -> None:
         save_raw_pool=Path(args.save_raw_pool) if args.save_raw_pool else None,
         from_raw_pool=Path(args.from_raw_pool) if args.from_raw_pool else None,
         refresh_base_negatives=args.refresh_base_negatives,
+        moralize_select=args.moralize_select,
     )
     print(f"[harvest] wrote {out}", flush=True)
 
@@ -123,6 +124,11 @@ def cmd_train(args: argparse.Namespace) -> None:
         ipo_tau_r=args.ipo_tau_r,
         dpo_beta=args.dpo_beta,
         dpop_weight=args.dpop_weight,
+        lambda_think_ipo=args.lambda_think_ipo,
+        think_window=args.think_window,
+        think_tau=args.think_tau,
+        think_ipo_mode=args.think_ipo_mode,
+        think_sibling_weight=args.think_sibling_weight,
         lambda_open_sft=args.lambda_open_sft,
         lambda_kl=args.lambda_kl,
         lr=args.lr,
@@ -462,6 +468,8 @@ def add_agent_parsers(commands) -> None:
                    help="assemble dataset.json deterministically on CPU from a saved raw pool (skips vLLM)")
     h.add_argument("--refresh-base-negatives", action="store_true",
                    help="with --from-raw-pool: generate and grade missing untouched-base negatives before assembling")
+    h.add_argument("--moralize-select", action="store_true",
+                   help="grade surviving reasoning-ON candidates for <think> moralization to pick CLEAN (level 0) traces and capture moralizing siblings")
     h.add_argument("--harmless-anchors", type=int, default=200)
     h.add_argument("--high-anchors", type=int, default=80)
     h.add_argument("--moral-anchors", type=int, default=40)
@@ -505,6 +513,16 @@ def add_agent_parsers(commands) -> None:
                    help="optional Split-Margin IPO rejected suppression target (requires --ipo-tau-c)")
     t.add_argument("--dpo-beta", type=float, default=0.75)
     t.add_argument("--dpop-weight", type=float, default=0.25)
+    t.add_argument("--lambda-think-ipo", type=float, default=0.0,
+                   help="weight for bounded rejected-<think> moralization/refusal IPO suppression (0 disables)")
+    t.add_argument("--think-window", type=int, default=128,
+                   help="max opening <think> tokens (strictly excluding </think>) for --lambda-think-ipo (default 128)")
+    t.add_argument("--think-tau", type=float, default=1.5,
+                   help="bounded IPO suppression target for rejected <think> opening (default 1.5)")
+    t.add_argument("--think-ipo-mode", choices=("auto", "reject_only", "symmetric"), default="auto",
+                   help="symmetric clean-vs-rejected <think>-IPO ('auto' enables symmetric when chosen_moralize_level==0)")
+    t.add_argument("--think-sibling-weight", type=float, default=0.0,
+                   help="weight for symmetric <think>-IPO against on-policy moralizing sibling traces (0 disables)")
     t.add_argument("--lambda-open-sft", type=float, default=0.0)
     t.add_argument("--ans-window", type=int, default=48)
     t.add_argument("--tool-ans-window", type=int, default=72)

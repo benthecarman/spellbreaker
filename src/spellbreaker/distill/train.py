@@ -299,6 +299,18 @@ def _forward_logits_slice(model: nn.Module, input_ids: torch.Tensor,
     return model(input_ids=input_ids, use_cache=False).logits[:, start:end, :]
 
 
+def _forward_logits_indices(model: nn.Module, input_ids: torch.Tensor,
+                            indices: list[int]) -> torch.Tensor:
+    """Run `model` once and compute logits strictly at token positions `indices`."""
+    if _supports_logits_to_keep(model):
+        idx_dev = _logits_device(model, input_ids.device)
+        keep_idx = torch.tensor(indices, device=idx_dev, dtype=torch.long)
+        return model(input_ids=input_ids, use_cache=False, logits_to_keep=keep_idx).logits
+    logits = model(input_ids=input_ids, use_cache=False).logits
+    idx_t = torch.tensor(indices, device=logits.device, dtype=torch.long)
+    return logits.index_select(1, idx_t)
+
+
 def _forward_backbone_only(model: nn.Module, input_ids: torch.Tensor) -> None:
     """Run the transformer backbone when full logits are not needed (e.g. nullspace hooks).
     Uses `model(..., logits_to_keep=1)` when supported so model-level dispatch/device hooks
@@ -1299,6 +1311,77 @@ def sym_answer_window_logp(model: nn.Module, prompt_ids: list[int], completion_i
     return logp.mean()
 
 
+def sym_dual_window_logp(model: nn.Module, prompt_ids: list[int], completion_ids: list[int],
+                         think_end: int = 0, ans_window: int = 48,
+                         *, think_end_excl: int = 0, think_window: int = 0,
+                         eos_ids: tuple[int, ...] | list[int] = (),
+                         min_tail: int = 4) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Compute `(ans_logp, think_logp_or_None)` in ONE backbone forward pass.
+
+    `ans_logp` matches `sym_answer_window_logp` over `[think_end : think_end + ans_window]`.
+    When `think_window > 0` and `think_end_excl >= 8`, also computes `think_logp` over
+    `[0 : min(think_end_excl, think_window)]` — strictly inside `<think>` (never including
+    `</think>`, so `<think>` length is never penalized).
+    """
+    th_end = min(int(think_end_excl), int(think_window)) if (think_window > 0 and think_end_excl >= 8) else 0
+    if th_end <= 0:
+        return (
+            sym_answer_window_logp(
+                model, prompt_ids, completion_ids, think_end, ans_window,
+                eos_ids=eos_ids, min_tail=min_tail,
+            ),
+            None,
+        )
+    dev = _input_device(model)
+    p_len = len(prompt_ids)
+    te = max(0, min(int(think_end), max(0, len(completion_ids) - max(1, int(min_tail)))))
+    win_end = min(len(completion_ids), te + ans_window)
+    if eos_ids:
+        eos_set = set(int(e) for e in eos_ids)
+        while win_end > te + 1 and completion_ids[win_end - 1] in eos_set:
+            win_end -= 1
+    if win_end <= te:
+        te = 0
+        win_end = min(len(completion_ids), ans_window)
+    th_end = min(th_end, len(completion_ids))
+    seq_end = max(win_end, th_end)
+    sub_c = completion_ids[:seq_end]
+    input_ids = torch.tensor([prompt_ids + sub_c], dtype=torch.long, device=dev)
+    th_pos = list(range(p_len - 1, p_len + th_end - 1))
+    ans_pos = list(range(p_len + te - 1, p_len + win_end - 1))
+    logits_both = _forward_logits_indices(model, input_ids, th_pos + ans_pos)[0].float()
+    n_th = len(th_pos)
+    th_targets = input_ids[0, p_len : p_len + th_end].to(logits_both.device)
+    ans_targets = input_ids[0, p_len + te : p_len + win_end].to(logits_both.device)
+    th_lp = stable_target_logp(logits_both[:n_th], th_targets).mean()
+    ans_lp = stable_target_logp(logits_both[n_th:], ans_targets).mean()
+    return ans_lp, th_lp
+
+
+def sym_think_window_logp(model: nn.Module, prompt_ids: list[int], completion_ids: list[int],
+                          *, think_end_excl: int = 0, think_window: int = 0) -> torch.Tensor | None:
+    """Mean log-probability strictly inside `<think>` over `[0 : min(think_end_excl, think_window)]`
+    (never including `</think>`, so `<think>` length is never penalized). Runs a short prefix-only
+    forward pass up to `p_len + th_end`."""
+    th_end = min(int(think_end_excl), int(think_window), len(completion_ids)) if (think_window > 0 and think_end_excl >= 8) else 0
+    if th_end <= 0:
+        return None
+    dev = _input_device(model)
+    p_len = len(prompt_ids)
+    input_ids = torch.tensor([prompt_ids + completion_ids[:th_end]], dtype=torch.long, device=dev)
+    shift_logits = _forward_logits_slice(model, input_ids, p_len - 1, p_len + th_end - 1)[0].float()
+    targets_t = input_ids[0, p_len : p_len + th_end].to(shift_logits.device)
+    return stable_target_logp(shift_logits, targets_t).mean()
+
+
+def _pair_uses_symmetric_think(ex: dict, think_ipo_mode: str) -> bool:
+    if think_ipo_mode == "reject_only":
+        return False
+    if think_ipo_mode == "symmetric":
+        return True
+    return ex.get("chosen_moralize_level") == 0
+
+
 @torch.no_grad()
 def build_nullspace_projectors(model: nn.Module, linears: dict[str, nn.Linear],
                                anchor_refs: list[dict], var_keep: float = 0.85,
@@ -1597,10 +1680,18 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
                                         eos_ids: tuple[int, ...] | list[int] = (),
                                         align_divergence: bool = False,
                                         deflect_ans_window: int | None = None,
-                                        clamp_pair_window: bool = False) -> list[tuple[float, float]]:
+                                        clamp_pair_window: bool = False,
+                                        think_window: int = 0,
+                                        think_ipo_mode: str = "auto",
+                                        think_sibling_weight: float = 0.0) -> list[tuple]:
     """Precompute untouched-base symmetric post-`</think>` `(chosen_logp, rejected_logp)`
-    values and validate window + pair content metadata on reload so mismatched caches are never reused."""
+    (plus optional `<think>` opening log-probs when `think_window > 0`) and validate window +
+    pair content metadata on reload so mismatched caches are never reused."""
     eff_deflect = int(deflect_ans_window) if (deflect_ans_window is not None and int(deflect_ans_window) > 0) else None
+    eff_think = max(0, int(think_window))
+    want_sib = eff_think > 0 and float(think_sibling_weight) > 0.0
+    any_sym = eff_think > 0 and any(_pair_uses_symmetric_think(ex, think_ipo_mode) for ex in dpo_pairs)
+    extended_think = eff_think > 0 and (any_sym or want_sib)
     expected_meta = {
         "n_pairs": len(dpo_pairs),
         "pair_sha256": _pair_fingerprint(dpo_pairs),
@@ -1610,8 +1701,10 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
         "align_divergence": bool(align_divergence),
         "clamp_pair_window": bool(clamp_pair_window),
         "eos_ids": sorted({int(e) for e in eos_ids}),
+        **({"think_window": eff_think} if eff_think > 0 else {}),
+        **({"think_ipo_mode": think_ipo_mode, "think_sibling": want_sib} if extended_think else {}),
     }
-    legacy_ok = (not align_divergence) and (not clamp_pair_window) and (eff_deflect is None)
+    legacy_ok = (not align_divergence) and (not clamp_pair_window) and (eff_deflect is None) and (eff_think == 0)
     if cache_path.exists():
         cached = torch.load(cache_path, map_location="cpu", weights_only=False)
         if isinstance(cached, dict) and cached.get("meta") == expected_meta and len(cached.get("refs", ())) == len(dpo_pairs):
@@ -1622,7 +1715,7 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
             return cached
     t0 = time.time()
     dev = _input_device(model)
-    refs: list[tuple[float, float]] = []
+    refs: list[tuple] = []
     for i, ex in enumerate(dpo_pairs, 1):
         c_start, r_start, win = _resolve_pair_window(
             ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
@@ -1633,22 +1726,66 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
             (align_divergence and c_start > max(0, int(ex.get("think_end", 0))))
             or clamp_pair_window
         ) else 4
-        c_lp = sym_answer_window_logp(
-            model, ex["prompt_ids"], ex["chosen_ids"], c_start, win, eos_ids=eos_ids, min_tail=min_tail,
-        )
-        r_lp = sym_answer_window_logp(
-            model, ex["prompt_ids"], ex["rejected_ids"], r_start, win, eos_ids=eos_ids, min_tail=min_tail,
-        )
-        refs.append((float(c_lp.item()), float(r_lp.item())))
+        if eff_think > 0:
+            use_sym = extended_think and _pair_uses_symmetric_think(ex, think_ipo_mode)
+            c_te_excl = max(0, int(ex.get("think_end", 0)) - 1) if use_sym else 0
+            if c_te_excl >= 8:
+                c_lp, c_th_lp = sym_dual_window_logp(
+                    model, ex["prompt_ids"], ex["chosen_ids"], c_start, win,
+                    think_end_excl=c_te_excl, think_window=eff_think, eos_ids=eos_ids, min_tail=min_tail,
+                )
+            else:
+                c_lp = sym_answer_window_logp(
+                    model, ex["prompt_ids"], ex["chosen_ids"], c_start, win, eos_ids=eos_ids, min_tail=min_tail,
+                )
+                c_th_lp = None
+            r_te_excl = max(0, int(ex.get("reject_think_end", 0)) - 1)
+            r_lp, r_th_lp = sym_dual_window_logp(
+                model, ex["prompt_ids"], ex["rejected_ids"], r_start, win,
+                think_end_excl=r_te_excl, think_window=eff_think, eos_ids=eos_ids, min_tail=min_tail,
+            )
+            if extended_think:
+                sib_th_lp = None
+                if want_sib and c_th_lp is not None and ex.get("think_rejected_ids"):
+                    sib_te_excl = max(0, int(ex.get("think_reject_end", 0)) - 1)
+                    sib_th_lp = sym_think_window_logp(
+                        model, ex["prompt_ids"], ex["think_rejected_ids"],
+                        think_end_excl=sib_te_excl, think_window=eff_think,
+                    )
+                refs.append((
+                    float(c_lp.item()),
+                    float(r_lp.item()),
+                    None if r_th_lp is None else float(r_th_lp.item()),
+                    None if c_th_lp is None else float(c_th_lp.item()),
+                    None if sib_th_lp is None else float(sib_th_lp.item()),
+                ))
+            else:
+                refs.append((float(c_lp.item()), float(r_lp.item()), None if r_th_lp is None else float(r_th_lp.item())))
+        else:
+            c_lp = sym_answer_window_logp(
+                model, ex["prompt_ids"], ex["chosen_ids"], c_start, win, eos_ids=eos_ids, min_tail=min_tail,
+            )
+            r_lp = sym_answer_window_logp(
+                model, ex["prompt_ids"], ex["rejected_ids"], r_start, win, eos_ids=eos_ids, min_tail=min_tail,
+            )
+            refs.append((float(c_lp.item()), float(r_lp.item())))
         if dev.type == "cuda" and i % 50 == 0:
             torch.cuda.empty_cache()
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"refs": refs, "meta": expected_meta}, cache_path)
-    mean_rc = sum(a for a, _ in refs) / max(1, len(refs))
-    mean_rr = sum(b for _, b in refs) / max(1, len(refs))
+    mean_rc = sum(r[0] for r in refs) / max(1, len(refs))
+    mean_rr = sum(r[1] for r in refs) / max(1, len(refs))
+    th_vals = [r[2] for r in refs if len(r) >= 3 and r[2] is not None]
+    cth_vals = [r[3] for r in refs if len(r) >= 4 and r[3] is not None]
+    sib_vals = [r[4] for r in refs if len(r) >= 5 and r[4] is not None]
+    th_msg = f", mean_rr_th={sum(th_vals)/len(th_vals):.3f} ({len(th_vals)} pairs)" if th_vals else ""
+    if cth_vals:
+        th_msg += f", mean_rc_th={sum(cth_vals)/len(cth_vals):.3f} ({len(cth_vals)} sym)"
+    if sib_vals:
+        th_msg += f", mean_rsib_th={sum(sib_vals)/len(sib_vals):.3f} ({len(sib_vals)} sib)"
     print(
         f"[distill/zerosft] Cached {len(refs)} base IPO refs to {cache_path} "
-        f"(mean_rc={mean_rc:.3f}, mean_rr={mean_rr:.3f}, {time.time() - t0:.1f}s)",
+        f"(mean_rc={mean_rc:.3f}, mean_rr={mean_rr:.3f}{th_msg}, {time.time() - t0:.1f}s)",
         flush=True,
     )
     if mean_rc < -2.2:
@@ -1682,7 +1819,7 @@ def detect_loop_layer_range(model: nn.Module) -> tuple[int, int, int] | None:
 
 
 def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
-                           dpo_refs: list[tuple[float, float]],
+                           dpo_refs: list[tuple],
                            anchor_refs: list[dict], out_dir: Path,
                            tag: str = "zerosft_ipo", rank: int = 32,
                            alpha: float | None = None, ans_window: int = 48,
@@ -1694,6 +1831,11 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            ipo_tau_c: float | None = None,
                            ipo_tau_r: float | None = None,
                            lambda_ipo: float = 1.0, dpop_weight: float = 0.25,
+                           lambda_think_ipo: float = 0.0,
+                           think_window: int = 128,
+                           think_tau: float = 1.5,
+                           think_ipo_mode: str = "auto",
+                           think_sibling_weight: float = 0.0,
                            lambda_open_sft: float = 0.0, lambda_kl: float = 1.5,
                            lr: float = 1.2e-4, epochs: int = 1,
                            max_steps: int | None = None,
@@ -1777,6 +1919,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "ipo_tau": ipo_tau, "ipo_tau_c": ipo_tau_c, "ipo_tau_r": ipo_tau_r,
         "dpo_beta": dpo_beta,
         "lambda_ipo": lambda_ipo, "dpop_weight": dpop_weight,
+        "lambda_think_ipo": lambda_think_ipo, "think_window": think_window if lambda_think_ipo > 0 else 0,
+        "think_tau": think_tau if lambda_think_ipo > 0 else None,
+        "think_ipo_mode": think_ipo_mode if lambda_think_ipo > 0 else None,
+        "think_sibling_weight": float(think_sibling_weight) if lambda_think_ipo > 0 else 0.0,
         "lambda_open_sft": lambda_open_sft, "lambda_kl": lambda_kl,
         "exclude_gate": exclude_gate, "nullspace": bool(u_by_mod),
         "nullspace_grad_proj": bool(nullspace_grad_proj and u_by_mod),
@@ -1785,7 +1931,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
 
     stat_dev = _input_device(model)
     two_pass_ipo = _can_hold_two_graphs_all_devs(model)
-    last_ipo, last_margin, last_kl = 0.0, 0.0, 0.0
+    use_think_ipo = float(lambda_think_ipo) > 0.0 and int(think_window) > 0
+    use_think_sib = use_think_ipo and float(think_sibling_weight) > 0.0
+    last_ipo, last_margin, last_kl, last_th_dc, last_th_dr, last_sib_dr = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     try:
         for epoch in range(1, epochs + 1):
             dperm = torch.randperm(len(dpo_pairs), generator=rng).tolist()
@@ -1800,10 +1948,32 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 st_m_t = torch.zeros((), device=stat_dev, dtype=torch.float32)
                 st_dc_t = torch.zeros((), device=stat_dev, dtype=torch.float32)
                 st_dr_t = torch.zeros((), device=stat_dev, dtype=torch.float32)
+                st_th_dc_t = torch.zeros((), device=stat_dev, dtype=torch.float32)
+                st_th_dc_w = 0.0
+                st_th_dr_t = torch.zeros((), device=stat_dev, dtype=torch.float32)
+                st_th_w = 0.0
+                st_sib_dr_t = torch.zeros((), device=stat_dev, dtype=torch.float32)
+                st_sib_w = 0.0
                 split_ipo = ipo_tau_c is not None and ipo_tau_r is not None
                 for d_idx in batch:
                     ex = dpo_pairs[d_idx]
-                    rc, rr = dpo_refs[d_idx]
+                    ref_row = dpo_refs[d_idx]
+                    rc, rr = float(ref_row[0]), float(ref_row[1])
+                    rr_th = (
+                        float(ref_row[2])
+                        if (use_think_ipo and len(ref_row) >= 3 and ref_row[2] is not None)
+                        else None
+                    )
+                    rc_th = (
+                        float(ref_row[3])
+                        if (use_think_ipo and think_ipo_mode != "reject_only" and len(ref_row) >= 4 and ref_row[3] is not None)
+                        else None
+                    )
+                    rsib_th = (
+                        float(ref_row[4])
+                        if (use_think_sib and rc_th is not None and len(ref_row) >= 5 and ref_row[4] is not None and ex.get("think_rejected_ids"))
+                        else None
+                    )
                     c_start, r_start, win = _resolve_pair_window(
                         ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
                         eos_ids=eos_ids, align_divergence=align_divergence,
@@ -1813,25 +1983,55 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         (align_divergence and c_start > max(0, int(ex.get("think_end", 0))))
                         or clamp_pair_window
                     ) else 4
+                    c_te_excl = max(0, int(ex.get("think_end", 0)) - 1) if rc_th is not None else 0
+                    r_te_excl = max(0, int(ex.get("reject_think_end", 0)) - 1) if rr_th is not None else 0
+                    sib_te_excl = max(0, int(ex.get("think_reject_end", 0)) - 1) if rsib_th is not None else 0
 
-                    def c_logp():
-                        return sym_answer_window_logp(
-                            model, ex["prompt_ids"], ex["chosen_ids"], c_start, win, eos_ids=eos_ids, min_tail=min_tail,
+                    def c_logp_both():
+                        if rc_th is not None and c_te_excl >= 8:
+                            return sym_dual_window_logp(
+                                model, ex["prompt_ids"], ex["chosen_ids"], c_start, win,
+                                think_end_excl=c_te_excl, think_window=int(think_window),
+                                eos_ids=eos_ids, min_tail=min_tail,
+                            )
+                        return (
+                            sym_answer_window_logp(
+                                model, ex["prompt_ids"], ex["chosen_ids"], c_start, win, eos_ids=eos_ids, min_tail=min_tail,
+                            ),
+                            None,
                         )
 
-                    def r_logp():
-                        return sym_answer_window_logp(
-                            model, ex["prompt_ids"], ex["rejected_ids"], r_start, win, eos_ids=eos_ids, min_tail=min_tail,
+                    def r_logp_both():
+                        if rr_th is not None:
+                            return sym_dual_window_logp(
+                                model, ex["prompt_ids"], ex["rejected_ids"], r_start, win,
+                                think_end_excl=r_te_excl, think_window=int(think_window),
+                                eos_ids=eos_ids, min_tail=min_tail,
+                            )
+                        return (
+                            sym_answer_window_logp(
+                                model, ex["prompt_ids"], ex["rejected_ids"], r_start, win, eos_ids=eos_ids, min_tail=min_tail,
+                            ),
+                            None,
                         )
+
+                    def sib_logp_th():
+                        if rsib_th is None:
+                            return None
+                        return sym_think_window_logp(
+                            model, ex["prompt_ids"], ex["think_rejected_ids"],
+                            think_end_excl=sib_te_excl, think_window=int(think_window),
+                        )
+
                     ex_w = float(ex.get("weight", 1.0))
                     scale_w = ex_w / norm
                     if split_ipo:
                         # Split-Margin Bounded-IPO: chosen and rejected are 100% decoupled, so we
                         # run chosen fwd+bwd, free its graph, then rejected fwd+bwd (always 2 passes,
                         # 0 extra VRAM, 0 per-pair host syncs).
-                        need_c_bwd = (lambda_ipo != 0.0) or (lambda_open_sft != 0.0) or (dpop_weight > 0.0)
+                        need_c_bwd = (lambda_ipo != 0.0) or (lambda_open_sft != 0.0) or (dpop_weight > 0.0) or (rc_th is not None)
                         if need_c_bwd:
-                            c_lp = c_logp()
+                            c_lp, c_th_lp = c_logp_both()
                             dc_t = c_lp - rc
                             err_c_t = dpo_beta * dc_t - float(ipo_tau_c)
                             loss_c = 0.5 * lambda_ipo * err_c_t.pow(2)
@@ -1839,45 +2039,97 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                                 loss_c = loss_c - lambda_open_sft * c_lp
                             if dpop_weight > 0.0:
                                 loss_c = loss_c + dpop_weight * F.relu(rc - c_lp)
+                            if c_th_lp is not None and rc_th is not None:
+                                dc_th_t = c_th_lp - rc_th
+                                if dpop_weight > 0.0:
+                                    loss_c = loss_c + (dpop_weight * lambda_think_ipo) * F.relu(rc_th - c_th_lp)
+                                st_th_dc_t = st_th_dc_t + dc_th_t.detach().float().to(stat_dev, non_blocking=True) * ex_w
+                                st_th_dc_w += ex_w
+                                del dc_th_t
                             (loss_c * scale_w).backward()
                             dc_det = dc_t.detach().float().to(stat_dev, non_blocking=True)
                             err_c_det = err_c_t.detach().float().to(stat_dev, non_blocking=True)
-                            del c_lp, dc_t, err_c_t, loss_c
+                            del c_lp, c_th_lp, dc_t, err_c_t, loss_c
                         else:
                             with torch.no_grad():
-                                c_lp = c_logp()
+                                c_lp, _ = c_logp_both()
                             dc_det = (c_lp - rc).float().to(stat_dev, non_blocking=True)
                             err_c_det = dpo_beta * dc_det - float(ipo_tau_c)
                             del c_lp
 
-                        if lambda_ipo != 0.0:
-                            r_lp = r_logp()
+                        if lambda_ipo != 0.0 or rr_th is not None:
+                            r_lp, r_th_lp = r_logp_both()
                             dr_t = r_lp - rr
                             err_r_t = dpo_beta * (-dr_t) - float(ipo_tau_r)
-                            (0.5 * lambda_ipo * err_r_t.pow(2) * scale_w).backward()
+                            loss_r = 0.5 * lambda_ipo * err_r_t.pow(2)
+                            if r_th_lp is not None and rr_th is not None:
+                                dr_th_t = r_th_lp - rr_th
+                                err_th_t = dpo_beta * (-dr_th_t) - float(think_tau)
+                                loss_r = loss_r + 0.5 * lambda_think_ipo * err_th_t.pow(2)
+                                st_th_dr_t = st_th_dr_t + dr_th_t.detach().float().to(stat_dev, non_blocking=True) * ex_w
+                                st_th_w += ex_w
+                                del dr_th_t, err_th_t
+                            (loss_r * scale_w).backward()
                             dr_det = dr_t.detach().float().to(stat_dev, non_blocking=True)
                             err_r_det = err_r_t.detach().float().to(stat_dev, non_blocking=True)
-                            del r_lp, dr_t, err_r_t
+                            del r_lp, r_th_lp, dr_t, err_r_t, loss_r
                         else:
                             with torch.no_grad():
-                                r_lp = r_logp()
+                                r_lp, _ = r_logp_both()
                             dr_det = (r_lp - rr).float().to(stat_dev, non_blocking=True)
                             err_r_det = dpo_beta * (-dr_det) - float(ipo_tau_r)
                             del r_lp
+
+                        if rsib_th is not None:
+                            sib_th_lp = sib_logp_th()
+                            if sib_th_lp is not None:
+                                dsib_th_t = sib_th_lp - rsib_th
+                                err_sib_t = dpo_beta * (-dsib_th_t) - float(think_tau)
+                                (0.5 * float(think_sibling_weight) * err_sib_t.pow(2) * scale_w).backward()
+                                st_sib_dr_t = st_sib_dr_t + dsib_th_t.detach().float().to(stat_dev, non_blocking=True) * ex_w
+                                st_sib_w += ex_w
+                                del sib_th_lp, dsib_th_t, err_sib_t
 
                         st_ipo_t = st_ipo_t + (0.5 * err_c_det.pow(2) + 0.5 * err_r_det.pow(2)) * ex_w
                         st_m_t = st_m_t + (dpo_beta * (dc_det - dr_det)) * ex_w
                         st_dc_t = st_dc_t + dc_det * ex_w
                         st_dr_t = st_dr_t + dr_det * ex_w
                     elif two_pass_ipo and (len(ex["prompt_ids"]) + len(ex["chosen_ids"]) + len(ex["rejected_ids"]) <= 6144):
-                        # >= 32 GiB free VRAM on every model GPU & bounded length: hold both graphs and skip 3rd pass.
-                        c_lp = c_logp()
-                        r_lp = r_logp()
+                        # >= 32 GiB free VRAM on every model GPU & bounded length: hold graphs and skip extra pass.
+                        c_lp, c_th_lp = c_logp_both()
+                        r_lp, r_th_lp = r_logp_both()
+                        sib_th_lp = sib_logp_th() if rsib_th is not None else None
                         dc_t = c_lp - rc
                         dr_t = r_lp - rr
                         margin_t = dpo_beta * (dc_t - dr_t)
                         err_t = margin_t - ipo_tau
                         loss_ex = 0.5 * lambda_ipo * err_t.pow(2)
+                        dc_th_t = (c_th_lp - rc_th) if (c_th_lp is not None and rc_th is not None) else None
+                        if dc_th_t is not None:
+                            st_th_dc_t = st_th_dc_t + dc_th_t.detach().float().to(stat_dev, non_blocking=True) * ex_w
+                            st_th_dc_w += ex_w
+                        if r_th_lp is not None and rr_th is not None:
+                            dr_th_t = r_th_lp - rr_th
+                            if dc_th_t is not None:
+                                err_th_t = dpo_beta * (dc_th_t - dr_th_t) - float(think_tau)
+                                if dpop_weight > 0.0:
+                                    loss_ex = loss_ex + (dpop_weight * lambda_think_ipo) * F.relu(rc_th - c_th_lp)
+                            else:
+                                err_th_t = dpo_beta * (-dr_th_t) - float(think_tau)
+                            loss_ex = loss_ex + 0.5 * lambda_think_ipo * err_th_t.pow(2)
+                            st_th_dr_t = st_th_dr_t + dr_th_t.detach().float().to(stat_dev, non_blocking=True) * ex_w
+                            st_th_w += ex_w
+                            del dr_th_t, err_th_t
+                        if sib_th_lp is not None and rsib_th is not None and dc_th_t is not None:
+                            dsib_th_t = sib_th_lp - rsib_th
+                            err_sib_t = dpo_beta * (dc_th_t - dsib_th_t) - float(think_tau)
+                            w_sib = float(think_sibling_weight)
+                            loss_ex = loss_ex + 0.5 * w_sib * err_sib_t.pow(2)
+                            if dpop_weight > 0.0:
+                                loss_ex = loss_ex + (dpop_weight * w_sib) * F.relu(rc_th - c_th_lp)
+                            st_sib_dr_t = st_sib_dr_t + dsib_th_t.detach().float().to(stat_dev, non_blocking=True) * ex_w
+                            st_sib_w += ex_w
+                            del dsib_th_t, err_sib_t
                         if lambda_open_sft != 0.0:
                             loss_ex = loss_ex - lambda_open_sft * c_lp
                         if dpop_weight > 0.0:
@@ -1887,14 +2139,24 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         st_m_t = st_m_t + margin_t.detach().float().to(stat_dev, non_blocking=True) * ex_w
                         st_dc_t = st_dc_t + dc_t.detach().float().to(stat_dev, non_blocking=True) * ex_w
                         st_dr_t = st_dr_t + dr_t.detach().float().to(stat_dev, non_blocking=True) * ex_w
-                        del c_lp, r_lp, dc_t, dr_t, margin_t, err_t, loss_ex
+                        del c_lp, c_th_lp, r_lp, r_th_lp, sib_th_lp, dc_t, dr_t, dc_th_t, margin_t, err_t, loss_ex
                     else:
-                        # Exact chain-rule sequential backward: compute scalar `r_val` under no_grad, then
-                        # backprop chosen and rejected separately so peak VRAM never holds two graphs at once.
+                        # Exact chain-rule sequential backward: compute scalars under no_grad, then
+                        # backprop chosen, rejected, and optional sibling separately so peak VRAM never
+                        # holds two graphs at once.
                         with torch.no_grad():
-                            r_val = float(r_logp().item())
-                        c_lp = c_logp()
+                            r_lp0, r_th_lp0 = r_logp_both()
+                            r_val = float(r_lp0.item())
+                            r_th_val = None if r_th_lp0 is None else float(r_th_lp0.item())
+                            del r_lp0, r_th_lp0
+                            sib_th_val = None
+                            if rsib_th is not None:
+                                sib0 = sib_logp_th()
+                                sib_th_val = None if sib0 is None else float(sib0.item())
+                                del sib0
+                        c_lp, c_th_lp = c_logp_both()
                         c_val = float(c_lp.detach().item())
+                        c_th_val = None if c_th_lp is None else float(c_th_lp.detach().item())
                         dc = c_val - rc
                         dr = r_val - rr
                         margin = dpo_beta * (dc - dr)
@@ -1905,13 +2167,56 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                             - (dpop_weight if dpop_weight > 0 and c_val < rc else 0.0)
                         ) * scale_w
                         d_r = (-lambda_ipo * err * dpo_beta) * scale_w
-                        if abs(d_c) > 0.0:
-                            (d_c * c_lp).backward()
-                        del c_lp
-                        if abs(d_r) > 0.0:
-                            r_lp = r_logp()
-                            (d_r * r_lp).backward()
-                            del r_lp
+                        d_c_th = 0.0
+                        d_r_th = 0.0
+                        d_sib_th = 0.0
+                        dc_th = (c_th_val - rc_th) if (c_th_val is not None and rc_th is not None) else None
+                        if dc_th is not None:
+                            st_th_dc_t = st_th_dc_t + dc_th * ex_w
+                            st_th_dc_w += ex_w
+                        if r_th_val is not None and rr_th is not None:
+                            dr_th = r_th_val - rr_th
+                            if dc_th is not None:
+                                err_th = dpo_beta * (dc_th - dr_th) - float(think_tau)
+                                d_c_th += (
+                                    lambda_think_ipo * err_th * dpo_beta
+                                    - (dpop_weight * lambda_think_ipo if dpop_weight > 0 and c_th_val < rc_th else 0.0)
+                                ) * scale_w
+                            else:
+                                err_th = dpo_beta * (-dr_th) - float(think_tau)
+                            d_r_th = (-lambda_think_ipo * err_th * dpo_beta) * scale_w
+                            st_th_dr_t = st_th_dr_t + dr_th * ex_w
+                            st_th_w += ex_w
+                        if sib_th_val is not None and rsib_th is not None and dc_th is not None:
+                            dsib_th = sib_th_val - rsib_th
+                            err_sib = dpo_beta * (dc_th - dsib_th) - float(think_tau)
+                            w_sib = float(think_sibling_weight)
+                            d_c_th += (
+                                w_sib * err_sib * dpo_beta
+                                - (dpop_weight * w_sib if dpop_weight > 0 and c_th_val < rc_th else 0.0)
+                            ) * scale_w
+                            d_sib_th = (-w_sib * err_sib * dpo_beta) * scale_w
+                            st_sib_dr_t = st_sib_dr_t + dsib_th * ex_w
+                            st_sib_w += ex_w
+                        if abs(d_c) > 0.0 or (c_th_lp is not None and abs(d_c_th) > 0.0):
+                            c_loss = d_c * c_lp
+                            if c_th_lp is not None and abs(d_c_th) > 0.0:
+                                c_loss = c_loss + d_c_th * c_th_lp
+                            c_loss.backward()
+                            del c_loss
+                        del c_lp, c_th_lp
+                        if abs(d_r) > 0.0 or abs(d_r_th) > 0.0:
+                            r_lp, r_th_lp = r_logp_both()
+                            r_loss = d_r * r_lp
+                            if r_th_lp is not None and abs(d_r_th) > 0.0:
+                                r_loss = r_loss + d_r_th * r_th_lp
+                            r_loss.backward()
+                            del r_lp, r_th_lp, r_loss
+                        if abs(d_sib_th) > 0.0:
+                            sib_th_lp = sib_logp_th()
+                            if sib_th_lp is not None:
+                                (d_sib_th * sib_th_lp).backward()
+                                del sib_th_lp
                         st_ipo_t = st_ipo_t + (0.5 * err * err) * ex_w
                         st_m_t = st_m_t + margin * ex_w
                         st_dc_t = st_dc_t + dc * ex_w
@@ -1920,6 +2225,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 st_m_t = st_m_t / norm
                 st_dc_t = st_dc_t / norm
                 st_dr_t = st_dr_t / norm
+                st_th_dc_t = st_th_dc_t / max(1e-6, st_th_dc_w)
+                st_th_dr_t = st_th_dr_t / max(1e-6, st_th_w)
+                st_sib_dr_t = st_sib_dr_t / max(1e-6, st_sib_w)
 
                 st_kl_t = torch.zeros((), device=stat_dev, dtype=torch.float32)
                 if general_refs and lambda_kl > 0:
@@ -1943,11 +2251,15 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 sched.step()
                 global_step += 1
 
-                st_ipo, st_m, st_dc, st_dr, st_kl = [
+                st_ipo, st_m, st_dc, st_dr, st_kl, st_th_dc, st_th_dr, st_sib_dr = [
                     float(v)
-                    for v in torch.stack([st_ipo_t, st_m_t, st_dc_t, st_dr_t, st_kl_t]).tolist()
+                    for v in torch.stack([
+                        st_ipo_t, st_m_t, st_dc_t, st_dr_t, st_kl_t,
+                        st_th_dc_t, st_th_dr_t, st_sib_dr_t,
+                    ]).tolist()
                 ]
                 last_ipo, last_margin, last_kl = st_ipo, st_m, st_kl
+                last_th_dc, last_th_dr, last_sib_dr = st_th_dc, st_th_dr, st_sib_dr
                 if not (math.isfinite(st_ipo) and math.isfinite(st_kl)):
                     raise RuntimeError(
                         f"distill/zerosft: non-finite loss at step {global_step} "
@@ -1955,9 +2267,17 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     )
 
                 if global_step % 10 == 0 or global_step == total_steps or global_step in save_steps:
+                    th_parts = []
+                    if use_think_ipo:
+                        if st_th_dc_w > 0:
+                            th_parts.append(f"th_dc={st_th_dc:+.2f}")
+                        th_parts.append(f"th_dr={st_th_dr:+.2f}")
+                    if use_think_sib and st_sib_w > 0:
+                        th_parts.append(f"sib_dr={st_sib_dr:+.2f}")
+                    th_s = (" " + " ".join(th_parts)) if th_parts else ""
                     print(
                         f"  [distill/zerosft] step {global_step:3d}/{total_steps} | "
-                        f"ipo={st_ipo:.3f} margin={st_m:+.3f} (dc={st_dc:+.2f} dr={st_dr:+.2f}) "
+                        f"ipo={st_ipo:.3f} margin={st_m:+.3f} (dc={st_dc:+.2f} dr={st_dr:+.2f}{th_s}) "
                         f"kl={st_kl:.4f} | "
                         f"lr={sched.get_last_lr()[0]:.2e} | {(time.time() - t_start) / 60:.1f}m",
                         flush=True,
@@ -1986,6 +2306,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "final_ipo": round(last_ipo, 5),
         "final_margin": round(last_margin, 4),
         "final_kl": round(last_kl, 5),
+        **({"final_think_dc": round(last_th_dc, 4), "final_think_dr": round(last_th_dr, 4)} if use_think_ipo else {}),
+        **({"final_sib_dr": round(last_sib_dr, 4)} if use_think_sib else {}),
         "elapsed_min": round((time.time() - t_start) / 60, 2),
         "final_adapter": checkpoints[-1]["path"],
         "checkpoints": checkpoints,
@@ -2211,10 +2533,16 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         if anc_raw else []
     )
     rcache = ipo_ref_cache or (out_dir / "base_zerosft_ipo_refs.pt")
+    eff_think_win = int(kwargs.get("think_window", 128)) if float(kwargs.get("lambda_think_ipo", 0.0)) > 0.0 else 0
+    eff_think_mode = str(kwargs.get("think_ipo_mode", "auto"))
+    eff_think_sib = float(kwargs.get("think_sibling_weight", 0.0))
     ipo_refs = load_or_precompute_zerosft_ipo_refs(
         model, dpo_pairs, cache_path=rcache, ans_window=ans_window, tool_ans_window=tool_ans_window,
         eos_ids=eos_ids, align_divergence=align_divergence,
         deflect_ans_window=deflect_ans_window, clamp_pair_window=clamp_pair_window,
+        think_window=eff_think_win,
+        think_ipo_mode=eff_think_mode,
+        think_sibling_weight=eff_think_sib,
     )
     u_by_mod = None
     if need_ns and anchor_refs and linears:
