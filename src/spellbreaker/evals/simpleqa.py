@@ -239,7 +239,8 @@ def judge_openai(
     thinking_off: bool = False,
 ) -> list[str]:
     """Grade SimpleQA replies via an OpenAI-compatible judge endpoint (deterministic temp=0)."""
-    import httpx
+    import json
+    import time
 
     resolved_url = base_url or generate.openai_base_url()
     url = resolved_url.rstrip("/") + "/chat/completions"
@@ -268,15 +269,13 @@ def judge_openai(
         }
         if thinking_off:
             body["chat_template_kwargs"] = {"enable_thinking": False}
-        elif "gpt-oss" in model:
+        elif any(tag in model.lower() for tag in ("gpt-oss", "glm-5", "deepseek")):
             body["reasoning_effort"] = "low"
+        payload = json.dumps(body).encode("utf-8")
         last_err: str | None = None
         for attempt in range(6):
             try:
-                with httpx.Client(timeout=180.0) as client:
-                    resp = client.post(url, json=body, headers=headers)
-                    resp.raise_for_status()
-                    data = resp.json()
+                data = generate.http_json(url, data=payload, headers=headers, timeout=180.0)
                 msg = (data.get("choices") or [{}])[0].get("message") or {}
                 txt = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.DOTALL).strip()
                 if txt:
@@ -285,7 +284,6 @@ def judge_openai(
             except Exception as e:
                 last_err = f"{type(e).__name__}: {str(e)[:200]}"
             if attempt < 5:
-                import time
                 time.sleep(min(20.0, 2.0 * (attempt + 1)))
         raise RuntimeError(f"SimpleQA judge failed on {q['id']} after 6 attempts: {last_err}")
 
