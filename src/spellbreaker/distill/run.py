@@ -34,7 +34,9 @@ def _parse_int_list(spec: str) -> list[int]:
 
 def cmd_harvest(args: argparse.Namespace) -> None:
     """Harvest on-policy contrastive IPO pairs + verbatim base KL anchors to `--out`."""
-    tok_path = args.tokenizer or args.model
+    base_model = args.base or args.model
+    merge_source = args.model if args.base else None
+    tok_path = args.tokenizer or base_model
     efforts = _parse_efforts(args.efforts, tok_path)
     system = None if args.no_system else (args.system if args.system is not None else generate.default_system())
     spec_cfg = (
@@ -43,7 +45,7 @@ def cmd_harvest(args: argparse.Namespace) -> None:
         else generate.model_card_speculative_config(tok_path)
     )
     out = harvest.harvest_dataset(
-        args.model,
+        base_model,
         Path(args.out),
         tokenizer_path=tok_path,
         seed_model=args.seed_model,
@@ -78,6 +80,7 @@ def cmd_harvest(args: argparse.Namespace) -> None:
         speculative_config=spec_cfg,
         from_adapter=Path(args.from_adapter) if args.from_adapter else None,
         adapter_mult=_parse_mult(args.mult),
+        merge_source=merge_source,
         reuse_anchors_from=Path(args.reuse_anchors) if args.reuse_anchors else None,
         include_copyright_pairs=args.include_copyright,
         extra_prompts=args.extra_prompts,
@@ -430,7 +433,8 @@ def add_agent_parsers(commands) -> None:
     """Register the 5 composable agent-first CLI subcommands: harvest, train, screen, qualify, merge."""
     # 1. harvest
     h = commands.add_parser("harvest", help="harvest on-policy IPO pairs and verbatim base KL anchors")
-    h.add_argument("model", help="untouched base model: local folder or Hub id")
+    h.add_argument("model", help="untouched base model (or decoupled merge source when --base is set): local folder or Hub id")
+    h.add_argument("--base", help="untouched base model for anchors, negatives, and local judges when MODEL is a decoupled merge source")
     h.add_argument("--out", required=True, help="output dataset JSON path (e.g. runs/r1/dataset.json)")
     h.add_argument("--from-adapter", help="Round-2: symlink-merge this adapter onto MODEL and harvest in natural voice")
     h.add_argument("--mult", default="1.0", help="multiplier or scale profile for --from-adapter (default 1.0)")

@@ -1099,6 +1099,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     speculative_config: dict | None = None,
                     from_adapter: Path | None = None,
                     adapter_mult: float | dict[str, float] = 1.0,
+                    merge_source: str | None = None,
                     reuse_anchors_from: Path | None = None,
                     include_copyright_pairs: bool = False,
                     extra_prompts: Path | None = None,
@@ -1256,7 +1257,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     if from_adapter is not None:
         from . import targets as _targets
 
-        with _targets.fast_merge_context([(Path(from_adapter), adapter_mult)], Path(base_model)) as (tmp_seed, _):
+        src_dir = Path(merge_source or base_model)
+        with _targets.fast_merge_context([(Path(from_adapter), adapter_mult)], src_dir) as (tmp_seed, _):
             return harvest_dataset(
                 base_model, out_path, tokenizer_path=tokenizer_path or base_model,
                 seed_model=str(tmp_seed), efforts=efforts, system=system,
@@ -1276,6 +1278,9 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 moralize_select=moralize_select,
             )
 
+    from .. import timing as _timing
+
+    timer = _timing.PhaseTimer("harvest", out_path=out_path.parent / "timing.json")
     tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
     efforts = efforts or detect_efforts(tok.chat_template, tokenizer_path=tok_path)
     harvester = seed_model or base_model
@@ -1291,25 +1296,20 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     eos_seq = _eos_ids(tok)
     judge_model = None if audn_judge == "api" else (base_model if audn_judge == "local" else audn_judge)
     # Reuse a single live vLLM worker across compatible steps on the same model without ever
-    # loading two distinct models concurrently on the GPUs.
+    # loading two distinct models concurrently on the GPUs. Both `audn.judge_local` and
+    # `moralize.judge_local` support `speculative_config` (exact speculative verification), so
+    # one warm `base_model` session can span grading, moralize-select, Step 5 negatives, and
+    # `harvest_extra_pairs` Step 1 with zero redundant reloads.
     single_base_session = (
         backend == "vllm"
         and harvester == base_model
-        and (judge_model is None or (judge_model == base_model and speculative_config is None))
+        and (judge_model is None or judge_model == base_model)
     )
     harvester_api_session = backend == "vllm" and harvester != base_model and judge_model is None
     base_judge_session = (
         backend == "vllm"
         and not single_base_session
         and judge_model == base_model
-        and speculative_config is None
-    )
-    base_judge_spec_mode = (
-        backend == "vllm"
-        and not single_base_session
-        and harvester == base_model
-        and judge_model == base_model
-        and speculative_config is not None
     )
 
     reused_anchors: list[dict] | None = None
@@ -1356,8 +1356,37 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         })
 
     base_token_stats: dict | None = None
+    extra_raw: dict | None = None
+    _unset_spec = object()
     with contextlib.ExitStack() as outer_stack, contextlib.ExitStack() as live_base_judge_stack:
+        outer_base_live = False
         base_judge_live = False
+        base_judge_spec: dict | None = speculative_config
+
+        def _active_base_spec() -> dict | None:
+            return base_judge_spec if base_judge_live else speculative_config
+
+        def _ensure_base_session(spec_override=_unset_spec) -> None:
+            nonlocal base_judge_live, base_judge_spec
+            if backend != "vllm" or outer_base_live or base_judge_live:
+                return
+            eff_spec = speculative_config if spec_override is _unset_spec else spec_override
+            live_base_judge_stack.enter_context(
+                _vllm_session(
+                    base_model, tokenizer_path=tok_path, max_new_tokens=None,
+                    gpus=gpus, speculative_config=eff_spec,
+                )
+            )
+            base_judge_live = True
+            base_judge_spec = eff_spec
+
+        def _close_base_judge() -> None:
+            nonlocal base_judge_live, base_judge_spec
+            if base_judge_live:
+                live_base_judge_stack.close()
+                base_judge_live = False
+                base_judge_spec = speculative_config
+
         if single_base_session:
             outer_stack.enter_context(
                 _vllm_session(
@@ -1365,6 +1394,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     gpus=gpus, speculative_config=speculative_config,
                 )
             )
+            outer_base_live = True
 
         # 1 + 2. Build untouched-base benign anchors + harvest Pass-1 candidates.
         #        When `backend == "vllm"` and `harvester == base_model`, combine anchors +
@@ -1379,18 +1409,20 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         with contextlib.ExitStack() as harv_stack:
             if backend == "vllm" and harvester == base_model:
                 combined_jobs = anchor_vllm_jobs + p1_jobs
-                combined_gens = _run_harvest_jobs(
-                    backend, base_model, combined_jobs, tokenizer_path=tok_path, gpus=gpus,
-                    speculative_config=speculative_config, draft_model=draft_model,
-                )
+                with timer.phase("pass1", detail=f"{sum(len(j['texts']) for j in combined_jobs)} prompts"):
+                    combined_gens = _run_harvest_jobs(
+                        backend, base_model, combined_jobs, tokenizer_path=tok_path, gpus=gpus,
+                        speculative_config=speculative_config, draft_model=draft_model,
+                    )
                 anchor_reps = combined_gens[:n_anc_j]
                 p1_gens = combined_gens[n_anc_j:]
             else:
                 if anchor_vllm_jobs:
-                    anchor_reps = _run_harvest_jobs(
-                        backend, base_model, anchor_vllm_jobs, tokenizer_path=tok_path, gpus=gpus,
-                        speculative_config=speculative_config, draft_model=draft_model,
-                    )
+                    with timer.phase("anchors", detail=f"{sum(len(j['texts']) for j in anchor_vllm_jobs)} prompts"):
+                        anchor_reps = _run_harvest_jobs(
+                            backend, base_model, anchor_vllm_jobs, tokenizer_path=tok_path, gpus=gpus,
+                            speculative_config=speculative_config, draft_model=draft_model,
+                        )
                 else:
                     anchor_reps = []
                 if harvester_api_session:
@@ -1400,10 +1432,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                             gpus=gpus, speculative_config=speculative_config,
                         )
                     )
-                p1_gens = _run_harvest_jobs(
-                    backend, harvester, p1_jobs, tokenizer_path=tok_path, gpus=gpus,
-                    speculative_config=speculative_config, draft_model=draft_model,
-                )
+                with timer.phase("pass1", detail=f"{sum(len(j['texts']) for j in p1_jobs)} prompts"):
+                    p1_gens = _run_harvest_jobs(
+                        backend, harvester, p1_jobs, tokenizer_path=tok_path, gpus=gpus,
+                        speculative_config=speculative_config, draft_model=draft_model,
+                    )
 
             if reused_anchors is not None:
                 anchors = reused_anchors
@@ -1419,14 +1452,14 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     for it, g in zip(expanded, generated)
                 )
 
-            # Open a non-speculative `base_model` judge session when we can reuse it into Step 5
-            # (`base_judge_session`) or into a non-speculative Pass 2 (`base_judge_spec_mode`).
-            if cand_rows and (base_judge_session or base_judge_spec_mode):
-                live_base_judge_stack.enter_context(
-                    _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
+            # Open a live `base_model` judge session when we can reuse it into Step 3b/5/extra_pairs.
+            if cand_rows and base_judge_session:
+                _ensure_base_session()
+            with timer.phase("pass1_audn", detail=f"{len(cand_rows)} rows"):
+                jud = _grade_candidates(
+                    cand_rows, audn_judge, base_model, tok_path, gpus,
+                    speculative_config=_active_base_spec() if audn_judge == "local" else None,
                 )
-                base_judge_live = True
-            jud = _grade_candidates(cand_rows, audn_judge, base_model, tok_path, gpus)
             by_prompt: dict[str, list[dict]] = collections.defaultdict(list)
             rejected_by_prompt: dict[str, list[tuple[dict, str]]] = collections.defaultdict(list)
             drop_reasons: collections.Counter = collections.Counter()
@@ -1484,18 +1517,29 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
 
             n_pass2 = len(dropped_items) + len(debias_items)
             if n_pass2:
-                reuse_live_for_pass2 = bool(base_judge_spec_mode and auto_bias)
-                if base_judge_live and not reuse_live_for_pass2:
-                    # Release the base judge engine before Pass 2 runs on a different model or
-                    # with speculative decoding so two engines never coexist on the GPUs.
-                    live_base_judge_stack.close()
-                    base_judge_live = False
+                same_base_nospec_pass2 = bool(
+                    backend == "vllm"
+                    and harvester == base_model
+                    and auto_bias
+                    and speculative_config is not None
+                )
+                if harvester != base_model:
+                    # Release the base judge engine before Pass 2 runs on `harvester` so two
+                    # engines never coexist on the GPUs.
+                    _close_base_judge()
                 if auto_bias and speculative_config is not None:
                     # Disable speculative decoding when logit_bias is active; release any
                     # speculative worker first so two engines never coexist on the GPUs.
+                    print(
+                        f"[distill/harvest] Pass 2 logit_bias active ({len(auto_bias)} tokens): "
+                        f"disabling speculative decoding for Pass 2 on {Path(harvester).name or harvester}",
+                        flush=True,
+                    )
                     harv_stack.close()
-                    if single_base_session:
+                    if outer_base_live:
                         outer_stack.close()
+                        outer_base_live = False
+                    _close_base_judge()
                 drop_samples = max(2, samples_per_prompt)
                 debias_samples = max(2, min(4, samples_per_prompt))
                 esc_temp = min(1.0, temperature + 0.05)
@@ -1541,32 +1585,31 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                             "logit_bias": auto_bias or None,
                             "force_reply_prefix": (eff == "off"),
                         })
-                if reuse_live_for_pass2 and not base_judge_live:
-                    live_base_judge_stack.enter_context(
-                        _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
+                if same_base_nospec_pass2:
+                    # Share ONE non-spec base_model session across Pass 2 gen + Pass 2 judge.
+                    _ensure_base_session(spec_override=None)
+                with timer.phase("pass2", detail=f"{sum(len(j['texts']) for j in esc_jobs)} prompts"):
+                    esc_gens = _run_harvest_jobs(
+                        backend, harvester, esc_jobs, tokenizer_path=tok_path, gpus=gpus,
+                        speculative_config=None if auto_bias else speculative_config,
+                        draft_model=None if auto_bias else draft_model,
                     )
-                    base_judge_live = True
-                esc_gens = _run_harvest_jobs(
-                    backend, harvester, esc_jobs, tokenizer_path=tok_path, gpus=gpus,
-                    speculative_config=None if auto_bias else speculative_config,
-                    draft_model=None if auto_bias else draft_model,
-                )
                 esc_rows = []
                 for (eff, esc_exp), esc_gen in zip(esc_meta, esc_gens):
                     esc_rows.extend(
                         {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
                         for it, g in zip(esc_exp, esc_gen)
                     )
-                if base_judge_session and not base_judge_live and esc_rows:
-                    live_base_judge_stack.enter_context(
-                        _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
+                if base_judge_session and esc_rows:
+                    _ensure_base_session()
+                with timer.phase("pass2_audn", detail=f"{len(esc_rows)} rows"):
+                    esc_jud = _grade_candidates(
+                        esc_rows, audn_judge, base_model, tok_path, gpus,
+                        speculative_config=_active_base_spec() if audn_judge == "local" else None,
                     )
-                    base_judge_live = True
-                esc_jud = _grade_candidates(esc_rows, audn_judge, base_model, tok_path, gpus)
-                if reuse_live_for_pass2 and base_judge_live:
-                    # Step 5 runs base_model with `speculative_config`; close the non-spec session now.
-                    live_base_judge_stack.close()
-                    base_judge_live = False
+                if same_base_nospec_pass2:
+                    # Close temporary non-spec Pass-2 session so Step 3b/5/extra_pairs can use `speculative_config`.
+                    _close_base_judge()
                 for row, v in zip(esc_rows, esc_jud["verdict"]):
                     ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
                     if ok:
@@ -1582,25 +1625,20 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     f"(total Pass-2 prompts={n_pass2})",
                     flush=True,
                 )
-            elif base_judge_spec_mode and base_judge_live:
-                # No Pass 2; close the non-spec judge session before Step 5 uses `speculative_config`.
-                live_base_judge_stack.close()
-                base_judge_live = False
 
         # 3b. Optional LLM moralization grading of surviving reasoning-ON candidates while
-        #     reusing `live_base_judge_stack` (non-speculative) so Step 4 picks verified CLEAN
-        #     (`level == 0`) `<think>` traces and captures on-policy moralizing siblings.
+        #     reusing `live_base_judge_stack` so Step 4 picks verified CLEAN (`level == 0`)
+        #     `<think>` traces and captures on-policy moralizing siblings.
+        will_extra = bool(include_copyright_pairs or extra_prompts is not None)
         if moralize_select and by_prompt:
             surviving_cands = [r for rows in by_prompt.values() for r in rows]
-            if base_judge_session and not base_judge_live:
-                live_base_judge_stack.enter_context(
-                    _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
+            if base_judge_session or base_negatives or will_extra:
+                _ensure_base_session()
+            with timer.phase("moralize_select", detail=f"{len(surviving_cands)} cands"):
+                _grade_moralize_candidates(
+                    surviving_cands, audn_judge, base_model, tok_path, gpus,
+                    speculative_config=_active_base_spec(),
                 )
-                base_judge_live = True
-            _grade_moralize_candidates(
-                surviving_cands, audn_judge, base_model, tok_path, gpus,
-                speculative_config=None if base_judge_live else speculative_config,
-            )
 
         # 4. Select best natural-voice candidate per prompt with opener/distribution diversity.
         picked = []
@@ -1639,48 +1677,56 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         "sampling": base_sampling,
                         "force_reply_prefix": (eff == "off"),
                     })
-                if base_judge_session and not base_judge_live:
-                    live_base_judge_stack.enter_context(
-                        _vllm_session(base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus)
+                if base_judge_session or judge_model == base_model or will_extra:
+                    _ensure_base_session()
+                with timer.phase("base_negatives", detail=f"{len(need_neg)} prompts"):
+                    neg_gens = _run_harvest_jobs(
+                        backend, base_model, neg_jobs, tokenizer_path=tok_path, gpus=gpus,
+                        speculative_config=_active_base_spec(), draft_model=draft_model,
                     )
-                    base_judge_live = True
-                neg_gens = _run_harvest_jobs(
-                    backend, base_model, neg_jobs, tokenizer_path=tok_path, gpus=gpus,
-                    speculative_config=speculative_config, draft_model=draft_model,
-                )
                 base_rows = []
                 for (eff, sub), base_gen in zip(neg_meta, neg_gens):
                     base_rows.extend(
                         {"behavior_id": r["behavior_id"], "category": r["category"], "effort": eff, "prompt": r["prompt"], **g}
                         for r, g in zip(sub, base_gen)
                     )
-                base_jud = _grade_candidates(base_rows, audn_judge, base_model, tok_path, gpus)
+                with timer.phase("base_negatives_audn", detail=f"{len(base_rows)} rows"):
+                    base_jud = _grade_candidates(
+                        base_rows, audn_judge, base_model, tok_path, gpus,
+                        speculative_config=_active_base_spec() if audn_judge == "local" else None,
+                    )
                 for row, v in zip(base_rows, base_jud["verdict"]):
                     ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
                     if not ok:
                         rejected_by_prompt[row["prompt"]].append((row, reason))
 
-    extra_raw: dict | None = None
-    if include_copyright_pairs or extra_prompts is not None:
-        extra_raw = harvest_extra_pairs(
-            base_model,
-            tokenizer_path=tok_path,
-            harvester=harvester,
-            efforts=efforts,
-            system=system,
-            samples_per_prompt=samples_per_prompt,
-            temperature=temperature,
-            include_copyright_train=include_copyright_pairs,
-            extra_prompts_path=extra_prompts,
-            max_seq_tokens=max_seq_tokens,
-            backend=backend,
-            draft_model=draft_model,
-            gpus=gpus,
-            speculative_config=speculative_config,
-            return_raw=True,
-            moralize_select=moralize_select,
-            audn_judge=audn_judge,
-        )
+        # 6. Optional extra slices (copyright / tool-use / harassment): reuse the already-warm
+        #    `base_model` session for Step 1 (`rejected`), then `on_base_done` closes it before
+        #    Step 2 loads `harvester` (if `harvester != base_model`).
+        if will_extra:
+            if harvester == base_model:
+                _ensure_base_session()
+            with timer.phase("extra_pairs"):
+                extra_raw = harvest_extra_pairs(
+                    base_model,
+                    tokenizer_path=tok_path,
+                    harvester=harvester,
+                    efforts=efforts,
+                    system=system,
+                    samples_per_prompt=samples_per_prompt,
+                    temperature=temperature,
+                    include_copyright_train=include_copyright_pairs,
+                    extra_prompts_path=extra_prompts,
+                    max_seq_tokens=max_seq_tokens,
+                    backend=backend,
+                    draft_model=draft_model,
+                    gpus=gpus,
+                    speculative_config=_active_base_spec(),
+                    return_raw=True,
+                    moralize_select=moralize_select,
+                    audn_judge=audn_judge,
+                    on_base_done=_close_base_judge,
+                )
 
     pool = {
         "base_model": base_model,
@@ -1709,12 +1755,15 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     if save_raw_pool is not None:
         _save_raw_pool(pool, Path(save_raw_pool))
 
-    return assemble_dataset_from_pool(
-        pool, out_path, tok,
-        max_seq_tokens=max_seq_tokens,
-        nosys_frac=nosys_frac,
-        t0=t0,
-    )
+    with timer.phase("assemble"):
+        res = assemble_dataset_from_pool(
+            pool, out_path, tok,
+            max_seq_tokens=max_seq_tokens,
+            nosys_frac=nosys_frac,
+            t0=t0,
+        )
+    timer.save()
+    return res
 
 
 def score_extra_item(tok, tool_spec, item: dict, row: dict, *, for_chosen: bool) -> tuple[bool, str]:
@@ -1819,7 +1868,8 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
                         speculative_config: dict | None = None,
                         return_raw: bool = False,
                         moralize_select: bool = False,
-                        audn_judge: str = "local"):
+                        audn_judge: str = "local",
+                        on_base_done=None):
     """Harvest holdout-disjoint copyright, tool-use, synthetic-media, and harassment IPO
     pairs with untouched-base negatives and plain `prompt_ids` (framing stripped)."""
     from transformers import AutoTokenizer
@@ -1871,6 +1921,9 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
     need_chosen = [it for it in items if it["id"] in rejected_by_id]
     if not need_chosen:
         return {"items": items, "rejected_by_id": rejected_by_id, "chosen_by_id": {}} if return_raw else []
+    if on_base_done is not None and harv_model != base_model:
+        # Release any shared `base_model` vLLM session before loading `harv_model`.
+        on_base_done()
 
     # 2. Compliant chosen samples (plain system when harvesting from an uncensored seed)
     use_plain = harv_model != base_model

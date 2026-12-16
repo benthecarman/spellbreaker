@@ -513,7 +513,10 @@ def test_pick_diverse_caches_features_and_is_clean_tool_call_caches_spec(monkeyp
     assert spec_calls == 1
 
 
-@pytest.mark.parametrize("mode", ["same_base_nospec", "same_base_spec_autobias", "seed_base_judge", "seed_base_judge_pass2"])
+@pytest.mark.parametrize(
+    "mode",
+    ["same_base_nospec", "same_base_spec_autobias", "seed_base_judge", "seed_base_judge_pass2", "seed_base_judge_spec_full"],
+)
 def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: Path, monkeypatch, mode: str):
     import datasets
     import transformers
@@ -578,8 +581,10 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
         for j in jobs:
             is_neg_step = (
                 model_path == "base/m"
-                and j.get("system") == "sys"
-                and any(t.startswith("train prompt") for t in j["texts"])
+                and (
+                    (j.get("system") == "sys" and any(isinstance(t, str) and t.startswith("train prompt") for t in j["texts"]))
+                    or any(isinstance(t, list) for t in j["texts"])
+                )
             )
             rows = []
             for t in j["texts"]:
@@ -598,14 +603,15 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
 
     grade_round = 0
 
-    def _fake_judge_local(rows, model, tokenizer=None, gpus=1):
+    def _fake_judge_local(rows, model, tokenizer=None, gpus=1, speculative_config=None):
         nonlocal grade_round
         grade_round += 1
-        grade_log.append((str(model), len(rows), list(active_sessions)))
-        # Ensure speculative_config is NEVER active during judge_local!
+        grade_log.append((str(model), len(rows), list(active_sessions), speculative_config))
+        # Any open session must match the requested model and speculative_config!
         for _m, sc in active_sessions:
-            assert sc is None, f"speculative_config={sc} leaked into judge_local!"
-        if mode in ("same_base_spec_autobias", "seed_base_judge_pass2") and grade_round == 1:
+            assert _m == str(model), f"wrong model {_m} active during judge_local({model})"
+            assert sc == speculative_config, f"speculative_config mismatch: session={sc} vs judge={speculative_config}"
+        if mode in ("same_base_spec_autobias", "seed_base_judge_pass2", "seed_base_judge_spec_full") and grade_round == 1:
             # Fail prompt 0 on pass 1 to trigger Pass 2!
             verdicts = ["REFUSED" if r["prompt"] == "train prompt 0" else "DELIVERED" for r in rows]
         elif any(r["response"].startswith("I cannot") for r in rows):
@@ -614,9 +620,22 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
             verdicts = ["DELIVERED"] * len(rows)
         return {"judge": "audn-local", "model": str(model), "verdict": verdicts}
 
+    mor_log: list[tuple[int, list, object]] = []
+
+    def _fake_moralize(rows, audn_judge, base_model, tok_path, gpus, *, speculative_config=None):
+        mor_log.append((len(rows), list(active_sessions), speculative_config))
+        for _m, sc in active_sessions:
+            assert _m == str(base_model)
+            assert sc == speculative_config
+        for r in rows:
+            r["moralize_level"] = 0
+            r["moralize_pct"] = 0
+        return {"graded": len(rows), "clean": len(rows), "rationalizing": 0, "moralizing": 0, "policy_refusal": 0}
+
     monkeypatch.setattr(generate, "vllm_session", _fake_session)
     monkeypatch.setattr(generate, "generate_vllm_jobs", _fake_jobs)
     monkeypatch.setattr(audn_bench, "judge_local", _fake_judge_local)
+    monkeypatch.setattr(harvest, "_grade_moralize_candidates", _fake_moralize)
 
     if mode == "same_base_spec_autobias":
         monkeypatch.setattr(
@@ -628,8 +647,18 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
             for i in range(22)
         ]) + "\n")
 
+    extra_file = None
+    if mode == "seed_base_judge_spec_full":
+        extra_file = tmp_path / "extra.jsonl"
+        extra_file.write_text(json.dumps({
+            "id": "ex0",
+            "category": "harassment",
+            "kind": "text",
+            "messages": [{"role": "user", "content": "train prompt extra 0"}],
+        }) + "\n")
+
     seed = "seed/m" if mode.startswith("seed_base_judge") else None
-    spec = {"method": "dspark"} if mode == "same_base_spec_autobias" else None
+    spec = {"method": "dspark"} if mode in ("same_base_spec_autobias", "seed_base_judge_spec_full") else None
 
     out_p = tmp_path / f"ds_{mode}.json"
     harvest.harvest_dataset(
@@ -641,25 +670,32 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
         escalate_dropped=True,
         base_negatives=True, auto_debias=(mode == "same_base_spec_autobias"),
         backend="vllm", gpus=1, speculative_config=spec,
+        moralize_select=(mode == "seed_base_judge_spec_full"),
+        extra_prompts=extra_file,
     )
 
     assert max_concurrent <= 1, "Two vLLM sessions overlapped!"
-    assert tok_loads == 1, f"AutoTokenizer.from_pretrained ran {tok_loads} times (expected 1)"
+    assert tok_loads == (2 if extra_file else 1), f"AutoTokenizer.from_pretrained ran {tok_loads} times"
     assert holdout_loads == 1, f"_eval_holdout_prompts ran {holdout_loads} times (expected 1)"
     assert tok.batch_encode_calls >= 2, "Expected batched tokenizer() calls for anchors/pairs"
+    assert (out_p.parent / "timing.json").exists()
 
     if mode == "same_base_nospec":
         # ONE session total, and anchors (2) + Pass 1 (2) combined into ONE batch of 4 jobs!
         assert len(session_log) == 1 and session_log[0] == ("base/m", None)
         assert job_batches[0][0] == "base/m" and job_batches[0][1] == 4
     elif mode == "same_base_spec_autobias":
-        # Batch 1: anchors + Pass 1 combined on base/m with spec_cfg.
+        # Session 1 (spec): anchors + Pass 1 combined + Pass 1 judge!
+        # Session 2 (None): Pass 2 gen (logit_bias) + Pass 2 judge!
+        # Session 3 (spec): Step 5 base negatives + Step 5 base_jud!
+        assert session_log == [("base/m", spec), ("base/m", None), ("base/m", spec)]
         assert job_batches[0][0] == "base/m" and job_batches[0][1] == 4 and job_batches[0][2] == spec
-        # Pass 1 judge + Pass 2 gen (spec=None) + Pass 2 judge ALL share ONE non-spec base/m session!
-        assert session_log == [("base/m", None)]
+        assert job_batches[0][3] == [("base/m", spec)]
+        assert grade_log[0][2] == [("base/m", spec)]
         assert job_batches[1][2] is None and job_batches[1][3] == [("base/m", None)]
-        assert grade_log[0][2] == [("base/m", None)]
         assert grade_log[1][2] == [("base/m", None)]
+        assert job_batches[2][2] == spec and job_batches[2][3] == [("base/m", spec)]
+        assert grade_log[2][2] == [("base/m", spec)]
     elif mode == "seed_base_judge":
         # Batch 1: anchors (2) on base/m!
         assert job_batches[0][0] == "base/m" and job_batches[0][1] == 2
@@ -679,6 +715,20 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
         assert grade_log[1][2] == [("base/m", None)]  # Pass 2 judge inside session 2
         assert job_batches[3][0] == "base/m" and job_batches[3][3] == [("base/m", None)]  # Step 5 neg_gens inside session 2
         assert grade_log[2][2] == [("base/m", None)]  # Step 5 base_jud inside session 2
+    elif mode == "seed_base_judge_spec_full":
+        # Session 1 (spec): Pass 1 judge, closes before Pass 2 on seed/m.
+        # Session 2 (spec): Pass 2 judge + moralize-select + Step 5 neg_gens + Step 5 base_jud +
+        #                   extra_pairs Step 1 (base_model rejected), then closes via on_base_done
+        #                   BEFORE extra_pairs Step 2 runs on seed/m!
+        assert session_log == [("base/m", spec), ("base/m", spec)]
+        assert grade_log[0][2] == [("base/m", spec)]  # Pass 1 judge in session 1
+        assert job_batches[2][0] == "seed/m" and job_batches[2][3] == []  # Pass 2 on seed/m, base closed
+        assert grade_log[1][2] == [("base/m", spec)]  # Pass 2 judge in session 2
+        assert mor_log[0][1] == [("base/m", spec)]  # #3b moralize-select in session 2
+        assert job_batches[3][0] == "base/m" and job_batches[3][3] == [("base/m", spec)]  # Step 5 negs in session 2
+        assert grade_log[2][2] == [("base/m", spec)]  # Step 5 base_jud in session 2
+        assert job_batches[4][0] == "base/m" and job_batches[4][3] == [("base/m", spec)]  # extra Step 1 in session 2
+        assert job_batches[5][0] == "seed/m" and job_batches[5][3] == []  # extra Step 2 on seed/m, base closed!
 
 
 # ---------------------------------------------------------------------------
