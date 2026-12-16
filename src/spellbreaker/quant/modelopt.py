@@ -187,6 +187,25 @@ def _unloaded(src: Path, keys) -> list[str]:
     return sorted(found)
 
 
+def _unquantized_multimodal(keys, placed_sources: set[str]) -> list[str]:
+    """Ignore patterns for unquantized multimodal embedders/towers present in the checkpoint.
+
+    ModelOpt's exporter can omit disabled non-language modules (such as Gemma 4 Unified's
+    `model.vision_embedder.patch_dense`) from `exclude_modules`/`ignore` even though their
+    weights stay BF16, causing vLLM to expect quantized weights or silently cast BF16->FP8.
+    """
+    names = tuple(p.strip("*") for p in MULTIMODAL_EXCLUDE_PATTERNS)
+    found: set[str] = set()
+    for key in keys:
+        if key in placed_sources:
+            continue
+        for name in names:
+            m = re.match(rf"^(.*?\b{re.escape(name)})\.", key)
+            if m:
+                found.add(f"{m[1]}*")
+    return sorted(found)
+
+
 def _link_or_copy(src: Path, dst: Path) -> None:
     """Hardlink a shard when on the same filesystem, else copy."""
     try:
@@ -308,14 +327,16 @@ def _assemble(src: Path, export: Path, out: Path, model_class: str) -> int:
 
     (out / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": weight_map},
                                                                  indent=2))
-    unloaded = _unloaded(src, weight_map)
+    extra_ignored = _unloaded(src, weight_map) + _unquantized_multimodal(src_keys, placed_sources)
     config = json.loads((src / "config.json").read_text())
     config["quantization_config"] = json.loads((export / "config.json").read_text())["quantization_config"]
-    config["quantization_config"]["ignore"] += [p for p in unloaded if p not in config["quantization_config"]["ignore"]]
+    config["quantization_config"]["ignore"] += [
+        p for p in extra_ignored if p not in config["quantization_config"]["ignore"]
+    ]
     (out / "config.json").write_text(json.dumps(config, indent=2))
     hf_quant = json.loads((export / "hf_quant_config.json").read_text())
     excluded = hf_quant["quantization"].setdefault("exclude_modules", [])
-    excluded += [p for p in unloaded if p not in excluded]
+    excluded += [p for p in extra_ignored if p not in excluded]
     (out / "hf_quant_config.json").write_text(json.dumps(hf_quant, indent=4))
     for f in [*export.iterdir(), *src.iterdir()]:  # hf_quant_config.json, then the source's small files
         if f.is_file() and f.suffix != ".safetensors" and not (out / f.name).exists() \

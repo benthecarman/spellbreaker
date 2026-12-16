@@ -173,3 +173,18 @@ def test_assemble_rejects_stale_index(tmp_path):
     (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": stale_wm}))
     with pytest.raises(RuntimeError, match="do not match index"):
         modelopt._assemble(src, export, tmp_path / "out", "Glm5NextForConditionalGeneration")
+
+
+def test_assemble_records_unquantized_multimodal_embedders(tmp_path):
+    src, export, source, mtp, _ = fake_checkpoints(tmp_path)
+    source["model.vision_embedder.patch_dense.weight"] = torch.randn(16, 32, dtype=torch.bfloat16)
+    save_file(source, str(src / "model.safetensors"))
+    (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+        **dict.fromkeys(source, "model.safetensors"), **dict.fromkeys(mtp, "model-mtp.safetensors")}}))
+    out = tmp_path / "out"
+    modelopt._assemble(src, export, out, "Gemma4UnifiedForConditionalGeneration")
+    config = json.loads((out / "config.json").read_text())
+    hf_quant = json.loads((out / "hf_quant_config.json").read_text())
+    assert "model.vision_embedder*" in config["quantization_config"]["ignore"]
+    assert "model.vision_embedder*" in hf_quant["quantization"]["exclude_modules"]
+
