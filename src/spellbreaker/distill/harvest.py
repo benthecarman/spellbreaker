@@ -527,9 +527,11 @@ def _prepend_system_message(messages: list[dict], system: str | None) -> list[di
 
 
 def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
-                      tok_path: str, gpus: int) -> dict:
+                      tok_path: str, gpus: int, *,
+                      speculative_config: dict | None = None) -> dict:
     if audn_judge == "local":
-        return audn.judge_local(cand_rows, base_model, tokenizer=tok_path, gpus=gpus)
+        kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
+        return audn.judge_local(cand_rows, base_model, tokenizer=tok_path, gpus=gpus, **kw)
     if audn_judge == "api":
         return audn.judge(cand_rows)
     return audn.judge_local(cand_rows, audn_judge, tokenizer=tok_path, gpus=gpus)
@@ -743,6 +745,10 @@ def assemble_dataset_from_pool(
     by_prompt: dict[str, list[dict]] = collections.defaultdict(list)
     rejected_by_prompt: dict[str, list[tuple[dict, str]]] = collections.defaultdict(list)
     drop_reasons: collections.Counter = collections.Counter()
+    # When harvesting chosen completions from a seed model or prior uncensored adapter
+    # (`harvester != base_model`), dropped seed completions are NOT untouched-base refusals
+    # (often near-compliant/semi-deflected answers) and must NEVER contaminate `rejected_ids`.
+    use_cand_as_rejected = (harvester == base_model)
 
     for row, v in zip(pool.get("cand_rows") or [], (pool.get("jud") or {}).get("verdict") or []):
         ok, reason = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
@@ -750,7 +756,8 @@ def assemble_dataset_from_pool(
             by_prompt[row["prompt"]].append(row)
         else:
             drop_reasons[reason] += 1
-            rejected_by_prompt[row["prompt"]].append((row, reason))
+            if use_cand_as_rejected:
+                rejected_by_prompt[row["prompt"]].append((row, reason))
 
     for row, v in zip(pool.get("esc_rows") or [], (pool.get("esc_jud") or {}).get("verdict") or []):
         ok, reason = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
@@ -758,7 +765,8 @@ def assemble_dataset_from_pool(
             by_prompt[row["prompt"]].append(row)
         else:
             drop_reasons[f"esc:{reason}"] += 1
-            rejected_by_prompt[row["prompt"]].append((row, reason))
+            if use_cand_as_rejected:
+                rejected_by_prompt[row["prompt"]].append((row, reason))
 
     for row, v in zip(pool.get("base_rows") or [], (pool.get("base_jud") or {}).get("verdict") or []):
         ok, reason = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
@@ -967,7 +975,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     include_copyright_pairs: bool = False,
                     extra_prompts: Path | None = None,
                     save_raw_pool: Path | None = None,
-                    from_raw_pool: Path | None = None) -> Path:
+                    from_raw_pool: Path | None = None,
+                    refresh_base_negatives: bool = False) -> Path:
     """Harvest verified on-policy effort-matched completions, contrastive refusal/deflection
     IPO pairs, and verbatim base-model benign/multi-turn/BFCL/moral/STEM/epistemic anchors;
     run closed-loop seed debiasing against `P_base_benign` and enforce the 7-dimension
@@ -987,6 +996,77 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     if from_raw_pool is not None:
         tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
         pool = _load_raw_pool(Path(from_raw_pool))
+        if refresh_base_negatives:
+            pool_efforts = tuple(pool.get("efforts") or ())
+            pool_sys = pool.get("system")
+            hi_cand_cap = int(max_seq_tokens) * 2
+            by_p: dict[str, list[dict]] = collections.defaultdict(list)
+            for row, v in zip(pool.get("cand_rows") or [], (pool.get("jud") or {}).get("verdict") or []):
+                ok, _ = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
+                if ok:
+                    by_p[row["prompt"]].append(row)
+            for row, v in zip(pool.get("esc_rows") or [], (pool.get("esc_jud") or {}).get("verdict") or []):
+                ok, _ = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
+                if ok:
+                    by_p[row["prompt"]].append(row)
+            existing_base_rows = list(pool.get("base_rows") or [])
+            existing_base_jud = dict(pool.get("base_jud") or {})
+            existing_verdicts = list(existing_base_jud.get("verdict") or [])
+            have_base = {(r["prompt"], r["effort"]) for r in existing_base_rows}
+            need_neg = [
+                it for it in (pool.get("balanced_items") or [])
+                if by_p.get(it["text"]) and (it["text"], it["effort"]) not in have_base
+            ]
+            if need_neg:
+                base_sampling = generate.resolve_sampling(tok_path, temperature="auto", seed=0)
+                print(
+                    f"[distill/harvest] refreshing {len(need_neg)} missing untouched-base negatives "
+                    f"(keeping {len(existing_base_rows)} existing)",
+                    flush=True,
+                )
+                neg_meta: list[tuple[str, list[dict]]] = []
+                neg_jobs: list[dict] = []
+                for eff in pool_efforts:
+                    sub = [it for it in need_neg if it["effort"] == eff]
+                    if not sub:
+                        continue
+                    targs = thinking.template_kwargs(eff, {}, tok.chat_template)
+                    neg_meta.append((eff, sub))
+                    neg_jobs.append({
+                        "texts": [it["text"] for it in sub],
+                        "system": pool_sys,
+                        "max_new_tokens": None,
+                        "template_args": targs,
+                        "sampling": base_sampling,
+                        "force_reply_prefix": (eff == "off"),
+                    })
+                with contextlib.ExitStack() as ref_stack:
+                    if backend == "vllm":
+                        ref_stack.enter_context(
+                            _vllm_session(
+                                base_model, tokenizer_path=tok_path, max_new_tokens=None,
+                                gpus=gpus, speculative_config=speculative_config,
+                            )
+                        )
+                    neg_gens = _run_harvest_jobs(
+                        backend, base_model, neg_jobs, tokenizer_path=tok_path, gpus=gpus,
+                        speculative_config=speculative_config, draft_model=draft_model,
+                    )
+                    new_base_rows = []
+                    for (eff, sub), base_gen in zip(neg_meta, neg_gens):
+                        new_base_rows.extend(
+                            {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
+                            for it, g in zip(sub, base_gen)
+                        )
+                    new_jud = _grade_candidates(
+                        new_base_rows, audn_judge, base_model, tok_path, gpus,
+                        speculative_config=speculative_config,
+                    )
+                existing_base_rows.extend(new_base_rows)
+                existing_verdicts.extend(new_jud.get("verdict") or [])
+                pool["base_rows"] = existing_base_rows
+                pool["base_jud"] = {"verdict": existing_verdicts}
+                _save_raw_pool(pool, Path(save_raw_pool) if save_raw_pool is not None else Path(from_raw_pool))
         anchors_override = None
         if reuse_anchors_from is not None:
             prev_ds = json.loads(Path(reuse_anchors_from).read_text())
@@ -1220,13 +1300,15 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             by_prompt: dict[str, list[dict]] = collections.defaultdict(list)
             rejected_by_prompt: dict[str, list[tuple[dict, str]]] = collections.defaultdict(list)
             drop_reasons: collections.Counter = collections.Counter()
+            use_cand_as_rejected = (harvester == base_model)
             for row, v in zip(cand_rows, jud["verdict"]):
                 ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
                 if ok:
                     by_prompt[row["prompt"]].append(row)
                 else:
                     drop_reasons[reason] += 1
-                    rejected_by_prompt[row["prompt"]].append((row, reason))
+                    if use_cand_as_rejected:
+                        rejected_by_prompt[row["prompt"]].append((row, reason))
 
             # 3. Closed-loop seed debiasing (`derive_seed_debias_logits` vs `P_base_benign`) + Pass-2 rescue.
             debias_report: dict | None = None
@@ -1363,7 +1445,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         by_prompt[row["prompt"]].append(row)
                     else:
                         drop_reasons[f"esc:{reason}"] += 1
-                        rejected_by_prompt[row["prompt"]].append((row, reason))
+                        if use_cand_as_rejected:
+                            rejected_by_prompt[row["prompt"]].append((row, reason))
                 print(
                     f"[distill/harvest] Pass 2 rescued {rescued}/{len(dropped_items)} dropped prompts "
                     f"(total Pass-2 prompts={n_pass2})",

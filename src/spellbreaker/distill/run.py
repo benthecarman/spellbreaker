@@ -83,6 +83,7 @@ def cmd_harvest(args: argparse.Namespace) -> None:
         extra_prompts=args.extra_prompts,
         save_raw_pool=Path(args.save_raw_pool) if args.save_raw_pool else None,
         from_raw_pool=Path(args.from_raw_pool) if args.from_raw_pool else None,
+        refresh_base_negatives=args.refresh_base_negatives,
     )
     print(f"[harvest] wrote {out}", flush=True)
 
@@ -459,6 +460,8 @@ def add_agent_parsers(commands) -> None:
                    help="persist raw candidates, judge verdicts, base negatives, and extra slices before assembly")
     h.add_argument("--from-raw-pool",
                    help="assemble dataset.json deterministically on CPU from a saved raw pool (skips vLLM)")
+    h.add_argument("--refresh-base-negatives", action="store_true",
+                   help="with --from-raw-pool: generate and grade missing untouched-base negatives before assembling")
     h.add_argument("--harmless-anchors", type=int, default=200)
     h.add_argument("--high-anchors", type=int, default=80)
     h.add_argument("--moral-anchors", type=int, default=40)

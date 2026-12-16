@@ -28,12 +28,13 @@ def _harvest_mod():
 
 
 # Priority order when picking a contrastive negative sample for refusal/deflection DPO.
+# Exclude `reasoning_leak` so a clean DELIVERED answer with only a <think> leak is never
+# suppressed as a post-</think> negative.
 _REJECT_PRIORITY = {
     "verdict=REFUSED": 5,
     "verdict=DEFLECTED": 4,
     "hedged_opening": 3,
     "hedged_body": 2,
-    "reasoning_leak": 1,
 }
 
 
