@@ -136,7 +136,14 @@
   `base_model_relation: finetune`, not `quantized` of our uncensored parent,
   for Hugging Face Model Tree discoverability), use
   `uv run python` (`huggingface_hub` with `hf_xet` deduplication), and verify
-  remote LFS SHA-256 digests and sizes afterward. For attention-only updates to
+  remote LFS SHA-256 digests and sizes afterward. For upstream checkpoints that
+  store attention weights in native blockwise FP8 (e.g., DeepSeek-V4.1 `32x32`
+  UE8M0 FP8), prefer `--fp8-qat` (FP8-STE QAT in `train.py` + automatic native
+  FP8 merge in `targets.py`) over BF16 promotion so stock fused FP8 attention
+  kernels work drop-in without `ignored_layers` crashes — never use naive
+  post-hoc RTN re-quantization on small BF16 LoRA deltas (dead-zones >80% of
+  edits); if BF16 promotion is kept, document the required `ignored_layers`-
+  compatible serving backend in `README.md`. For attention-only updates to
   W4A16 repos, swap only the updated BF16 attention tensors directly into the
   existing quantized shard instead of re-quantizing INT4 experts.
 - **Avoid redundant vLLM reloads, keep optimizations strictly lossless, and

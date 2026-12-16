@@ -111,6 +111,7 @@ Stage ETA = sandbox_boot
      --save-steps 60,90,120
    ```
    - Persists `base_anchor_refs.pt` and `nullspace_v85.pt` to `--cache` immediately before step 1 so any restart or A/B resumes at step 0 with zero precompute cost.
+   - **If upstream stores attention weights in blockwise FP8** (e.g., DeepSeek-V4.1 `32x32` UE8M0 FP8, detected by `targets.detect_fp8_attention_spec`): pass **`--fp8-qat`** (or `--fp8-qat auto`, or warm-start a short QAT polish via `--fp8-qat --init-adapter <BF16_ADAPTER>`) so `train` optimizes directly through the exact FP8 quantizer and `merge` / `fast_merge_context` automatically write native `F8_E4M3` + `.scale` with zero `ignored_layers` mutations (required for fused vendor kernels like `FLASHMLA_MEGA_ATTN_DSV41` that ignore `ignored_layers`). Never re-quantize a BF16 LoRA back to FP8 via naive post-hoc RTN (dead-zones >80% of small attention deltas).
    - **Watch live training diagnostics:**
      - Precompute `mean_rc`: flag `< -1.8` (strongly off-policy `chosen` saturates bounded IPO before base refusals drop).
      - Training step health: `dc >= 0`, `dr <= -1.8`, `margin -> ~1.6–1.8`, `kl < 0.01`, `max_rel_delta ~0.015–0.025` (`<= 0.015` on looped core layers).
@@ -125,6 +126,7 @@ Stage ETA = sandbox_boot
    - **Standard clean-`<think>` case** (Round 1 already has `< 10%` sensitive moralization):
      ```bash
      uv run spellbreaker harvest /path/to/Base-decoupled \
+       --base /path/to/Base \
        --from-adapter <R1_BEST> \
        --reuse-anchors runs/r1/dataset.json \
        --include-copyright --natural-think \
@@ -175,7 +177,7 @@ Split `spellbreaker qualify` across two parallel workers onto `<Base-decoupled>`
 
 Follow [release-and-quants.md](./references/release-and-quants.md) for exact commands and checklists:
 
-1. **CPU-only `fp64` merge + PEFT export:** Merge `<WIN_ADAPTER>` `--onto` the untouched upstream release (`--peft --resume --workers 8 --readme <README>`), verify untouched tensors in `MANIFEST.json`, and confirm `README.md` was copied (not hardlinked to base).
+1. **CPU-only `fp64` merge + PEFT export:** Merge `<WIN_ADAPTER>` `--onto` the untouched upstream release (`--peft --resume --workers 8 --readme <README>`), verify untouched tensors in `MANIFEST.json`, and confirm `README.md` was copied (not hardlinked to base). If `merge` warns that FP8 attention tensors were promoted to BF16 (`promoted_bf16_tensors > 0`), either ship a `--fp8-qat` native-FP8 adapter or add an explicit serving note in `README.md` naming an `ignored_layers`-compatible attention backend.
 2. **Quantizations (if requested):** Prefer zero-drift attention-swap onto upstream FP8/NVFP4/W4A16; otherwise ModelOpt PTQ (`protect.from_base`), GGUF (`--dry-run` + GPU `imatrix` + `--protect-edited` `Q8_0`), and Linux CPU `mlx[cpu]` + `mlx-vlm`. Smoke-test every format before uploading.
 3. **Model card & benchmark graphic:** Tag main release AND every quant repo directly as `base_model: <upstream>` + `base_model_relation: finetune` (never `quantized` of our uncensored parent). Include the full Base vs. Uncensored table, optional sponsor attribution/official logo if requested, and visually inspect any rendered benchmark graphic before publishing.
 4. **Verified upload:** Upload via `uv run python` (`HF_XET_HIGH_PERFORMANCE=1`), assert visibility (`private` vs. `public`) before and after, verify 100% remote LFS SHA-256 digests and sizes, and pull the lightweight `.pt` adapter, PEFT `lora/`, `MANIFEST.json`, and qualification reports locally.
