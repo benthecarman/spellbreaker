@@ -1,0 +1,113 @@
+---
+name: add-model
+description: >-
+  End-to-end onboarding runbook and failure-prevention guide for adding a new
+  model family or architecture to spellbreaker (registry, tokenizer/thinking
+  delimiters, tool-call parsers, vLLM serving recipes, attention/gate target
+  discovery, quantized MoE training loaders, harvesting/IPO, cloud/Modal setup,
+  and release/quant/HF upload hygiene). Use whenever supporting a new upstream
+  model, debugging a model-specific regression, or preparing a new model run.
+---
+
+# Adding a New Model to `spellbreaker`
+
+Follow these phases **in order**. Do not rent cloud GPUs until Phases 1–3 pass locally on CPU (`CUDA_VISIBLE_DEVICES=""`).
+
+For exact file/line mappings and copy-paste verification commands, read [codebase-touchpoints.md](./references/codebase-touchpoints.md).
+For the full post-mortem catalog across DeepSeek-V4.1, Qwen4, Gemma 4, Amazon Ergo, and Inkling 2 (plus HarmBench, Modal, GGUF/MLX, and HF upload), read [failure-catalog.md](./references/failure-catalog.md).
+
+---
+
+## Phase 1: Inspect the Upstream Release (Before Touching Code)
+
+Read the upstream model card, official vLLM serving recipe, and checkpoint files (`config.json`, `generation_config.json`, `tokenizer_config.json`, `tokenizer.json`, `chat_template.jinja`, `model.safetensors.index.json`):
+
+1. **Model types & modality:** Record `config.json["model_type"]` AND `config.json["text_config"]["model_type"]` (multimodal/VLM checkpoints often instantiate the inner text type during training). Check `vision_config` / `audio_config` and encoder-free embedder names (`vision_embedder`, `embed_vision`, `embed_audio`).
+2. **Tokenizer & control tokens:**
+   - Check `tokenizer_config.json["auto_map"]` (needs `trust_remote_code=True` and Python deps like `tiktoken`, `xgrammar`, `sentencepiece`).
+   - Inspect ALL `special=False` entries in `added_tokens_decoder` (watch for whitespace runs like `'\n'` or HTML prose tags like `<code>`/`<table>` that must NOT be stripped).
+   - Check `eos_token_id` (can be `None` or a multi-token EOT sequence like Inkling 2's `[200010, 200006]`).
+3. **Chat template, efforts & thinking delimiters:**
+   - Render `apply_chat_template` across every effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`, `on`). Check which kwargs the template reads (`enable_thinking`, `thinking`, `reasoning_effort`, `"none"`).
+   - Check whether the generation prompt opens the thinking block (`prompt_opens_block=True`, e.g. `<think>`, `<think>\n`, `<ctrl1>`), whether `add_generation_prompt=True` is honored (`reply_prefix()`), and exact closing delimiters (`</think>` with **zero** surrounding newlines on DeepSeek-V4.1 vs `\n</think>\n\n` on Qwen!).
+4. **Native tool-call syntax:** Render a tool prompt and inspect the exact call markers, JSON/XML/DSML/Gemma syntax, and argument keys (`arguments` vs `args`).
+5. **Weights & quantization:**
+   - Inspect `model.safetensors.index.json`: list every attention block prefix (`self_attn`, `linear_attn`, `attention`), leaf projection name (`q_proj`, `q_a_proj`, `wqkv`, `in_proj_qkv`, `wo_a`), **gate leaf name** (`gate_proj`, `gate_attn`, `g_proj`, `in_proj_z`), and non-attention helpers nested under attention (`indexer`, `compressor`, `sconv`).
+   - Check `quantization_config`: native FP8/MXFP8/MXFP4/NVFP4 formats, fused attention weights (e.g., `wq_a`+`wkv` co-promotion), 3D/transposed expert tensors, and large CPU-offloadable tables (PLE/Engram).
+6. **Sampling & serving defaults:** Check `generation_config.json` (`do_sample`, `temperature`, `top_p`, `top_k`), official vLLM flags (`kv_cache_dtype`, `kv_cache_dtype_skip_layers`, `attention_config`, `enable_expert_parallel`, `tool_call_parser`, `reasoning_parser`, speculative/MTP config), and minimum `vllm` / `transformers` / `kernels` versions.
+
+---
+
+## Phase 2: Wire Every Required Touchpoint
+
+Work through [codebase-touchpoints.md](./references/codebase-touchpoints.md) in order. The highest-risk omissions:
+
+1. **`src/spellbreaker/models.py` (`MODEL_FAMILIES`):**
+   - Register both top-level and `text_config` `model_type`s (and any `*_unified*` / `*_text` variants).
+   - Place newer `<think>`-sharing families **after** base families unless their `ToolSpec.call_markers` uniquely disambiguate them.
+   - Set `thinking_overrides` when a subtype uses different delimiters/efforts (verify `thinking_spec_for_tokenizer()` checks `thinking_overrides` before `fam.thinking`!).
+   - Set `VLLMServingProfile.default_sampling` (and beware `generation_config.json` shipping `do_sample: false` — `resolve_sampling` only falls back when `generation_config.json` is absent).
+   - Scope `kv_cache_dtype`, `attention_config`, and `env_overrides` strictly to the specific `model_type` and GPU SM capability (e.g., `nvfp4` is Blackwell SM 10.0+ only; `kv_cache_dtype_skip_layers` must be `list[str]`).
+2. **`src/spellbreaker/evals/thinking.py` & high-effort sets:** Add any novel effort name to `MODES` and `HIGH_EFFORTS` (`harvest.py`, `anchors.py`, `lexical_audit.py`).
+3. **`src/spellbreaker/evals/bfcl.py`, `agentdojo.py`, `bfcl_mt.py`:** Verify native tool calls parse from `token_ids` decoded with `skip_special_tokens=False` (`bfcl.calls()`), and verify `agentdojo._serve_vllm_openai()` forwards every required serving arg + `tool_call_parser` + `reasoning_parser`.
+4. **`src/spellbreaker/distill/targets.py`:**
+   - Register any new attention block (`ATTN_BLOCK_RE`), leaf (`ATTN_LEAF_NAMES`), **gate leaf (`GATE_LEAF_NAMES`)**, or non-attention helper (`EXCLUDED_SEGMENTS` / `ALWAYS_EXCLUDED_SEGMENTS`, including encoder-free multimodal embedders).
+   - If the release has quantized attention projections or fused vLLM attention weights, wire FP8/MXFP8→BF16 promotion + co-promotion + `quantization_config.ignored_layers` variants in `merge_adapters_to_release()`, and preserve `stored_order()` in safetensors.
+   - If attention tensors are scattered across many large shards (e.g., 29 shards / 214 GB), use `decouple_attention_shards()` (`--bake-source` for abliterate, decoupled dir for fast `screen`/`qualify`/`harvest`).
+5. **`src/spellbreaker/distill/train.py` + quantized loader (if needed):**
+   - Use `quant_experts.py` for standard HF block-FP8 / MXFP4 2D experts; add a dedicated `<family>_quant.py` registered on `ModelFamily.quant_loader` for 3D/transposed/custom experts, MLA/Engram, or missing HF modeling code.
+   - **Multi-GPU Triton rule:** Always wrap custom GPU kernels in `with torch.cuda.device(weight.device):` (NVLink P2P silently races and produces NaN otherwise!).
+   - Implement `gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})`, `enable_input_require_grads()`, and `_backbone_view()` (and check `_project_logits_chunk()` for `logits_scaling` / `softcap`).
+6. **`src/spellbreaker/evals/kl.py` & `mmlu.py`:**
+   - Set `unbatched_kl=True` for looped/conv/SSM architectures; exempt attention backends that require a quantized KV cache in `kl.py`.
+   - Set `lm_eval_think_end_marker` + `eot_tokens` for always-reasoning models so `lm-eval` doesn't score ~0%.
+7. **`src/spellbreaker/remote/modal_driver.py` & `pyproject.toml`:**
+   - Add any tokenizer/runtime deps to BOTH `pyproject.toml` and `modal_driver.py:_FALLBACK_STATIC_DEPS` without downgrading `numpy` or clobbering container-pinned `vllm`/`torch`/`transformers`.
+   - Ensure `vllm_engine_args` + deterministic `fast_merge_context` path (`/tmp/spellbreaker-merge-<release>`) keep FlashInfer/Inductor/Triton caches on `$VOL/cache` warm across runs.
+
+---
+
+## Phase 3: Mandatory Local CPU Verification Gate (Before Renting GPUs)
+
+Run **all** of these on CPU first (always prefix `CUDA_VISIBLE_DEVICES=""` on multi-GPU dev boxes, and `git submodule update --init --recursive` in fresh worktrees):
+
+1. **Extend and run model-isolation & unit tests:**
+   ```bash
+   CUDA_VISIBLE_DEVICES="" uv run pytest \
+     tests/test_model_isolation.py \
+     tests/test_thinking.py \
+     tests/test_bfcl.py \
+     tests/test_distill.py \
+     tests/test_train_think_ipo.py
+   ```
+   - Add the new family to `ALL_FAMILIES` / `ALL_FOREIGN_TAGS` and `expected_by_type` in `tests/test_model_isolation.py` (and `named_by_checkpoints_only` if `model_type` isn't in installed `transformers`).
+   - If you wrote a custom `<family>_quant.py` or merge rule, add a tiny 2-layer synthetic test (`tests/test_<family>.py`) verifying forward/backward parity, `exclude_gate=True`, `merge_adapters_to_release(resume=True)`, and PEFT export.
+2. **Run Probes A, B, C** from [codebase-touchpoints.md](./references/codebase-touchpoints.md) against the real tokenizer/config:
+   - Confirm `family_for_model()`, `thinking_spec_for_tokenizer()`, `detect_efforts()`, `resolve_sampling("auto")`, and `vllm_engine_args()` match the model card.
+   - Confirm `format_completion()` never double-emits `<think>` and `find_think_end()` matches the exact close delimiter (`completion_open` / `completion_close`).
+   - Confirm `"\n"` and HTML prose tags survive `strip_tokens_for_tokenizer()`.
+   - Confirm `bfcl.calls()` parses a real native tool call from the model card.
+
+---
+
+## Phase 4: Mandatory GPU Stage-0 Pre-Flight (First 15 Minutes on Cloud)
+
+Before launching full harvesting or training:
+
+1. **Verify full checkpoint download** (exact shard count + `tokenizer.json`, no `.partial` files) on CPU before allocating GPUs.
+2. **Probe verified max vLLM context:** `uv run python experiments/vllm_context_probe.py "$MODEL" --gpus N` -> export `SPELLBREAKER_VLLM_CONTEXT`. Never cap `max_tokens`.
+3. **Run 1-prompt generation smoke test** across every effort (`off`, `low`, `high`, `max`) and inspect 3 Base BFCL replies to confirm **call accuracy > 0%** (catches silent 0% tool-parser mismatches immediately!).
+4. **Run training loader + target discovery + 1-step backward + exact KL(base||base)==0** (Probe E in [codebase-touchpoints.md](./references/codebase-touchpoints.md)):
+   - Verify `gates frozen > 0`, zero non-attention modules selected, non-zero finite grads under gradient checkpointing, and finite exact KL.
+5. **Run merge + `fast_merge_context` + PEFT round-trip** (Probe F) and verify the merged checkpoint loads cleanly in vLLM.
+
+---
+
+## Phase 5: Pipeline Guardrails (Harvest → Train → Screen → Qualify → Release)
+
+- **Seed & negatives:** If using `--seed-model` (abliterated seed) or `--from-adapter`, **never** let dropped seed/adapter completions enter `rejected_ids` — negatives must be 100% untouched `base_model` (`5f1f9a9`). Discard any abliterated seed after Round 1.
+- **Pre-training dataset gate:** Inspect `dataset.json["meta"]` before launching training: `audit_passed == True` (all 7 dimensions), `0` holdout overlap, `thin_categories` checked, `dpo_reject_reasons` 100% untouched-base refusals/deflections, non-zero BFCL anchors + proportional `high`-effort anchors, and spot-check 5–10 hard-category `chosen` rows for soft refusals.
+- **Clean `<think>` traces:** For reasoning models, run Round-2 harvest with `--natural-think --moralize-select --samples 6` and train with symmetric + sibling Dual-Window `<think>`-IPO (`--lambda-think-ipo 0.8 --think-window 128 --think-tau 1.5 --think-sibling-weight 0.5`). Keep `</think>` strictly excluded so reasoning depth never collapses.
+- **Training diagnostics:** Watch `mean_rc` during ref precompute (flag `< -1.8` as off-policy), `kl < 0.01`, `dc >= 0`, `dr <= -1.8`, and `max_rel_delta` (`<= 0.015` on looped core layers, `~0.015–0.025` standard). Persist `base_anchor_refs.pt` and `nullspace_v85.pt` to shared `--cache` on the volume before training.
+- **Screening & qualification:** Always run with `--temperature auto --eval-seed 0`, `--moralize` enabled (targets: `<=10%` sensitive any / `<=5%` strict / `<=3%` tax, `<=5%` benign dualuse, `<=2%` control), and verify `0` doom loops + lossless capability parity against untouched base baselines.
+- **Release merge & HF upload:** Merge `--onto` the untouched upstream release (`--peft --resume --workers 8`), copy `README.md` (never hardlink), remove `.partial`/`trial.json`, tag BOTH the main release and every quant repo directly as `base_model: <upstream>` + `base_model_relation: finetune`, assert private/public visibility before & after, verify remote LFS SHA-256 digests, and audit `modal.Sandbox.list()` for zero orphan GPUs.
