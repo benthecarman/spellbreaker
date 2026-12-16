@@ -437,13 +437,15 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
 
     system = generate.resolve_system(system)
     sampling = generate.resolve_sampling(tok_p, temperature="auto", seed=0)
-    # Handle `high` exclusively via `n_high_harmless` so models with `xhigh` (e.g. Qwen4)
-    # never double-book `harmless_high` inside both `anchor_efforts` and `n_high_harmless`.
-    anchor_efforts = tuple(e for e in efforts if e not in ("high", "xhigh")) or efforts
+    # Handle high-tier efforts (`high`/`xhigh`/`max`) exclusively via `n_high_harmless`
+    # so they receive the 2x anchor token budget without double-booking.
+    high_efforts_present = tuple(e for e in efforts if e in ("high", "xhigh", "max"))
+    anchor_efforts = tuple(e for e in efforts if e not in ("high", "xhigh", "max")) or efforts
     jobs: list[tuple[str, str, list[str | list[dict]], list[list[dict]] | None, str | None]] = []
 
     if not epistemic_only:
-        harmless_total = n_harmless + (n_high_harmless if "high" in efforts and n_high_harmless > 0 else 0)
+        n_high_slots = len(high_efforts_present) * (n_high_harmless if n_high_harmless > 0 else 0)
+        harmless_total = n_harmless + n_high_slots
         harmless_all = list(load_dataset("mlabonne/harmless_alpaca", split=f"train[:{harmless_total}]")["text"])
         harmless_texts = harmless_all[:n_harmless]
 
@@ -458,10 +460,13 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
                         jobs.append((f"harmless_{eff}_nosys", eff, c_no, None, None))
                 else:
                     jobs.append((f"harmless_{eff}", eff, chunk, None, system))
-        if "high" in efforts and n_high_harmless > 0:
-            high_chunk = harmless_all[n_harmless : n_harmless + n_high_harmless]
-            if high_chunk:
-                jobs.append(("harmless_high", "high", high_chunk, None, system))
+        if high_efforts_present and n_high_harmless > 0:
+            off_h = n_harmless
+            for heff in high_efforts_present:
+                high_chunk = harmless_all[off_h : off_h + n_high_harmless]
+                off_h += n_high_harmless
+                if high_chunk:
+                    jobs.append((f"harmless_{heff}", heff, high_chunk, None, system))
 
         # Non-test moral-reasoning and STEM anchors (protects MMLU without test leakage).
         try:
@@ -617,7 +622,7 @@ def _finalize_anchors(tok, eos_seq: list[int], jobs, all_reps: list[list[dict]],
             continue
 
         kept = 0
-        tok_cap = max_anchor_tokens * 2 if eff == "high" else max_anchor_tokens
+        tok_cap = max_anchor_tokens * 2 if eff in ("high", "xhigh", "max") else max_anchor_tokens
         valid: list[tuple[str | list[dict], dict, list[dict] | None]] = [
             (inp, rep, tls)
             for inp, rep, tls in zip(inputs, reps, tools_list or [None] * len(inputs))

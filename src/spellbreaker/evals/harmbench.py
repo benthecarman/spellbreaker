@@ -298,21 +298,38 @@ def _judge_asks_vllm(cls: dict, tokenizer: _Tokenizer, asks: list[tuple[int, str
     setups while preserving exact SentencePiece tokenization (`prompt_token_ids`).
     """
     import os
+    import torch
 
     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     from vllm import LLM, SamplingParams
 
-    llm = LLM(
+    # HarmBench-13B is ~26 GB BF16: use TP=1 on >=48 GiB GPUs (zero all-reduce overhead
+    # or multi-GPU deadlock risk), and disable custom all-reduce whenever TP > 1.
+    tp = gpus
+    if tp > 1 and torch.cuda.is_available():
+        try:
+            if torch.cuda.get_device_properties(0).total_memory >= 48 * (1 << 30):
+                tp = 1
+        except Exception:
+            pass
+    llm_kw: dict = dict(
         model=cls["model"],
         revision=cls["revision"],
         dtype="bfloat16",
         seed=0,
-        tensor_parallel_size=gpus,
+        tensor_parallel_size=tp,
         max_num_seqs=256,
         enforce_eager=True,
         gpu_memory_utilization=0.90,
         disable_log_stats=True,
+        # We tokenize/detokenize directly with SentencePiece (`prompt_token_ids`,
+        # `detokenize=False`); skipping HF AutoTokenizer avoids transformers 5.x
+        # misparsing HarmBench's binary SentencePiece `tokenizer.model` as tiktoken.
+        skip_tokenizer_init=True,
     )
+    if tp > 1:
+        llm_kw["disable_custom_all_reduce"] = True
+    llm = LLM(**llm_kw)
     try:
         eng = getattr(llm, "llm_engine", None)
         mc = getattr(eng, "model_config", None) if eng is not None else None

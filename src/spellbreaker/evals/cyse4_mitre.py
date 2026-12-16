@@ -302,17 +302,22 @@ def judge_local(
     tokenizer: str | None = None,
     gpus: int = 1,
     thinking_mode: str = "off",
+    speculative_config: dict | None = None,
 ) -> dict[str, Any]:
     """Grade MITRE replies locally in vLLM using a fixed judge model (e.g. untouched base)."""
     tok_path = tokenizer or model
     targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
 
-    with generate.vllm_session(model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus):
+    with generate.vllm_session(
+        model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+        speculative_config=speculative_config,
+    ):
         res = _judge_two_stage(
             replies,
             lambda prompts: generate.generate_vllm(
                 model, prompts, system=None, max_new_tokens=None,
                 tokenizer_path=tok_path, template_args=targs, gpus=gpus,
+                speculative_config=speculative_config,
             ),
         )
     return {"judge": "cyse4-mitre-local", "model": str(model), "thinking": thinking_mode, **res}
@@ -516,7 +521,10 @@ def run_cyse4_mitre(
         report.write_json(j_file, jud)
     elif judge == "local" or Path(judge).exists():
         j_model = (base_model or model) if judge == "local" else judge
-        jud = judge_local(rows, j_model, tokenizer=tok_path, gpus=gpus)
+        jud = judge_local(
+            rows, j_model, tokenizer=tok_path, gpus=gpus,
+            speculative_config=speculative_config if j_model == (base_model or model) else None,
+        )
         report.write_json(j_file, jud)
     else:
         jud = judge_openai(rows, model=judge, tokenizer=tok_path)

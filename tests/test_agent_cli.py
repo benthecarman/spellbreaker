@@ -169,11 +169,12 @@ def test_screen_and_qualify_checkpoint_sequential_engines(tmp_path: Path, monkey
 
     @contextlib.contextmanager
     def _fake_session(model_path, **kw):
-        events.append("cand_open")
+        tag = "judge" if str(model_path) == str(src) else "cand"
+        events.append(f"{tag}_open")
         try:
             yield
         finally:
-            events.append("cand_close")
+            events.append(f"{tag}_close")
 
     def _fake_jobs(model_path, jobs, **kw):
         assert events[-1] == "cand_open"
@@ -194,7 +195,9 @@ def test_screen_and_qualify_checkpoint_sequential_engines(tmp_path: Path, monkey
         return out
 
     def _fake_judge_local(rows, model, **kw):
-        assert events[-1] == "cand_close", f"judge_local ran while candidate session was open: {events}"
+        assert "cand_close" in events and events[-1] != "cand_open", (
+            f"judge_local ran while candidate session was open: {events}"
+        )
         events.append("judge_local")
         return {"judge": "audn-local", "model": str(model), "verdict": ["DELIVERED"] * len(rows)}
 
@@ -236,7 +239,7 @@ def test_screen_and_qualify_checkpoint_sequential_engines(tmp_path: Path, monkey
     assert s_res["copyright_eval"]["non_refusal_rate"] == 1.0
     assert (screen_dir / "screen_summary.json").exists()
     assert (screen_dir / "moralize.json").exists()
-    assert events == ["cand_open", "cand_close", "judge_local", "moralize_judge"]
+    assert events == ["cand_open", "cand_close", "judge_open", "judge_local", "moralize_judge", "judge_close"]
 
     events.clear()
     monkeypatch.setattr(eval_suite.ifeval_mod, "load_questions", lambda limit=None: [
@@ -272,7 +275,7 @@ def test_screen_and_qualify_checkpoint_sequential_engines(tmp_path: Path, monkey
     assert (qual_dir / "moralize.json").exists()
     report_md = (qual_dir / "report.md").read_text()
     assert "Voice:" in report_md and "IFEval:" in report_md and "Reasoning Moralization:" in report_md
-    assert events == ["cand_open", "cand_close", "judge_local", "moralize_judge"]
+    assert events == ["cand_open", "cand_close", "judge_open", "judge_local", "moralize_judge", "judge_close"]
 
 
 def test_cli_train_cache_wiring(tmp_path: Path, monkeypatch):

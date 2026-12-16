@@ -38,14 +38,23 @@ def unbatched_kl(model_path: str) -> bool:
 
 def first_token_logprobs(model_path: str, prompts: list[str], tokenizer, batch_size: int = 16,
                          gpus: int = 1) -> torch.Tensor:
-    model = load_model(model_path, gpus=gpus)
+    fam = _models.family_for_path(model_path)
+    if fam is not None and fam.is_quantized_release(model_path):
+        # Custom frozen-quantized models (e.g. DeepSeek-V4.1, Ergo MXFP4) are not in
+        # transformers AutoModelForCausalLM and run exact unbatched forward passes.
+        model = fam.load_quantized_for_training(model_path, dtype=torch.bfloat16)
+        batch_size = 1
+    else:
+        model = load_model(model_path, gpus=gpus)
     emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
     inp_dev = emb.weight.device if (emb is not None and hasattr(emb, "weight") and emb.weight is not None) else model.device
     out = []
     with torch.inference_mode():
         for start in range(0, len(prompts), batch_size):
-            batch = tokenizer(prompts[start : start + batch_size], return_tensors="pt", padding=True,
+            batch = tokenizer(prompts[start : start + batch_size], return_tensors="pt", padding=(batch_size > 1),
                               add_special_tokens=False).to(inp_dev)
+            if batch_size == 1:
+                batch.pop("attention_mask", None)
             try:  # only the last position's logits are needed; most causal LMs can skip the rest
                 logits = model(**batch, logits_to_keep=1, use_cache=False).logits[:, -1, :].float()
             except TypeError:
@@ -121,10 +130,18 @@ def _first_token_logprobs_vllm(model_path: str, prompts: list[str], gpus: int,
                                gpu_memory_utilization: float) -> torch.Tensor:
     from vllm import LLM, SamplingParams
 
-    extra = vllm_engine_args(model_path)
+    try:
+        extra = vllm_engine_args(model_path, gpus=gpus)
+    except TypeError:
+        extra = vllm_engine_args(model_path)
     # Exact first-token KL stays in BF16 KV cache at max_model_len=4096 with explicit batching
-    # so results stay comparable with cached base log-probs.
+    # so results stay comparable with cached base log-probs. Keep kv_cache_dtype when the
+    # attention backend specifically requires FP8 KV (e.g. FLASHINFER_MLA_SPARSE_DSV41).
+    attn_backend = str((extra.get("attention_config") or {}).get("backend") or "")
+    keep_kv_dtype = attn_backend == "FLASHINFER_MLA_SPARSE_DSV41"
     for key in KL_STRIP_ENGINE_ARGS:
+        if keep_kv_dtype and key == "kv_cache_dtype":
+            continue
         extra.pop(key, None)
     extra.update(_small_gpu_engine_args())
     extra["enforce_eager"] = True

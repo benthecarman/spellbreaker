@@ -302,21 +302,74 @@ class Driver:
         return False
 
     # -- the job -------------------------------------------------------------
+    def _kill_tunnel_proc(self) -> None:
+        proc = getattr(self, "_tunnel_proc", None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def _install_signal_handlers(self) -> None:
+        def _on_signal(_signum, _frame) -> None:
+            self.stop.set()
+            self.tunnel_stop.set()
+            self._kill_tunnel_proc()
+            proc = getattr(self, "_active_proc", None)
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try:
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
+
     def tunnel(self) -> None:
         """Reverse tunnels for the judge ports, restarted whenever ssh drops."""
         self.tunnel_stop.set()  # end an earlier machine's tunnel, if any
+        self._kill_tunnel_proc()
+        if not self.tunnel_ports:
+            return
         stop = self.tunnel_stop = threading.Event()
         host, port = self.host, self.port  # this machine's, even after a re-rent moves self's
-        options = ["-o", "ControlMaster=no", "-o", "ControlPath=none", *self.ssh_options]
+        options = [
+            "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
+            "-o", "TCPKeepAlive=yes",
+            *self.ssh_options,
+        ]
+        forwards = [a for p in self.tunnel_ports for a in ("-R", f"{p}:127.0.0.1:{p}")]
 
         def keep() -> None:
-            forwards = [a for p in self.tunnel_ports for a in ("-R", f"{p}:127.0.0.1:{p}")]
             while not stop.is_set():
-                subprocess.run(["ssh", "-N", "-p", str(port), *options, "-o", "ExitOnForwardFailure=yes",
-                                *forwards, f"root@{host}"], capture_output=True)
-                stop.wait(10)
+                proc = subprocess.Popen(
+                    ["ssh", "-N", "-p", str(port), *options, "-o", "ExitOnForwardFailure=yes",
+                     *forwards, f"root@{host}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                )
+                self._tunnel_proc = proc
+                _, err = proc.communicate()
+                if not stop.is_set():
+                    msg = (err or "").strip().splitlines()
+                    if msg:
+                        self.log(f"ssh tunnel dropped ({msg[-1]}); reconnecting")
+                    stop.wait(5)
 
         threading.Thread(target=keep, daemon=True).start()
+        # Wait briefly for reverse port forwards to bind before starting the remote job.
+        probe = " && ".join(
+            f"(ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -q ':{p} '"
+            for p in self.tunnel_ports
+        )
+        deadline = time.monotonic() + 15.0
+        while not stop.is_set() and time.monotonic() < deadline:
+            if self.ssh(probe, timeout=10).returncode == 0:
+                return
+            time.sleep(0.5)
 
     def bundle(self) -> Path:
         """spellbreaker's committed source and the prompt files, ready to ship."""
@@ -330,6 +383,26 @@ class Driver:
             self.log("warning: uncommitted changes in spellbreaker are not shipped (only HEAD is)")
         subprocess.run(f"git -C {shlex.quote(str(repo))} archive --format=tar --prefix=spellbreaker/ HEAD "
                        f"| tar -x -C {shlex.quote(str(work))}", shell=True, check=True)
+        # `git archive HEAD` leaves gitlink (submodule) directories empty; archive
+        # each initialized submodule committed in HEAD alongside spellbreaker/.
+        submods = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "HEAD"],
+                                 capture_output=True, text=True, check=True).stdout.splitlines()
+        for line in submods:
+            if not line.startswith("160000 "):
+                continue
+            sub_path = line.split("\t", 1)[1]
+            # Only bundle the `abliterix` submodule when actually running `abliterate`.
+            if sub_path == "abliterix" and (not self.command or self.command[0] != "abliterate"):
+                continue
+            sub_dir = repo / sub_path
+            if (sub_dir / ".git").exists():
+                subprocess.run(
+                    f"git -C {shlex.quote(str(sub_dir))} archive --format=tar "
+                    f"--prefix={shlex.quote(f'spellbreaker/{sub_path}/')} HEAD "
+                    f"| tar -x -C {shlex.quote(str(work))}",
+                    shell=True,
+                    check=True,
+                )
         data = work / "data"
         data.mkdir()
         from huggingface_hub import hf_hub_download
@@ -437,6 +510,16 @@ class Driver:
         if "--exl3" in self.command:  # likewise TabbyAPI and exllamav3, in their own environment
             install += (" && python3 -c 'from spellbreaker.quant import exl3; exl3.ensure()' "
                         ">> /workspace/out/setup.log 2>&1")
+        if self.command and self.command[0] == "abliterate":
+            ax_deps = "optuna peft pydantic-settings questionary rich openai psutil"
+            install += (
+                f" && (command -v uv >/dev/null && uv pip install --system -q -c /tmp/keep.txt {ax_deps}"
+                f" && uv pip install --system -q --no-deps -e /workspace/spellbreaker/abliterix"
+                f" || (python3 -m pip install -q -c /tmp/keep.txt {ax_deps}"
+                f" && python3 -m pip install -q --no-deps -e /workspace/spellbreaker/abliterix))"
+                " >> /workspace/out/setup.log 2>&1"
+                " && python3 -c 'import abliterix, optuna, peft' >> /workspace/out/setup.log 2>&1"
+            )
         for attempt in range(3):  # a host's network can drop mid-install
             result = self.ssh(install, timeout=3600)
             if result.returncode == 0 or self.stop.is_set():
@@ -454,7 +537,7 @@ class Driver:
             command += ["--backend", "vllm"]
         if command[0] in ("evals", "distill", "drafting"):
             command += ["--runs", "/workspace/runs", "--name", self.name]
-        if self.gpus > 1 and "--gpus" not in command and command[0] not in ("train", "merge"):
+        if self.gpus > 1 and "--gpus" not in command and command[0] not in ("train", "merge", "decouple"):
             command += ["--gpus", str(self.gpus)]
         job = ("export SPELLBREAKER_DATA=/workspace/data HF_HUB_DISABLE_PROGRESS_BARS=1 PYTHONUNBUFFERED=1 "
                "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
@@ -588,11 +671,11 @@ class Driver:
             return 0
         start = time.time()
         stop = self.stop
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(sig, lambda *_: stop.set())
+        self._install_signal_handlers()
         work = self.bundle()
+        max_attempts = 1 + int(getattr(self, "max_retries", 2))
         try:
-            for attempt in range(3):  # a lost machine is replaced and the run resumed
+            for attempt in range(max_attempts):  # optionally replace a preempted machine and resume
                 if stop.is_set() or not self.rent():
                     return 1
                 if not self.setup(work):
@@ -630,16 +713,27 @@ class Driver:
                         self.destroy(f"hit the {self.max_hours}-hour cap")
                         return 1
                     if (marker_res.returncode != 0 or did_copy) and self.gone():
-                        self.log("the machine disappeared or stopped; renting another to resume")
-                        self.destroy("gone")  # a stopped machine is still listed, and bills for its disk
-                        break
+                        if attempt + 1 < max_attempts:
+                            self.log("the machine disappeared or stopped; renting another to resume")
+                            self.destroy("gone")  # a stopped machine is still listed, and bills for its disk
+                            break
+                        self.log("the machine disappeared or stopped; not re-renting (max_retries=0)")
+                        self.destroy("gone")
+                        return 1
                 else:
-                    self.copy_back()
-                    self.download_exports()
+                    # On Modal, outputs already persist on /vol; terminate immediately on stop
+                    # rather than blocking in slow copy_back/sync while the user is cancelling.
+                    if getattr(self, "sandbox", None) is None:
+                        self.copy_back()
+                        self.download_exports()
                     self.destroy("stopped")
                     return 1
             return 1
         finally:
-            if self.instance is not None:
+            import shutil
+
+            if self.instance is not None or getattr(self, "sandbox", None) is not None:
                 self.destroy("driver exiting")
+            if work != self.local and work.name.startswith("spellbreaker-remote-"):
+                shutil.rmtree(work, ignore_errors=True)
             self.log("run ended")

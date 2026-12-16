@@ -243,6 +243,9 @@ def detect_efforts(template: str | None, *, tokenizer_path: str | Path | None = 
     efforts explicitly on `ThinkingSpec.efforts`.
     """
     if tokenizer_path is not None:
+        spec_for_path = _models.thinking_spec_for_path(tokenizer_path)
+        if spec_for_path is not None and spec_for_path.efforts:
+            return spec_for_path.efforts
         fam = _models.family_for_path(tokenizer_path)
         if fam is not None and fam.thinking is not None and fam.thinking.efforts:
             return fam.thinking.efforts

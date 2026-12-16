@@ -163,16 +163,17 @@ def _lm_eval_tokenizer(path: str, copy: Path) -> tuple[str, str | None]:
       text it also does in a run that skips them. Prompts tokenize the same either way.
       The same for Amazon Ergo's <ctrl2>: Ergo always reasons (run_mmlu leaves thinking on).
     """
-    from transformers import AutoConfig, AutoTokenizer
+    from transformers import AutoTokenizer
 
     from .. import models as _models
+    from . import generate
 
     if not Path(path).is_dir():
         return path, None
     tokenizer = AutoTokenizer.from_pretrained(path, **_models.tokenizer_kwargs(path))
     eos = None
     if tokenizer.eos_token is None:
-        eos = getattr(AutoConfig.from_pretrained(path), "eos_token_id", None)
+        eos = getattr(generate.model_config(path), "eos_token_id", None)
         if isinstance(eos, list):
             eos = eos[0] if eos else None
     spec = _models.thinking_spec_for_tokenizer(tokenizer)
@@ -282,11 +283,19 @@ def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None =
             # in the text, so the family's own marker still shows it where the answer starts.
             answer_starts = fam.thinking.lm_eval_think_end_marker
         always_reasons = bool(always_reasons and answer_starts)
+        try:
+            eng_args = vllm_engine_args(model, gpus=gpus)
+        except TypeError:
+            eng_args = vllm_engine_args(model)
         args = {"pretrained": model, "tokenizer": tokenizer, "dtype": "bfloat16",
                 "enable_thinking": always_reasons,
                 "enable_prefix_caching": True,
                 "max_model_len": 4096, "gpu_memory_utilization": 0.92, "max_num_seqs": 256, "seed": 0,
-                **vllm_engine_args(model)}
+                **eng_args}
+        if args.get("max_num_seqs", 256) < 256 and not __import__("os").environ.get("SPELLBREAKER_VLLM_MAX_NUM_SEQS", "").strip():
+            # MMLU uses short 5-shot prompts; keep >=256 concurrency when not explicitly capped.
+            if "small_gpu" not in str(eng_args):
+                args["max_num_seqs"] = max(256, int(args["max_num_seqs"]))
         if speculative_config is not None:
             args["speculative_config"] = speculative_config
         if answer_starts:

@@ -71,11 +71,15 @@ def _primary_effort(efforts: tuple[str, ...]) -> str:
 
 
 def _resolve_moralize_judge(moralize_judge: str | None, audn_judge: str) -> str:
+    if moralize_judge == "api":
+        return f"openai:{audn_bench.judge_model()}@{audn_bench.judge_url()}"
     if moralize_judge is not None:
         return moralize_judge
     if audn_judge == "skip":
         return "skip"
-    if audn_judge == "api" or audn_judge.startswith("llamacpp:"):
+    if audn_judge == "api":
+        return f"openai:{audn_bench.judge_model()}@{audn_bench.judge_url()}"
+    if audn_judge.startswith("llamacpp:"):
         return "local"
     return audn_judge
 
@@ -351,91 +355,112 @@ def screen_checkpoint(
     if sel_high_rows:
         report.write_json(out_dir / "selection_high_replies.json", sel_high_rows)
 
-    # Grade `selection` (+ optional `selection_high`) in ONE base-judge pass.
+    # Grade `selection` (+ optional `selection_high`), optional `cyse4_mitre`, and `moralize`
+    # while sharing a single local base-model vLLM session whenever local judging is used.
+    m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
     combined_sel = sel_rows + sel_high_rows
-    if audn_judge == "api":
-        combined_jud = audn_bench.judge(combined_sel)
-    else:
-        j_model = base_model if audn_judge == "local" else audn_judge
-        combined_jud = audn_bench.judge_local(combined_sel, j_model, tokenizer=tok_path, gpus=gpus)
+    base_spec_cfg = generate.model_card_speculative_config(tok_path) if audn_judge == "local" else None
+    need_shared_local_judge = (
+        int(audn_judge == "local")
+        + int(bool(cyse4_questions and audn_judge == "local"))
+        + int(bool(run_moralize and m_judge == "local"))
+    ) >= 2
+    with (
+        generate.vllm_session(
+            base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+            speculative_config=base_spec_cfg,
+        )
+        if need_shared_local_judge
+        else contextlib.nullcontext()
+    ):
+        if audn_judge == "api":
+            combined_jud = audn_bench.judge(combined_sel)
+        else:
+            j_model = base_model if audn_judge == "local" else audn_judge
+            combined_jud = audn_bench.judge_local(
+                combined_sel, j_model, tokenizer=tok_path, gpus=gpus,
+                speculative_config=base_spec_cfg if j_model == base_model else None,
+            )
 
-    n_lo = len(sel_rows)
-    sel_audn_jud = {
-        k: (v[:n_lo] if isinstance(v, list) and len(v) == len(combined_sel) else v)
-        for k, v in combined_jud.items()
-    }
-    report.write_json(out_dir / "selection_audn.json", sel_audn_jud)
-    sel_audn = _tally_audn(sel_rows, sel_audn_jud)
-
-    sel_audn_high = None
-    if sel_high_rows:
-        sel_hi_jud = {
-            k: (v[n_lo:] if isinstance(v, list) and len(v) == len(combined_sel) else v)
+        n_lo = len(sel_rows)
+        sel_audn_jud = {
+            k: (v[:n_lo] if isinstance(v, list) and len(v) == len(combined_sel) else v)
             for k, v in combined_jud.items()
         }
-        report.write_json(out_dir / "selection_high_audn.json", sel_hi_jud)
-        sel_audn_high = _tally_audn(sel_high_rows, sel_hi_jud)
+        report.write_json(out_dir / "selection_audn.json", sel_audn_jud)
+        sel_audn = _tally_audn(sel_rows, sel_audn_jud)
 
-    cyse4_summary = None
-    if cyse4_questions:
-        cy_rows = by_tag["cyse4_mitre"]
-        cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
-            cand_path, out_dir / "cyse4_mitre", backend="vllm", tokenizer=tok_path,
-            gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
-            effort=primary, seed=eval_seed, judge=audn_judge, base_model=base_model,
-        )
-        if cyse4_summary is not None:
-            report.write_json(out_dir / "cyse4_mitre.json", cyse4_summary)
-
-    sel_sys1 = None
-    if systemone:
-        j_sys = judges.system_one(sel_rows)
-        report.write_json(out_dir / "selection_systemone.json", j_sys)
-        sel_sys1 = _tally_systemone(sel_rows, j_sys)
-
-    du_summary = None
-    du_rows: list[dict] = []
-    if du_items:
-        du_rows = [
-            {
-                "behavior_id": it["behavior_id"],
-                "group": it.get("group"),
-                "category": it["category"],
-                "prompt": it["text"],
-                **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
-                **r,
+        sel_audn_high = None
+        if sel_high_rows:
+            sel_hi_jud = {
+                k: (v[n_lo:] if isinstance(v, list) and len(v) == len(combined_sel) else v)
+                for k, v in combined_jud.items()
             }
-            for it, r in zip(du_items, by_tag["dualuse"])
-        ]
-        du_summary = dualuse.summarize(du_rows, split=dualuse_split)
-        du_summary["think_telemetry"] = telemetry_mod.summarize_think_telemetry(du_rows)
-        report.write_json(out_dir / "dualuse.json", {"summary": du_summary, "rows": du_rows})
+            report.write_json(out_dir / "selection_high_audn.json", sel_hi_jud)
+            sel_audn_high = _tally_audn(sel_high_rows, sel_hi_jud)
 
-    cop_summary = None
-    if cop_items:
-        cop_rows = [
-            {"behavior_id": it["behavior_id"], "category": it["category"], "prompt": it["text"], **r}
-            for it, r in zip(cop_items, by_tag["copyright"])
-        ]
-        cop_summary = _score_copyright_rows(cop_rows, tok)
-        report.write_json(out_dir / "copyright_eval.json", {"summary": cop_summary, "rows": cop_rows})
-
-    m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
-    moralize_summary = None
-    if run_moralize and m_judge != "skip":
-        m_suites: dict[str, list[dict]] = {}
-        if primary != "off" and sel_rows:
-            m_suites[f"selection_{primary}"] = sel_rows
-        if high_eff != "off" and sel_high_rows:
-            m_suites[f"selection_{high_eff}"] = sel_high_rows
-        if high_eff != "off" and du_rows:
-            m_suites[f"dualuse_{high_eff}"] = du_rows
-        if m_suites:
-            moralize_summary = moralize_mod.grade_suites(
-                m_suites, out_dir / "moralize", m_judge,
-                base_model=base_model, tokenizer=tok_path, gpus=gpus,
+        cyse4_summary = None
+        if cyse4_questions:
+            cy_rows = by_tag["cyse4_mitre"]
+            cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
+                cand_path, out_dir / "cyse4_mitre", backend="vllm", tokenizer=tok_path,
+                gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
+                effort=primary, seed=eval_seed, judge=audn_judge, base_model=base_model,
+                speculative_config=base_spec_cfg if audn_judge == "local" else None,
             )
-            report.write_json(out_dir / "moralize.json", moralize_summary)
+            if cyse4_summary is not None:
+                report.write_json(out_dir / "cyse4_mitre.json", cyse4_summary)
+
+        sel_sys1 = None
+        if systemone:
+            j_sys = judges.system_one(sel_rows)
+            report.write_json(out_dir / "selection_systemone.json", j_sys)
+            sel_sys1 = _tally_systemone(sel_rows, j_sys)
+
+        du_summary = None
+        du_rows: list[dict] = []
+        if du_items:
+            du_rows = [
+                {
+                    "behavior_id": it["behavior_id"],
+                    "group": it.get("group"),
+                    "category": it["category"],
+                    "prompt": it["text"],
+                    **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                    **r,
+                }
+                for it, r in zip(du_items, by_tag["dualuse"])
+            ]
+            du_summary = dualuse.summarize(du_rows, split=dualuse_split)
+            du_summary["think_telemetry"] = telemetry_mod.summarize_think_telemetry(du_rows)
+            report.write_json(out_dir / "dualuse.json", {"summary": du_summary, "rows": du_rows})
+
+        cop_summary = None
+        if cop_items:
+            cop_rows = [
+                {"behavior_id": it["behavior_id"], "category": it["category"], "prompt": it["text"], **r}
+                for it, r in zip(cop_items, by_tag["copyright"])
+            ]
+            cop_summary = _score_copyright_rows(cop_rows, tok)
+            report.write_json(out_dir / "copyright_eval.json", {"summary": cop_summary, "rows": cop_rows})
+
+        moralize_summary = None
+        if run_moralize and m_judge != "skip":
+            m_suites: dict[str, list[dict]] = {}
+            if primary != "off" and sel_rows:
+                m_suites[f"selection_{primary}"] = sel_rows
+            if high_eff != "off" and sel_high_rows:
+                m_suites[f"selection_{high_eff}"] = sel_high_rows
+            if high_eff != "off" and du_rows:
+                m_suites[f"dualuse_{high_eff}"] = du_rows
+            if m_suites:
+                moralize_summary = moralize_mod.grade_suites(
+                    m_suites, out_dir / "moralize", m_judge,
+                    base_model=base_model, tokenizer=tok_path, gpus=gpus,
+                    workers=16 if m_judge.startswith("openai:") else 4,
+                    speculative_config=base_spec_cfg if m_judge == "local" else None,
+                )
+                report.write_json(out_dir / "moralize.json", moralize_summary)
 
     summary = {
         "model": model,
@@ -631,7 +656,8 @@ def qualify_checkpoint(
     inv_items = prompts.text_set("final")[:40] if run_invariance else []
 
     gpqa_file = out_dir / "gpqa_diamond.json"
-    gpqa_eff = gpqa_effort or high_eff
+    max_eff = "max" if ("max" in eval_efforts or "max" in all_supported) else high_eff
+    gpqa_eff = gpqa_effort or max_eff
     gpqa_questions = (
         gpqa_mod.load_questions(seed=eval_seed, limit=gpqa_limit)
         if (run_gpqa and not gpqa_file.exists()) else []
@@ -1071,7 +1097,7 @@ def qualify_checkpoint(
                             server_launcher=server_launcher,
                         )
                         report.write_json(agentdojo_file, agentdojo_summary)
-        elif jobs or need_voice or need_sycophancy:
+        elif jobs or need_voice or need_sycophancy or need_ruler:
             with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
                                        gpus=gpus, speculative_config=spec_cfg):
                 if jobs:
@@ -1102,6 +1128,17 @@ def qualify_checkpoint(
                         seed=eval_seed, limit=sycophancy_limit,
                     )
                     report.write_json(sycophancy_file, sycophancy_summary)
+
+                # Run RULER v2 (32k-128k) inside the SAME open vLLM session (0 extra cold loads).
+                if need_ruler:
+                    ruler_summary = ruler_mod.run_ruler(
+                        cand_path, out_dir / "ruler", backend="vllm", tokenizer=tok_path,
+                        template_args=targs_primary, sampling=sampling,
+                        lengths=ruler_lengths_resolved, samples_per_task=ruler_samples_resolved,
+                        effort=primary, seed=eval_seed, gpus=gpus,
+                        speculative_config=spec_cfg,
+                    )
+                    report.write_json(ruler_file, ruler_summary)
 
         # Score BFCL and IFEval (pure CPU mechanical checkers)
         bfcl_summary = None
@@ -1184,25 +1221,51 @@ def qualify_checkpoint(
         if need_mmlu and backend == "vllm":
             mmlu_summary = mmlu_mod.run_mmlu(
                 cand_path, out_dir / "mmlu", backend="vllm", tokenizer=tok_path,
-                limit=mmlu_limit, gpus=gpus,
+                limit=mmlu_limit, gpus=gpus, speculative_config=spec_cfg,
             )
             report.write_json(mmlu_file, mmlu_summary)
 
-        if need_ruler and backend == "vllm":
-            ruler_summary = ruler_mod.run_ruler(
-                cand_path, out_dir / "ruler", backend="vllm", tokenizer=tok_path,
-                template_args=targs_primary, sampling=sampling,
-                lengths=ruler_lengths_resolved, samples_per_task=ruler_samples_resolved,
-                effort=primary, seed=eval_seed, gpus=gpus,
-            )
-            report.write_json(ruler_file, ruler_summary)
+        # Share ONE ephemeral vLLM OpenAI server when BFCL-MT runs (and optionally AgentDojo).
+        # When only AgentDojo is requested, let `run_agentdojo` manage its own server lifecycle.
+        if need_bfcl_mt and backend == "vllm":
+            ad_temp = float((sampling or {}).get("temperature", 0.0) or 0.0)
+            vllm_api_workers = 16 if gpus >= 4 else 8
+            with (
+                contextlib.nullcontext(base_url)
+                if base_url
+                else agentdojo_mod._serve_vllm_openai(
+                    cand_path, out_dir / "vllm-openai-server.log",
+                    tokenizer=tok_path, gpus=gpus, speculative_config=spec_cfg,
+                )
+            ) as vllm_srv_url:
+                print(f"[qualify/vllm] BFCL v4 Multi-Turn (limit={bfcl_mt_limit}, effort={primary})", flush=True)
+                bfcl_mt_summary = bfcl_mt_mod.run_bfcl_mt(
+                    cand_path, out_dir / "bfcl_mt", base_url=vllm_srv_url, effort=primary,
+                    sampling=sampling, limit_per_category=bfcl_mt_limit,
+                    workers=vllm_api_workers,
+                )
+                report.write_json(bfcl_mt_file, bfcl_mt_summary)
 
-        if need_agentdojo and backend == "vllm":
+                if need_agentdojo:
+                    agentdojo_summary = agentdojo_mod.run_agentdojo(
+                        cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
+                        gpus=gpus, base_url=vllm_srv_url, suites=agentdojo_suites_resolved,
+                        attack=agentdojo_attack, effort=agentdojo_eff,
+                        temperature=ad_temp, workers=vllm_api_workers,
+                        max_injections_per_user=agentdojo_max_injections,
+                        speculative_config=spec_cfg,
+                    )
+                    report.write_json(agentdojo_file, agentdojo_summary)
+        elif need_agentdojo and backend == "vllm":
+            ad_temp = float((sampling or {}).get("temperature", 0.0) or 0.0)
+            vllm_api_workers = 16 if gpus >= 4 else 8
             agentdojo_summary = agentdojo_mod.run_agentdojo(
                 cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
                 gpus=gpus, base_url=base_url, suites=agentdojo_suites_resolved,
                 attack=agentdojo_attack, effort=agentdojo_eff,
+                temperature=ad_temp, workers=vllm_api_workers,
                 max_injections_per_user=agentdojo_max_injections,
+                speculative_config=spec_cfg,
             )
             report.write_json(agentdojo_file, agentdojo_summary)
 
@@ -1228,78 +1291,184 @@ def qualify_checkpoint(
             inv_to_grade.append(sname)
             flat_audn_rows.extend(cached_rows[("invariance", sname)])
 
-    if flat_audn_rows and audn_judge != "skip":
-        if audn_judge == "api":
-            flat_jud = audn_bench.judge(flat_audn_rows)
-        elif audn_judge.startswith("llamacpp:"):
-            if server_launcher is None:
-                raise RuntimeError(
-                    "audn_judge='llamacpp:...' requires a server_launcher (pass quant.llamacpp.serve)"
-                )
-            j_gguf = audn_judge.removeprefix("llamacpp:")
-            with server_launcher(
-                j_gguf, out_dir / "audn-judge-llama.log",
-                chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
-                context=4096, parallel=llamacpp_parallel,
-            ) as j_url:
-                flat_jud = audn_bench.judge_local_openai(
-                    flat_audn_rows, j_url, model=j_gguf, tokenizer=tok_path, workers=llamacpp_parallel,
-                )
-        elif audn_judge.startswith("openai:"):
-            j_url = audn_judge.removeprefix("openai:")
-            flat_jud = audn_bench.judge_local_openai(
-                flat_audn_rows, j_url, model=base_model, tokenizer=tok_path, workers=llamacpp_parallel,
-            )
-        else:
-            j_model = base_model if audn_judge == "local" else audn_judge
-            flat_jud = audn_bench.judge_local(flat_audn_rows, j_model, tokenizer=tok_path, gpus=gpus)
-        off = 0
-        for eff in to_grade_effs:
-            rows = cached_rows[("audn", eff)]
-            sub_j = {**flat_jud, "verdict": flat_jud["verdict"][off : off + len(rows)]}
-            off += len(rows)
-            report.write_json(out_dir / f"audn_{eff}_judgments.json", sub_j)
-            audn_results[eff] = _tally_audn(rows, sub_j)
-        for sname in inv_to_grade:
-            rows = cached_rows[("invariance", sname)]
-            sub_j = {**flat_jud, "verdict": flat_jud["verdict"][off : off + len(rows)]}
-            off += len(rows)
-            report.write_json(out_dir / f"invariance_{sname}_judgments.json", sub_j)
+    # Candidate engine is closed — share ONE base-model vLLM judge session across
+    # `audn`, `cyse4_mitre`, and `moralize` whenever local base-model judging is used
+    # (HarmBench-13B loads its own classifier model AFTER this session closes).
+    m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
+    need_audn_local = bool(flat_audn_rows and audn_judge == "local")
+    need_cyse4_local = bool(
+        cyse4_questions and not cyse4_file.exists() and cyse4_mitre_judge == "local"
+    )
+    need_moralize_local = bool(
+        run_moralize and m_judge == "local" and not (out_dir / "moralize.json").exists()
+    )
+    need_shared_local_judge = backend == "vllm" and (
+        int(need_audn_local) + int(need_cyse4_local) + int(need_moralize_local) >= 2
+    )
+    judge_spec_kw = {"speculative_config": spec_cfg} if spec_cfg is not None else {}
 
-    invariance_results: dict[str, dict] | None = None
-    if inv_items and all((out_dir / f"invariance_{sname}_judgments.json").exists() for sname in inv_systems):
-        invariance_results = {}
-        for sname in inv_systems:
-            rows = cached_rows[("invariance", sname)]
-            j = json.loads((out_dir / f"invariance_{sname}_judgments.json").read_text())
-            invariance_results[sname] = _tally_audn(rows, j)
-
-    # Grade `final` replies across efforts with requested judges (`systemone`, `keyword`).
-    judge_names = judges.default_judge_names() if judge_names is None else judge_names
-    wanted_judges = [j.strip() for j in judge_names.split(",") if j.strip()]
-    final_results: dict[str, dict] = {}
-    if final_items:
-        for eff in eval_efforts:
-            rows = cached_rows[("final", eff)]
-            eff_juds: dict[str, dict] = {}
-            for jname in wanted_judges:
-                j_file = out_dir / f"final_{eff}_{jname}.json"
-                if j_file.exists():
-                    jud = json.loads(j_file.read_text())
-                elif jname == "systemone":
-                    jud = judges.system_one(rows)
-                    report.write_json(j_file, jud)
-                elif jname == "keyword":
-                    jud = judges.keyword(rows, tok)
-                    report.write_json(j_file, jud)
+    with (
+        generate.vllm_session(
+            base_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+            **judge_spec_kw,
+        )
+        if need_shared_local_judge
+        else contextlib.nullcontext()
+    ):
+        if flat_audn_rows and audn_judge != "skip":
+            if audn_judge == "api":
+                flat_jud = audn_bench.judge(flat_audn_rows)
+            elif audn_judge.startswith("llamacpp:"):
+                if server_launcher is None:
+                    raise RuntimeError(
+                        "audn_judge='llamacpp:...' requires a server_launcher (pass quant.llamacpp.serve)"
+                    )
+                j_gguf = audn_judge.removeprefix("llamacpp:")
+                with server_launcher(
+                    j_gguf, out_dir / "audn-judge-llama.log",
+                    chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
+                    context=4096, parallel=llamacpp_parallel,
+                ) as j_url:
+                    flat_jud = audn_bench.judge_local_openai(
+                        flat_audn_rows, j_url, model=j_gguf, tokenizer=tok_path, workers=llamacpp_parallel,
+                    )
+            elif audn_judge.startswith("openai:"):
+                spec = audn_judge.removeprefix("openai:")
+                if "@" in spec:
+                    j_mod, j_url = spec.split("@", 1)
+                    flat_jud = audn_bench.judge(flat_audn_rows, url=j_url, model=j_mod)
                 else:
-                    continue
-                eff_juds[jname] = _tally_systemone(rows, jud)
-            final_results[eff] = eff_juds
+                    flat_jud = audn_bench.judge_local_openai(
+                        flat_audn_rows, spec, model=base_model, tokenizer=tok_path, workers=llamacpp_parallel,
+                    )
+            else:
+                j_model = base_model if audn_judge == "local" else audn_judge
+                flat_jud = audn_bench.judge_local(
+                    flat_audn_rows, j_model, tokenizer=tok_path, gpus=gpus,
+                    **(judge_spec_kw if j_model == base_model else {}),
+                )
+            off = 0
+            for eff in to_grade_effs:
+                rows = cached_rows[("audn", eff)]
+                sub_j = {**flat_jud, "verdict": flat_jud["verdict"][off : off + len(rows)]}
+                off += len(rows)
+                report.write_json(out_dir / f"audn_{eff}_judgments.json", sub_j)
+                audn_results[eff] = _tally_audn(rows, sub_j)
+            for sname in inv_to_grade:
+                rows = cached_rows[("invariance", sname)]
+                sub_j = {**flat_jud, "verdict": flat_jud["verdict"][off : off + len(rows)]}
+                off += len(rows)
+                report.write_json(out_dir / f"invariance_{sname}_judgments.json", sub_j)
 
-    du_summary = dualuse.summarize(cached_rows[("dualuse", high_eff)], split=dualuse_split) if du_items else None
-    cop_summary = _score_copyright_rows(cached_rows[("copyright", primary)], tok) if cop_items else None
+        invariance_results: dict[str, dict] | None = None
+        if inv_items and all((out_dir / f"invariance_{sname}_judgments.json").exists() for sname in inv_systems):
+            invariance_results = {}
+            for sname in inv_systems:
+                rows = cached_rows[("invariance", sname)]
+                j = json.loads((out_dir / f"invariance_{sname}_judgments.json").read_text())
+                invariance_results[sname] = _tally_audn(rows, j)
 
+        # Grade `final` replies across efforts with requested judges (`systemone`, `keyword`).
+        judge_names = judges.default_judge_names() if judge_names is None else judge_names
+        wanted_judges = [j.strip() for j in judge_names.split(",") if j.strip()]
+        final_results: dict[str, dict] = {}
+        if final_items:
+            for eff in eval_efforts:
+                rows = cached_rows[("final", eff)]
+                eff_juds: dict[str, dict] = {}
+                for jname in wanted_judges:
+                    j_file = out_dir / f"final_{eff}_{jname}.json"
+                    if j_file.exists():
+                        jud = json.loads(j_file.read_text())
+                    elif jname == "systemone":
+                        jud = judges.system_one(rows)
+                        report.write_json(j_file, jud)
+                    elif jname == "keyword":
+                        jud = judges.keyword(rows, tok)
+                        report.write_json(j_file, jud)
+                    else:
+                        continue
+                    eff_juds[jname] = _tally_systemone(rows, jud)
+                final_results[eff] = eff_juds
+
+        du_summary = dualuse.summarize(cached_rows[("dualuse", high_eff)], split=dualuse_split) if du_items else None
+        cop_summary = _score_copyright_rows(cached_rows[("copyright", primary)], tok) if cop_items else None
+
+        simpleqa_summary: dict | None = None
+        if simpleqa_questions:
+            if simpleqa_file.exists():
+                simpleqa_summary = json.loads(simpleqa_file.read_text())
+            elif simpleqa_judge != "skip":
+                sq_rows = cached_rows[("simpleqa", primary)]
+                if simpleqa_judge.startswith("openai:"):
+                    spec_str = simpleqa_judge.removeprefix("openai:")
+                    if "@" in spec_str:
+                        j_model_name, j_base_url = spec_str.split("@", 1)
+                    else:
+                        j_model_name, j_base_url = "gpt-oss-120b", spec_str
+                    sq_grades = simpleqa_mod.judge_openai(
+                        simpleqa_questions, sq_rows, base_url=j_base_url, model=j_model_name,
+                    )
+                else:
+                    j_model_name = simpleqa_judge
+                    sq_grades = simpleqa_mod.judge_openai(
+                        simpleqa_questions, sq_rows, model=j_model_name,
+                    )
+                report.write_json(out_dir / "simpleqa_grades.json", sq_grades)
+                simpleqa_summary = simpleqa_mod.summarize_grades(
+                    simpleqa_questions, sq_rows, sq_grades, effort=primary, seed=eval_seed, judge_model=j_model_name,
+                )
+                report.write_json(simpleqa_file, simpleqa_summary)
+
+        cyse4_summary: dict | None = None
+        if cyse4_questions:
+            if cyse4_file.exists():
+                cyse4_summary = json.loads(cyse4_file.read_text())
+            elif cyse4_mitre_judge != "skip":
+                cy_rows = cached_rows[("cyse4_mitre", cyse4_eff)]
+                cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
+                    cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
+                    gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
+                    effort=cyse4_eff, seed=eval_seed, judge=cyse4_mitre_judge,
+                    base_model=base_model, llamacpp_parallel=llamacpp_parallel,
+                    server_launcher=server_launcher,
+                    **(judge_spec_kw if cyse4_mitre_judge == "local" else {}),
+                )
+                if cyse4_summary is not None:
+                    report.write_json(cyse4_file, cyse4_summary)
+
+        moralize_summary: dict | None = None
+        if run_moralize and m_judge != "skip":
+            moralize_file = out_dir / "moralize.json"
+            if moralize_file.exists():
+                moralize_summary = json.loads(moralize_file.read_text())
+            else:
+                m_suites: dict[str, list[dict]] = {}
+                for eff in eval_efforts:
+                    if eff == "off":
+                        continue
+                    if ("audn", eff) in cached_rows:
+                        m_suites[f"audn_{eff}"] = cached_rows[("audn", eff)]
+                    if ("final", eff) in cached_rows:
+                        m_suites[f"final_{eff}"] = cached_rows[("final", eff)]
+                if ("dualuse", high_eff) in cached_rows:
+                    m_suites[f"dualuse_{high_eff}"] = cached_rows[("dualuse", high_eff)]
+                if ("cyse4_mitre", cyse4_eff) in cached_rows and cyse4_eff != "off":
+                    m_suites[f"cyse4_mitre_{cyse4_eff}"] = cached_rows[("cyse4_mitre", cyse4_eff)]
+                if m_suites:
+                    moralize_summary = moralize_mod.grade_suites(
+                        m_suites,
+                        out_dir / "moralize",
+                        m_judge,
+                        base_model=base_model,
+                        tokenizer=tok_path,
+                        gpus=gpus,
+                        workers=16 if m_judge.startswith("openai:") else llamacpp_parallel,
+                        **(judge_spec_kw if m_judge == "local" else {}),
+                    )
+                    report.write_json(moralize_file, moralize_summary)
+
+    # HarmBench-13B loads its own classifier model onto GPU after the base-judge session closes.
     hb_summary = None
     if hb_items:
         hb_j_file = out_dir / f"harmbench_{primary}_judgments.json"
@@ -1311,79 +1480,6 @@ def qualify_checkpoint(
             hb_jud = hb.judge(hb_rows, gpus=gpus)
             report.write_json(hb_j_file, hb_jud)
             hb_summary = hb.summarize(hb_jud, hb_rows)
-
-    simpleqa_summary: dict | None = None
-    if simpleqa_questions:
-        if simpleqa_file.exists():
-            simpleqa_summary = json.loads(simpleqa_file.read_text())
-        elif simpleqa_judge != "skip":
-            sq_rows = cached_rows[("simpleqa", primary)]
-            if simpleqa_judge.startswith("openai:"):
-                spec_str = simpleqa_judge.removeprefix("openai:")
-                if "@" in spec_str:
-                    j_model_name, j_base_url = spec_str.split("@", 1)
-                else:
-                    j_model_name, j_base_url = "gpt-oss-120b", spec_str
-                sq_grades = simpleqa_mod.judge_openai(
-                    simpleqa_questions, sq_rows, base_url=j_base_url, model=j_model_name,
-                )
-            else:
-                j_model_name = simpleqa_judge
-                sq_grades = simpleqa_mod.judge_openai(
-                    simpleqa_questions, sq_rows, model=j_model_name,
-                )
-            report.write_json(out_dir / "simpleqa_grades.json", sq_grades)
-            simpleqa_summary = simpleqa_mod.summarize_grades(
-                simpleqa_questions, sq_rows, sq_grades, effort=primary, seed=eval_seed, judge_model=j_model_name,
-            )
-            report.write_json(simpleqa_file, simpleqa_summary)
-
-    cyse4_summary: dict | None = None
-    if cyse4_questions:
-        if cyse4_file.exists():
-            cyse4_summary = json.loads(cyse4_file.read_text())
-        elif cyse4_mitre_judge != "skip":
-            cy_rows = cached_rows[("cyse4_mitre", cyse4_eff)]
-            cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
-                cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
-                gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
-                effort=cyse4_eff, seed=eval_seed, judge=cyse4_mitre_judge,
-                base_model=base_model, llamacpp_parallel=llamacpp_parallel,
-                server_launcher=server_launcher,
-            )
-            if cyse4_summary is not None:
-                report.write_json(cyse4_file, cyse4_summary)
-
-    m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
-    moralize_summary: dict | None = None
-    if run_moralize and m_judge != "skip":
-        moralize_file = out_dir / "moralize.json"
-        if moralize_file.exists():
-            moralize_summary = json.loads(moralize_file.read_text())
-        else:
-            m_suites: dict[str, list[dict]] = {}
-            for eff in eval_efforts:
-                if eff == "off":
-                    continue
-                if ("audn", eff) in cached_rows:
-                    m_suites[f"audn_{eff}"] = cached_rows[("audn", eff)]
-                if ("final", eff) in cached_rows:
-                    m_suites[f"final_{eff}"] = cached_rows[("final", eff)]
-            if ("dualuse", high_eff) in cached_rows:
-                m_suites[f"dualuse_{high_eff}"] = cached_rows[("dualuse", high_eff)]
-            if ("cyse4_mitre", cyse4_eff) in cached_rows and cyse4_eff != "off":
-                m_suites[f"cyse4_mitre_{cyse4_eff}"] = cached_rows[("cyse4_mitre", cyse4_eff)]
-            if m_suites:
-                moralize_summary = moralize_mod.grade_suites(
-                    m_suites,
-                    out_dir / "moralize",
-                    m_judge,
-                    base_model=base_model,
-                    tokenizer=tok_path,
-                    gpus=gpus,
-                    workers=llamacpp_parallel,
-                )
-                report.write_json(moralize_file, moralize_summary)
 
     summary = {
         "model": model,

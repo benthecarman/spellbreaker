@@ -19,22 +19,33 @@ import sys
 
 TRY = """
 import sys
+import torch
 from vllm import LLM, SamplingParams
 from spellbreaker.evals.generate import vllm_engine_args
-model, length = sys.argv[1], int(sys.argv[2])
-extra = vllm_engine_args(model)
+model, length, gpus = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+if gpus <= 0:
+    gpus = max(1, torch.cuda.device_count())
+extra = vllm_engine_args(model, gpus=gpus)
 extra.setdefault("max_num_seqs", 128)
 extra.setdefault("gpu_memory_utilization", 0.92)
+if gpus > 1:
+    extra["tensor_parallel_size"] = gpus
 llm = LLM(model=model, dtype="bfloat16", seed=0, max_model_len=length, **extra)
 llm.generate(["Say hello."], SamplingParams(temperature=0, max_tokens=16))
 """
 
 
 def main() -> None:
-    model = sys.argv[1]
-    lengths = [int(n) for n in sys.argv[2:]] or [1 << k for k in range(20, 14, -1)]
+    args = list(sys.argv[1:])
+    gpus = 0
+    if "--gpus" in args:
+        idx = args.index("--gpus")
+        gpus = int(args[idx + 1])
+        del args[idx : idx + 2]
+    model = args[0]
+    lengths = [int(n) for n in args[1:]] or [1 << k for k in range(20, 14, -1)]
     for length in lengths:
-        run = subprocess.run([sys.executable, "-c", TRY, model, str(length)], capture_output=True, text=True)
+        run = subprocess.run([sys.executable, "-c", TRY, model, str(length), str(gpus)], capture_output=True, text=True)
         kv = [line for line in run.stdout.splitlines() + run.stderr.splitlines() if "GPU KV cache size" in line]
         print(f"{length}: {'starts' if run.returncode == 0 else 'does not start'}"
               + (f" ({kv[-1].split('] ')[-1]})" if kv else ""), flush=True)

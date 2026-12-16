@@ -876,6 +876,7 @@ def run_ruler(
     effort: str = "low",
     seed: int = 0,
     gpus: int = 1,
+    speculative_config: dict | None = None,
 ) -> dict:
     """Run NVIDIA RULER v2 (32k–128k) bucket-by-bucket with safe KV concurrency."""
     from transformers import AutoTokenizer
@@ -923,6 +924,7 @@ def run_ruler(
                 template_args=template_args,
                 gpus=gpus,
                 sampling=sampling,
+                speculative_config=speculative_config,
             )
         all_replies.extend(reps)
         partial_p.unlink(missing_ok=True)

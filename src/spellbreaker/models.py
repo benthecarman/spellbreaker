@@ -159,6 +159,45 @@ class MtpSpec(SpeculativeSpec):
         return out
 
 
+@dataclass(frozen=True)
+class DeepSeekV41DSparkSpec(SpeculativeSpec):
+    """In-checkpoint DeepSeek-V4.1 DSpark multi-token draft head (`num_nextn_predict_layers`)."""
+
+    num_tokens: int = 5
+    draft_sample_method: str = "probabilistic"
+    rejection_sample_method: str = "block"
+    enable_adaptive_verification: bool = True
+
+    def build(self, path: str | Path, config, env: Mapping[str, str] = os.environ) -> dict | None:
+        text_cfg = getattr(config, "text_config", None)
+        n_mtp = None
+        block_sz = None
+        for src in (text_cfg, config):
+            if src is None:
+                continue
+            if n_mtp is None:
+                n_mtp = (
+                    src.get("num_nextn_predict_layers")
+                    if isinstance(src, Mapping)
+                    else getattr(src, "num_nextn_predict_layers", None)
+                )
+            if block_sz is None:
+                block_sz = (
+                    src.get("dspark_block_size")
+                    if isinstance(src, Mapping)
+                    else getattr(src, "dspark_block_size", None)
+                )
+        if not n_mtp:
+            return None
+        return {
+            "method": "dspark",
+            "num_speculative_tokens": int(block_sz or self.num_tokens),
+            "draft_sample_method": self.draft_sample_method,
+            "rejection_sample_method": self.rejection_sample_method,
+            "enable_adaptive_verification": self.enable_adaptive_verification,
+        }
+
+
 # ---------------------------------------------------------------------------
 # vLLM serving profile
 # ---------------------------------------------------------------------------
@@ -173,7 +212,14 @@ class VLLMServingProfile:
     kv_cache_dtype_skip_layers: tuple[str, ...] = ()
     attention_config: Mapping[str, object] | None = None
     enable_expert_parallel: bool = False
+    disable_custom_all_reduce: bool = False
     trust_remote_code: bool = False
+    tokenizer_mode: str | None = None
+    engram_config: Mapping[str, object] | None = None
+    language_model_only: bool = False
+    tool_call_parser: str | None = None
+    reasoning_parser: str | None = None
+    default_sampling: Mapping[str, object] | None = None
     # Concurrency bounds the recipe sets on any GPU (the `small_gpu_*` ones apply below 48 GiB).
     max_num_seqs: int | None = None
     max_num_batched_tokens: int | None = None
@@ -197,6 +243,10 @@ class VLLMServingProfile:
     def __post_init__(self) -> None:
         if self.attention_config is not None and not isinstance(self.attention_config, MappingProxyType):
             object.__setattr__(self, "attention_config", MappingProxyType(dict(self.attention_config)))
+        if self.engram_config is not None and not isinstance(self.engram_config, MappingProxyType):
+            object.__setattr__(self, "engram_config", MappingProxyType(dict(self.engram_config)))
+        if self.default_sampling is not None and not isinstance(self.default_sampling, MappingProxyType):
+            object.__setattr__(self, "default_sampling", MappingProxyType(dict(self.default_sampling)))
         if not isinstance(self.quant_variants, MappingProxyType):
             object.__setattr__(self, "quant_variants", MappingProxyType(dict(self.quant_variants)))
 
@@ -220,6 +270,10 @@ class VLLMServingProfile:
             args["enable_expert_parallel"] = True
         if self.trust_remote_code:
             args["trust_remote_code"] = True
+        if self.tokenizer_mode:
+            args["tokenizer_mode"] = self.tokenizer_mode
+        if self.engram_config is not None:
+            args["engram_config"] = dict(self.engram_config)
 
         kv_dtype = self.kv_cache_dtype or ""
         max_seqs = ""
@@ -628,6 +682,7 @@ class ModelFamily:
     serving: VLLMServingProfile | None = None
     serving_overrides: Mapping[str, VLLMServingProfile] = field(default_factory=lambda: _EMPTY_MAPPING)
     thinking: ThinkingSpec | None = None
+    thinking_overrides: Mapping[str, ThinkingSpec] = field(default_factory=lambda: _EMPTY_MAPPING)
     tools: ToolSpec | None = None
     weights: WeightMapSpec | None = None
     # Dotted module path implementing `is_quantized_release(path)` and `load_quantized_for_training(path, dtype=...)`.
@@ -640,6 +695,8 @@ class ModelFamily:
     def __post_init__(self) -> None:
         if not isinstance(self.serving_overrides, MappingProxyType):
             object.__setattr__(self, "serving_overrides", MappingProxyType(dict(self.serving_overrides)))
+        if not isinstance(self.thinking_overrides, MappingProxyType):
+            object.__setattr__(self, "thinking_overrides", MappingProxyType(dict(self.thinking_overrides)))
 
     def is_quantized_release(self, model_path: str) -> bool:
         """Whether this family's custom frozen-quantized trainer handles `model_path`."""
@@ -724,6 +781,40 @@ _ERGO_FP8_KV_SERVING = VLLMServingProfile(
     max_num_seqs=64,
     max_num_batched_tokens=8192,
     speculative=_ERGO_DRAFT,
+)
+
+# DeepSeek-V4.1-Flash (`deepseek_v41` / `deepseek_v41_text`): official vLLM recipe
+# (`recipes.vllm.ai/deepseek-ai/DeepSeek-V4.1-Flash`): Python `deepseek_v41` tokenizer mode,
+# Blackwell FLASHINFER_MLA_SPARSE_DSV41 + MXFP4 indexer + FP8 KV cache, bundled DSpark-5
+# adaptive verification, text-only `--language-model-only` when no images are passed, and
+# model-card sampling (`temperature=1.0`, `top_p=1.0`, since no `generation_config.json` ships).
+# `engram_config` is resolved dynamically by GPU VRAM in `templating.vllm_engine_args`
+# (`cpu_offload=False` in HBM when total VRAM >= 680 GiB such as 4x B200 / 4x B300).
+_DEEPSEEK_V41_SERVING = VLLMServingProfile(
+    tokenizer_mode="deepseek_v41",
+    attention_config={
+        "backend": "FLASHINFER_MLA_SPARSE_DSV41",
+        "indexer_kv_dtype": "mxfp4",
+        "indexer_sparse_logits": True,
+    },
+    kv_cache_dtype="fp8",
+    max_num_seqs=128,
+    language_model_only=True,
+    disable_custom_all_reduce=True,
+    env_overrides=True,
+    speculative=DeepSeekV41DSparkSpec(num_tokens=5),
+    tool_call_parser="deepseek_v41",
+    reasoning_parser="deepseek_v41",
+    default_sampling={"temperature": 1.0, "top_p": 1.0},
+)
+_DEEPSEEK_V41_THINKING = ThinkingSpec(
+    open_tag="<think>",
+    close_tags=("</think>",),
+    completion_open="<think>",
+    completion_close="</think>",
+    # `chat_template.jinja` maps medium == high == 75; distinct budgets are off / low (50) / high (75) / max (100).
+    efforts=("off", "low", "high", "max"),
+    plain_text_fallback=True,
 )
 
 MODEL_FAMILIES: list[ModelFamily] = [
@@ -895,6 +986,10 @@ MODEL_FAMILIES: list[ModelFamily] = [
         model_types=(
             "deepseek_v2", "deepseek_v3", "deepseek_v32", "deepseek_v4", "deepseek_v41", "deepseek_v41_text",
         ),
+        serving_overrides={
+            "deepseek_v41": _DEEPSEEK_V41_SERVING,
+            "deepseek_v41_text": _DEEPSEEK_V41_SERVING,
+        },
         thinking=ThinkingSpec(
             open_tag="<think>",
             close_tags=("</think>",),
@@ -902,7 +997,30 @@ MODEL_FAMILIES: list[ModelFamily] = [
             completion_close="\n</think>\n\n",
             plain_text_fallback=True,
         ),
-        tools=ToolSpec(call_markers=("<｜tool▁calls▁begin｜>",)),
+        thinking_overrides={
+            "deepseek_v41": _DEEPSEEK_V41_THINKING,
+            "deepseek_v41_text": _DEEPSEEK_V41_THINKING,
+        },
+        tools=ToolSpec(
+            call_markers=(
+                "<｜tool▁calls▁begin｜>",
+                "<｜DSML｜ calls>",
+                "<｜DSML｜ invoke",
+                "<｜DSML｜function_calls>",
+                "<｜DSML｜invoke",
+                "<｜DSML｜",
+            ),
+            call_patterns=('name="{name}"',),
+        ),
+        weights=WeightMapSpec(
+            attn_leaf_names=("wq_a", "wq_b", "wkv", "wo_a", "wo_b"),
+            component_aliases={
+                "q_proj": (".wq_a.", ".wq_b."),
+                "k_proj": (".wkv.",),
+                "o_proj": (".wo_a.", ".wo_b."),
+            },
+        ),
+        quant_loader="spellbreaker.distill.deepseek_v41_quant",
     ),
     ModelFamily(
         name="glm",
@@ -1306,10 +1424,13 @@ def thinking_spec_for_tokenizer(tokenizer, *, template: str | None = None) -> Th
     markers a template cannot show (plain words).
     """
     tmpl = template_text(template if template is not None else getattr(tokenizer, "chat_template", None))
+    mt = model_type_of_path(getattr(tokenizer, "name_or_path", None))
     fam, declared, _ = _resolve_family_for_tokenizer(tokenizer, template=template, tmpl=tmpl)
     candidates = list(thinking_specs())
-    if fam is not None and fam.thinking is not None:
-        candidates.insert(0, fam.thinking)
+    if fam is not None:
+        fam_spec = fam.thinking_overrides.get(mt, fam.thinking) if mt else fam.thinking
+        if fam_spec is not None:
+            candidates.insert(0, fam_spec)
     if tmpl:
         for spec in candidates:
             if spec.matches_template(tmpl):
@@ -1397,6 +1518,23 @@ def serving_profiles() -> dict[str, VLLMServingProfile]:
         for mt, prof in fam.serving_overrides.items():
             out[mt] = prof
     return out
+
+
+def thinking_spec_for_model_type(model_type: str | None) -> ThinkingSpec | None:
+    """Resolve the active `ThinkingSpec` for a specific `model_type` (respecting overrides)."""
+    if not isinstance(model_type, str) or not model_type:
+        return None
+    for fam in MODEL_FAMILIES:
+        if model_type in fam.thinking_overrides:
+            return fam.thinking_overrides[model_type]
+        if model_type in fam.model_types:
+            return fam.thinking
+    return None
+
+
+def thinking_spec_for_path(path: str | Path | None) -> ThinkingSpec | None:
+    """Resolve the active `ThinkingSpec` for a local checkpoint directory, or None."""
+    return thinking_spec_for_model_type(model_type_of_path(path))
 
 
 def serving_profile(model_type: str | None) -> VLLMServingProfile | None:

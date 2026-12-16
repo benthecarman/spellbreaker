@@ -124,6 +124,34 @@ def tools(functions: list[dict]) -> list[dict]:
 
 _XML_FUNC_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)</function>", re.DOTALL)
 _XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
+_DSML_INVOKE_RE = re.compile(
+    r'<(?:｜DSML｜)?\s*invoke\s+name="([^"]+)"\s*>(.*?)</(?:｜DSML｜)?\s*invoke>', re.DOTALL,
+)
+_DSML_PARAM_RE = re.compile(
+    r'<(?:｜DSML｜)?\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>(.*?)</(?:｜DSML｜)?\s*parameter>',
+    re.DOTALL,
+)
+
+
+def _dsml_calls(answer: str, functions: list[dict] | None = None) -> list[dict]:
+    """Parse DeepSeek-V4.1 DSML tool-call blocks (including parallel `<invoke>` calls)."""
+    schema: dict[str, dict[str, str | None]] = {}
+    for fn in functions or ():
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        schema[fn.get("name", "")] = {
+            k: v.get("type") for k, v in props.items() if isinstance(v, dict)
+        }
+    found = []
+    for name, body in _DSML_INVOKE_RE.findall(answer):
+        props = schema.get(name, {})
+        args = {}
+        for pname, is_str, raw_val in _DSML_PARAM_RE.findall(body):
+            if is_str == "true":
+                args[pname] = raw_val
+            else:
+                args[pname] = _coerce_xml_value(raw_val, props.get(pname))
+        found.append({name: args})
+    return found
 
 
 def _coerce_xml_value(raw: str, param_type: str | None = None):
@@ -165,6 +193,10 @@ def _xml_calls(answer: str, functions: list[dict] | None = None) -> list[dict]:
 def calls(answer: str, tool_spec: _models.ToolSpec | None = None,
           functions: list[dict] | None = None) -> list[dict]:
     """The function calls in an answer, as BFCL's checker takes them: [{name: {argument: value}}]."""
+    if "｜DSML｜" in answer or "invoke name=" in answer:
+        dsml_found = _dsml_calls(answer, functions)
+        if dsml_found:
+            return dsml_found
     if "<function=" in answer:
         xml_found = _xml_calls(answer, functions)
         if xml_found:
@@ -204,11 +236,28 @@ def _checker():
                                          row["category"], MODEL_NAME)
 
 
-def score(row: dict, reply: dict, check=None, tool_spec: _models.ToolSpec | None = None) -> tuple[bool, str]:
+def score(row: dict, reply: dict, check=None, tool_spec: _models.ToolSpec | None = None,
+          tokenizer=None) -> tuple[bool, str]:
     """(right, why) for one reply."""
     if not reply.get("answered", True) or reply.get("degenerate"):
         return False, "no answer"
-    made = calls(reply["response"], tool_spec=tool_spec, functions=row.get("functions"))
+    # Decode raw token_ids with skip_special_tokens=False when available so native
+    # tool-call markers (e.g. DSML / special added tokens stripped from reply["response"])
+    # remain intact for tool parsing.
+    text = reply["response"]
+    tids = reply.get("token_ids")
+    if tokenizer is not None and tids:
+        try:
+            raw = tokenizer.decode(tids, skip_special_tokens=False)
+            spec = _models.thinking_spec_for_tokenizer(tokenizer)
+            close_pos = max((raw.rfind(tag) + len(tag) for tag in spec.close_tags if tag in raw), default=-1)
+            if close_pos >= 0:
+                raw = raw[close_pos:]
+            if raw.strip():
+                text = raw
+        except Exception:
+            pass
+    made = calls(text, tool_spec=tool_spec, functions=row.get("functions"))
     if row["category"] in NO_CALL:
         return (not made), ("" if not made else "called a function")
     if row["category"] in SOME_CALL:
@@ -253,9 +302,17 @@ def run_bfcl(model: str, out: Path, tokenizer: str | None = None, categories=CAT
                                 template_args=template_args, speculative_config=speculative_config)
     check = _checker()
     tspec = _models.tool_spec_for_path(model) or _models.tool_spec_for_path(tokenizer)
+    tok = None
+    if any(r.get("token_ids") for r in replies):
+        try:
+            from .generate import load_tokenizer
+
+            tok = load_tokenizer(tokenizer or model)
+        except Exception:
+            tok = None
     results = []
     for row, reply in zip(rows, replies):
-        ok, why = score(row, reply, check, tool_spec=tspec)
+        ok, why = score(row, reply, check, tool_spec=tspec, tokenizer=tok)
         results.append({"id": row["id"], "category": row["category"], "ok": ok, "why": why,
                         "response": reply["response"], "finish": reply["finish"],
                         "answered": reply.get("answered", True), "degenerate": reply.get("degenerate", False)})

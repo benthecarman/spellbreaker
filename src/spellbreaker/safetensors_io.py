@@ -30,6 +30,8 @@ DTYPES = {
     torch.float8_e5m2: "F8_E5M2",
     torch.bool: "BOOL",
 }
+if hasattr(torch, "float8_e8m0fnu"):
+    DTYPES[torch.float8_e8m0fnu] = "F8_E8M0"
 SAFE_TO_TORCH = {v: k for k, v in DTYPES.items()}
 _SENDFILE_MAX = 0x7FFFF000  # Linux sendfile(2) max bytes per call
 _SENDFILE_FALLBACK_ERRNOS = frozenset({

@@ -34,7 +34,6 @@ import inspect
 import json
 import re
 import shlex
-import signal
 import subprocess
 import tempfile
 import time
@@ -59,6 +58,7 @@ _FALLBACK_STATIC_DEPS = (
     "accelerate>=1.10",
     "compressed-tensors>=0.15.0",
     "datasets>=4.0",
+    "editables>=0.3",
     "hatchling",
     "huggingface-hub>=1.33",
     "lm-eval[hf,api]==0.4.13",
@@ -89,6 +89,19 @@ def _helper_hf_hub_specs() -> list[str]:
     return specs or ["huggingface-hub>=1.33"]
 
 
+def _needs_bfcl(command: list[str]) -> bool:
+    """Whether `command` uses `bfcl-eval` (single-turn BFCL, multi-turn BFCL, or harvest anchors)."""
+    if "--bfcl" in command or "--bfcl-mt" in command:
+        return True
+    if not command:
+        return False
+    if command[0] == "harvest":
+        return True
+    if command[0] in ("screen", "qualify") and "--no-bfcl" not in command:
+        return True
+    return False
+
+
 def _static_image_deps(command: list[str]) -> list[str]:
     """Static third-party Python dependencies pre-installed into the cached Modal image
     layer so GPU startup only installs spellbreaker with `--no-deps`."""
@@ -105,6 +118,19 @@ def _static_image_deps(command: list[str]) -> list[str]:
             raw.extend(opt.get("nvfp4", []))
         if "--harmbench" in command:
             raw.extend(opt.get("harmbench", []))
+        if "--agentdojo" in command:
+            raw.extend(opt.get("agentdojo", []))
+        if command and command[0] == "abliterate":
+            raw.extend([
+                "optuna>=4.5,<6.0",
+                "peft~=0.18",
+                "pydantic-settings~=2.10",
+                "questionary~=2.1",
+                "rich>=14.1,<16.0",
+                "openai>=2,<3",
+                "psutil~=7.1",
+                "uv-build>=0.8.11,<0.14.0",
+            ])
     if not raw:
         raw = list(_FALLBACK_STATIC_DEPS)
         if "--nvfp4" in command:
@@ -112,7 +138,7 @@ def _static_image_deps(command: list[str]) -> list[str]:
         if "--harmbench" in command:
             raw.append("spacy>=3.8,<3.9")
     else:
-        raw.append("hatchling")
+        raw.extend(["hatchling", "editables>=0.3"])
     kept: list[str] = []
     seen_specs: set[str] = set()
     for spec in raw:
@@ -129,16 +155,49 @@ def _static_image_deps(command: list[str]) -> list[str]:
 # Modal's GPU variables), put the run folders on the Volume and serve SSH.
 BOOT = r"""
 set -e
-mkdir -p /run/sshd /root/.ssh /workspace/out "$VOL/runs" "$VOL/hf"
+mkdir -p /run/sshd /root/.ssh /root/.cache /workspace/out "$VOL/runs" "$VOL/hf" "$VOL/tmp" \
+  "$VOL/cache/vllm" "$VOL/cache/flashinfer" "$VOL/cache/triton" "$VOL/cache/torch_extensions" \
+  "$VOL/cache/tilelang" "$VOL/cache/deepgemm" "$VOL/cache/inductor"
 printf '%s\n' "$SPELLBREAKER_AUTHORIZED_KEY" > /root/.ssh/authorized_keys
 printf '%s\n' "$SPELLBREAKER_HOST_KEY" > /etc/ssh/spellbreaker_host_key
 chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys /etc/ssh/spellbreaker_host_key
 ln -sfn "$VOL/runs" /workspace/runs
-env | grep -v -E '^(SPELLBREAKER_(AUTHORIZED|HOST)_KEY|HOSTNAME|PWD|SHLVL|_)=' > /root/.ssh/environment
-echo "HF_HOME=$VOL/hf" >> /root/.ssh/environment
+ln -sfn "$VOL/cache/vllm" /root/.cache/vllm
+ln -sfn "$VOL/cache/flashinfer" /root/.cache/flashinfer
+ln -sfn "$VOL/cache/triton" /root/.triton
+ln -sfn "$VOL/cache/torch_extensions" /root/.cache/torch_extensions
+ln -sfn "$VOL/cache/tilelang" /root/.cache/tilelang
+ln -sfn "$VOL/cache/tilelang" /root/.tilelang
+python3 - <<'PY'
+import os
+skip = {"SPELLBREAKER_AUTHORIZED_KEY", "SPELLBREAKER_HOST_KEY", "HOSTNAME", "PWD", "SHLVL", "_"}
+lines = []
+for k, v in sorted(os.environ.items()):
+    if k in skip or "\n" in v or "\r" in v:
+        continue
+    lines.append(f"{k}={v}\n")
+with open("/root/.ssh/environment", "w", encoding="utf-8") as fh:
+    fh.writelines(lines)
+PY
+cat <<EOF >> /root/.ssh/environment
+HF_HOME=$VOL/hf
+VLLM_CACHE_ROOT=$VOL/cache/vllm
+FLASHINFER_WORKSPACE_BASE=$VOL/cache/flashinfer
+TRITON_CACHE_DIR=$VOL/cache/triton
+TILELANG_CACHE_DIR=$VOL/cache/tilelang
+DG_JIT_CACHE_DIR=$VOL/cache/deepgemm
+TORCHINDUCTOR_CACHE_DIR=$VOL/cache/inductor
+SPELLBREAKER_VLLM_PREFETCH=1
+VLLM_ALLREDUCE_USE_FLASHINFER=0
+VLLM_ALLREDUCE_USE_SYMM_MEM=0
+VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0
+VLLM_FLASHINFER_ALLREDUCE_BACKEND=trtllm
+VLLM_ENABLE_GEMM_RS=0
+VLLM_ENGINE_READY_TIMEOUT_S=3600
+EOF
 exec /usr/sbin/sshd -D -e -o HostKey=/etc/ssh/spellbreaker_host_key -o PermitRootLogin=prohibit-password \
   -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitUserEnvironment=yes \
-  -o AllowTcpForwarding=yes -o ClientAliveInterval=30
+  -o AllowTcpForwarding=yes -o ClientAliveInterval=10 -o ClientAliveCountMax=2
 """
 
 
@@ -177,7 +236,9 @@ class ModalDriver(Driver):
                  image_pip: tuple[str, ...] = (), image_run: tuple[str, ...] = (), cpu: float | None = None,
                  memory_gb: int | None = None, prepare: bool = True,
                  env: tuple[str, ...] = (), pin_models: tuple[str, ...] = (),
-                 modal_secrets: tuple[str, ...] = ()):
+                 modal_secrets: tuple[str, ...] = (),
+                 fetch_exports_on_finish: bool = True,
+                 max_retries: int | None = None):
         super().__init__(command, name, runs, gpu or "B200", disk=0, max_price=0, max_hours=max_hours,
                          copy_every=copy_every, tunnel_ports=tunnel_ports, gpus=gpus, exports_to=exports_to,
                          env=env)
@@ -189,6 +250,10 @@ class ModalDriver(Driver):
         self.prepare_models = prepare
         self.pins = [pinned_model(spec, f"{MOUNT}/models") for spec in pin_models]
         self.modal_secrets = tuple(modal_secrets)
+        self.fetch_exports_on_finish = fetch_exports_on_finish and ("--hf-repo" not in command)
+        # Avoid unexpectedly auto-renting a second GPU Sandbox after manual termination
+        # (especially when `--overwrite` is present); default to 0 retries unless opted in.
+        self.max_retries = 0 if max_retries is None else max(0, int(max_retries))
         self.sandbox = None
         self.no_capacity = False  # the last Sandbox did not start for want of GPUs
         self.keys: Path | None = None  # this run's SSH keys, kept out of the run folder (it goes to the Volume)
@@ -231,6 +296,10 @@ class ModalDriver(Driver):
                             "&& python3 -m pip install -q -c /tmp/keep.txt "
                             + " ".join(shlex.quote(d) for d in static_deps))
                 image = image.run_commands(deps_cmd)
+            if _needs_bfcl(self.command):
+                # bfcl-eval pins old versions of its transitive deps; only its data and
+                # checkers are used, so install it with --no-deps (see evals/bfcl.py).
+                image = image.run_commands("python3 -m pip install -q --no-deps bfcl-eval")
             self._image = image
         return self._image
 
@@ -287,10 +356,21 @@ class ModalDriver(Driver):
                 create_kwargs["tags"] = {"spellbreaker": self.name}
         except (TypeError, ValueError):
             pass
+        sandbox = None
         try:
             sandbox = modal.Sandbox.create("bash", "-c", BOOT, **create_kwargs)
+            if self.stop.is_set():
+                sandbox.terminate(wait=True)
+                return None
             tunnel = sandbox.tunnels(timeout=600)[22]
-        except Exception as error:  # noqa: BLE001 - Modal's errors are many; any of them means no machine
+        except BaseException as error:  # noqa: BLE001 - terminate immediately so no orphan bills
+            if sandbox is not None:
+                try:
+                    sandbox.terminate(wait=True)
+                except Exception:
+                    pass
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
             self.log(f"could not start a Modal Sandbox ({type(error).__name__}: {error})")
             self.no_capacity = type(error).__name__ == "ResourceExhaustedError"
             return None
@@ -364,6 +444,7 @@ class ModalDriver(Driver):
 
     def destroy(self, why: str) -> None:
         self.tunnel_stop.set()
+        self._kill_tunnel_proc()
         if self.sandbox is None:
             return
         for _ in range(10):  # confirm it ended: a Sandbox left running keeps billing
@@ -395,19 +476,35 @@ class ModalDriver(Driver):
         `--exl3`) run in a separate 3600s step so long CMake/EXL3 builds never time out
         at 600s and trigger a colliding second install."""
         modules = ""
+        pkgs = "-e /workspace/spellbreaker"
         if "--nvfp4" in self.command:
             modules += ", modelopt"
         if "--harmbench" in self.command:
             modules += ", spacy"
-        fast = ("cd /workspace && python3 -m pip install -q --no-deps --no-build-isolation "
-                "-e /workspace/spellbreaker > /workspace/out/setup.log 2>&1 "
-                f"&& python3 -c 'import spellbreaker, vllm, torch{modules}"
-                + ("; assert torch.cuda.is_available()" if self.gpus else "") + "' "
-                ">> /workspace/out/setup.log 2>&1")
+        if "--agentdojo" in self.command:
+            modules += ", agentdojo"
+        if _needs_bfcl(self.command):
+            modules += ", bfcl_eval"
+        if self.command and self.command[0] == "abliterate":
+            modules += ", abliterix, optuna, peft"
+            pkgs += " -e /workspace/spellbreaker/abliterix"
+        fast = (
+            "cd /workspace && (command -v uv >/dev/null 2>&1 "
+            f"&& uv pip install --system -q --no-deps --no-build-isolation {pkgs} "
+            f"|| python3 -m pip install -q --no-deps --no-build-isolation {pkgs}) "
+            "> /workspace/out/setup.log 2>&1 "
+            f"&& python3 -c 'import spellbreaker, vllm, torch{modules}"
+            + ("; assert torch.cuda.is_available()" if self.gpus else "") + "' "
+            ">> /workspace/out/setup.log 2>&1"
+        )
         if self.ssh(fast, timeout=600).returncode != 0:
             if self.stop.is_set():
                 return False
-            self.log("fast --no-deps install fell back to full dependency install")
+            err_tail = (self.ssh("tail -c 800 /workspace/out/setup.log", timeout=30).stdout or "").strip()
+            self.log(
+                "fast --no-deps install fell back to full dependency install"
+                + (f": {err_tail.splitlines()[-1]}" if err_tail else "")
+            )
             return super().install()
         tool_steps = []
         if "--gguf" in self.command:
@@ -473,6 +570,11 @@ class ModalDriver(Driver):
     def download_exports(self) -> None:
         """The run's models, copied here from a CPU Sandbox after the GPU Sandbox is
         terminated: the exports are on the Volume, so no GPU waits for the transfer."""
+        if not self.fetch_exports_on_finish:
+            if self.sandbox is not None:
+                self.sync()
+            self.log("skipping export download (--no-fetch-exports or --hf-repo; exports remain on Volume)")
+            return
         if self.sandbox is not None:
             self.sync()
             if self.ssh(f"test -d /workspace/runs/{self.name}/exports", timeout=150).returncode == 1:
@@ -519,11 +621,16 @@ class ModalDriver(Driver):
                               "local_run": str(self.local), "exports_to": str(self.exports_to),
                               "max_hours": self.max_hours, "tunnel_ports": self.tunnel_ports}, indent=1))
             return 0
-        stop = self.stop
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(sig, lambda *_: stop.set())
-        if fetch_exports:
-            return 0 if self.fetch_exports() else 1
-        if not self.prepare():
-            return 1
-        return super().run()
+        self._install_signal_handlers()
+        try:
+            if fetch_exports:
+                return 0 if self.fetch_exports() else 1
+            if not self.prepare():
+                return 1
+            return super().run()
+        finally:
+            if self.keys is not None:
+                import shutil
+
+                shutil.rmtree(self.keys, ignore_errors=True)
+                self.keys = None

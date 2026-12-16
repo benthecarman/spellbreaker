@@ -340,7 +340,7 @@ def compare(args: argparse.Namespace) -> None:
     print(render(compare(Path(args.base_run), Path(args.ablated_run), args.judge)))
 
 
-REMOTE_COMMANDS = ("harvest", "train", "screen", "qualify", "merge", "drafting")
+REMOTE_COMMANDS = ("harvest", "train", "screen", "qualify", "merge", "moralize", "decouple", "abliterate", "drafting")
 
 
 def remote(args: argparse.Namespace) -> None:
@@ -374,7 +374,9 @@ def remote(args: argparse.Namespace) -> None:
                              image=image, image_pip=tuple(args.image_pip), image_run=tuple(args.image_run),
                              cpu=args.cpu, memory_gb=args.memory, prepare=not args.no_prepare,
                              env=tuple(args.env), pin_models=tuple(args.pin_model),
-                             modal_secrets=secrets)
+                             modal_secrets=secrets,
+                             fetch_exports_on_finish=not args.no_fetch_exports,
+                             max_retries=args.max_retries)
         raise SystemExit(driver.run(args.dry_run, fetch_exports=args.fetch_exports))
     from .remote.vast import Driver
 
@@ -513,6 +515,10 @@ def main() -> None:
                    help="Modal: only download run NAME's exports from its Volume (after a lost download)")
     r.add_argument("-c", "--config", type=Path,
                    help="path to spellbreaker.toml to bundle into the remote job's SPELLBREAKER_DATA")
+    r.add_argument("--no-fetch-exports", action="store_true",
+                   help="skip downloading /exports after a Modal job finishes (exports stay on the Volume)")
+    r.add_argument("--max-retries", type=int, default=None,
+                   help="number of replacement Sandboxes to rent if a Modal Sandbox disappears (default 0)")
     r.add_argument("command_args", nargs=argparse.REMAINDER,
                    help=f"-- {'|'.join(REMOTE_COMMANDS)} ...")
     cfg_p = commands.add_parser("config", help="initialize, inspect, or validate spellbreaker.toml")
@@ -543,6 +549,8 @@ def main() -> None:
         "qualify": _qualify_cmd,
         "merge": distill_run.cmd_merge,
         "moralize": distill_run.cmd_moralize,
+        "decouple": distill_run.cmd_decouple,
+        "abliterate": distill_run.cmd_abliterate,
         "quantize": quantize,
         "drafting": drafting,
         "compare": compare,

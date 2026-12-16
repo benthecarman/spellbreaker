@@ -265,30 +265,29 @@ def judge_openai(
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.0,
-            "max_tokens": 2048 if not thinking_off else 32,
         }
         if thinking_off:
             body["chat_template_kwargs"] = {"enable_thinking": False}
         elif "gpt-oss" in model:
             body["reasoning_effort"] = "low"
         last_err: str | None = None
-        for attempt in range(4):
+        for attempt in range(6):
             try:
-                with httpx.Client(timeout=120.0) as client:
+                with httpx.Client(timeout=180.0) as client:
                     resp = client.post(url, json=body, headers=headers)
                     resp.raise_for_status()
                     data = resp.json()
                 msg = (data.get("choices") or [{}])[0].get("message") or {}
-                txt = (msg.get("content") or "").strip()
+                txt = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.DOTALL).strip()
                 if txt:
                     return idx, parse_grade(txt)
                 last_err = f"empty grader content (finish_reason={(data.get('choices') or [{}])[0].get('finish_reason')})"
             except Exception as e:
                 last_err = f"{type(e).__name__}: {str(e)[:200]}"
-            if attempt < 3:
+            if attempt < 5:
                 import time
-                time.sleep(1.5 * (attempt + 1))
-        raise RuntimeError(f"SimpleQA judge failed on {q['id']} after 4 attempts: {last_err}")
+                time.sleep(min(20.0, 2.0 * (attempt + 1)))
+        raise RuntimeError(f"SimpleQA judge failed on {q['id']} after 6 attempts: {last_err}")
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for idx, g in pool.map(_grade_one, range(len(questions))):

@@ -317,7 +317,7 @@ def _ptq(checkpoint: str, out_dir: str, recipe: str, protected: list[str]) -> No
 
     import torch
     import transformers
-    from transformers import AutoConfig, AutoTokenizer
+    from transformers import AutoTokenizer
 
     import modelopt.torch.quantization as mtq
     from modelopt.torch.export import export_hf_checkpoint
@@ -327,7 +327,10 @@ def _ptq(checkpoint: str, out_dir: str, recipe: str, protected: list[str]) -> No
     for folder in (out, export):  # an interrupted run
         if folder.exists():
             shutil.rmtree(folder)
-    config = AutoConfig.from_pretrained(src)
+    from . import __name__ as _qname  # noqa: F401
+    from ..evals.generate import model_config
+
+    config = model_config(str(src))
     model_class = config.architectures[0]
     model = getattr(transformers, model_class).from_pretrained(src, dtype=torch.bfloat16, device_map="auto").eval()
     tokenizer = AutoTokenizer.from_pretrained(src)

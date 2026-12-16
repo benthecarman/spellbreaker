@@ -1,0 +1,4 @@
+[submodule "abliterix"]
+	path = abliterix
+	url = https://github.com/benthecarman/abliterix.git
+	branch = spellbreaker

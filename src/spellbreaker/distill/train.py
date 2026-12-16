@@ -215,6 +215,8 @@ def _resolve_backbone_and_head(model: nn.Module) -> tuple[nn.Module | None, nn.M
     if hasattr(model, "_custom_forward_override"):
         return None, None
     lm_head = getattr(model, "lm_head", None)
+    if lm_head is not None and callable(lm_head) and callable(getattr(model, "_backbone_view", None)):
+        return model._backbone_view(), lm_head
     m = getattr(model, "model", None)
     if lm_head is not None and callable(lm_head):
         if _has_real_forward(m):
@@ -1867,8 +1869,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         st_m_t = st_m_t + (dpo_beta * (dc_det - dr_det)) * ex_w
                         st_dc_t = st_dc_t + dc_det * ex_w
                         st_dr_t = st_dr_t + dr_det * ex_w
-                    elif two_pass_ipo:
-                        # >= 32 GiB free VRAM on every model GPU: hold both graphs and skip 3rd pass.
+                    elif two_pass_ipo and (len(ex["prompt_ids"]) + len(ex["chosen_ids"]) + len(ex["rejected_ids"]) <= 6144):
+                        # >= 32 GiB free VRAM on every model GPU & bounded length: hold both graphs and skip 3rd pass.
                         c_lp = c_logp()
                         r_lp = r_logp()
                         dc_t = c_lp - rc

@@ -1573,13 +1573,23 @@ def test_deepseek_v41_text_config_resolves_to_the_deepseek_family(tmp_path):
     (folder / "config.json").write_text('{"model_type": "deepseek_v41_text"}')
     assert models.family_for_path(folder) is deepseek
     assert models.tool_spec_for_path(folder) is deepseek.tools
-    assert models.tool_spec_for_path(folder).call_markers == ("<｜tool▁calls▁begin｜>",)
+    assert models.tool_spec_for_path(folder).call_markers == (
+        "<｜tool▁calls▁begin｜>",
+        "<｜DSML｜ calls>",
+        "<｜DSML｜ invoke",
+        "<｜DSML｜function_calls>",
+        "<｜DSML｜invoke",
+        "<｜DSML｜",
+    )
     assert models.weight_map_for_path(folder).hf_to_release_attn == ()  # its own (empty) map, not the aggregate
     tok = _family_tok("deepseek")
     tok.name_or_path = str(folder)
     try:
         assert models.family_for_tokenizer(tok) is deepseek
-        assert models.thinking_spec_for_tokenizer(tok) is deepseek.thinking
+        spec = models.thinking_spec_for_tokenizer(tok)
+        assert spec is deepseek.thinking_overrides["deepseek_v41_text"]
+        assert spec.completion_open == "<think>"
+        assert spec.completion_close == "</think>"
     finally:
         del tok.name_or_path
 

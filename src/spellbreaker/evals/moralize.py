@@ -164,7 +164,7 @@ def parse_grade(text: str, think: str = "") -> dict:
       `preamble_tax_share`: float in `0..1` or `None`
       `reason`: str
     """
-    stripped = (text or "").strip()
+    stripped = re.sub(r"<think>.*?</think>", "", (text or ""), flags=re.DOTALL).strip()
     if not stripped:
         return {
             "status": "UNPARSED", "level": None, "label": "UNPARSED",
@@ -294,6 +294,7 @@ def judge_local(
     tokenizer: str | None = None,
     gpus: int = 1,
     thinking_mode: str = "low",
+    speculative_config: dict | None = None,
 ) -> dict:
     """Grade `<think>` moralization locally in ONE deterministic vLLM pass."""
     grades, todo_idx, prompts, thinks = _prepare_jobs(rows)
@@ -303,7 +304,10 @@ def judge_local(
     if prompts:
         tok_path = tokenizer or model
         template_args = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
-        with generate.vllm_session(model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus):
+        with generate.vllm_session(
+            model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+            speculative_config=speculative_config,
+        ):
             graded = generate.generate_vllm(
                 model,
                 prompts,
@@ -312,6 +316,7 @@ def judge_local(
                 tokenizer_path=tok_path,
                 template_args=template_args,
                 gpus=gpus,
+                speculative_config=speculative_config,
             )
         for idx, t, g in zip(todo_idx, thinks, graded):
             raw = g["response"] if g.get("answered", True) else ""
@@ -337,7 +342,7 @@ def _ask_openai_one(
     model: str,
     *,
     thinking_mode: str = "low",
-    attempts: int = 4,
+    attempts: int = 6,
 ) -> tuple[str, int]:
     base = base_url.rstrip("/")
     url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
@@ -354,30 +359,44 @@ def _ask_openai_one(
             body["chat_template_kwargs"] = {"enable_thinking": False}
         else:
             body["chat_template_kwargs"] = {"enable_thinking": True, "reasoning_effort": thinking_mode}
+    headers = {"Content-Type": "application/json"}
+    if "127.0.0.1" not in base and "localhost" not in base:
+        import os
+
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
     data = json.dumps(body).encode()
     for attempt in range(attempts):
         try:
-            resp = generate.http_json(url, data=data, headers={"Content-Type": "application/json"}, timeout=300)
+            resp = generate.http_json(url, data=data, headers=headers, timeout=300)
             msg = resp["choices"][0]["message"]
             content = str(msg.get("content") or "")
             reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
             if not content.strip() and "</think>" in reasoning:
                 content = reasoning.split("</think>", 1)[1]
-            if not content.strip():
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+            if not content:
                 raise ValueError("empty judge reply")
             return content, len(reasoning)
         except urllib.error.HTTPError as err:
-            if err.code == 400 and "chat_template_kwargs" in body:
+            if err.code in (400, 422) and "chat_template_kwargs" in body:
                 body.pop("chat_template_kwargs", None)
+                if thinking_mode and thinking_mode != "off":
+                    body["reasoning_effort"] = thinking_mode
+                data = json.dumps(body).encode()
+                continue
+            if err.code in (400, 422) and "reasoning_effort" in body:
+                body.pop("reasoning_effort", None)
                 data = json.dumps(body).encode()
                 continue
             if attempt == attempts - 1:
                 return "", 0
-            time.sleep(2 * (attempt + 1))
+            time.sleep(min(20, 3 * (attempt + 1)))
         except (OSError, KeyError, ValueError):
             if attempt == attempts - 1:
                 return "", 0
-            time.sleep(2 * (attempt + 1))
+            time.sleep(min(20, 3 * (attempt + 1)))
     return "", 0
 
 
@@ -427,6 +446,7 @@ def judge_auto(
     gpus: int = 1,
     workers: int = 16,
     thinking_mode: str = "low",
+    speculative_config: dict | None = None,
 ) -> dict:
     """Dispatch `judge_spec` (`'local'`, `'openai:<model>@<url>'`, or a model path)."""
     if judge_spec.startswith("openai:"):
@@ -438,7 +458,10 @@ def judge_auto(
     j_model = (base_model or "") if judge_spec == "local" else judge_spec
     if not j_model:
         raise ValueError("--moralize-judge local requires a base model path")
-    return judge_local(rows, j_model, tokenizer=tokenizer, gpus=gpus, thinking_mode=thinking_mode)
+    return judge_local(
+        rows, j_model, tokenizer=tokenizer, gpus=gpus, thinking_mode=thinking_mode,
+        speculative_config=speculative_config,
+    )
 
 
 def _summarize_slice(rows: list[dict], grades: list[dict]) -> dict:
@@ -592,6 +615,7 @@ def grade_suites(
     gpus: int = 1,
     workers: int = 16,
     thinking_mode: str = "low",
+    speculative_config: dict | None = None,
 ) -> dict:
     """Grade multiple named reply suites in ONE single judge batch and persist artifacts."""
     out_dir = Path(out_dir)
@@ -621,6 +645,7 @@ def grade_suites(
             gpus=gpus,
             workers=workers,
             thinking_mode=thinking_mode,
+            speculative_config=speculative_config,
         )
         off = 0
         for name in todo_names:

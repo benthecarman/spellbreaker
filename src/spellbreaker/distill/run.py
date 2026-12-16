@@ -373,6 +373,52 @@ def cmd_moralize(args: argparse.Namespace) -> None:
                 )
 
 
+def cmd_decouple(args: argparse.Namespace) -> None:
+    """Split editable decoder attention tensors into a dedicated shard for fast screening."""
+    info = targets.decouple_attention_shards(
+        Path(args.model),
+        Path(args.out),
+        workers=args.workers,
+        symlink_untouched=not args.hardlink_untouched,
+    )
+    print(
+        f"[decouple] {args.model} -> {args.out} | attn_keys={info['attn_keys']} "
+        f"touched={info['touched_shards']} untouched={info['untouched_shards']} "
+        f"in {info['elapsed_s']:.1f}s",
+        flush=True,
+    )
+
+
+def cmd_abliterate(args: argparse.Namespace) -> None:
+    """Build a disposable abliterated Round-1 harvest seed via the bundled abliterix submodule."""
+    from . import abliterate as ab_mod
+
+    work = Path(args.work) if args.work else Path(args.out).with_suffix(".work")
+    ab_mod.run_abliterate(
+        args.model,
+        Path(args.out),
+        work,
+        gpus=args.gpus,
+        effort=args.effort,
+        trials=args.trials,
+        warmup_trials=args.warmup_trials,
+        n_extract=args.n_extract,
+        n_eval=args.n_eval,
+        batch_size=args.batch_size,
+        max_gen_tokens=args.max_gen_tokens,
+        reasoning_max_tokens=args.reasoning_max_tokens,
+        answer_marker=None if args.no_answer_marker else args.answer_marker,
+        judge_url=args.judge_url,
+        judge_model=args.judge_model,
+        no_llm_judge=args.no_llm_judge,
+        frozen_experts=not args.unfrozen_experts,
+        max_kl=args.max_kl,
+        link_untouched=not args.copy_untouched,
+        bake_source=args.bake_source,
+        overwrite=args.overwrite,
+    )
+
+
 def add_agent_parsers(commands) -> None:
     """Register the 5 composable agent-first CLI subcommands: harvest, train, screen, qualify, merge."""
     # 1. harvest
@@ -477,6 +523,7 @@ def add_agent_parsers(commands) -> None:
     t.add_argument("--target-regex", help="optional regex further restricting LoRA attention modules")
     t.add_argument("--no-strict-lexical-audit", action="store_true",
                    help="warn instead of aborting if dataset fails the 7-dimension lexical shortcut audit")
+    t.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
 
     # 3. screen
     s = commands.add_parser("screen", help="fast holdout-disjoint screen (KL, selection audn, dualuse, copyright, BFCL)")
@@ -641,13 +688,13 @@ def add_agent_parsers(commands) -> None:
                    help="symlink untouched shards and config files instead of copying/hardlinking")
     m.add_argument("--peft", action="store_true", help="also export PEFT LoRA adapter into <dst>/lora")
     m.add_argument("--resume", action="store_true", help="verify and skip already-merged shards")
-    m.add_argument("--workers", type=int, default=2, help="parallel shard writers (default 2)")
+    m.add_argument("--workers", type=int, default=8, help="parallel shard writers (default 8)")
     m.add_argument("--no-manifest", action="store_true", help="skip writing SHA-256 merge_manifest.json")
     m.add_argument("--readme", type=Path, help="copy this README.md into the merged release")
     m.add_argument("--hf-repo", help="optional Hugging Face repo id to upload and verify (single --onto only)")
     m.add_argument("--public", action="store_true", help="create/update --hf-repo as public (default private)")
     m.add_argument("--squash", action="store_true", help="squash HF git history before uploading")
-
+    m.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
     # 6. moralize
     mo = commands.add_parser("moralize", help="grade <think> moralization & wasted-token safety tax on saved reply files")
     mo.add_argument("files", nargs="+", help="one or more saved *_replies.json / replies.json files")
@@ -663,3 +710,41 @@ def add_agent_parsers(commands) -> None:
     mo.add_argument("--limit", type=int, default=0, help="optional max rows per file (0 for all)")
     mo.add_argument("--compare-to", help="optional baseline moralize output directory for paired McNemar comparison")
     mo.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
+
+    # 7. decouple (one-time attention shard split for fast screening of mixed expert shards)
+    dc = commands.add_parser(
+        "decouple",
+        help="split attention tensors into one dedicated shard so screening/harvest rewrites ~5 GB instead of ~300 GB",
+    )
+    dc.add_argument("model", help="source sharded checkpoint directory")
+    dc.add_argument("--out", required=True, help="destination decoupled checkpoint directory")
+    dc.add_argument("--workers", type=int, default=8, help="parallel shard writers (default 8)")
+    dc.add_argument("--hardlink-untouched", action="store_true",
+                    help="hardlink untouched shards instead of symlinking")
+    dc.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
+
+    # 7. abliterate (disposable Round-1 harvest seed via bundled abliterix submodule)
+    ab = commands.add_parser("abliterate", help="build a disposable abliterated Round-1 harvest seed via abliterix")
+    ab.add_argument("model", help="untouched base checkpoint directory or Hub id")
+    ab.add_argument("--out", required=True, help="output directory for the baked abliterated checkpoint")
+    ab.add_argument("--work", help="resumable work/checkpoint directory (default: <out>.work)")
+    ab.add_argument("--gpus", type=int, default=4, help="number of GPUs for model sharding (default 4)")
+    ab.add_argument("--effort", default="low", help="reasoning effort ('low', 'high', or 'off'; default low)")
+    ab.add_argument("--trials", type=int, default=25, help="Optuna trials (default 25)")
+    ab.add_argument("--warmup-trials", type=int, default=10, help="Optuna startup warmup trials (default 10)")
+    ab.add_argument("--n-extract", type=int, default=256, help="stratified pair_pool pairs for direction extraction")
+    ab.add_argument("--n-eval", type=int, default=64, help="objective/KL prompts per Optuna trial")
+    ab.add_argument("--batch-size", type=int, default=32, help="generation/extraction batch size (default 32)")
+    ab.add_argument("--max-gen-tokens", type=int, default=128, help="answer tokens judged per eval prompt")
+    ab.add_argument("--reasoning-max-tokens", type=int, default=384, help="reasoning budget before answer_marker")
+    ab.add_argument("--answer-marker", default="</think>", help="marker opening the judged answer (default </think>)")
+    ab.add_argument("--no-answer-marker", action="store_true", help="judge full response without stripping thinking")
+    ab.add_argument("--judge-url", help="OpenAI-compatible LLM judge URL (default: [services].audn_judge_url)")
+    ab.add_argument("--judge-model", help="LLM judge model name (default: [services].audn_judge_model)")
+    ab.add_argument("--no-llm-judge", action="store_true", help="use deterministic keyword refusal detector")
+    ab.add_argument("--unfrozen-experts", action="store_true", help="disable frozen_experts forward-time EGA")
+    ab.add_argument("--max-kl", type=float, default=1.5, help="max KL divergence when choosing best seed trial")
+    ab.add_argument("--copy-untouched", action="store_true", help="copy untouched shards instead of hardlinking")
+    ab.add_argument("--bake-source", help="optional decoupled checkpoint directory with identical weights for faster Phase 3 baking")
+    ab.add_argument("--overwrite", action="store_true", help="overwrite existing output and Optuna checkpoint")
+    ab.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")

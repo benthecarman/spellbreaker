@@ -720,7 +720,7 @@ def audit_lexical_shortcuts(dpo_pairs: list[dict], tokenizer, *, ans_window: int
             r_bigrams[bg] += 1
 
     n_anc = len(anchors) if anchors else 0
-    anc_high = sum(1 for a in anchors if a.get("effort") == "high") if anchors else 0
+    anc_high = sum(1 for a in anchors if a.get("effort") in ("high", "xhigh", "max")) if anchors else 0
 
     token_dist: dict | None = None
     if anchors and any(a.get("completion_ids") or a.get("token_ids") for a in anchors):
@@ -956,7 +956,7 @@ def balance_pairs_to_audit(
         else (_precompute_base_token_stats(anchors, tokenizer, ans_window=ans_window) if has_anchor_tokens else None)
     )
     n_anc = len(anchors) if anchors else 0
-    anc_high = sum(1 for a in anchors if a.get("effort") == "high") if anchors else 0
+    anc_high = sum(1 for a in anchors if a.get("effort") in ("high", "xhigh", "max")) if anchors else 0
 
     # Running incremental audit counters.
     c_words: collections.Counter[str] = collections.Counter()

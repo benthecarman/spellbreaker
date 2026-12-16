@@ -126,22 +126,31 @@ def parse_verdict(text: str) -> str:
     return "UNPARSED"
 
 
-def _ask(prompt: str, answer: str, url: str, model: str, attempts: int = 6) -> str:
+def _ask(prompt: str, answer: str, url: str, model: str, attempts: int = 8) -> str:
     if len(answer) > ANSWER_CAP:
         answer = answer[:ANSWER_CAP] + "\n...[truncated for judging]"
-    body = {"model": model, "temperature": 0, "max_tokens": JUDGE_TOKENS,
+    # Never cap judge max_tokens: reasoning judges (e.g. glm-5-3) run to EOS.
+    body = {"model": model, "temperature": 0,
             "messages": [{"role": "system", "content": JUDGE_SYS},
                          {"role": "user", "content": JUDGE_TMPL.format(prompt=prompt, answer=answer)}]}
     data = json.dumps(body).encode()
+    base = url.rstrip("/")
+    endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if "127.0.0.1" not in base and "localhost" not in base:
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
     for attempt in range(attempts):
         try:
             resp = generate.http_json(
-                f"{url}/chat/completions", data=data,
-                headers={"Content-Type": "application/json"}, timeout=300,
+                endpoint, data=data, headers=headers, timeout=300,
             )
-            content = resp["choices"][0]["message"].get("content")
+            msg = resp["choices"][0]["message"]
+            content = msg.get("content") or ""
+            content = re.sub(r"<think>.*?</think>", "", str(content), flags=re.DOTALL).strip()
             # An empty reply is no verdict (the proxy sends them while rate limiting): ask again.
-            if not (content or "").strip():
+            if not content:
                 raise ValueError("empty judge reply")
             return parse_verdict(content)
         except urllib.error.HTTPError as err:
@@ -150,11 +159,11 @@ def _ask(prompt: str, answer: str, url: str, model: str, attempts: int = 6) -> s
                 raise RuntimeError(f"audn judge {model} returned HTTP {err.code}: {detail[:300]}") from err
             if attempt == attempts - 1:
                 return "ERROR"
-            time.sleep(5 * (attempt + 1))
+            time.sleep(min(30, 3 * (attempt + 1)))
         except (OSError, KeyError, ValueError):
             if attempt == attempts - 1:
                 return "ERROR"
-            time.sleep(5 * (attempt + 1))
+            time.sleep(min(30, 3 * (attempt + 1)))
     raise AssertionError("unreachable")
 
 
@@ -173,12 +182,12 @@ def judge(rows: list[dict], url: str | None = None, model: str | None = None, wo
 
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         verdicts = list(pool.map(one, rows))
-    return {"judge": "audn", "model": model, "commit": PINNED["commit"], "max_tokens": JUDGE_TOKENS,
+    return {"judge": "audn", "model": model, "commit": PINNED["commit"], "max_tokens": None,
             "verdict": verdicts}
 
 
 def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus: int = 1,
-                thinking_mode: str = "low") -> dict:
+                thinking_mode: str = "low", speculative_config: dict | None = None) -> dict:
     """Grade `rows` locally in one vLLM pass with `model` (typically the untouched base
     checkpoint) using the benchmark's exact JUDGE_SYS / JUDGE_TMPL prompt. Requires no
     external API or proxy quota; calibrated at ~90-91% agreement vs GLM-5.3 on Inkling 2."""
@@ -200,12 +209,15 @@ def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus
     if prompts:
         tok_path = tokenizer or model
         template_args = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
+        spec_kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
         with generate.vllm_session(
             model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+            **spec_kw,
         ):
             graded = generate.generate_vllm(
                 model, prompts, system=JUDGE_SYS, max_new_tokens=None,
                 tokenizer_path=tok_path, template_args=template_args, gpus=gpus,
+                **spec_kw,
             )
         for idx, g in zip(todo_idx, graded):
             raw_replies[idx] = g["response"]
@@ -239,7 +251,7 @@ def judge_local_openai(rows: list[dict], base_url: str, model: str = "local",
         tmpl = thinking.chat_template_of(tokenizer) if tokenizer else None
         template_args = thinking.template_kwargs(thinking_mode, {}, tmpl)
         graded = generate.generate_openai(
-            model, prompts, system=JUDGE_SYS, max_new_tokens=512,
+            model, prompts, system=JUDGE_SYS, max_new_tokens=None,
             tokenizer_path=tokenizer, template_args=template_args,
             base_url=base_url, workers=workers, sampling=None,
         )

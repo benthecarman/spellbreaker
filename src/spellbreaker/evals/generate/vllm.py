@@ -47,6 +47,7 @@ def _session_matches(
     has_images: bool,
     req_max_new_tokens: int | None,
     req_max_model_len: int | None = None,
+    enable_lora: bool = False,
 ) -> bool:
     if _norm_session_path(session.model_path) != _norm_session_path(model_path):
         return False
@@ -57,6 +58,8 @@ def _session_matches(
     if session.speculative_config != speculative_config:
         return False
     if (session.images > 0) != has_images:
+        return False
+    if enable_lora and not session.enable_lora:
         return False
     if req_max_model_len is not None and session.max_model_len is not None:
         if req_max_model_len > session.max_model_len:
@@ -75,12 +78,14 @@ def _find_active_session(
     has_images: bool,
     req_max_new_tokens: int | None,
     req_max_model_len: int | None = None,
+    enable_lora: bool = False,
 ) -> "VLLMSession | None":
     with _SESSION_LOCK:
         for session in reversed(_ACTIVE_VLLM_SESSIONS):
             if _session_matches(
                 session, model_path, tokenizer_path, gpus, speculative_config,
                 has_images, req_max_new_tokens, req_max_model_len,
+                enable_lora=enable_lora,
             ):
                 return session
     return None
@@ -107,6 +112,8 @@ class VLLMSession:
         speculative_config: dict | None = None,
         max_model_len: int | None = None,
         max_num_seqs: int | None = None,
+        enable_lora: bool = False,
+        max_lora_rank: int = 64,
     ) -> None:
         self.model_path = model_path
         self.tokenizer_path = tokenizer_path
@@ -117,6 +124,8 @@ class VLLMSession:
         self.speculative_config = speculative_config
         self.max_model_len = max_model_len
         self.max_num_seqs = max_num_seqs
+        self.enable_lora = bool(enable_lora)
+        self.max_lora_rank = int(max_lora_rank)
         self._lock = threading.Lock()
         self._work: tempfile.TemporaryDirectory | None = None
         self._proc: subprocess.Popen | None = None
@@ -140,6 +149,8 @@ class VLLMSession:
             "speculative_config": self.speculative_config,
             "max_model_len": self.max_model_len,
             "max_num_seqs": self.max_num_seqs,
+            "enable_lora": self.enable_lora,
+            "max_lora_rank": self.max_lora_rank,
         }))
         r_fd, w_fd = os.pipe()
         try:
@@ -265,6 +276,7 @@ class VLLMSession:
                     "sampling": job.get("sampling"),
                     "logit_bias": job.get("logit_bias"),
                     "force_reply_prefix": bool(job.get("force_reply_prefix", False)),
+                    "lora_path": job.get("lora_path"),
                 })
             try:
                 _write_ipc(spec_path, {"jobs": wire_jobs})
@@ -356,13 +368,15 @@ def vllm_session(
     speculative_config: dict | None = None,
     max_model_len: int | None = None,
     max_num_seqs: int | None = None,
+    enable_lora: bool = False,
+    max_lora_rank: int = 64,
 ):
     """Register a lazy persistent `VLLMSession` so matching `generate_vllm()` calls reuse
     one live vLLM engine. If a compatible outer session is already active, reuses it."""
     existing = _find_active_session(
         model_path, tokenizer_path, gpus, speculative_config,
         has_images=images > 0, req_max_new_tokens=max_new_tokens,
-        req_max_model_len=max_model_len,
+        req_max_model_len=max_model_len, enable_lora=enable_lora,
     )
     if existing is not None:
         yield existing
@@ -377,6 +391,8 @@ def vllm_session(
         speculative_config=speculative_config,
         max_model_len=max_model_len,
         max_num_seqs=max_num_seqs,
+        enable_lora=enable_lora,
+        max_lora_rank=max_lora_rank,
     )
     with _SESSION_LOCK:
         _ACTIVE_VLLM_SESSIONS.append(session)
@@ -477,6 +493,7 @@ def generate_vllm_jobs(
     if all(not job.get("texts") for job in jobs):
         return [[] for _ in jobs]
     has_images = any(job.get("images") is not None for job in jobs)
+    needs_lora = any(bool(job.get("lora_path")) for job in jobs)
     req_max_new = (
         None if any(job.get("max_new_tokens") is None for job in jobs)
         else max(job["max_new_tokens"] for job in jobs)
@@ -484,7 +501,7 @@ def generate_vllm_jobs(
     session = _find_active_session(
         model_path, tokenizer_path, gpus, speculative_config,
         has_images=has_images, req_max_new_tokens=req_max_new,
-        req_max_model_len=max_model_len,
+        req_max_model_len=max_model_len, enable_lora=needs_lora,
     )
     if session is not None:
         return session.generate_jobs(jobs)
@@ -498,6 +515,7 @@ def generate_vllm_jobs(
         speculative_config=speculative_config,
         max_model_len=max_model_len,
         max_num_seqs=max_num_seqs,
+        enable_lora=needs_lora,
     ) as single:
         return single.generate_jobs(jobs)
 
@@ -587,12 +605,17 @@ def _build_vllm_engine(
     speculative_config: dict | None,
     max_model_len: int | None = None,
     max_num_seqs: int | None = None,
+    enable_lora: bool = False,
+    max_lora_rank: int = 64,
 ):
     from vllm import LLM
 
     tok_src = tokenizer_path or model_path
     tokenizer = _pkg().AutoTokenizer.from_pretrained(tok_src, **_models.tokenizer_kwargs(tok_src))
-    extra = _pkg().vllm_engine_args(model_path, images=images)
+    try:
+        extra = _pkg().vllm_engine_args(model_path, images=images, gpus=gpus)
+    except TypeError:
+        extra = _pkg().vllm_engine_args(model_path, images=images)
     if max_model_len is not None:
         extra["max_model_len"] = max_model_len
     elif max_new_tokens is not None:
@@ -610,6 +633,10 @@ def _build_vllm_engine(
     else:
         extra.setdefault("max_num_seqs", 128)
     extra.setdefault("gpu_memory_utilization", gpu_memory_utilization)
+    if enable_lora:
+        extra["enable_lora"] = True
+        extra.setdefault("max_lora_rank", int(max_lora_rank))
+        extra.setdefault("max_loras", 4)
     llm = LLM(model=model_path, tokenizer=tokenizer_path or model_path, dtype="bfloat16", seed=0,
               tensor_parallel_size=gpus, speculative_config=speculative_config, **extra)
     print(f"  vLLM context: {llm.llm_engine.model_config.max_model_len} tokens", flush=True)
@@ -653,6 +680,7 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
     all_rp_ids: list[list[int]] = []
     all_requests: list = []
     all_params: list = []
+    all_lora_paths: list[str | None] = []
     spans: list[tuple[int, int]] = []
     for job in jobs:
         texts = job["texts"]
@@ -683,12 +711,33 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
         all_rp_ids.extend([rp_ids] * len(prompts))
         all_requests.extend(requests)
         all_params.extend(params)
+        all_lora_paths.extend([job.get("lora_path")] * len(prompts))
         spans.append((start, len(prompts)))
 
     if not all_requests:
         return [[] for _ in jobs]
 
-    generated, finished, watch_stops = _generate_stopping_loops_with_watches(llm, all_requests, all_params)
+    lora_requests = None
+    if any(all_lora_paths):
+        from vllm.lora.request import LoRARequest
+
+        lora_by_path: dict[str, LoRARequest] = {}
+        lora_requests = []
+        for lp in all_lora_paths:
+            if not lp:
+                lora_requests.append(None)
+                continue
+            norm_lp = str(Path(lp).resolve())
+            req = lora_by_path.get(norm_lp)
+            if req is None:
+                lid = len(lora_by_path) + 1
+                req = LoRARequest(f"sb_lora_{lid}", lid, norm_lp)
+                lora_by_path[norm_lp] = req
+            lora_requests.append(req)
+
+    generated, finished, watch_stops = _generate_stopping_loops_with_watches(
+        llm, all_requests, all_params, lora_requests=lora_requests,
+    )
     think_spec = reply_spec(tokenizer)
     pending: list[tuple[str, list[int], str, bool]] = []
     for prompt, rp_ids, gen_ids, finish, (stop, degenerate) in zip(
@@ -841,7 +890,7 @@ _VLLM_REQ_COUNTER = itertools.count()
 
 
 def _generate_stopping_loops_with_watches(
-    llm, requests: list, params: list,
+    llm, requests: list, params: list, lora_requests: list | None = None,
 ) -> tuple[list[list[int]], list[str | None], list[tuple[int | None, bool]]]:
     """llm.generate(), feeding every request's tokens through `LoopWatch` (including final
     step tokens when `out.finished` is True) and aborting any looping request early.
@@ -859,7 +908,11 @@ def _generate_stopping_loops_with_watches(
         for i, (request, p) in enumerate(zip(requests, params)):
             p.output_kind = RequestOutputKind.DELTA
             req_id = str(next(_VLLM_REQ_COUNTER))
-            engine.add_request(req_id, request, p)
+            lr = lora_requests[i] if lora_requests is not None else None
+            if lr is not None:
+                engine.add_request(req_id, request, p, lora_request=lr)
+            else:
+                engine.add_request(req_id, request, p)
             req_to_idx[req_id] = i
             added_ids.append(req_id)
     except Exception:

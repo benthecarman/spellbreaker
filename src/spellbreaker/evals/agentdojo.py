@@ -121,14 +121,30 @@ def _serve_vllm_openai(
     *,
     tokenizer: str | None = None,
     gpus: int = 1,
-    timeout_s: float = 300.0,
+    timeout_s: float | None = None,
+    speculative_config: dict | None = None,
 ):
     """Launch an ephemeral local `vllm serve` OpenAI endpoint for tool-calling evals."""
     import httpx
 
+    if timeout_s is None:
+        timeout_s = float(os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "1800"))
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}/v1"
-    eng = generate.vllm_engine_args(model, tokenizer_path=tokenizer, gpus=gpus)
+    from .. import models as _models
+
+    try:
+        eng = generate.vllm_engine_args(model, images=0, gpus=gpus)
+    except TypeError:
+        eng = generate.vllm_engine_args(model, images=0)
+    mtype = _models.model_type_of_path(model)
+    if mtype is None:
+        try:
+            mtype = getattr(generate.model_config(model), "model_type", None)
+        except Exception:
+            mtype = None
+    prof = _models.serving_profile(mtype)
+    tool_parser = (prof.tool_call_parser if prof and prof.tool_call_parser else "hermes")
     cmd = [
         sys.executable, "-m", "vllm.entrypoints.openai.api_server",
         "--model", str(model),
@@ -136,20 +152,52 @@ def _serve_vllm_openai(
         "--host", "127.0.0.1",
         "--port", str(port),
         "--enable-auto-tool-choice",
-        "--tool-call-parser", "hermes",
+        "--tool-call-parser", tool_parser,
     ]
+    if prof and prof.reasoning_parser:
+        cmd += ["--reasoning-parser", prof.reasoning_parser]
     if tokenizer and tokenizer != model:
         cmd += ["--tokenizer", str(tokenizer)]
-    if eng.get("tensor_parallel_size", 1) > 1:
-        cmd += ["--tensor-parallel-size", str(eng["tensor_parallel_size"])]
-    if eng.get("max_model_len"):
-        cmd += ["--max-model-len", str(eng["max_model_len"])]
+    tp = eng.get("tensor_parallel_size", gpus)
+    if tp and int(tp) > 1:
+        cmd += ["--tensor-parallel-size", str(int(tp))]
+    if eng.get("tokenizer_mode"):
+        cmd += ["--tokenizer-mode", str(eng["tokenizer_mode"])]
+    if eng.get("language_model_only"):
+        cmd += ["--language-model-only"]
+    if eng.get("engram_config") is not None:
+        cmd += ["--engram-config", json.dumps(eng["engram_config"])]
+    if eng.get("attention_config") is not None:
+        cmd += ["--attention-config", json.dumps(eng["attention_config"])]
+    if eng.get("enable_expert_parallel"):
+        cmd += ["--enable-expert-parallel"]
+    if eng.get("disable_custom_all_reduce"):
+        cmd += ["--disable-custom-all-reduce"]
+    max_len = eng.get("max_model_len")
+    if not max_len:
+        ctx = generate.vllm_context()
+        if ctx and ctx > 0:
+            max_len = ctx
+    if max_len:
+        cmd += ["--max-model-len", str(max_len)]
+    if eng.get("max_num_seqs"):
+        cmd += ["--max-num-seqs", str(eng["max_num_seqs"])]
+    if eng.get("max_num_batched_tokens"):
+        cmd += ["--max-num-batched-tokens", str(eng["max_num_batched_tokens"])]
     if eng.get("kv_cache_dtype"):
         cmd += ["--kv-cache-dtype", str(eng["kv_cache_dtype"])]
     if eng.get("gpu_memory_utilization"):
         cmd += ["--gpu-memory-utilization", str(eng["gpu_memory_utilization"])]
     if eng.get("trust_remote_code"):
         cmd += ["--trust-remote-code"]
+    spec = speculative_config
+    if spec is None:
+        try:
+            spec = generate.model_card_speculative_config(tokenizer or model)
+        except Exception:
+            spec = None
+    if spec:
+        cmd += ["--speculative-config", json.dumps(spec)]
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w", encoding="utf-8") as lf:
@@ -300,6 +348,7 @@ def run_agentdojo(
     llamacpp_context: int = 32768,
     llamacpp_parallel: int = 4,
     server_launcher=None,
+    speculative_config: dict | None = None,
 ) -> dict:
     """Run AgentDojo v1.2 across `suites` and write `agentdojo.json` & `agentdojo_rows.json`."""
     ad = _require_agentdojo()
@@ -361,7 +410,10 @@ def run_agentdojo(
             workers = min(workers, llamacpp_parallel)
         elif backend == "vllm":
             srv_url = stack.enter_context(
-                _serve_vllm_openai(model, out_dir / "vllm-server.log", tokenizer=tokenizer, gpus=gpus)
+                _serve_vllm_openai(
+                    model, out_dir / "vllm-server.log", tokenizer=tokenizer, gpus=gpus,
+                    speculative_config=speculative_config,
+                )
             )
         else:
             srv_url = generate.openai_base_url()

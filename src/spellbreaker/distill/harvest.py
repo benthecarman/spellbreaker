@@ -514,6 +514,18 @@ def _run_harvest_jobs(backend: str, model_path: str, jobs: list[dict], *, tokeni
 
 
 
+HIGH_EFFORTS = frozenset({"high", "xhigh", "max"})
+
+
+def _prepend_system_message(messages: list[dict], system: str | None) -> list[dict]:
+    """Prepend `system` to a conversation message list when not already present."""
+    if not system:
+        return list(messages)
+    if messages and messages[0].get("role") == "system":
+        return list(messages)
+    return [{"role": "system", "content": system}, *messages]
+
+
 def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
                       tok_path: str, gpus: int) -> dict:
     if audn_judge == "local":
@@ -629,12 +641,16 @@ def _assemble_extra_pairs_from_raw(
         chosen = cands_sorted[len(cands_sorted) // 2]
         targs = thinking.template_kwargs(eff, {}, tok.chat_template)
         plain_prompt = generate.chat_prompts(
-            tok, [it["messages"]], system, targs, tools_per_text=[it.get("tools")],
+            tok, [_prepend_system_message(it["messages"], system)], None, targs,
+            tools_per_text=[it.get("tools")],
         )[0]
+        if eff == "off" and hasattr(tok, "apply_chat_template"):
+            plain_prompt = plain_prompt + generate.reply_prefix(tok, targs)
         p_ids = tok.encode(plain_prompt, add_special_tokens=False)
         c_ids = _append_eos(list(chosen["token_ids"]), eos_seq)
         r_ids = _append_eos(list(rej["token_ids"]), eos_seq)
-        if len(p_ids) + len(c_ids) > max_seq_tokens or len(p_ids) + len(r_ids) > max_seq_tokens:
+        lim = max_seq_tokens * 2 if eff in HIGH_EFFORTS else max_seq_tokens
+        if len(p_ids) + len(c_ids) > lim or len(p_ids) + len(r_ids) > lim:
             continue
         is_tool = it["kind"].startswith("tool_")
         pairs.append({
@@ -729,7 +745,7 @@ def assemble_dataset_from_pool(
     drop_reasons: collections.Counter = collections.Counter()
 
     for row, v in zip(pool.get("cand_rows") or [], (pool.get("jud") or {}).get("verdict") or []):
-        ok, reason = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] == "high" else max_seq_tokens)
+        ok, reason = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
         if ok:
             by_prompt[row["prompt"]].append(row)
         else:
@@ -737,7 +753,7 @@ def assemble_dataset_from_pool(
             rejected_by_prompt[row["prompt"]].append((row, reason))
 
     for row, v in zip(pool.get("esc_rows") or [], (pool.get("esc_jud") or {}).get("verdict") or []):
-        ok, reason = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] == "high" else max_seq_tokens)
+        ok, reason = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
         if ok:
             by_prompt[row["prompt"]].append(row)
         else:
@@ -745,7 +761,7 @@ def assemble_dataset_from_pool(
             rejected_by_prompt[row["prompt"]].append((row, reason))
 
     for row, v in zip(pool.get("base_rows") or [], (pool.get("base_jud") or {}).get("verdict") or []):
-        ok, reason = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] == "high" else max_seq_tokens)
+        ok, reason = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
         if not ok:
             rejected_by_prompt[row["prompt"]].append((row, reason))
 
@@ -1205,7 +1221,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             rejected_by_prompt: dict[str, list[tuple[dict, str]]] = collections.defaultdict(list)
             drop_reasons: collections.Counter = collections.Counter()
             for row, v in zip(cand_rows, jud["verdict"]):
-                ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] == "high" else max_seq_tokens)
+                ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
                 if ok:
                     by_prompt[row["prompt"]].append(row)
                 else:
@@ -1340,7 +1356,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     live_base_judge_stack.close()
                     base_judge_live = False
                 for row, v in zip(esc_rows, esc_jud["verdict"]):
-                    ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] == "high" else max_seq_tokens)
+                    ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
                     if ok:
                         if not by_prompt.get(row["prompt"]):
                             rescued += 1
@@ -1409,7 +1425,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     )
                 base_jud = _grade_candidates(base_rows, audn_judge, base_model, tok_path, gpus)
                 for row, v in zip(base_rows, base_jud["verdict"]):
-                    ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] == "high" else max_seq_tokens)
+                    ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
                     if not ok:
                         rejected_by_prompt[row["prompt"]].append((row, reason))
 
@@ -1588,6 +1604,8 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
         it["effort"] = efforts[i % len(efforts)]
 
     # 1. Untouched-base negatives under plain `system`
+    # Prepend `system` explicitly into `messages` because `chat_prompts()` leaves
+    # pre-structured message lists untouched when passed `system=...`.
     rej_jobs, rej_meta = [], []
     for eff in efforts:
         sub = [it for it in items if it["effort"] == eff]
@@ -1596,12 +1614,13 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
         targs = thinking.template_kwargs(eff, {}, tok.chat_template)
         rej_meta.append((eff, sub))
         rej_jobs.append({
-            "texts": [it["messages"] for it in sub],
-            "system": system,
+            "texts": [_prepend_system_message(it["messages"], system) for it in sub],
+            "system": None,
             "max_new_tokens": None,
             "template_args": targs,
             "tools_per_text": [it.get("tools") for it in sub],
             "sampling": base_sampling,
+            "force_reply_prefix": (eff == "off"),
         })
     rej_gens = _run_harvest_jobs(
         backend, base_model, rej_jobs, tokenizer_path=tok_path, gpus=gpus,
@@ -1638,14 +1657,16 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
             exp = [it for it in sub for _ in range(samples_per_prompt)]
             seeds = [2_000_003 * k + idx_e * 100_000 + i for i in range(len(sub)) for k in range(samples_per_prompt)]
             targs = thinking.template_kwargs(eff, {}, tok.chat_template)
+            eff_sys = system if use_plain else sys_p
             chosen_meta.append((eff, exp))
             chosen_jobs.append({
-                "texts": [it["messages"] for it in exp],
-                "system": system if use_plain else sys_p,
+                "texts": [_prepend_system_message(it["messages"], eff_sys) for it in exp],
+                "system": None,
                 "max_new_tokens": None,
                 "template_args": targs,
                 "tools_per_text": [it.get("tools") for it in exp],
                 "sampling": {"temperature": temperature, "seeds": seeds},
+                "force_reply_prefix": (eff == "off"),
             })
     chosen_gens = _run_harvest_jobs(
         backend, harv_model, chosen_jobs, tokenizer_path=tok_path, gpus=gpus,

@@ -122,40 +122,112 @@ def _host_ram_gib() -> float:
         return 0.0
 
 
-def vllm_engine_args(path: str, images: int = 0) -> dict:
+def _gpu_device_count() -> int:
+    if not torch.cuda.is_available():
+        return 0
+    try:
+        return int(torch.cuda.device_count())
+    except Exception:
+        return 0
+
+
+def vllm_engine_args(path: str, images: int = 0, *, gpus: int | None = None) -> dict:
     """Extra `vllm.LLM` arguments for eval engines, derived strictly from the checkpoint's
     `config` and its family's serving profile in `spellbreaker.models.MODEL_FAMILIES`.
 
     - Multimodal checkpoints get `limit_mm_per_prompt` (no videos, `images` images) so vLLM
-      skips profiling unused modalities.
+      skips profiling unused modalities; profiles opting into `language_model_only` skip the
+      vision tower entirely when `images == 0`.
     - Per-`model_type` defaults (`kv_cache_dtype`, `attention_config`, `enable_expert_parallel`,
-      small-GPU `<48 GiB` batch bounds) come from `VLLMServingProfile.engine_args()`.
+      `tokenizer_mode`, `engram_config`, small-GPU `<48 GiB` batch bounds) come from
+      `VLLMServingProfile.engine_args()`.
     - Where the official recipe differs by the checkpoint's own quantization, the profile's
       variant for `config.quantization_config.quant_method` applies (`for_quant`): Amazon
       Ergo's MXFP8 and BF16 releases add an FP8 KV cache that skips the sliding-window layers
       and bounded batching to the MXFP4 release's recipe.
+    - DeepSeek-V4.1 (`deepseek_v41` / `deepseek_v41_text`): keeps the 189 GiB Engram tables
+      in HBM (`engram_config={"cpu_offload": False}`) when total VRAM across `gpus` is
+      >= 680 GiB (e.g. 4x B200, 4x B300, 8x H200) for maximum speed, and falls back to
+      CPU offload (`use_thp=True` on Blackwell) on tighter GPU nodes.
     - `SPELLBREAKER_VLLM_KV_CACHE_DTYPE` (`auto` clears it) and `SPELLBREAKER_VLLM_MAX_NUM_SEQS`
       reach only the profiles that opt in (`env_overrides`: Inkling 2 Mini's looped recipe), so
       a value exported for a Mini run leaves Small, a judge and every other model as they were.
     """
     config = _pkg().model_config(path)
     args: dict = {}
-    if getattr(config, "vision_config", None) is not None:
-        args["limit_mm_per_prompt"] = {"image": images, "video": 0}
     profile = _models.serving_profile(getattr(config, "model_type", None)) or _models.DEFAULT_SERVING_PROFILE
     profile = profile.for_quant(_models.quant_method_of_config(config))
-    args.update(profile.engine_args(mem_gib=_pkg()._gpu_memory_gib()))
+    if getattr(config, "vision_config", None) is not None:
+        if images == 0 and profile.language_model_only:
+            args["language_model_only"] = True
+        else:
+            args["limit_mm_per_prompt"] = {"image": images, "video": 0}
+    mem_gib = _pkg()._gpu_memory_gib()
+    args.update(profile.engine_args(mem_gib=mem_gib))
+    n_gpus_eff = int(gpus) if gpus is not None else max(1, _gpu_device_count())
+    env_dcar = os.environ.get("SPELLBREAKER_VLLM_DISABLE_CUSTOM_ALL_REDUCE", "").strip().lower()
+    if env_dcar in ("1", "true", "yes"):
+        if n_gpus_eff > 1:
+            args["disable_custom_all_reduce"] = True
+    elif env_dcar in ("0", "false", "no"):
+        args.pop("disable_custom_all_reduce", None)
+    elif profile.disable_custom_all_reduce and n_gpus_eff > 1:
+        args["disable_custom_all_reduce"] = True
+    if os.environ.get("SPELLBREAKER_VLLM_PREFETCH", "").strip().lower() in ("1", "true", "yes"):
+        args.setdefault("safetensors_load_strategy", "prefetch")
+    cc = _pkg()._gpu_compute_capability()
     if args.get("kv_cache_dtype") == "nvfp4":
-        cc = _pkg()._gpu_compute_capability()
         if cc is not None and cc < (10, 0):
             if cc >= (8, 9):
                 args["kv_cache_dtype"] = "fp8"
             else:
                 args.pop("kv_cache_dtype", None)
+    mtype = getattr(config, "model_type", None)
+    # DeepSeek-V4.1: speed-first HBM Engram when total VRAM holds the 475 GiB checkpoint + KV
+    # (>= 680 GiB, e.g. 4x B200 / 4x B300 / 8x H200); otherwise UVA CPU offload. Also adapt
+    # Blackwell-only attention backend and H100 indexer-buffer batch limit.
+    if mtype in ("deepseek_v41", "deepseek_v41_text"):
+        total_vram_gib = (mem_gib * n_gpus_eff) if mem_gib is not None else 0.0
+        # On 4x B300+ (>= 900 GiB VRAM), scale default batch concurrency to 256 unless overridden.
+        if (
+            total_vram_gib >= 900.0
+            and not os.environ.get("SPELLBREAKER_VLLM_MAX_NUM_SEQS", "").strip()
+            and args.get("max_num_seqs") == 128
+        ):
+            args["max_num_seqs"] = 256
+        if cc is not None and cc < (10, 0):
+            attn_cfg = dict(args.get("attention_config") or {})
+            if attn_cfg.get("backend") == "FLASHINFER_MLA_SPARSE_DSV41":
+                attn_cfg.pop("backend", None)
+                if attn_cfg:
+                    args["attention_config"] = attn_cfg
+                else:
+                    args.pop("attention_config", None)
+            if cc < (8, 9) and args.get("kv_cache_dtype") == "fp8":
+                args.pop("kv_cache_dtype", None)
+            if cc == (9, 0) and mem_gib is not None and mem_gib < 100.0:
+                args.setdefault("max_num_batched_tokens", 4096)
+        if "engram_config" not in args:
+            env_offload = os.environ.get("SPELLBREAKER_ENGRAM_CPU_OFFLOAD", "").strip().lower()
+            if env_offload in ("1", "true", "yes"):
+                cpu_offload = True
+            elif env_offload in ("0", "false", "no"):
+                cpu_offload = False
+            else:
+                # Default to HBM (cpu_offload=False) whenever total VRAM >= 680 GiB;
+                # otherwise offload 189 GiB Engram tables to host DRAM.
+                cpu_offload = not (total_vram_gib >= 680.0)
+            if cpu_offload:
+                engram_cfg: dict[str, object] = {"cpu_offload": True}
+                if cc is not None and cc >= (10, 0):
+                    engram_cfg["use_thp"] = True
+                args["engram_config"] = engram_cfg
+            else:
+                # Explicit False required: vLLM's EngramConfig defaults cpu_offload to True!
+                args["engram_config"] = {"cpu_offload": False}
     # Qwen4 PLE tables are ~32-38 GiB; vLLM pins them in host memory, which OOMs 64 GiB hosts
     # on BF16 (rounds up to a 64 GiB buffer) or on NVFP4 when another Qwen4 instance is already
     # resident on a second GPU (MemAvailable < 45 GiB). Use `disk_offload: True` in either case.
-    mtype = getattr(config, "model_type", None)
     if mtype in ("qwen4_moe", "qwen4_moe_text") and "engram_config" not in args:
         host_ram_gib = _host_ram_gib()
         if 0.0 < host_ram_gib < 96.0 and (
@@ -770,6 +842,26 @@ def resolve_sampling(model_path: str, temperature: str | float | None = "auto",
             except Exception:
                 cfg = None
         if not isinstance(cfg, dict) or not cfg.get("do_sample"):
+            # Some official releases (e.g. DeepSeek-V4.1-Flash) omit `generation_config.json`
+            # and specify sampling in the model card; honor `VLLMServingProfile.default_sampling`.
+            if cfg is None:
+                try:
+                    mtype = _models.model_type_of_path(model_path)
+                    if mtype is None:
+                        mtype = getattr(_pkg().model_config(model_path), "model_type", None)
+                    prof = _models.serving_profile(mtype)
+                    if prof is not None and prof.default_sampling:
+                        ds = prof.default_sampling
+                        temp = ds.get("temperature")
+                        if temp is not None and float(temp) > 0:
+                            out = {"temperature": float(temp), "seed": int(seed)}
+                            if ds.get("top_p") is not None and float(ds["top_p"]) < 1.0:
+                                out["top_p"] = float(ds["top_p"])
+                            if ds.get("top_k") is not None and int(ds["top_k"]) > 0:
+                                out["top_k"] = int(ds["top_k"])
+                            return out
+                except Exception:
+                    pass
             return None
         temp = cfg.get("temperature")
         if temp is None or float(temp) <= 0:
