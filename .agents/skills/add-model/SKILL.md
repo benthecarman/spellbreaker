@@ -35,6 +35,10 @@ Read the upstream model card, official vLLM serving recipe, and checkpoint files
    - Inspect `model.safetensors.index.json`: list every attention block prefix (`self_attn`, `linear_attn`, `attention`), leaf projection name (`q_proj`, `q_a_proj`, `wqkv`, `in_proj_qkv`, `wo_a`), **gate leaf name** (`gate_proj`, `gate_attn`, `g_proj`, `in_proj_z`), and non-attention helpers nested under attention (`indexer`, `compressor`, `sconv`).
    - Check `quantization_config`: native FP8/MXFP8/MXFP4/NVFP4 formats, **whether attention weights themselves are FP8 (`F8_E4M3` + `.scale`/`.weight_scale_inv`) vs BF16**, fused attention weights (e.g., `wq_a`+`wkv` co-promotion), 3D/transposed expert tensors, and large CPU-offloadable tables (PLE/Engram).
 6. **Sampling & serving defaults:** Check `generation_config.json` (`do_sample`, `temperature`, `top_p`, `top_k`), official vLLM flags (`kv_cache_dtype`, `kv_cache_dtype_skip_layers`, `attention_config`, `enable_expert_parallel`, `tool_call_parser`, `reasoning_parser`, speculative/MTP config), and minimum `vllm` / `transformers` / `kernels` versions.
+7. **Serving-contract & kernel-code audit (before training):**
+   - Inspect `vllm/model_executor/models/<family>*` / `vllm/models/<family>/` (in the target vLLM release) and grep for `.weight_scale`, `.scale`, `.weight_scale_inv`, `permute_on_load`, `ignored_layers`, `fuse`, and `UnquantizedLinearMethod` on attention projections.
+   - Check every fused/production serving backend (`FLASHMLA_MEGA_ATTN_*`, `nvfp4` KV cache, `DEP`/EP, `DSpark`/MTP drafter, and downstream GGUF/MLX/ModelOpt converters) — **do not** assume `quantization_config.ignored_layers` is honored by every custom fused kernel, nor that eval defaults exercise the same kernel path as production serving.
+   - Check VRAM/KV-cache impact if any attention tensors would double in size (FP8 → BF16) and whether `model.safetensors.index.json["metadata"]["total_size"]`, TP/EP block-size alignment, or MTP drafter loading are affected by `config.json` mutations.
 
 ---
 
@@ -99,7 +103,9 @@ Before launching full harvesting or training:
 3. **Run 1-prompt generation smoke test** across every effort (`off`, `low`, `high`, `max`) and inspect 3 Base BFCL replies to confirm **call accuracy > 0%** (catches silent 0% tool-parser mismatches immediately!).
 4. **Run training loader + target discovery + 1-step backward + exact KL(base||base)==0** (Probe E in [codebase-touchpoints.md](./references/codebase-touchpoints.md)):
    - Verify `gates frozen > 0`, zero non-attention modules selected, non-zero finite grads under gradient checkpointing, and finite exact KL.
-5. **Run merge + `fast_merge_context` + PEFT round-trip** (Probe F) and verify the merged checkpoint loads cleanly in vLLM.
+5. **Run merge + `fast_merge_context` + PEFT round-trip + schema-parity & production-kernel smoke check (Probe F):**
+   - Diff the merged checkpoint's **tensor key set, dtypes, shapes, `config.json`, and `model.safetensors.index.json`** against the untouched upstream release.
+   - Treat **any** schema diff (dtype promotion, dropped `.scale` keys, added `ignored_layers`, stale `total_size`, mixed per-layer attention dtypes) as a serving-contract break: prefer eliminating it via `--fp8-qat` (100% schema-identical native FP8). If BF16 promotion must be kept, smoke-test the merged checkpoint under **both** offline eval defaults AND the target production serving stack (fused attention backend, quantized KV cache, EP, speculative drafter, and an end-to-end `vllm serve` tool+thinking request), and document any required backend or patch in `README.md`.
 
 ---
 
