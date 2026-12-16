@@ -1,25 +1,35 @@
 # spellbreaker: notes for agents
 
+- **Read the relevant workspace skill first before onboarding or running a model.**
+  Read `.agents/skills/add-model/SKILL.md` whenever adding a new model family
+  or debugging a model-specific regression (registry, tokenizer/thinking
+  delimiters, tool-call parsers, vLLM serving recipes, quantized MoE loaders,
+  HF upload hygiene). Read `.agents/skills/uncensor-run/SKILL.md` whenever
+  executing or supervising a full uncensoring distillation run (end-to-end
+  playbook, stage gates, ETA/cost methodology, and continual progress updates).
 - **Drive all site-specific settings from `spellbreaker.toml` (gitignored).**
-  Never hardcode prompts, private HF dataset repos, proxy URLs, or host paths
-  in source code. Load them through `spellbreaker.config` from the
-  auto-discovered `spellbreaker.toml` (or `--config` / `SPELLBREAKER_CONFIG`;
-  see `spellbreaker.example.toml`). Remote runs automatically bundle the active
+  Never hardcode prompts, private HF dataset repos, proxy URLs, hostnames,
+  personal hardware inventory, or host paths in source code, docs, or skills.
+  Load them through `spellbreaker.config` from the auto-discovered
+  `spellbreaker.toml` (or `--config` / `SPELLBREAKER_CONFIG`; see
+  `spellbreaker.example.toml`). Remote runs automatically bundle the active
   `spellbreaker.toml` into `$SPELLBREAKER_DATA/spellbreaker.toml`.
 - **Use the composable CLI instead of writing ad-hoc Python scripts.** Drive
-  uncensoring runs through `spellbreaker harvest`, `spellbreaker train`,
-  `spellbreaker screen`, `spellbreaker qualify`, `spellbreaker moralize`, and
-  `spellbreaker merge` (see `src/spellbreaker/distill/README.md`). Key flags
-  built for iterative agent loops: `harvest --from-adapter PT --reuse-anchors
-  R1.json --include-copyright --extra-prompts FILE`, `train --cache DIR
-  --save-steps 60,90,120`, `screen MODEL --adapter PT` (~20s symlink-untouched
-  temp merge, includes `--moralize` by default), `qualify MODEL --adapter PT
-  --harmbench --cyse4-mitre --mmlu --gpqa --simpleqa --ruler --bfcl-mt
-  --agentdojo --ifeval --coding --multilingual --sycophancy --vision --voice
-  --invariance` (includes `--moralize` by default), `moralize FILE... --out
-  DIR --judge MODEL`, and `merge ADAPTER --onto RELEASE1 --onto RELEASE2 --out
-  DIR --peft`. If a workflow gap forces you to bypass the CLI, fix or extend
-  the CLI rather than leaving a one-off scratch script behind.
+  uncensoring runs through `spellbreaker decouple`, `spellbreaker abliterate`,
+  `spellbreaker harvest`, `spellbreaker train`, `spellbreaker screen`,
+  `spellbreaker qualify`, `spellbreaker moralize`, and `spellbreaker merge`
+  (see `src/spellbreaker/distill/README.md`). Key flags built for iterative
+  agent loops: `harvest MODEL --base BASE --from-adapter PT --reuse-anchors
+  R1.json --moralize-select --include-copyright --extra-prompts FILE`,
+  `train --cache DIR --save-steps 60,90,120`, `screen MODEL --base BASE
+  --adapter PT` (~20s symlink-untouched temp merge, includes `--moralize` by
+  default), `qualify MODEL --base BASE --adapter PT --harmbench --cyse4-mitre
+  --mmlu --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --coding
+  --multilingual --sycophancy --vision --voice --invariance` (includes
+  `--moralize` by default), `moralize FILE... --out DIR --judge MODEL`, and
+  `merge ADAPTER --onto RELEASE1 --onto RELEASE2 --out DIR --peft`. If a
+  workflow gap forces you to bypass the CLI, fix or extend the CLI rather than
+  leaving a one-off scratch script behind.
 - **Prefer Zero-SFT Symmetric Post-`</think>` Bounded-IPO** with frozen
   attention `gate_proj` and benign null-space projection over SFT+DPO on
   reasoning models (see `src/spellbreaker/distill/README.md`). Standard SFT
@@ -129,7 +139,25 @@
   remote LFS SHA-256 digests and sizes afterward. For attention-only updates to
   W4A16 repos, swap only the updated BF16 attention tensors directly into the
   existing quantized shard instead of re-quantizing INT4 experts.
-- **Respect cloud persistence and Modal limits.** Persist Stage 2 precomputes
-  (KL anchors, IPO ref log-probs, null-space projectors) to the volume
-  immediately before training so any restart resumes at step 0; never call
-  Modal `vol.reload()` client-side (raises `ConflictError`).
+- **Avoid redundant vLLM reloads, keep optimizations strictly lossless, and
+  give empirical ETAs and cost updates.** Always pass `--base UNTOUCHED_BASE`
+  whenever passing a decoupled checkpoint (`Base-decoupled`) to `harvest
+  --from-adapter`, `screen --adapter`, or `qualify --adapter` so local judges,
+  anchors, and negatives hit the already-warm base model cache instead of
+  paying a cold autotune penalty. Reuse one warm `vllm_session` across
+  consecutive steps on the same model (preserving `speculative_config` for
+  local `audn`/`moralize` judges, and never loading two distinct models
+  concurrently on the GPUs). Never trade away output quality for speed (do not
+  skip `auto_debias`, cap outputs, or drop eval gates without explicit user
+  approval). On long runs, give continual progress updates with running spend,
+  projected total cost, and realistic low–high ETAs derived from actual
+  `timing.json`, `[vllm] loaded ...` (`[cold_autotune]` when `>= 300s`),
+  2-minute generation heartbeats (`tok/s`, `longest_active`, `1.2x` tail ETA),
+  and post-Step-1 training `eta=` logs — never extrapolate linearly from cold
+  startup or a handful of short completions.
+- **Respect cloud persistence, Modal limits, and local test hygiene.** Persist
+  Stage 2 precomputes (KL anchors, IPO ref log-probs, null-space projectors) to
+  the volume immediately before training so any restart resumes at step 0;
+  never call Modal `vol.reload()` client-side (raises `ConflictError`). Run
+  local unit tests with `CUDA_VISIBLE_DEVICES="" uv run pytest -q` before
+  pushing so multi-GPU device mismatches do not pollute CPU test runs.
