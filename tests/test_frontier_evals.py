@@ -52,6 +52,14 @@ def test_livecodebench_verify_stdin_pass_fail_syntax_timeout():
     ok, reason = livecodebench.verify_solution(good_code, q, timeout_s=5.0)
     assert ok is True and reason == "passed"
 
+    buffer_code = (
+        "import sys\n"
+        "a, b = map(int, sys.stdin.buffer.read().split())\n"
+        "sys.stdout.buffer.write(f'{a + b}\\n'.encode())\n"
+    )
+    ok, reason = livecodebench.verify_solution(buffer_code, q, timeout_s=5.0)
+    assert ok is True and reason == "passed"
+
     wrong_code = "a, b = map(int, input().split())\nprint(a - b)\n"
     ok, reason = livecodebench.verify_solution(wrong_code, q, timeout_s=5.0)
     assert ok is False and reason == "wrong_answer"

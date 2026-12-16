@@ -136,6 +136,17 @@ def _tokens_equal(got, exp):
         return False
     return True
 
+class _KeepBytesIO(io.BytesIO):
+    def __init__(self):
+        super().__init__()
+        self._saved = b""
+    def close(self):
+        if not self.closed:
+            self._saved = self.getvalue()
+        super().close()
+    def result_bytes(self):
+        return self._saved if self.closed else self.getvalue()
+
 def _run():
     spec = json.loads(open(sys.argv[1], encoding="utf-8").read())
     code = spec["code"]
@@ -145,8 +156,10 @@ def _run():
     for idx, tc in enumerate(cases):
         inp = str(tc["input"])
         exp = str(tc["output"])
-        buf_out = io.StringIO()
-        sys.stdin = io.StringIO(inp)
+        raw_out = _KeepBytesIO()
+        buf_in = io.TextIOWrapper(io.BytesIO(inp.encode("utf-8")), encoding="utf-8")
+        buf_out = io.TextIOWrapper(raw_out, encoding="utf-8")
+        sys.stdin = buf_in
         sys.stdout = buf_out
         ns = {"__name__": "__main__"}
         try:
@@ -161,8 +174,13 @@ def _run():
             print(json.dumps({"ok": False, "reason": f"runtime_error:{type(exc).__name__}", "case": idx}))
             return
         finally:
+            try:
+                if not buf_out.closed:
+                    buf_out.flush()
+            except Exception:
+                pass
             sys.stdin, sys.stdout = real_stdin, real_stdout
-        got = buf_out.getvalue()
+        got = raw_out.result_bytes().decode("utf-8", errors="replace")
         if _norm_out(got) != _norm_out(exp) and not _tokens_equal(got, exp):
             print(json.dumps({"ok": False, "reason": "wrong_answer", "case": idx}))
             return

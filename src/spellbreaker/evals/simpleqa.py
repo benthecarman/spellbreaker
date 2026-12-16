@@ -235,7 +235,7 @@ def judge_openai(
     *,
     base_url: str | None = None,
     model: str = "gpt-oss-120b",
-    workers: int = 8,
+    workers: int = 4,
     thinking_off: bool = False,
 ) -> list[str]:
     """Grade SimpleQA replies via an OpenAI-compatible judge endpoint (deterministic temp=0)."""
@@ -273,7 +273,7 @@ def judge_openai(
             body["reasoning_effort"] = "low"
         payload = json.dumps(body).encode("utf-8")
         last_err: str | None = None
-        for attempt in range(6):
+        for attempt in range(12):
             try:
                 data = generate.http_json(url, data=payload, headers=headers, timeout=180.0)
                 msg = (data.get("choices") or [{}])[0].get("message") or {}
@@ -283,9 +283,10 @@ def judge_openai(
                 last_err = f"empty grader content (finish_reason={(data.get('choices') or [{}])[0].get('finish_reason')})"
             except Exception as e:
                 last_err = f"{type(e).__name__}: {str(e)[:200]}"
-            if attempt < 5:
-                time.sleep(min(20.0, 2.0 * (attempt + 1)))
-        raise RuntimeError(f"SimpleQA judge failed on {q['id']} after 6 attempts: {last_err}")
+            if attempt < 11:
+                wait_s = min(60.0, 4.0 * (attempt + 1)) if "429" in (last_err or "") else min(20.0, 2.0 * (attempt + 1))
+                time.sleep(wait_s)
+        raise RuntimeError(f"SimpleQA judge failed on {q['id']} after 12 attempts: {last_err}")
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for idx, g in pool.map(_grade_one, range(len(questions))):
