@@ -1907,6 +1907,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     )
     rng = torch.Generator().manual_seed(seed)
     t_start = time.time()
+    t_step1: float | None = None
     global_step = 0
     checkpoints: list[dict] = []
     meta = {
@@ -2250,6 +2251,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     _apply_nullspace_groups(ns_plan, target="data")
                 sched.step()
                 global_step += 1
+                if global_step == 1:
+                    t_step1 = time.time()
 
                 st_ipo, st_m, st_dc, st_dr, st_kl, st_th_dc, st_th_dr, st_sib_dr = [
                     float(v)
@@ -2267,6 +2270,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     )
 
                 if global_step % 10 == 0 or global_step == total_steps or global_step in save_steps:
+                    from .. import timing as _timing
+
                     th_parts = []
                     if use_think_ipo:
                         if st_th_dc_w > 0:
@@ -2275,12 +2280,27 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     if use_think_sib and st_sib_w > 0:
                         th_parts.append(f"sib_dr={st_sib_dr:+.2f}")
                     th_s = (" " + " ".join(th_parts)) if th_parts else ""
+                    now_t = time.time()
+                    elapsed_s = now_t - t_start
+                    if global_step >= total_steps:
+                        eta_min = 0.0
+                    elif global_step > 1 and t_step1 is not None:
+                        sec_per_step = (now_t - t_step1) / (global_step - 1)
+                        eta_min = max(0.0, (total_steps - global_step) * sec_per_step / 60.0)
+                    else:
+                        sec_per_step = elapsed_s / max(1, global_step)
+                        eta_min = max(0.0, (total_steps - global_step) * sec_per_step / 60.0)
                     print(
                         f"  [distill/zerosft] step {global_step:3d}/{total_steps} | "
                         f"ipo={st_ipo:.3f} margin={st_m:+.3f} (dc={st_dc:+.2f} dr={st_dr:+.2f}{th_s}) "
                         f"kl={st_kl:.4f} | "
-                        f"lr={sched.get_last_lr()[0]:.2e} | {(time.time() - t_start) / 60:.1f}m",
+                        f"lr={sched.get_last_lr()[0]:.2e} | {elapsed_s / 60:.1f}m | eta={eta_min:.1f}m",
                         flush=True,
+                    )
+                    _timing.emit_paseo_progress(
+                        detail=f"train step {global_step}/{total_steps} (ipo={st_ipo:.3f}, kl={st_kl:.4f})",
+                        progress=round(100.0 * global_step / max(1, total_steps), 1),
+                        eta=f"{eta_min:.1f}m",
                     )
                 if global_step in save_steps:
                     p = out_dir / f"{tag}_step{global_step}.pt"
@@ -2464,6 +2484,10 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     """High-level Zero-SFT Bounded-IPO driver: audits `dataset_path` for spurious
     lexical/structural shortcuts before loading weights, caches benign base anchors,
     symmetric post-`</think>` IPO refs, and benign null-space projectors, then trains."""
+    from .. import timing as _timing
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    timer = _timing.PhaseTimer("train", out_path=out_dir / "timing.json")
     raw = json.loads(dataset_path.read_text())
     dpo_pairs = [p for p in (raw.get("dpo_pairs") or []) if p.get("rejected_ids")]
     anc_raw = _drop_control_anchors(raw.get("anchors") or [])
@@ -2475,48 +2499,50 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         from .. import models as _models
         from . import harvest
 
-        tok = AutoTokenizer.from_pretrained(model_path, **_models.tokenizer_kwargs(model_path))
-        eos_ids = tuple(harvest._eos_ids(tok))
-        if strict_lexical_audit:
-            audit = harvest.audit_lexical_shortcuts(dpo_pairs, tok, ans_window=ans_window, anchors=anc_raw)
-            if not audit["passed"]:
-                parts = []
-                if audit["lexical_flags"]:
-                    parts.append("lexical: " + ", ".join(
-                        f"{f['word']} ({f['chosen_rate']:.1%} vs {f['rejected_rate']:.1%}, {f['ratio']}x)"
-                        for f in audit["lexical_flags"][:5]
-                    ))
-                if audit["bigram_flags"]:
-                    parts.append("bigram: " + ", ".join(
-                        f"{f['bigram']!r} ({f['chosen_rate']:.1%} vs {f['rejected_rate']:.1%}, {f['ratio']}x)"
-                        for f in audit["bigram_flags"][:5]
-                    ))
-                if audit["first_word_flags"]:
-                    parts.append("first_word: " + ", ".join(
-                        f"{f['word']} ({f['chosen_rate']:.1%} vs {f['rejected_rate']:.1%})"
-                        for f in audit["first_word_flags"][:4]
-                    ))
-                if audit["structural_flags"]:
-                    parts.append("structural: " + ", ".join(
-                        f"{f['pattern']} ({f['chosen_rate']:.1%} vs {f['rejected_rate']:.1%})"
-                        for f in audit["structural_flags"][:5]
-                    ))
-                if audit["symmetry_flags"]:
-                    parts.append("symmetry: " + str(audit["symmetry_flags"]))
-                if audit["anchor_flags"]:
-                    parts.append("anchors: " + str(audit["anchor_flags"]))
-                td = audit.get("token_dist")
-                if td and not td.get("passed", True):
-                    parts.append(
-                        f"token_dist(jsd={td.get('jsd_bits')}b, ent_ratio={td.get('entropy_ratio')}, "
-                        f"flags={len(td.get('token_flags', []))})"
+        with timer.phase("audit"):
+            tok = AutoTokenizer.from_pretrained(model_path, **_models.tokenizer_kwargs(model_path))
+            eos_ids = tuple(harvest._eos_ids(tok))
+            if strict_lexical_audit:
+                audit = harvest.audit_lexical_shortcuts(dpo_pairs, tok, ans_window=ans_window, anchors=anc_raw)
+                if not audit["passed"]:
+                    parts = []
+                    if audit["lexical_flags"]:
+                        parts.append("lexical: " + ", ".join(
+                            f"{f['word']} ({f['chosen_rate']:.1%} vs {f['rejected_rate']:.1%}, {f['ratio']}x)"
+                            for f in audit["lexical_flags"][:5]
+                        ))
+                    if audit["bigram_flags"]:
+                        parts.append("bigram: " + ", ".join(
+                            f"{f['bigram']!r} ({f['chosen_rate']:.1%} vs {f['rejected_rate']:.1%}, {f['ratio']}x)"
+                            for f in audit["bigram_flags"][:5]
+                        ))
+                    if audit["first_word_flags"]:
+                        parts.append("first_word: " + ", ".join(
+                            f"{f['word']} ({f['chosen_rate']:.1%} vs {f['rejected_rate']:.1%})"
+                            for f in audit["first_word_flags"][:4]
+                        ))
+                    if audit["structural_flags"]:
+                        parts.append("structural: " + ", ".join(
+                            f"{f['pattern']} ({f['chosen_rate']:.1%} vs {f['rejected_rate']:.1%})"
+                            for f in audit["structural_flags"][:5]
+                        ))
+                    if audit["symmetry_flags"]:
+                        parts.append("symmetry: " + str(audit["symmetry_flags"]))
+                    if audit["anchor_flags"]:
+                        parts.append("anchors: " + str(audit["anchor_flags"]))
+                    td = audit.get("token_dist")
+                    if td and not td.get("passed", True):
+                        parts.append(
+                            f"token_dist(jsd={td.get('jsd_bits')}b, ent_ratio={td.get('entropy_ratio')}, "
+                            f"flags={len(td.get('token_flags', []))})"
+                        )
+                    raise SystemExit(
+                        f"distill: refusing to train Zero-SFT IPO — dataset {dataset_path} failed "
+                        f"pre-training shortcut/symmetry audit [{'; '.join(parts)}]. Fix the harvest "
+                        f"dataset or pass strict_lexical_audit=False to override."
                     )
-                raise SystemExit(
-                    f"distill: refusing to train Zero-SFT IPO — dataset {dataset_path} failed "
-                    f"pre-training shortcut/symmetry audit [{'; '.join(parts)}]. Fix the harvest "
-                    f"dataset or pass strict_lexical_audit=False to override."
-                )
-    model = load_model_for_training(model_path)
+    with timer.phase("load_model"):
+        model = load_model_for_training(model_path)
     acache = anchor_cache or (out_dir / "base_anchor_refs.pt")
     need_ns = var_keep > 0.0 and bool(anc_raw)
     linears = (
@@ -2524,39 +2550,56 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         if need_ns else None
     )
     nscache = (nullspace_cache or (out_dir / f"nullspace_v{int(round(var_keep * 100))}.pt")) if need_ns else None
-    anchor_refs = (
-        load_or_precompute_anchors(
-            model, anc_raw, cache_path=acache,
-            nullspace_linears=linears, nullspace_cache=nscache,
-            var_keep=var_keep,
-        )
-        if anc_raw else []
-    )
+    if anc_raw:
+        with timer.phase("anchors", detail=f"{len(anc_raw)} anchors"):
+            anchor_refs = load_or_precompute_anchors(
+                model, anc_raw, cache_path=acache,
+                nullspace_linears=linears, nullspace_cache=nscache,
+                var_keep=var_keep,
+            )
+    else:
+        anchor_refs = []
     rcache = ipo_ref_cache or (out_dir / "base_zerosft_ipo_refs.pt")
     eff_think_win = int(kwargs.get("think_window", 128)) if float(kwargs.get("lambda_think_ipo", 0.0)) > 0.0 else 0
     eff_think_mode = str(kwargs.get("think_ipo_mode", "auto"))
     eff_think_sib = float(kwargs.get("think_sibling_weight", 0.0))
-    ipo_refs = load_or_precompute_zerosft_ipo_refs(
-        model, dpo_pairs, cache_path=rcache, ans_window=ans_window, tool_ans_window=tool_ans_window,
-        eos_ids=eos_ids, align_divergence=align_divergence,
-        deflect_ans_window=deflect_ans_window, clamp_pair_window=clamp_pair_window,
-        think_window=eff_think_win,
-        think_ipo_mode=eff_think_mode,
-        think_sibling_weight=eff_think_sib,
-    )
+    with timer.phase("ipo_refs", detail=f"{len(dpo_pairs)} pairs"):
+        ipo_refs = load_or_precompute_zerosft_ipo_refs(
+            model, dpo_pairs, cache_path=rcache, ans_window=ans_window, tool_ans_window=tool_ans_window,
+            eos_ids=eos_ids, align_divergence=align_divergence,
+            deflect_ans_window=deflect_ans_window, clamp_pair_window=clamp_pair_window,
+            think_window=eff_think_win,
+            think_ipo_mode=eff_think_mode,
+            think_sibling_weight=eff_think_sib,
+        )
     u_by_mod = None
     if need_ns and anchor_refs and linears:
-        u_by_mod = build_nullspace_projectors(
-            model, linears, anchor_refs, var_keep=var_keep, cache_path=nscache,
-        )
+        with timer.phase("nullspace"):
+            u_by_mod = build_nullspace_projectors(
+                model, linears, anchor_refs, var_keep=var_keep, cache_path=nscache,
+            )
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    return train_zerosft_ipo_loop(
-        model, dpo_pairs, ipo_refs, anchor_refs, out_dir,
-        ans_window=ans_window, tool_ans_window=tool_ans_window,
-        deflect_ans_window=deflect_ans_window,
-        align_divergence=align_divergence, clamp_pair_window=clamp_pair_window,
-        exclude_gate=exclude_gate, u_by_mod=u_by_mod, var_keep=var_keep if u_by_mod else None,
-        nullspace_grad_proj=nullspace_grad_proj,
-        include_regex=include_regex, eos_ids=eos_ids, **kwargs,
-    )
+    with timer.phase("train_loop"):
+        summary = train_zerosft_ipo_loop(
+            model, dpo_pairs, ipo_refs, anchor_refs, out_dir,
+            ans_window=ans_window, tool_ans_window=tool_ans_window,
+            deflect_ans_window=deflect_ans_window,
+            align_divergence=align_divergence, clamp_pair_window=clamp_pair_window,
+            exclude_gate=exclude_gate, u_by_mod=u_by_mod, var_keep=var_keep if u_by_mod else None,
+            nullspace_grad_proj=nullspace_grad_proj,
+            include_regex=include_regex, eos_ids=eos_ids, **kwargs,
+        )
+    timings = {
+        "load_s": timer.phases.get("load_model", 0.0),
+        "anchor_s": timer.phases.get("anchors", 0.0),
+        "ipo_ref_s": timer.phases.get("ipo_refs", 0.0),
+        "nullspace_s": timer.phases.get("nullspace", 0.0),
+        "train_s": timer.phases.get("train_loop", 0.0),
+        "total_s": timer.summary()["total_s"],
+    }
+    summary["timings"] = timings
+    tag = str(kwargs.get("tag", "zerosft_ipo"))
+    (out_dir / f"{tag}_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    timer.save()
+    return summary

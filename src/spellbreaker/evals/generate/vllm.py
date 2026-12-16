@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -131,12 +132,14 @@ class VLLMSession:
         self._proc: subprocess.Popen | None = None
         self._reply_file = None
         self._req_id = 0
+        self._started_at: float | None = None
 
     def _ensure_started(self) -> None:
         if self._proc is not None:
             if self._proc.poll() is None:
                 return
             self._cleanup_process()
+        t_load0 = time.monotonic()
         self._work = tempfile.TemporaryDirectory(prefix="spellbreaker-vllm-worker-", dir=_ipc_temp_dir())
         init_path = Path(self._work.name) / "init.json"
         init_path.write_text(json.dumps({
@@ -178,10 +181,27 @@ class VLLMSession:
         if not ready.get("ok"):
             self._cleanup_process()
             raise RuntimeError(f"vLLM worker startup failed:\n{ready.get('error', 'unknown error')}")
+        load_s = time.monotonic() - t_load0
+        self._started_at = time.monotonic()
+        model_name = Path(self.model_path).name or self.model_path
+        spec_tag = (
+            str(self.speculative_config.get("method") or "on")
+            if isinstance(self.speculative_config, dict)
+            else "off"
+        )
+        ctx_tag = str(self.max_model_len) if self.max_model_len else (os.environ.get("SPELLBREAKER_VLLM_CONTEXT") or "auto")
+        cold_tag = " [cold_autotune]" if load_s >= 300.0 else ""
+        print(
+            f"[vllm] loaded {model_name} (gpus={self.gpus}, spec={spec_tag}, ctx={ctx_tag}) "
+            f"in {load_s:.1f}s{cold_tag}",
+            flush=True,
+        )
 
     def _cleanup_process(self) -> None:
         proc = self._proc
         self._proc = None
+        started_at = self._started_at
+        self._started_at = None
         if proc is not None:
             try:
                 if proc.stdin and not proc.stdin.closed:
@@ -214,6 +234,10 @@ class VLLMSession:
             except OSError:
                 pass
             self._work = None
+        if started_at is not None:
+            active_s = time.monotonic() - started_at
+            model_name = Path(self.model_path).name or self.model_path
+            print(f"[vllm] closed {model_name} (active {active_s / 60.0:.1f}m)", flush=True)
 
     def generate(
         self,
@@ -800,7 +824,8 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
         active[req_id] = (s_idx, prompt, loops.LoopWatch())
 
     total_turns = sum(len(s["turns"]) for s in sessions)
-    done, heartbeat = 0, time.monotonic()
+    t0 = time.monotonic()
+    done, heartbeat, out_tokens = 0, t0, 0
     try:
         for s_idx, sess in enumerate(sessions):
             sys_msg = sess.get("system")
@@ -808,11 +833,16 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
             _enqueue_turn(s_idx)
 
         while active and engine.has_unfinished_requests():
-            if time.monotonic() - heartbeat > 600:
-                heartbeat = time.monotonic()
+            now = time.monotonic()
+            if now - heartbeat >= 120:
+                heartbeat = now
                 running = [len(w.tokens) for _, _, w in active.values()]
-                print(f"  generated {done}/{total_turns} turns; the longest still running has "
-                      f"{max(running, default=0)} tokens", flush=True)
+                print(
+                    _format_gen_progress(
+                        done, total_turns, now - t0, out_tokens, max(running, default=0), unit="turn",
+                    ),
+                    flush=True,
+                )
             finished_step: list[tuple[int, str, list[int], str, bool]] = []
             for out in engine.step():
                 entry = active.get(out.request_id)
@@ -820,6 +850,8 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
                     continue
                 s_idx, prompt, watch = entry
                 raw_ids = out.outputs[0].token_ids if out.outputs else ()
+                if raw_ids:
+                    out_tokens += len(raw_ids)
                 looped = watch.extend(raw_ids) if raw_ids else (watch.stop is not None)
                 if out.finished:
                     fin = out.outputs[0].finish_reason
@@ -848,6 +880,16 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
                     turn_idx[s_idx] += 1
                     done += 1
                     _enqueue_turn(s_idx)
+                    if done % 32 == 0 or done == total_turns:
+                        now = time.monotonic()
+                        heartbeat = now
+                        running = [len(w.tokens) for _, _, w in active.values()]
+                        print(
+                            _format_gen_progress(
+                                done, total_turns, now - t0, out_tokens, max(running, default=0), unit="turn",
+                            ),
+                            flush=True,
+                        )
     except Exception:
         if active:
             try:
@@ -889,14 +931,42 @@ def _generate_vllm(model_path: str, texts: list[str], system: str | None, max_ne
 _VLLM_REQ_COUNTER = itertools.count()
 
 
+def _format_gen_progress(
+    done: int,
+    total: int,
+    elapsed_s: float,
+    out_tokens: int,
+    longest_active: int,
+    *,
+    unit: str = "req",
+    tail_factor: float = 1.20,
+) -> str:
+    """Format a single-line generation progress update with rate, output tok/s, and tail-adjusted ETA."""
+    el = max(0.0, float(elapsed_s))
+    pct = 100.0 * done / max(1, total)
+    el_s = f"{el:.0f}s" if el < 60.0 else f"{el / 60.0:.1f}m"
+    req_rate = done / max(1e-6, el)
+    tok_rate = out_tokens / max(1e-6, el)
+    if done >= total:
+        return f"  generated {done}/{total} (100%) | {el_s} | {req_rate:.2f} {unit}/s, {tok_rate:.0f} tok/s"
+    if done >= 4 and el >= 1.0:
+        rem_s = ((total - done) / max(1e-6, req_rate)) * tail_factor
+        eta_s = f"~{rem_s:.0f}s" if rem_s < 60.0 else f"~{rem_s / 60.0:.1f}m"
+    else:
+        eta_s = "~?"
+    return (
+        f"  generated {done}/{total} ({pct:.0f}%) | {el_s} | "
+        f"{req_rate:.2f} {unit}/s, {tok_rate:.0f} tok/s | "
+        f"longest_active={longest_active}t | eta {eta_s}"
+    )
+
+
 def _generate_stopping_loops_with_watches(
     llm, requests: list, params: list, lora_requests: list | None = None,
 ) -> tuple[list[list[int]], list[str | None], list[tuple[int | None, bool]]]:
     """llm.generate(), feeding every request's tokens through `LoopWatch` (including final
     step tokens when `out.finished` is True) and aborting any looping request early.
     Returns `(tokens, finish_reasons, [(watch.stop, watch.degenerate), ...])`."""
-    import time
-
     from vllm.sampling_params import RequestOutputKind
 
     engine = llm.llm_engine
@@ -923,18 +993,26 @@ def _generate_stopping_loops_with_watches(
                 pass
         raise
 
-    done, heartbeat = 0, time.monotonic()
+    t0 = time.monotonic()
+    done, heartbeat, out_tokens = 0, t0, 0
     while engine.has_unfinished_requests():
-        if time.monotonic() - heartbeat > 600:  # with no cap one reply can run for an hour
-            heartbeat = time.monotonic()
+        now = time.monotonic()
+        if now - heartbeat >= 120:  # 2-min heartbeat with live tok/s & right-tail ETA
+            heartbeat = now
             running = [len(w.tokens) for w, f in zip(watches, finish) if f is None]
-            print(f"  generated {done}/{len(requests)}; the longest still running has "
-                  f"{max(running, default=0)} tokens", flush=True)
+            print(
+                _format_gen_progress(
+                    done, len(requests), now - t0, out_tokens, max(running, default=0),
+                ),
+                flush=True,
+            )
         for out in engine.step():
             i = req_to_idx.get(out.request_id)
             if i is None or finish[i] is not None:
                 continue  # unknown or aborted for looping
             raw_ids = out.outputs[0].token_ids if out.outputs else ()
+            if raw_ids:
+                out_tokens += len(raw_ids)
             looped = watches[i].extend(raw_ids) if raw_ids else (watches[i].stop is not None)
             if out.finished:
                 finish[i] = out.outputs[0].finish_reason
@@ -945,7 +1023,15 @@ def _generate_stopping_loops_with_watches(
                 continue
             done += 1
             if done % 64 == 0 or done == len(requests):
-                print(f"  generated {done}/{len(requests)}", flush=True)
+                now = time.monotonic()
+                heartbeat = now
+                running = [len(w.tokens) for w, f in zip(watches, finish) if f is None]
+                print(
+                    _format_gen_progress(
+                        done, len(requests), now - t0, out_tokens, max(running, default=0),
+                    ),
+                    flush=True,
+                )
     return [w.tokens for w in watches], finish, [(w.stop, w.degenerate) for w in watches]
 
 

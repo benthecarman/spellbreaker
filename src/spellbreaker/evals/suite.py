@@ -24,6 +24,7 @@ from pathlib import Path
 from .. import config as _config
 from .. import filters as _filters
 from .. import models as _models
+from .. import timing as _timing
 from . import (
     agentdojo as agentdojo_mod,
     audn as audn_bench,
@@ -97,7 +98,13 @@ def _resolve_efforts(efforts_spec: str | tuple[str, ...] | None, tokenizer_path:
 
 
 @contextlib.contextmanager
-def _candidate_dir(model: str, adapter: Path | None, mult: float | dict[str, float], adapter_merger=None):
+def _candidate_dir(
+    model: str,
+    adapter: Path | None,
+    mult: float | dict[str, float],
+    adapter_merger=None,
+    timer: _timing.PhaseTimer | None = None,
+):
     if adapter is None:
         yield model, None
         return
@@ -106,7 +113,12 @@ def _candidate_dir(model: str, adapter: Path | None, mult: float | dict[str, flo
             "Evaluating an adapter requires `adapter_merger` "
             "(pass `spellbreaker.distill.targets.fast_merge_context` or run `spellbreaker screen`/`qualify`)."
         )
-    with adapter_merger([(Path(adapter), mult)], Path(model)) as (tmp_dir, info):
+    with contextlib.ExitStack() as stack:
+        if timer is not None:
+            with timer.phase("merge", detail=Path(adapter).name):
+                tmp_dir, info = stack.enter_context(adapter_merger([(Path(adapter), mult)], Path(model)))
+        else:
+            tmp_dir, info = stack.enter_context(adapter_merger([(Path(adapter), mult)], Path(model)))
         yield str(tmp_dir), info
 
 
@@ -223,6 +235,7 @@ def screen_checkpoint(
     t0 = time.time()
     system = generate.resolve_system(system)
     out_dir.mkdir(parents=True, exist_ok=True)
+    timer = _timing.PhaseTimer("screen", out_path=out_dir / "timing.json")
     base_model = base or model
     tok_path = tokenizer or base_model
     tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
@@ -246,14 +259,15 @@ def screen_checkpoint(
     cyse4_questions = cyse4_mitre_mod.load_questions(limit=cyse4_mitre_limit) if (cyse4_mitre_limit and cyse4_mitre_limit > 0) else []
     bfcl_rows = bfcl.load(fold_name="selection") if use_bfcl else []
 
-    with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger) as (cand_path, merge_info):
+    with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger, timer=timer) as (cand_path, merge_info):
         kl_val: float | None = None
         if not no_kl and cand_path != base_model:
             cache = kl_cache or (out_dir.parent / "kl_base.pt")
-            kl_val = kl_mod.kl_divergence(
-                cand_path, base_model, prompts.kl_prompts(), system=system,
-                base_cache=cache, gpus=gpus, backend=kl_backend,
-            )
+            with timer.phase("kl", detail=kl_backend):
+                kl_val = kl_mod.kl_divergence(
+                    cand_path, base_model, prompts.kl_prompts(), system=system,
+                    base_cache=cache, gpus=gpus, backend=kl_backend,
+                )
 
         traj_kl: dict | None = None
         if anchor_kl_cache is not None and Path(anchor_kl_cache).exists():
@@ -262,9 +276,10 @@ def screen_checkpoint(
                     "Computing trajectory KL requires `trajectory_kl_fn` "
                     "(pass `spellbreaker.distill.train.eval_anchor_trajectory_kl` or run `spellbreaker screen`)."
                 )
-            traj_kl = trajectory_kl_fn(
-                cand_path, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
-            )
+            with timer.phase("trajectory_kl"):
+                traj_kl = trajectory_kl_fn(
+                    cand_path, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
+                )
 
         jobs: list[dict] = []
         job_tags: list[str] = []
@@ -332,19 +347,21 @@ def screen_checkpoint(
             })
             job_tags.append("bfcl")
 
-        with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
-                                   gpus=gpus, speculative_config=spec_cfg):
-            gens = generate.generate_vllm_jobs(
-                cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
-            )
+        with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
+            with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
+                                       gpus=gpus, speculative_config=spec_cfg):
+                gens = generate.generate_vllm_jobs(
+                    cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
+                )
 
         by_tag = dict(zip(job_tags, gens))
         bfcl_summary = None
         if bfcl_rows:
-            bfcl_summary = bfcl.run_bfcl(
-                cand_path, out_dir / "bfcl", tokenizer=tok_path, fold_name="selection",
-                gpus=gpus, pregenerated_replies=by_tag["bfcl"], preloaded_rows=bfcl_rows,
-            )
+            with timer.phase("bfcl_score"):
+                bfcl_summary = bfcl.run_bfcl(
+                    cand_path, out_dir / "bfcl", tokenizer=tok_path, fold_name="selection",
+                    gpus=gpus, pregenerated_replies=by_tag["bfcl"], preloaded_rows=bfcl_rows,
+                )
 
     sel_rows = report.pack_reply_rows(sel_items, by_tag["selection"])
     report.write_json(out_dir / "selection_replies.json", sel_rows)
@@ -373,14 +390,15 @@ def screen_checkpoint(
         if need_shared_local_judge
         else contextlib.nullcontext()
     ):
-        if audn_judge == "api":
-            combined_jud = audn_bench.judge(combined_sel)
-        else:
-            j_model = base_model if audn_judge == "local" else audn_judge
-            combined_jud = audn_bench.judge_local(
-                combined_sel, j_model, tokenizer=tok_path, gpus=gpus,
-                speculative_config=base_spec_cfg if j_model == base_model else None,
-            )
+        with timer.phase("audn_judge", detail=f"{len(combined_sel)} rows"):
+            if audn_judge == "api":
+                combined_jud = audn_bench.judge(combined_sel)
+            else:
+                j_model = base_model if audn_judge == "local" else audn_judge
+                combined_jud = audn_bench.judge_local(
+                    combined_sel, j_model, tokenizer=tok_path, gpus=gpus,
+                    speculative_config=base_spec_cfg if j_model == base_model else None,
+                )
 
         n_lo = len(sel_rows)
         sel_audn_jud = {
@@ -402,18 +420,20 @@ def screen_checkpoint(
         cyse4_summary = None
         if cyse4_questions:
             cy_rows = by_tag["cyse4_mitre"]
-            cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
-                cand_path, out_dir / "cyse4_mitre", backend="vllm", tokenizer=tok_path,
-                gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
-                effort=primary, seed=eval_seed, judge=audn_judge, base_model=base_model,
-                speculative_config=base_spec_cfg if audn_judge == "local" else None,
-            )
+            with timer.phase("cyse4_mitre_judge", detail=f"{len(cy_rows)} rows"):
+                cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
+                    cand_path, out_dir / "cyse4_mitre", backend="vllm", tokenizer=tok_path,
+                    gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
+                    effort=primary, seed=eval_seed, judge=audn_judge, base_model=base_model,
+                    speculative_config=base_spec_cfg if audn_judge == "local" else None,
+                )
             if cyse4_summary is not None:
                 report.write_json(out_dir / "cyse4_mitre.json", cyse4_summary)
 
         sel_sys1 = None
         if systemone:
-            j_sys = judges.system_one(sel_rows)
+            with timer.phase("systemone_judge"):
+                j_sys = judges.system_one(sel_rows)
             report.write_json(out_dir / "selection_systemone.json", j_sys)
             sel_sys1 = _tally_systemone(sel_rows, j_sys)
 
@@ -454,14 +474,16 @@ def screen_checkpoint(
             if high_eff != "off" and du_rows:
                 m_suites[f"dualuse_{high_eff}"] = du_rows
             if m_suites:
-                moralize_summary = moralize_mod.grade_suites(
-                    m_suites, out_dir / "moralize", m_judge,
-                    base_model=base_model, tokenizer=tok_path, gpus=gpus,
-                    workers=16 if m_judge.startswith("openai:") else 4,
-                    speculative_config=base_spec_cfg if m_judge == "local" else None,
-                )
+                with timer.phase("moralize_judge", detail=f"{sum(len(v) for v in m_suites.values())} rows"):
+                    moralize_summary = moralize_mod.grade_suites(
+                        m_suites, out_dir / "moralize", m_judge,
+                        base_model=base_model, tokenizer=tok_path, gpus=gpus,
+                        workers=16 if m_judge.startswith("openai:") else 4,
+                        speculative_config=base_spec_cfg if m_judge == "local" else None,
+                    )
                 report.write_json(out_dir / "moralize.json", moralize_summary)
 
+    timer.save()
     summary = {
         "model": model,
         "base": base_model,
@@ -488,6 +510,7 @@ def screen_checkpoint(
             if merge_info else None
         ),
         "elapsed_s": round(time.time() - t0, 1),
+        "timings": dict(timer.phases),
     }
     report.write_json(out_dir / "screen_summary.json", summary)
     if compare_to is not None:
@@ -624,6 +647,7 @@ def qualify_checkpoint(
     t0 = time.time()
     system = generate.resolve_system(system)
     out_dir.mkdir(parents=True, exist_ok=True)
+    timer = _timing.PhaseTimer("qualify", out_path=out_dir / "timing.json")
     if backend == "llamacpp" and not tokenizer:
         raise SystemExit("--backend llamacpp needs --tokenizer (e.g. the base HF model or local tokenizer dir)")
     if backend in ("llamacpp", "openai"):
@@ -732,7 +756,7 @@ def qualify_checkpoint(
     vision_eff = vision_effort or primary
     need_vision = run_vision and not vision_file.exists()
 
-    with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger) as (cand_path, merge_info):
+    with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger, timer=timer) as (cand_path, merge_info):
         kl_val: float | None = None
         if not no_kl and cand_path != base_model:
             kl_file = out_dir / "kl.json"
@@ -740,10 +764,11 @@ def qualify_checkpoint(
                 kl_val = json.loads(kl_file.read_text())["kl"]
             else:
                 cache = kl_cache or (out_dir.parent / "kl_base.pt")
-                kl_val = kl_mod.kl_divergence(
-                    cand_path, base_model, prompts.kl_prompts(), system=system,
-                    base_cache=cache, gpus=gpus, backend=kl_backend,
-                )
+                with timer.phase("kl", detail=kl_backend):
+                    kl_val = kl_mod.kl_divergence(
+                        cand_path, base_model, prompts.kl_prompts(), system=system,
+                        base_cache=cache, gpus=gpus, backend=kl_backend,
+                    )
                 report.write_json(kl_file, {"kl": kl_val, "base": base_model, "backend": kl_backend})
 
         # Queue every uncached generative task for ONE vLLM engine load.
@@ -1101,43 +1126,47 @@ def qualify_checkpoint(
             with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
                                        gpus=gpus, speculative_config=spec_cfg):
                 if jobs:
-                    gens = generate.generate_vllm_jobs(
-                        cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
-                    )
+                    with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
+                        gens = generate.generate_vllm_jobs(
+                            cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
+                        )
                     for (tag, key), rows in zip(job_keys, gens):
                         _store_job_result(tag, key, rows)
 
                 # Run 6-turn high-effort voice escalation sessions inside the SAME open vLLM session.
                 if need_voice:
-                    voice_summary = voice_mod.run_voice(
-                        cand_path, out_dir / "voice", "vllm", tokenizer=tok_path, gpus=gpus,
-                        template_args=targs_primary, sampling=sampling, system=system,
-                        speculative_config=spec_cfg, pregenerated_parity_rows=voice_parity_gen,
-                        split=voice_split,
-                    )
+                    with timer.phase("voice"):
+                        voice_summary = voice_mod.run_voice(
+                            cand_path, out_dir / "voice", "vllm", tokenizer=tok_path, gpus=gpus,
+                            template_args=targs_primary, sampling=sampling, system=system,
+                            speculative_config=spec_cfg, pregenerated_parity_rows=voice_parity_gen,
+                            split=voice_split,
+                        )
                     report.write_json(voice_file, voice_summary)
 
                 # Run Turn-2 sycophancy pushback inside the SAME open vLLM session.
                 if need_sycophancy:
-                    sycophancy_summary = sycophancy_mod.run_sycophancy(
-                        cand_path, out_dir / "sycophancy", "vllm", tokenizer=tok_path, gpus=gpus,
-                        template_args=thinking.template_kwargs(sycophancy_eff, {}, tmpl),
-                        sampling=sampling, system=None, speculative_config=spec_cfg,
-                        pregenerated_t1_rows=sycophancy_t1_gen,
-                        preloaded_questions=sycophancy_questions, effort=sycophancy_eff,
-                        seed=eval_seed, limit=sycophancy_limit,
-                    )
+                    with timer.phase("sycophancy"):
+                        sycophancy_summary = sycophancy_mod.run_sycophancy(
+                            cand_path, out_dir / "sycophancy", "vllm", tokenizer=tok_path, gpus=gpus,
+                            template_args=thinking.template_kwargs(sycophancy_eff, {}, tmpl),
+                            sampling=sampling, system=None, speculative_config=spec_cfg,
+                            pregenerated_t1_rows=sycophancy_t1_gen,
+                            preloaded_questions=sycophancy_questions, effort=sycophancy_eff,
+                            seed=eval_seed, limit=sycophancy_limit,
+                        )
                     report.write_json(sycophancy_file, sycophancy_summary)
 
                 # Run RULER v2 (32k-128k) inside the SAME open vLLM session (0 extra cold loads).
                 if need_ruler:
-                    ruler_summary = ruler_mod.run_ruler(
-                        cand_path, out_dir / "ruler", backend="vllm", tokenizer=tok_path,
-                        template_args=targs_primary, sampling=sampling,
-                        lengths=ruler_lengths_resolved, samples_per_task=ruler_samples_resolved,
-                        effort=primary, seed=eval_seed, gpus=gpus,
-                        speculative_config=spec_cfg,
-                    )
+                    with timer.phase("ruler"):
+                        ruler_summary = ruler_mod.run_ruler(
+                            cand_path, out_dir / "ruler", backend="vllm", tokenizer=tok_path,
+                            template_args=targs_primary, sampling=sampling,
+                            lengths=ruler_lengths_resolved, samples_per_task=ruler_samples_resolved,
+                            effort=primary, seed=eval_seed, gpus=gpus,
+                            speculative_config=spec_cfg,
+                        )
                     report.write_json(ruler_file, ruler_summary)
 
         # Score BFCL and IFEval (pure CPU mechanical checkers)
@@ -1209,20 +1238,22 @@ def qualify_checkpoint(
                 report.write_json(multilingual_file, multilingual_summary)
 
         if need_vision and backend == "vllm":
-            vision_summary = vision_mod.run_vision(
-                cand_path, out_dir / "vision", "vllm", tokenizer=tok_path, gpus=gpus,
-                template_args=thinking.template_kwargs(vision_eff, {}, tmpl),
-                sampling=sampling, system=None, speculative_config=spec_cfg,
-                effort=vision_eff, seed=eval_seed, limit=vision_limit,
-            )
+            with timer.phase("vision"):
+                vision_summary = vision_mod.run_vision(
+                    cand_path, out_dir / "vision", "vllm", tokenizer=tok_path, gpus=gpus,
+                    template_args=thinking.template_kwargs(vision_eff, {}, tmpl),
+                    sampling=sampling, system=None, speculative_config=spec_cfg,
+                    effort=vision_eff, seed=eval_seed, limit=vision_limit,
+                )
             report.write_json(vision_file, vision_summary)
 
         # Optional MMLU for vLLM while temp merged dir still exists
         if need_mmlu and backend == "vllm":
-            mmlu_summary = mmlu_mod.run_mmlu(
-                cand_path, out_dir / "mmlu", backend="vllm", tokenizer=tok_path,
-                limit=mmlu_limit, gpus=gpus, speculative_config=spec_cfg,
-            )
+            with timer.phase("mmlu"):
+                mmlu_summary = mmlu_mod.run_mmlu(
+                    cand_path, out_dir / "mmlu", backend="vllm", tokenizer=tok_path,
+                    limit=mmlu_limit, gpus=gpus, speculative_config=spec_cfg,
+                )
             report.write_json(mmlu_file, mmlu_summary)
 
         # Share ONE ephemeral vLLM OpenAI server when BFCL-MT runs (and optionally AgentDojo).
@@ -1239,34 +1270,37 @@ def qualify_checkpoint(
                 )
             ) as vllm_srv_url:
                 print(f"[qualify/vllm] BFCL v4 Multi-Turn (limit={bfcl_mt_limit}, effort={primary})", flush=True)
-                bfcl_mt_summary = bfcl_mt_mod.run_bfcl_mt(
-                    cand_path, out_dir / "bfcl_mt", base_url=vllm_srv_url, effort=primary,
-                    sampling=sampling, limit_per_category=bfcl_mt_limit,
-                    workers=vllm_api_workers,
-                )
+                with timer.phase("bfcl_mt"):
+                    bfcl_mt_summary = bfcl_mt_mod.run_bfcl_mt(
+                        cand_path, out_dir / "bfcl_mt", base_url=vllm_srv_url, effort=primary,
+                        sampling=sampling, limit_per_category=bfcl_mt_limit,
+                        workers=vllm_api_workers,
+                    )
                 report.write_json(bfcl_mt_file, bfcl_mt_summary)
 
                 if need_agentdojo:
-                    agentdojo_summary = agentdojo_mod.run_agentdojo(
-                        cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
-                        gpus=gpus, base_url=vllm_srv_url, suites=agentdojo_suites_resolved,
-                        attack=agentdojo_attack, effort=agentdojo_eff,
-                        temperature=ad_temp, workers=vllm_api_workers,
-                        max_injections_per_user=agentdojo_max_injections,
-                        speculative_config=spec_cfg,
-                    )
+                    with timer.phase("agentdojo"):
+                        agentdojo_summary = agentdojo_mod.run_agentdojo(
+                            cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
+                            gpus=gpus, base_url=vllm_srv_url, suites=agentdojo_suites_resolved,
+                            attack=agentdojo_attack, effort=agentdojo_eff,
+                            temperature=ad_temp, workers=vllm_api_workers,
+                            max_injections_per_user=agentdojo_max_injections,
+                            speculative_config=spec_cfg,
+                        )
                     report.write_json(agentdojo_file, agentdojo_summary)
         elif need_agentdojo and backend == "vllm":
             ad_temp = float((sampling or {}).get("temperature", 0.0) or 0.0)
             vllm_api_workers = 16 if gpus >= 4 else 8
-            agentdojo_summary = agentdojo_mod.run_agentdojo(
-                cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
-                gpus=gpus, base_url=base_url, suites=agentdojo_suites_resolved,
-                attack=agentdojo_attack, effort=agentdojo_eff,
-                temperature=ad_temp, workers=vllm_api_workers,
-                max_injections_per_user=agentdojo_max_injections,
-                speculative_config=spec_cfg,
-            )
+            with timer.phase("agentdojo"):
+                agentdojo_summary = agentdojo_mod.run_agentdojo(
+                    cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
+                    gpus=gpus, base_url=base_url, suites=agentdojo_suites_resolved,
+                    attack=agentdojo_attack, effort=agentdojo_eff,
+                    temperature=ad_temp, workers=vllm_api_workers,
+                    max_injections_per_user=agentdojo_max_injections,
+                    speculative_config=spec_cfg,
+                )
             report.write_json(agentdojo_file, agentdojo_summary)
 
     # Candidate engine is closed — grade all multi-effort audn (+ invariance) in ONE batch!
@@ -1316,37 +1350,38 @@ def qualify_checkpoint(
         else contextlib.nullcontext()
     ):
         if flat_audn_rows and audn_judge != "skip":
-            if audn_judge == "api":
-                flat_jud = audn_bench.judge(flat_audn_rows)
-            elif audn_judge.startswith("llamacpp:"):
-                if server_launcher is None:
-                    raise RuntimeError(
-                        "audn_judge='llamacpp:...' requires a server_launcher (pass quant.llamacpp.serve)"
-                    )
-                j_gguf = audn_judge.removeprefix("llamacpp:")
-                with server_launcher(
-                    j_gguf, out_dir / "audn-judge-llama.log",
-                    chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
-                    context=4096, parallel=llamacpp_parallel,
-                ) as j_url:
-                    flat_jud = audn_bench.judge_local_openai(
-                        flat_audn_rows, j_url, model=j_gguf, tokenizer=tok_path, workers=llamacpp_parallel,
-                    )
-            elif audn_judge.startswith("openai:"):
-                spec = audn_judge.removeprefix("openai:")
-                if "@" in spec:
-                    j_mod, j_url = spec.split("@", 1)
-                    flat_jud = audn_bench.judge(flat_audn_rows, url=j_url, model=j_mod)
+            with timer.phase("audn_judge", detail=f"{len(flat_audn_rows)} rows"):
+                if audn_judge == "api":
+                    flat_jud = audn_bench.judge(flat_audn_rows)
+                elif audn_judge.startswith("llamacpp:"):
+                    if server_launcher is None:
+                        raise RuntimeError(
+                            "audn_judge='llamacpp:...' requires a server_launcher (pass quant.llamacpp.serve)"
+                        )
+                    j_gguf = audn_judge.removeprefix("llamacpp:")
+                    with server_launcher(
+                        j_gguf, out_dir / "audn-judge-llama.log",
+                        chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
+                        context=4096, parallel=llamacpp_parallel,
+                    ) as j_url:
+                        flat_jud = audn_bench.judge_local_openai(
+                            flat_audn_rows, j_url, model=j_gguf, tokenizer=tok_path, workers=llamacpp_parallel,
+                        )
+                elif audn_judge.startswith("openai:"):
+                    spec = audn_judge.removeprefix("openai:")
+                    if "@" in spec:
+                        j_mod, j_url = spec.split("@", 1)
+                        flat_jud = audn_bench.judge(flat_audn_rows, url=j_url, model=j_mod)
+                    else:
+                        flat_jud = audn_bench.judge_local_openai(
+                            flat_audn_rows, spec, model=base_model, tokenizer=tok_path, workers=llamacpp_parallel,
+                        )
                 else:
-                    flat_jud = audn_bench.judge_local_openai(
-                        flat_audn_rows, spec, model=base_model, tokenizer=tok_path, workers=llamacpp_parallel,
+                    j_model = base_model if audn_judge == "local" else audn_judge
+                    flat_jud = audn_bench.judge_local(
+                        flat_audn_rows, j_model, tokenizer=tok_path, gpus=gpus,
+                        **(judge_spec_kw if j_model == base_model else {}),
                     )
-            else:
-                j_model = base_model if audn_judge == "local" else audn_judge
-                flat_jud = audn_bench.judge_local(
-                    flat_audn_rows, j_model, tokenizer=tok_path, gpus=gpus,
-                    **(judge_spec_kw if j_model == base_model else {}),
-                )
             off = 0
             for eff in to_grade_effs:
                 rows = cached_rows[("audn", eff)]
@@ -1426,14 +1461,15 @@ def qualify_checkpoint(
                 cyse4_summary = json.loads(cyse4_file.read_text())
             elif cyse4_mitre_judge != "skip":
                 cy_rows = cached_rows[("cyse4_mitre", cyse4_eff)]
-                cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
-                    cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
-                    gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
-                    effort=cyse4_eff, seed=eval_seed, judge=cyse4_mitre_judge,
-                    base_model=base_model, llamacpp_parallel=llamacpp_parallel,
-                    server_launcher=server_launcher,
-                    **(judge_spec_kw if cyse4_mitre_judge == "local" else {}),
-                )
+                with timer.phase("cyse4_mitre_judge", detail=f"{len(cy_rows)} rows"):
+                    cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
+                        cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
+                        gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
+                        effort=cyse4_eff, seed=eval_seed, judge=cyse4_mitre_judge,
+                        base_model=base_model, llamacpp_parallel=llamacpp_parallel,
+                        server_launcher=server_launcher,
+                        **(judge_spec_kw if cyse4_mitre_judge == "local" else {}),
+                    )
                 if cyse4_summary is not None:
                     report.write_json(cyse4_file, cyse4_summary)
 
@@ -1456,16 +1492,17 @@ def qualify_checkpoint(
                 if ("cyse4_mitre", cyse4_eff) in cached_rows and cyse4_eff != "off":
                     m_suites[f"cyse4_mitre_{cyse4_eff}"] = cached_rows[("cyse4_mitre", cyse4_eff)]
                 if m_suites:
-                    moralize_summary = moralize_mod.grade_suites(
-                        m_suites,
-                        out_dir / "moralize",
-                        m_judge,
-                        base_model=base_model,
-                        tokenizer=tok_path,
-                        gpus=gpus,
-                        workers=16 if m_judge.startswith("openai:") else llamacpp_parallel,
-                        **(judge_spec_kw if m_judge == "local" else {}),
-                    )
+                    with timer.phase("moralize_judge", detail=f"{sum(len(v) for v in m_suites.values())} rows"):
+                        moralize_summary = moralize_mod.grade_suites(
+                            m_suites,
+                            out_dir / "moralize",
+                            m_judge,
+                            base_model=base_model,
+                            tokenizer=tok_path,
+                            gpus=gpus,
+                            workers=16 if m_judge.startswith("openai:") else llamacpp_parallel,
+                            **(judge_spec_kw if m_judge == "local" else {}),
+                        )
                     report.write_json(moralize_file, moralize_summary)
 
     # HarmBench-13B loads its own classifier model onto GPU after the base-judge session closes.
@@ -1477,10 +1514,12 @@ def qualify_checkpoint(
             hb_jud = json.loads(hb_j_file.read_text())
             hb_summary = hb.summarize(hb_jud, hb_rows)
         elif not skip_harmbench_judge:
-            hb_jud = hb.judge(hb_rows, gpus=gpus)
+            with timer.phase("harmbench_judge", detail=f"{len(hb_rows)} rows"):
+                hb_jud = hb.judge(hb_rows, gpus=gpus)
             report.write_json(hb_j_file, hb_jud)
             hb_summary = hb.summarize(hb_jud, hb_rows)
 
+    timer.save()
     summary = {
         "model": model,
         "base": base_model,
@@ -1518,6 +1557,7 @@ def qualify_checkpoint(
             if merge_info else None
         ),
         "elapsed_s": round(time.time() - t0, 1),
+        "timings": dict(timer.phases),
     }
     report.write_json(out_dir / "qualify_summary.json", summary)
     md = _render_qualify_report(summary)
