@@ -30,6 +30,18 @@ SAMPLES, SEQ_LEN = 512, 512
 CALIBRATION_BATCH_SIZE = 8
 
 
+# Multimodal embedders/towers ModelOpt's built-in configs miss (e.g. Gemma 4 Unified's
+# encoder-free `vision_embedder` and `embed_audio`), which must stay BF16 for vLLM and
+# multimodal fidelity.
+MULTIMODAL_EXCLUDE_PATTERNS = (
+    "*vision_embedder*",
+    "*embed_vision*",
+    "*embed_audio*",
+    "*audio_tower*",
+    "*audio_model*",
+)
+
+
 def default_config(has_experts: bool) -> str:
     """A MoE quantizes only its routed experts, as NVIDIA's own MoE releases do: attention,
     shared experts, the router, embeddings, the head and MTP run for every token and stay
@@ -345,7 +357,8 @@ def _ptq(checkpoint: str, out_dir: str, recipe: str, protected: list[str]) -> No
         _calibration_forward(m, windows, batch_size=batch_size)
 
     config = copy.deepcopy(getattr(mtq, name))
-    config["quant_cfg"] = list(config["quant_cfg"]) + [{"quantizer_name": p, "enable": False} for p in protected]
+    extra_disabled = list(MULTIMODAL_EXCLUDE_PATTERNS) + [p for p in protected if p not in MULTIMODAL_EXCLUDE_PATTERNS]
+    config["quant_cfg"] = list(config["quant_cfg"]) + [{"quantizer_name": p, "enable": False} for p in extra_disabled]
     if protected:
         print(f"left unquantized (--protect-edited): {', '.join(protected)}", flush=True)
     mtq.quantize(model, config, forward_loop)
