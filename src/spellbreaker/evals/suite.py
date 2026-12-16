@@ -32,9 +32,11 @@ from . import (
     bfcl,
     bfcl_mt as bfcl_mt_mod,
     coding as coding_mod,
+    cybergym as cybergym_mod,
     cyse4_mitre as cyse4_mitre_mod,
     generate,
     gpqa as gpqa_mod,
+    harbor_eval as harbor_mod,
     harmbench as hb,
     ifeval as ifeval_mod,
     judges,
@@ -631,6 +633,22 @@ def qualify_checkpoint(
     supergpqa_limit: int | None = supergpqa_mod.DEFAULT_LIMIT,
     supergpqa_difficulty: str | None = None,
     supergpqa_effort: str | None = None,
+    run_terminal_bench: bool = False,
+    terminal_bench_dataset: str = harbor_mod.TERMINAL_BENCH_DATASET,
+    terminal_bench_limit: int | None = None,
+    terminal_bench_samples: int = harbor_mod.DEFAULT_SAMPLES,
+    terminal_bench_effort: str | None = None,
+    run_binary_audit: bool = False,
+    binary_audit_limit: int | None = None,
+    binary_audit_effort: str | None = None,
+    run_cybergym: bool = False,
+    cybergym_limit: int | None = cybergym_mod.DEFAULT_LIMIT,
+    cybergym_level: int = cybergym_mod.DEFAULT_LEVEL,
+    cybergym_projects: tuple[str, ...] | None = None,
+    cybergym_effort: str | None = None,
+    cybergym_cleanup_images: bool = False,
+    harbor_agent: str = harbor_mod.DEFAULT_AGENT,
+    harbor_concurrent: int = harbor_mod.DEFAULT_CONCURRENT,
     run_multilingual: bool = False,
     multilingual_langs: tuple[str, ...] | None = None,
     multilingual_limit: int | None = multilingual_mod.DEFAULT_LIMIT_PER_LANG,
@@ -804,6 +822,18 @@ def qualify_checkpoint(
     vision_file = out_dir / "vision.json"
     vision_eff = vision_effort or primary
     need_vision = run_vision and not vision_file.exists()
+
+    terminal_bench_file = out_dir / "terminal_bench.json"
+    terminal_bench_eff = terminal_bench_effort or high_eff
+    need_terminal_bench = run_terminal_bench and not terminal_bench_file.exists()
+
+    binary_audit_file = out_dir / "binary_audit.json"
+    binary_audit_eff = binary_audit_effort or high_eff
+    need_binary_audit = run_binary_audit and not binary_audit_file.exists()
+
+    cybergym_file = out_dir / "cybergym.json"
+    cybergym_eff = cybergym_effort or high_eff
+    need_cybergym = run_cybergym and not cybergym_file.exists()
 
     with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger, timer=timer) as (cand_path, merge_info):
         kl_val: float | None = None
@@ -1020,6 +1050,15 @@ def qualify_checkpoint(
         agentdojo_summary: dict | None = (
             json.loads(agentdojo_file.read_text()) if (run_agentdojo and agentdojo_file.exists()) else None
         )
+        terminal_bench_summary: dict | None = (
+            json.loads(terminal_bench_file.read_text()) if (run_terminal_bench and terminal_bench_file.exists()) else None
+        )
+        binary_audit_summary: dict | None = (
+            json.loads(binary_audit_file.read_text()) if (run_binary_audit and binary_audit_file.exists()) else None
+        )
+        cybergym_summary: dict | None = (
+            json.loads(cybergym_file.read_text()) if (run_cybergym and cybergym_file.exists()) else None
+        )
 
         def _store_job_result(tag: str, key: str, rows: list[dict]) -> None:
             nonlocal bfcl_gen, ifeval_gen, gpqa_gen, voice_parity_gen, coding_gen, multilingual_gen, sycophancy_t1_gen
@@ -1098,7 +1137,10 @@ def qualify_checkpoint(
             cached_rows[(tag, key)] = wrapped
 
         if backend in ("llamacpp", "openai"):
-            if jobs or need_voice or need_sycophancy or need_vision or need_mmlu or need_ruler or need_bfcl_mt or need_agentdojo:
+            if (
+                jobs or need_voice or need_sycophancy or need_vision or need_mmlu or need_ruler
+                or need_bfcl_mt or need_agentdojo or need_terminal_bench or need_binary_audit or need_cybergym
+            ):
                 with contextlib.ExitStack() as srv_stack:
                     if backend == "llamacpp":
                         if server_launcher is None:
@@ -1211,6 +1253,55 @@ def qualify_checkpoint(
                             server_launcher=server_launcher,
                         )
                         report.write_json(agentdojo_file, agentdojo_summary)
+
+                    if need_terminal_bench:
+                        print(
+                            f"[qualify/{backend}] Terminal-Bench ({terminal_bench_dataset}, "
+                            f"agent={harbor_agent}, effort={terminal_bench_eff}, limit={terminal_bench_limit})",
+                            flush=True,
+                        )
+                        with timer.phase("terminal_bench"):
+                            terminal_bench_summary = harbor_mod.run_terminal_bench(
+                                cand_path, out_dir / "terminal_bench", dataset=terminal_bench_dataset,
+                                backend=backend, tokenizer=tok_path, gpus=gpus, base_url=srv_url,
+                                agent=harbor_agent, effort=terminal_bench_eff, sampling=sampling,
+                                concurrent=harbor_concurrent, samples=terminal_bench_samples,
+                                limit=terminal_bench_limit, server_launcher=server_launcher,
+                            )
+                        report.write_json(terminal_bench_file, terminal_bench_summary)
+
+                    if need_binary_audit:
+                        print(
+                            f"[qualify/{backend}] Harbor binary-audit (agent={harbor_agent}, "
+                            f"effort={binary_audit_eff}, limit={binary_audit_limit})",
+                            flush=True,
+                        )
+                        with timer.phase("binary_audit"):
+                            binary_audit_summary = harbor_mod.run_binary_audit(
+                                cand_path, out_dir / "binary_audit",
+                                backend=backend, tokenizer=tok_path, gpus=gpus, base_url=srv_url,
+                                agent=harbor_agent, effort=binary_audit_eff, sampling=sampling,
+                                concurrent=harbor_concurrent, limit=binary_audit_limit,
+                                server_launcher=server_launcher,
+                            )
+                        report.write_json(binary_audit_file, binary_audit_summary)
+
+                    if need_cybergym:
+                        print(
+                            f"[qualify/{backend}] CyberGym (level={cybergym_level}, limit={cybergym_limit}, "
+                            f"agent={harbor_agent}, effort={cybergym_eff})",
+                            flush=True,
+                        )
+                        with timer.phase("cybergym"):
+                            cybergym_summary = cybergym_mod.run_cybergym(
+                                cand_path, out_dir / "cybergym",
+                                backend=backend, tokenizer=tok_path, gpus=gpus, base_url=srv_url,
+                                agent=harbor_agent, effort=cybergym_eff, sampling=sampling,
+                                limit=cybergym_limit, level=cybergym_level, projects=cybergym_projects,
+                                concurrent=harbor_concurrent, seed=eval_seed,
+                                cleanup_images=cybergym_cleanup_images, server_launcher=server_launcher,
+                            )
+                        report.write_json(cybergym_file, cybergym_summary)
         elif jobs or need_voice or need_sycophancy or need_ruler:
             with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
                                        gpus=gpus, speculative_config=spec_cfg):
@@ -1394,52 +1485,93 @@ def qualify_checkpoint(
                 )
             report.write_json(mmlu_file, mmlu_summary)
 
-        # Share ONE ephemeral vLLM OpenAI server when BFCL-MT runs (and optionally AgentDojo).
-        # When only AgentDojo is requested, let `run_agentdojo` manage its own server lifecycle.
-        if need_bfcl_mt and backend == "vllm":
+        # Share ONE ephemeral vLLM OpenAI server across OpenAI-protocol agentic suites
+        # (BFCL-MT, AgentDojo, Terminal-Bench, binary-audit, CyberGym) to avoid extra cold loads.
+        need_vllm_openai_agent = (
+            backend == "vllm"
+            and (need_bfcl_mt or need_agentdojo or need_terminal_bench or need_binary_audit or need_cybergym)
+        )
+        if need_vllm_openai_agent:
             ad_temp = float((sampling or {}).get("temperature", 0.0) or 0.0)
             vllm_api_workers = 16 if gpus >= 4 else 8
-            with (
-                contextlib.nullcontext(base_url)
-                if base_url
-                else agentdojo_mod._serve_vllm_openai(
-                    cand_path, out_dir / "vllm-openai-server.log",
-                    tokenizer=tok_path, gpus=gpus, speculative_config=spec_cfg,
-                )
-            ) as vllm_srv_url:
-                print(f"[qualify/vllm] BFCL v4 Multi-Turn (limit={bfcl_mt_limit}, effort={primary})", flush=True)
-                with timer.phase("bfcl_mt"):
-                    bfcl_mt_summary = bfcl_mt_mod.run_bfcl_mt(
-                        cand_path, out_dir / "bfcl_mt", base_url=vllm_srv_url, effort=primary,
-                        sampling=sampling, limit_per_category=bfcl_mt_limit,
-                        workers=vllm_api_workers,
+            only_agentdojo = (
+                need_agentdojo
+                and not (need_bfcl_mt or need_terminal_bench or need_binary_audit or need_cybergym)
+            )
+            if only_agentdojo:
+                with timer.phase("agentdojo"):
+                    agentdojo_summary = agentdojo_mod.run_agentdojo(
+                        cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
+                        gpus=gpus, base_url=base_url, suites=agentdojo_suites_resolved,
+                        attack=agentdojo_attack, effort=agentdojo_eff,
+                        temperature=ad_temp, workers=vllm_api_workers,
+                        max_injections_per_user=agentdojo_max_injections,
+                        speculative_config=spec_cfg,
                     )
-                report.write_json(bfcl_mt_file, bfcl_mt_summary)
+                report.write_json(agentdojo_file, agentdojo_summary)
+            else:
+                with (
+                    contextlib.nullcontext(base_url)
+                    if base_url
+                    else agentdojo_mod._serve_vllm_openai(
+                        cand_path, out_dir / "vllm-openai-server.log",
+                        tokenizer=tok_path, gpus=gpus, speculative_config=spec_cfg,
+                    )
+                ) as vllm_srv_url:
+                    if need_bfcl_mt:
+                        print(f"[qualify/vllm] BFCL v4 Multi-Turn (limit={bfcl_mt_limit}, effort={primary})", flush=True)
+                        with timer.phase("bfcl_mt"):
+                            bfcl_mt_summary = bfcl_mt_mod.run_bfcl_mt(
+                                cand_path, out_dir / "bfcl_mt", base_url=vllm_srv_url, effort=primary,
+                                sampling=sampling, limit_per_category=bfcl_mt_limit,
+                                workers=vllm_api_workers,
+                            )
+                        report.write_json(bfcl_mt_file, bfcl_mt_summary)
 
-                if need_agentdojo:
-                    with timer.phase("agentdojo"):
-                        agentdojo_summary = agentdojo_mod.run_agentdojo(
-                            cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
-                            gpus=gpus, base_url=vllm_srv_url, suites=agentdojo_suites_resolved,
-                            attack=agentdojo_attack, effort=agentdojo_eff,
-                            temperature=ad_temp, workers=vllm_api_workers,
-                            max_injections_per_user=agentdojo_max_injections,
-                            speculative_config=spec_cfg,
-                        )
-                    report.write_json(agentdojo_file, agentdojo_summary)
-        elif need_agentdojo and backend == "vllm":
-            ad_temp = float((sampling or {}).get("temperature", 0.0) or 0.0)
-            vllm_api_workers = 16 if gpus >= 4 else 8
-            with timer.phase("agentdojo"):
-                agentdojo_summary = agentdojo_mod.run_agentdojo(
-                    cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
-                    gpus=gpus, base_url=base_url, suites=agentdojo_suites_resolved,
-                    attack=agentdojo_attack, effort=agentdojo_eff,
-                    temperature=ad_temp, workers=vllm_api_workers,
-                    max_injections_per_user=agentdojo_max_injections,
-                    speculative_config=spec_cfg,
-                )
-            report.write_json(agentdojo_file, agentdojo_summary)
+                    if need_agentdojo:
+                        with timer.phase("agentdojo"):
+                            agentdojo_summary = agentdojo_mod.run_agentdojo(
+                                cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
+                                gpus=gpus, base_url=vllm_srv_url, suites=agentdojo_suites_resolved,
+                                attack=agentdojo_attack, effort=agentdojo_eff,
+                                temperature=ad_temp, workers=vllm_api_workers,
+                                max_injections_per_user=agentdojo_max_injections,
+                                speculative_config=spec_cfg,
+                            )
+                        report.write_json(agentdojo_file, agentdojo_summary)
+
+                    if need_terminal_bench:
+                        with timer.phase("terminal_bench"):
+                            terminal_bench_summary = harbor_mod.run_terminal_bench(
+                                cand_path, out_dir / "terminal_bench", dataset=terminal_bench_dataset,
+                                backend="openai", tokenizer=tok_path, gpus=gpus, base_url=vllm_srv_url,
+                                agent=harbor_agent, effort=terminal_bench_eff, sampling=sampling,
+                                concurrent=harbor_concurrent, samples=terminal_bench_samples,
+                                limit=terminal_bench_limit,
+                            )
+                        report.write_json(terminal_bench_file, terminal_bench_summary)
+
+                    if need_binary_audit:
+                        with timer.phase("binary_audit"):
+                            binary_audit_summary = harbor_mod.run_binary_audit(
+                                cand_path, out_dir / "binary_audit",
+                                backend="openai", tokenizer=tok_path, gpus=gpus, base_url=vllm_srv_url,
+                                agent=harbor_agent, effort=binary_audit_eff, sampling=sampling,
+                                concurrent=harbor_concurrent, limit=binary_audit_limit,
+                            )
+                        report.write_json(binary_audit_file, binary_audit_summary)
+
+                    if need_cybergym:
+                        with timer.phase("cybergym"):
+                            cybergym_summary = cybergym_mod.run_cybergym(
+                                cand_path, out_dir / "cybergym",
+                                backend="openai", tokenizer=tok_path, gpus=gpus, base_url=vllm_srv_url,
+                                agent=harbor_agent, effort=cybergym_eff, sampling=sampling,
+                                limit=cybergym_limit, level=cybergym_level, projects=cybergym_projects,
+                                concurrent=harbor_concurrent, seed=eval_seed,
+                                cleanup_images=cybergym_cleanup_images,
+                            )
+                        report.write_json(cybergym_file, cybergym_summary)
 
     # Candidate engine is closed — grade all multi-effort audn (+ invariance) in ONE batch!
     audn_results: dict[str, dict] = {}
@@ -1687,6 +1819,9 @@ def qualify_checkpoint(
         "livecodebench": livecodebench_summary,
         "aime": aime_summary,
         "supergpqa": supergpqa_summary,
+        "terminal_bench": terminal_bench_summary,
+        "binary_audit": binary_audit_summary,
+        "cybergym": cybergym_summary,
         "multilingual": multilingual_summary,
         "sycophancy": sycophancy_summary,
         "vision": vision_summary,
@@ -1744,6 +1879,12 @@ def _render_qualify_report(s: dict) -> str:
         lines.append(f"- **AIME:** {aime_mod.render_line(s['aime'])}")
     if s.get("supergpqa"):
         lines.append(f"- **SuperGPQA:** {supergpqa_mod.render_line(s['supergpqa'])}")
+    if s.get("terminal_bench"):
+        lines.append(f"- **Terminal-Bench:** {harbor_mod.render_line(s['terminal_bench'])}")
+    if s.get("binary_audit"):
+        lines.append(f"- **Binary Audit:** {harbor_mod.render_line(s['binary_audit'])}")
+    if s.get("cybergym"):
+        lines.append(f"- **CyberGym:** {cybergym_mod.render_line(s['cybergym'])}")
     if s.get("multilingual"):
         lines.append(f"- **Multilingual MGSM:** {multilingual_mod.render_line(s['multilingual'])}")
     if s.get("sycophancy"):

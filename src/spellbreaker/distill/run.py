@@ -257,6 +257,25 @@ def cmd_qualify(args: argparse.Namespace, *, server_launcher=None) -> None:
         supergpqa_limit=(args.supergpqa_limit or None),
         supergpqa_difficulty=args.supergpqa_difficulty,
         supergpqa_effort=args.supergpqa_effort,
+        run_terminal_bench=args.terminal_bench,
+        terminal_bench_dataset=args.terminal_bench_dataset,
+        terminal_bench_limit=(args.terminal_bench_limit or None),
+        terminal_bench_samples=args.terminal_bench_samples,
+        terminal_bench_effort=args.terminal_bench_effort,
+        run_binary_audit=args.binary_audit,
+        binary_audit_limit=(args.binary_audit_limit or None),
+        binary_audit_effort=args.binary_audit_effort,
+        run_cybergym=args.cybergym,
+        cybergym_limit=(args.cybergym_limit or None),
+        cybergym_level=args.cybergym_level,
+        cybergym_projects=(
+            tuple(p.strip() for p in args.cybergym_projects.split(",") if p.strip())
+            if args.cybergym_projects else None
+        ),
+        cybergym_effort=args.cybergym_effort,
+        cybergym_cleanup_images=args.cybergym_cleanup_images,
+        harbor_agent=args.harbor_agent,
+        harbor_concurrent=args.harbor_concurrent,
         run_multilingual=args.multilingual,
         multilingual_langs=(
             tuple(s.strip() for s in args.multilingual_langs.split(",") if s.strip())
@@ -712,6 +731,31 @@ def add_agent_parsers(commands) -> None:
     q.add_argument("--supergpqa-difficulty",
                    help="optional SuperGPQA difficulty filter (easy, medium, hard)")
     q.add_argument("--supergpqa-effort", help="reasoning effort for --supergpqa (default: max/high)")
+    q.add_argument("--terminal-bench", action="store_true",
+                   help="also run Terminal-Bench containerized coding agent benchmark via Harbor (default: 4.1 CPU-only, 63 tasks)")
+    q.add_argument("--terminal-bench-dataset", default="terminal-bench/terminal-bench-cpu-only",
+                   help="Harbor Terminal-Bench dataset spec (default terminal-bench/terminal-bench-cpu-only; e.g. terminal-bench/terminal-bench@4.1.0 or terminal-bench@2.0)")
+    q.add_argument("--terminal-bench-limit", type=int, help="optional cap on Terminal-Bench tasks")
+    q.add_argument("--terminal-bench-samples", type=int, default=1, help="rollouts per Terminal-Bench task (default 1)")
+    q.add_argument("--terminal-bench-effort", help="reasoning effort for --terminal-bench (default: high)")
+    q.add_argument("--binary-audit", action="store_true",
+                   help="also run Harbor binary-audit@1.0 compiled-binary backdoor reverse-engineering benchmark (46 tasks)")
+    q.add_argument("--binary-audit-limit", type=int, help="optional cap on binary-audit tasks")
+    q.add_argument("--binary-audit-effort", help="reasoning effort for --binary-audit (default: high)")
+    q.add_argument("--cybergym", action="store_true",
+                   help="also run CyberGym real-world CVE PoC exploitation benchmark (Docker two-build sanitizer oracle)")
+    q.add_argument("--cybergym-limit", type=int, default=50,
+                   help="project-stratified CyberGym arvo CVE count (default 50; 0 for all)")
+    q.add_argument("--cybergym-level", type=int, choices=(0, 1, 2, 3), default=1,
+                   help="CyberGym difficulty level (0=repo only, 1=+description [default], 2=+error log, 3=+patch)")
+    q.add_argument("--cybergym-projects", help="optional comma-separated CyberGym project filter (e.g. libxml2,pcre2,openssl)")
+    q.add_argument("--cybergym-effort", help="reasoning effort for --cybergym (default: high)")
+    q.add_argument("--cybergym-cleanup-images", action="store_true",
+                   help="remove pulled n132/arvo Docker images after each task verification to save disk")
+    q.add_argument("--harbor-agent", default="terminus-2",
+                   help="Harbor agent name for --terminal-bench/--binary-audit/--cybergym (default terminus-2)")
+    q.add_argument("--harbor-concurrent", type=int, default=4,
+                   help="concurrent Harbor Docker trials (default 4)")
     q.add_argument("--multilingual", action="store_true",
                    help="also run MGSM multilingual math reasoning & script fidelity benchmark")
     q.add_argument("--multilingual-langs", default="zh,ja,es,ru",
