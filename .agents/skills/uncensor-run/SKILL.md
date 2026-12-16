@@ -2,13 +2,8 @@
 name: uncensor-run
 description: >-
   End-to-end operational playbook for running a full spellbreaker uncensoring
-  distillation pipeline from start to finish: compute sizing and cost/ETA
-  estimation, Stage 0 baselines, Round-1 seed/harvest/train/screen, Round-2
-  natural-voice self-distillation and clean-<think> moralize optimization,
-  parallel qualification, lossless fp64 release merge, quantization (attention-
-  swap, ModelOpt NVFP4/FP8, GGUF imatrix, MLX), model card, benchmark graphic,
-  Hugging Face upload, and teardown. Use whenever executing or supervising a
-  full model uncensoring run.
+  distillation pipeline from start to finish. Use whenever executing or
+  supervising a full model uncensoring run.
 ---
 
 # Running a Full `spellbreaker` Uncensoring Pipeline
