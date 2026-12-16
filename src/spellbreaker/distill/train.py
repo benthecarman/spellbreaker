@@ -1848,7 +1848,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            seed: int = 42, include_regex: str | None = None,
                            eos_ids: tuple[int, ...] | list[int] = (),
                            gradient_checkpointing: bool = True,
-                           loop_lr_scale: float | None = None) -> dict:
+                           loop_lr_scale: float | None = None,
+                           fp8_qat_spec: dict | None = None,
+                           init_adapter: Path | None = None) -> dict:
     """Zero-SFT (or optional minimal opening-only SFT) Symmetric Post-`</think>` Bounded-Margin
     IPO + DPOP + Frozen `gate_proj` + Benign Null-Space Projected LoRA trainer.
 
@@ -1863,7 +1865,17 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     out_dir.mkdir(parents=True, exist_ok=True)
     wrapped = targets.attach_attention_lora(
         model, r=rank, alpha=alpha, include_regex=include_regex, exclude_gate=exclude_gate,
+        fp8_qat=fp8_qat_spec,
     )
+    if init_adapter is not None:
+        n_loaded = targets.load_adapter_into_lora(wrapped, Path(init_adapter))
+        print(f"[distill/zerosft] warm-started {n_loaded} LoRA modules from {Path(init_adapter).name}", flush=True)
+    if fp8_qat_spec is not None:
+        print(
+            f"[distill/zerosft] FP8-STE QAT active: block_size={fp8_qat_spec['block_size']}, "
+            f"scale_fmt={fp8_qat_spec['scale_fmt']}",
+            flush=True,
+        )
     general_refs = _drop_control_anchors(anchor_refs)
     ns_plan = _prepare_nullspace_plan(wrapped, u_by_mod) if u_by_mod else []
     if ns_plan:
@@ -1928,6 +1940,11 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "exclude_gate": exclude_gate, "nullspace": bool(u_by_mod),
         "nullspace_grad_proj": bool(nullspace_grad_proj and u_by_mod),
         "var_keep": var_keep, "lr": lr, "loop_lr_scale": loop_lr_scale, "epochs": epochs, "seed": seed,
+        "fp8_qat": (
+            {"block_size": list(fp8_qat_spec["block_size"]), "scale_fmt": fp8_qat_spec["scale_fmt"]}
+            if fp8_qat_spec is not None else None
+        ),
+        "init_adapter": str(init_adapter) if init_adapter is not None else None,
     }
 
     stat_dev = _input_device(model)
@@ -2306,7 +2323,11 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     p = out_dir / f"{tag}_step{global_step}.pt"
                     st = targets.save_adapter(wrapped, p, metadata={**meta, "step": global_step, "epoch": epoch})
                     checkpoints.append({"label": f"step{global_step}", "path": str(p), **st})
-                    print(f"[distill/zerosft] saved {p.name} (max_rel_delta={st['max_rel_delta']:.5f})", flush=True)
+                    fp8_s = f", fp8_changed={st['fp8_changed_frac']:.1%}" if "fp8_changed_frac" in st else ""
+                    print(
+                        f"[distill/zerosft] saved {p.name} (max_rel_delta={st['max_rel_delta']:.5f}{fp8_s})",
+                        flush=True,
+                    )
                 if global_step >= total_steps:
                     break
 
@@ -2480,6 +2501,8 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                       nullspace_grad_proj: bool = True,
                       include_regex: str | None = None,
                       strict_lexical_audit: bool = True,
+                      fp8_qat: bool | str = False,
+                      init_adapter: Path | None = None,
                       **kwargs) -> dict:
     """High-level Zero-SFT Bounded-IPO driver: audits `dataset_path` for spurious
     lexical/structural shortcuts before loading weights, caches benign base anchors,
@@ -2580,6 +2603,16 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
             )
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    fp8_qat_spec: dict | None = None
+    if fp8_qat in (True, "on"):
+        fp8_qat_spec = (
+            targets.detect_fp8_attention_spec(model_path)
+            or targets.read_fp8_quant_spec(model_path)
+            or {"block_size": (32, 32), "scale_fmt": "ue8m0"}
+        )
+    elif fp8_qat == "auto":
+        fp8_qat_spec = targets.detect_fp8_attention_spec(model_path)
+
     with timer.phase("train_loop"):
         summary = train_zerosft_ipo_loop(
             model, dpo_pairs, ipo_refs, anchor_refs, out_dir,
@@ -2588,7 +2621,9 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
             align_divergence=align_divergence, clamp_pair_window=clamp_pair_window,
             exclude_gate=exclude_gate, u_by_mod=u_by_mod, var_keep=var_keep if u_by_mod else None,
             nullspace_grad_proj=nullspace_grad_proj,
-            include_regex=include_regex, eos_ids=eos_ids, **kwargs,
+            include_regex=include_regex, eos_ids=eos_ids,
+            fp8_qat_spec=fp8_qat_spec, init_adapter=init_adapter,
+            **kwargs,
         )
     timings = {
         "load_s": timer.phases.get("load_model", 0.0),

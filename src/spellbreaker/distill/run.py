@@ -119,6 +119,8 @@ def cmd_train(args: argparse.Namespace) -> None:
         nullspace_grad_proj=args.nullspace_grad_proj,
         include_regex=args.target_regex,
         strict_lexical_audit=not args.no_strict_lexical_audit,
+        fp8_qat=args.fp8_qat,
+        init_adapter=args.init_adapter,
         tag=args.tag,
         rank=args.rank,
         alpha=args.alpha,
@@ -289,6 +291,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
             resume=args.resume,
             workers=args.workers,
             symlink_untouched=args.symlink_untouched,
+            keep_fp8=args.keep_fp8,
         )
         if args.readme:
             readme_dst = dst / "README.md"
@@ -546,6 +549,10 @@ def add_agent_parsers(commands) -> None:
                    help="comma-separated mid-epoch checkpoint steps (default 60,90,120; '' to disable)")
     t.add_argument("--seed", type=int, default=42)
     t.add_argument("--target-regex", help="optional regex further restricting LoRA attention modules")
+    t.add_argument("--fp8-qat", nargs="?", const="on", default="off", choices=("off", "on", "auto"),
+                   help="blockwise FP8-STE quantization-aware training for FP8-attention checkpoints ('on', 'auto', or 'off'; default off)")
+    t.add_argument("--init-adapter", type=Path,
+                   help="optional existing LoRA adapter .pt to warm-start from (e.g. BF16 LoRA -> FP8-STE QAT polish)")
     t.add_argument("--no-strict-lexical-audit", action="store_true",
                    help="warn instead of aborting if dataset fails the 7-dimension lexical shortcut audit")
     t.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
@@ -711,6 +718,8 @@ def add_agent_parsers(commands) -> None:
     m.add_argument("--mult", default="1.0", help="scalar multiplier or scale profile (default 1.0)")
     m.add_argument("--symlink-untouched", action="store_true",
                    help="symlink untouched shards and config files instead of copying/hardlinking")
+    m.add_argument("--keep-fp8", action=argparse.BooleanOptionalAction, default=None,
+                   help="keep edited FP8 attention tensors in native blockwise FP8 instead of promoting to BF16 (default: auto from adapter fp8_qat metadata)")
     m.add_argument("--peft", action="store_true", help="also export PEFT LoRA adapter into <dst>/lora")
     m.add_argument("--resume", action="store_true", help="verify and skip already-merged shards")
     m.add_argument("--workers", type=int, default=8, help="parallel shard writers (default 8)")

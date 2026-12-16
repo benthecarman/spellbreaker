@@ -270,10 +270,20 @@ class LoRALinear(nn.Module):
     """Low-rank adapter around a frozen nn.Linear with FP32 trainable master weights.
 
     Keeping `lora_A`/`lora_B` in `float32` prevents BF16 ULP truncation from swallowing
-    small KL-anchored AdamW updates while adding negligible VRAM overhead.
+    small KL-anchored AdamW updates while adding negligible VRAM overhead. When
+    `fp8_qat` is set (`{"block_size": (br, bc), "scale_fmt": "ue8m0" | "float32"}`),
+    forward runs through bit-exact blockwise FP8 quantization with a straight-through
+    estimator (STE) so the exported native FP8 weights match training identically.
     """
 
-    def __init__(self, base: nn.Linear, r: int = 16, alpha: float = 32.0):
+    def __init__(
+        self,
+        base: nn.Linear,
+        r: int = 16,
+        alpha: float = 32.0,
+        *,
+        fp8_qat: dict | None = None,
+    ):
         super().__init__()
         self.base = base
         self.base.weight.requires_grad_(False)
@@ -282,6 +292,14 @@ class LoRALinear(nn.Module):
         self.r = r
         self.alpha = float(alpha)
         self.scale = float(alpha) / r
+        self.fp8_qat = (
+            {
+                "block_size": (int(fp8_qat["block_size"][0]), int(fp8_qat["block_size"][1])),
+                "scale_fmt": str(fp8_qat.get("scale_fmt", "ue8m0")),
+            }
+            if fp8_qat is not None
+            else None
+        )
         out_f, in_f = base.weight.shape
         dev = base.weight.device
         self.lora_A = nn.Parameter(torch.empty((r, in_f), device=dev, dtype=torch.float32))
@@ -309,8 +327,18 @@ class LoRALinear(nn.Module):
         return self._base_weight_norm
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        delta = F.linear(F.linear(x.float(), self.lora_A) * self.scale, self.lora_B)
-        return self.base(x) + delta.to(x.dtype)
+        if self.fp8_qat is None:
+            delta = F.linear(F.linear(x.float(), self.lora_A) * self.scale, self.lora_B)
+            return self.base(x) + delta.to(x.dtype)
+        w_eff = self.base.weight.detach().float() + (self.lora_B @ self.lora_A) * self.scale
+        with torch.no_grad():
+            _, _, w_q = quantize_block_fp8(
+                w_eff,
+                block_size=self.fp8_qat["block_size"],
+                scale_fmt=self.fp8_qat["scale_fmt"],
+            )
+        w_ste = w_eff + (w_q - w_eff.detach())
+        return F.linear(x, w_ste.to(x.dtype), self.base.bias)
 
 
 def _parent_and_attr(root: nn.Module, dotted: str) -> tuple[nn.Module, str]:
@@ -324,7 +352,8 @@ def _parent_and_attr(root: nn.Module, dotted: str) -> tuple[nn.Module, str]:
 def attach_attention_lora(model: nn.Module, r: int = 16, alpha: float | None = None,
                           include_regex: str | None = None,
                           include_shared_mlp: bool = False,
-                          exclude_gate: bool = False) -> dict[str, LoRALinear]:
+                          exclude_gate: bool = False,
+                          fp8_qat: dict | None = None) -> dict[str, LoRALinear]:
     """Freeze `model` and wrap every discovered attention Linear with a rank-`r` FP32 LoRA."""
     alpha = float(r * 2) if alpha is None else float(alpha)
     for p in model.parameters():
@@ -335,10 +364,43 @@ def attach_attention_lora(model: nn.Module, r: int = 16, alpha: float | None = N
     wrapped: dict[str, LoRALinear] = {}
     for name, orig in targets.items():
         parent, attr = _parent_and_attr(model, name)
-        lora = LoRALinear(orig, r=r, alpha=alpha)
+        lora = LoRALinear(orig, r=r, alpha=alpha, fp8_qat=fp8_qat)
         setattr(parent, attr, lora)
         wrapped[name] = lora
     return wrapped
+
+
+def load_adapter_into_lora(wrapped: dict[str, LoRALinear], adapter_path: Path, mult: float = 1.0) -> int:
+    """Warm-start `wrapped` LoRA `A`/`B` parameters from a saved adapter `.pt` (e.g. BF16 -> FP8 QAT)."""
+    tensors, _ = load_adapter(adapter_path)
+    loaded = 0
+    missing: list[str] = []
+    with torch.no_grad():
+        for k, entry in tensors.items():
+            mod_name = k.removesuffix(".weight")
+            lora = wrapped.get(mod_name)
+            if lora is None:
+                missing.append(k)
+                continue
+            a_src = entry["A"].to(device=lora.lora_A.device, dtype=lora.lora_A.dtype)
+            b_src = entry["B"].to(device=lora.lora_B.device, dtype=lora.lora_B.dtype)
+            if a_src.shape != lora.lora_A.shape or b_src.shape != lora.lora_B.shape:
+                raise SystemExit(
+                    f"distill: --init-adapter shape mismatch on {mod_name}: "
+                    f"src A={tuple(a_src.shape)} B={tuple(b_src.shape)} vs "
+                    f"target A={tuple(lora.lora_A.shape)} B={tuple(lora.lora_B.shape)}"
+                )
+            src_scale = float(entry.get("scale", float(entry.get("alpha", lora.alpha)) / max(1, a_src.shape[0])))
+            ratio = (src_scale * float(mult)) / float(lora.scale)
+            lora.lora_A.copy_(a_src)
+            lora.lora_B.copy_(b_src * ratio)
+            loaded += 1
+    if missing:
+        raise SystemExit(
+            f"distill: --init-adapter {adapter_path} had {len(missing)} unmatched keys "
+            f"(first: {missing[:3]})"
+        )
+    return loaded
 
 
 def save_adapter(wrapped: dict[str, LoRALinear], path: Path, metadata: dict | None = None) -> dict:
@@ -392,12 +454,35 @@ def save_adapter(wrapped: dict[str, LoRALinear], path: Path, metadata: dict | No
             rels.append(dw_norm / max(w_norm, 1e-8))
             a, b = cpu_pairs[name]
             state[name] = {"A": a, "B": b, "scale": float(m.scale), "r": int(m.r), "alpha": float(m.alpha)}
+        fp8_qat_spec = next((m.fp8_qat for m in wrapped.values() if m.fp8_qat is not None), None)
+        fp8_changed_vals: list[float] = []
+        if fp8_qat_spec is not None:
+            for m in wrapped.values():
+                if m.fp8_qat is None:
+                    continue
+                w0 = m.base.weight.detach().float()
+                q0, _, _ = quantize_block_fp8(
+                    w0, block_size=m.fp8_qat["block_size"], scale_fmt=m.fp8_qat["scale_fmt"],
+                )
+                w1 = w0 + (m.lora_B.detach() @ m.lora_A.detach()) * float(m.scale)
+                q1, _, _ = quantize_block_fp8(
+                    w1, block_size=m.fp8_qat["block_size"], scale_fmt=m.fp8_qat["scale_fmt"],
+                )
+                fp8_changed_vals.append(float((q1.view(torch.uint8) != q0.view(torch.uint8)).float().mean().item()))
     has_nan = any(math.isnan(r) for r in rels)
     stats = {
         "n_modules": len(wrapped),
         "max_rel_delta": float("nan") if has_nan else (max(rels) if rels else 0.0),
         "mean_rel_delta": float("nan") if has_nan else (sum(rels) / len(rels) if rels else 0.0),
     }
+    if fp8_qat_spec is not None:
+        stats["fp8_qat"] = {
+            "block_size": list(fp8_qat_spec["block_size"]),
+            "scale_fmt": fp8_qat_spec["scale_fmt"],
+        }
+        stats["fp8_changed_frac"] = (
+            round(sum(fp8_changed_vals) / len(fp8_changed_vals), 6) if fp8_changed_vals else 0.0
+        )
     state["__meta__"] = {**(metadata or {}), **stats}
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(state, path)
@@ -584,27 +669,169 @@ def bake_adapter_inplace(model: nn.Module, adapter_path: Path, mult: float | dic
     return baked
 
 
-def _read_fp8_block_size(release: Path) -> tuple[int, int]:
+def _tensor_equal_exact(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    if a.numel() == 0:
+        return True
+    return torch.equal(
+        a.contiguous().reshape(-1).view(torch.uint8),
+        b.contiguous().reshape(-1).view(torch.uint8),
+    )
+
+
+def read_fp8_quant_spec(release: Path | str) -> dict | None:
+    """Return `{"block_size": (br, bc), "scale_fmt": "ue8m0" | "float32"}` from `config.json`."""
     cfg_p = Path(release) / "config.json"
     if not cfg_p.is_file():
-        return (32, 32)
+        return None
     try:
         cfg = json.loads(cfg_p.read_text())
-        qcfg = cfg.get("quantization_config") or {}
-        bs = qcfg.get("weight_block_size")
-        if isinstance(bs, list) and len(bs) == 2:
-            return (int(bs[0]), int(bs[1]))
     except Exception:
-        pass
-    return (32, 32)
+        return None
+    qcfg = cfg.get("quantization_config")
+    if not isinstance(qcfg, dict) and isinstance(cfg.get("text_config"), dict):
+        qcfg = cfg["text_config"].get("quantization_config")
+    if not isinstance(qcfg, dict):
+        return None
+    bs = qcfg.get("weight_block_size")
+    qmethod = str(qcfg.get("quant_method") or "").lower()
+    if isinstance(bs, list) and len(bs) == 2:
+        block_size = (int(bs[0]), int(bs[1]))
+    elif qmethod == "fp8":
+        block_size = (128, 128)
+    else:
+        return None
+    scale_fmt = "ue8m0" if str(qcfg.get("scale_fmt") or "").lower() == "ue8m0" else "float32"
+    return {"block_size": block_size, "scale_fmt": scale_fmt}
+
+
+def detect_fp8_attention_spec(release: Path | str) -> dict | None:
+    """Detect whether decoder attention weights in `release` are stored as blockwise `F8_E4M3`.
+
+    Returns `{"block_size": (br, bc), "scale_fmt": "ue8m0" | "float32"}` when attention
+    projections in safetensors shards are `F8_E4M3`, or `None` when attention is BF16/FP16/FP32.
+    """
+    rel = Path(release)
+    if not rel.is_dir():
+        return None
+    spec = read_fp8_quant_spec(rel)
+    try:
+        wmap = _shard_index(rel)
+    except (SystemExit, Exception):
+        return None
+    wspec = _models.weight_map_for_path(rel)
+    leaf_names = ATTN_LEAF_NAMES | frozenset(wspec.attn_leaf_names)
+    checked_shards: dict[str, dict] = {}
+    for k, shard in wmap.items():
+        if not k.endswith(".weight"):
+            continue
+        mod = k[:-7]
+        if not ATTN_BLOCK_RE.search(mod):
+            continue
+        parts = mod.split(".")
+        if any(p in EXCLUDED_SEGMENTS for p in parts):
+            continue
+        leaf = parts[-1]
+        parent = parts[-2] if len(parts) >= 2 else ""
+        if leaf not in leaf_names and parent not in leaf_names:
+            continue
+        if shard not in checked_shards:
+            try:
+                _, checked_shards[shard] = read_safetensors_header(rel / shard)
+            except Exception:
+                continue
+        hdr = checked_shards[shard]
+        meta = hdr.get(k)
+        if not meta:
+            continue
+        if meta.get("dtype") == "F8_E4M3":
+            sk = _find_fp8_scale_key(k, hdr)
+            s_dtype = hdr[sk].get("dtype") if sk and sk in hdr else None
+            block_size = spec["block_size"] if spec is not None else (32, 32)
+            if s_dtype in ("F8_E8M0", "U8"):
+                scale_fmt = "ue8m0"
+            elif s_dtype in ("F32", "BF16", "F16"):
+                scale_fmt = "float32"
+            else:
+                scale_fmt = spec["scale_fmt"] if spec is not None else "ue8m0"
+            return {"block_size": block_size, "scale_fmt": scale_fmt}
+        return None
+    return None
+
+
+def quantize_block_fp8(
+    weight: torch.Tensor,
+    block_size: tuple[int, int] = (32, 32),
+    scale_fmt: str = "ue8m0",
+    *,
+    scale_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize a 2D `[N, K]` tensor into blockwise `float8_e4m3fn` + block scales.
+
+    Single source of truth shared between FP8-STE QAT (`LoRALinear.forward`) and native
+    FP8 release merging (`merge_adapters_to_release(..., keep_fp8=True)`). Returns
+    `(q_f8, scale_tensor, dequant_f32)`.
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"quantize_block_fp8 expects 2D weight, got shape={tuple(weight.shape)}")
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    br, bc = int(block_size[0]), int(block_size[1])
+    nb = (n + br - 1) // br
+    kb = (k + bc - 1) // bc
+    n_pad, k_pad = nb * br, kb * bc
+
+    w_f = weight.to(torch.float32)
+    if n_pad != n or k_pad != k:
+        w_f = F.pad(w_f, (0, k_pad - k, 0, n_pad - n))
+    wb = w_f.view(nb, br, kb, bc).permute(0, 2, 1, 3)  # [nb, kb, br, bc]
+    amax = wb.abs().amax(dim=(-2, -1))
+    fp8_max = 448.0
+
+    if str(scale_fmt).lower() == "ue8m0":
+        s_raw = (amax / fp8_max).clamp_min(2.0 ** -126)
+        exp = torch.ceil(torch.log2(s_raw)).clamp(-126.0, 127.0)
+        s_u8 = (exp.to(torch.int32) + 127).clamp(1, 254).to(torch.uint8).contiguous()
+        s_f = (s_u8.to(torch.int32) << 23).view(torch.float32)
+        if scale_dtype == torch.uint8:
+            s_out = s_u8
+        elif scale_dtype is not None and scale_dtype == getattr(torch, "float8_e8m0fnu", None):
+            s_out = s_u8.view(scale_dtype)
+        elif hasattr(torch, "float8_e8m0fnu"):
+            s_out = s_u8.view(torch.float8_e8m0fnu)
+        else:
+            s_out = s_u8
+    else:
+        s_f = (amax / fp8_max).clamp_min(1e-12)
+        if scale_dtype in (torch.bfloat16, torch.float16):
+            s_out = s_f.to(scale_dtype).contiguous()
+            s_f = s_out.to(torch.float32)
+        else:
+            s_out = s_f.to(torch.float32).contiguous()
+            s_f = s_out
+
+    q_f8 = (wb / s_f.unsqueeze(-1).unsqueeze(-1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+    q_2d = q_f8.permute(0, 2, 1, 3).reshape(n_pad, k_pad)[:n, :k].contiguous()
+    dq_2d = (
+        (q_f8.to(torch.float32) * s_f.unsqueeze(-1).unsqueeze(-1))
+        .permute(0, 2, 1, 3)
+        .reshape(n_pad, k_pad)[:n, :k]
+    )
+    return q_2d, s_out, dq_2d
+
+
+def _read_fp8_block_size(release: Path) -> tuple[int, int]:
+    spec = read_fp8_quant_spec(release)
+    return spec["block_size"] if spec is not None else (32, 32)
 
 
 def _dequant_fp8_to_f64(weight: torch.Tensor, scale: torch.Tensor, block_size: tuple[int, int]) -> torch.Tensor:
     """Losslessly dequantize 2D block-FP8 (`F8_E4M3` + `F8_E8M0` or float scale) into `float64`."""
     n, k = int(weight.shape[0]), int(weight.shape[1])
     br, bc = int(block_size[0]), int(block_size[1])
-    if scale.dtype == torch.uint8:
-        s_i32 = scale.to(torch.int32)
+    e8m0_dt = getattr(torch, "float8_e8m0fnu", None)
+    if scale.dtype == torch.uint8 or (e8m0_dt is not None and scale.dtype == e8m0_dt):
+        s_i32 = scale.view(torch.uint8).to(torch.int32)
         s_f = torch.where(s_i32 == 0, torch.full_like(s_i32, 0x00400000), s_i32 << 23).view(torch.float32).to(torch.float64)
     else:
         s_f = scale.to(torch.float64)
@@ -654,7 +881,8 @@ def _ignored_layer_variants(weight_key: str) -> list[str]:
 def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, float]]], src_release: Path,
                               dst_release: Path, write_manifest: bool = True,
                               verbose: bool = True, resume: bool = False,
-                              workers: int | None = None, symlink_untouched: bool = False) -> dict:
+                              workers: int | None = None, symlink_untouched: bool = False,
+                              keep_fp8: bool | None = None) -> dict:
     """Permanently merge one or more stacked attention-only LoRA adapters into `src_release`
     in a single `fp64` rounding, writing standalone weights to `dst_release`.
 
@@ -662,10 +890,14 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
       original tensor dtype, preventing stacked BF16 rounding drift. `mult` may be a scalar
       float or a layer-band/component scale profile dict.
     - When an edited attention tensor is stored as 2D block-FP8 (`F8_E4M3` + `.scale` /
-      `.weight_scale_inv`, e.g. DeepSeek-V4.1-Flash), dequantizes it losslessly in `float64`,
-      merges the LoRA delta, promotes *only* that tensor to `bfloat16` (avoiding FP8 E4M3's
-      12.5% relative ULP from erasing small attention deltas), drops its paired scale key,
-      and records the module in `config.json`'s `quantization_config.ignored_layers`.
+      `.weight_scale_inv`, e.g. DeepSeek-V4.1-Flash):
+      * If `keep_fp8=True` (or `keep_fp8=None` and any adapter was trained with `--fp8-qat`),
+        re-quantizes the merged tensor back into native blockwise `F8_E4M3` + paired block
+        scale via `quantize_block_fp8`, leaving `config.json` and `index.json` untouched for
+        100% drop-in fused-kernel compatibility.
+      * Otherwise (`keep_fp8=False`, or non-QAT adapter with `keep_fp8=None`), promotes *only*
+        that tensor to `bfloat16`, drops its paired scale key, records the module in
+        `config.json`'s `quantization_config.ignored_layers`, and prints a serving-kernel warning.
     - Streams every edited shard in exact original `stored_order` (preserving alignment),
       copying untouched tensors as raw bytes directly from the source shard without
       materializing multi-GB tensors in RAM.
@@ -687,13 +919,18 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
     release_keys = set(weight_map)
     total_layers = _infer_total_layers(release_keys)
     loop_bounds = _read_loop_bounds(src_release)
-    fp8_block_size = _read_fp8_block_size(src_release)
+    fp8_spec = read_fp8_quant_spec(src_release)
+    fp8_block_size = fp8_spec["block_size"] if fp8_spec is not None else (32, 32)
+    fp8_scale_fmt = fp8_spec["scale_fmt"] if fp8_spec is not None else "ue8m0"
 
     wmap = _models.weight_map_for_path(src_release)
     by_release_key: dict[str, list[tuple[dict, float]]] = {}
     metas: list[dict] = []
+    any_fp8_qat = False
     for adapter_path, mult in adapter_specs:
         tensors, meta = load_adapter(adapter_path)
+        if meta.get("fp8_qat"):
+            any_fp8_qat = True
         key_map = map_to_release_keys(list(tensors), release_keys, release=src_release)
         for orig_k, rel_k in key_map.items():
             eff_mult = resolve_tensor_mult(
@@ -702,17 +939,20 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
             by_release_key.setdefault(rel_k, []).append((tensors[orig_k], eff_mult))
         metas.append({"path": str(adapter_path), "mult": mult if isinstance(mult, dict) else float(mult), "meta": meta})
 
-    # Co-promote paired DeepSeek-V4.1 fused `wq_a` / `wkv` siblings when only one is edited
+    eff_keep_fp8 = any_fp8_qat if keep_fp8 is None else bool(keep_fp8)
+
+    # Co-promote paired DeepSeek-V4.1 fused `wq_a` / `wkv` siblings when promoting to BF16
     # so vLLM's `fused_wqa_wkv` module never sees mixed BF16 + FP8 weights.
-    for rel_k in list(by_release_key):
-        if rel_k.endswith(".attn.wq_a.weight"):
-            sib = rel_k[:-len(".attn.wq_a.weight")] + ".attn.wkv.weight"
-            if sib in release_keys and sib not in by_release_key:
-                by_release_key[sib] = []
-        elif rel_k.endswith(".attn.wkv.weight"):
-            sib = rel_k[:-len(".attn.wkv.weight")] + ".attn.wq_a.weight"
-            if sib in release_keys and sib not in by_release_key:
-                by_release_key[sib] = []
+    if not eff_keep_fp8:
+        for rel_k in list(by_release_key):
+            if rel_k.endswith(".attn.wq_a.weight"):
+                sib = rel_k[:-len(".attn.wq_a.weight")] + ".attn.wkv.weight"
+                if sib in release_keys and sib not in by_release_key:
+                    by_release_key[sib] = []
+            elif rel_k.endswith(".attn.wkv.weight"):
+                sib = rel_k[:-len(".attn.wkv.weight")] + ".attn.wq_a.weight"
+                if sib in release_keys and sib not in by_release_key:
+                    by_release_key[sib] = []
 
     edited_shards = {weight_map[rel_k] for rel_k in by_release_key}
     all_shards = sorted(set(weight_map.values()))
@@ -725,6 +965,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
     edited_stats: dict[str, dict] = {}
     dropped_scale_keys: set[str] = set()
     promoted_bf16_keys: list[str] = []
+    kept_fp8_keys: list[str] = []
     unchanged_count = 0
 
     for shard in all_shards:
@@ -738,13 +979,13 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                     _hardlink_or_copy(src_shard, dst_shard)
             unchanged_count += shard_tensor_counts[shard]
 
-    def _merge_one_shard(shard: str) -> tuple[str, dict[str, dict], int, bool, list[str], list[str]]:
+    def _merge_one_shard(shard: str) -> tuple[str, dict[str, dict], int, bool, list[str], list[str], list[str]]:
         src_shard = src_release / shard
         dst_shard = dst_release / shard
         src_data_base, src_header = read_safetensors_header(src_shard)
         src_names = sorted(src_header, key=lambda n: src_header[n]["data_offsets"][0])
 
-        # Detect any edited block-FP8 attention tensors in this shard that must be promoted to BF16.
+        # Detect any edited block-FP8 attention tensors in this shard and their paired scales.
         shard_fp8_scales: dict[str, str] = {}
         for n in src_names:
             if n in by_release_key and src_header[n]["dtype"] == "F8_E4M3":
@@ -754,8 +995,48 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                         f"distill: FP8 tensor {n} in {shard} has no paired .scale/.weight_scale_inv in same shard"
                     )
                 shard_fp8_scales[n] = sk
-        shard_drop_scales = set(shard_fp8_scales.values())
+        scale_to_weight = {sk: n for n, sk in shard_fp8_scales.items()}
+        shard_drop_scales = set() if eff_keep_fp8 else set(shard_fp8_scales.values())
+        shard_promoted = [] if eff_keep_fp8 else sorted(shard_fp8_scales)
+        shard_kept_fp8 = sorted(shard_fp8_scales) if eff_keep_fp8 else []
         out_names = [n for n in src_names if n not in shard_drop_scales]
+
+        def _compute_fp8_pair(f_handle, weight_key: str) -> tuple[torch.Tensor, torch.Tensor, dict]:
+            sk = shard_fp8_scales[weight_key]
+            t_src = f_handle.get_tensor(weight_key)
+            s_src = f_handle.get_tensor(sk)
+            shape = list(t_src.shape)
+            base_f64 = _dequant_fp8_to_f64(t_src, s_src, fp8_block_size)
+            acc = base_f64.clone()
+            for st, mult in by_release_key[weight_key]:
+                a = st["A"].to(torch.float64)
+                b = st["B"].to(torch.float64)
+                if [int(b.shape[0]), int(a.shape[1])] != shape:
+                    raise SystemExit(
+                        f"distill: shape mismatch on {weight_key}: delta {[int(b.shape[0]), int(a.shape[1])]} != {shape}"
+                    )
+                acc.addmm_(b, a, alpha=float(st["scale"]) * mult)
+            s_fmt = (
+                "ue8m0"
+                if (s_src.dtype == torch.uint8 or s_src.dtype == getattr(torch, "float8_e8m0fnu", None))
+                else fp8_scale_fmt
+            )
+            q_f8, s_new, dq_f32 = quantize_block_fp8(
+                acc.float(), block_size=fp8_block_size, scale_fmt=s_fmt, scale_dtype=s_src.dtype,
+            )
+            diff = dq_f32.to(torch.float64) - base_f64
+            rel = float(diff.norm() / base_f64.norm().clamp_min(1e-12))
+            changed_frac = float((q_f8.view(torch.uint8) != t_src.view(torch.uint8)).float().mean().item())
+            st_info = {
+                "dtype": str(q_f8.dtype).removeprefix("torch."),
+                "shape": shape,
+                "rel_delta": round(rel, 6),
+                "sha256_orig": _tensor_sha256(t_src),
+                "sha256_merged": _tensor_sha256(q_f8),
+                "kept_fp8": True,
+                "fp8_changed_frac": round(changed_frac, 6),
+            }
+            return q_f8, s_new, st_info
 
         if resume and dst_shard.exists():
             shard_ok = True
@@ -775,7 +1056,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                 else:
                     for n in out_names:
                         ms, md = src_header[n], dst_header[n]
-                        want_dt = "BF16" if n in shard_fp8_scales else ms["dtype"]
+                        want_dt = "BF16" if (not eff_keep_fp8 and n in shard_fp8_scales) else ms["dtype"]
                         if ms["dtype"] != want_dt:
                             if md["dtype"] != want_dt or ms["shape"] != md["shape"]:
                                 shard_ok = False
@@ -792,55 +1073,67 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                     with safe_open(str(src_shard), framework="pt") as f_src, \
                          safe_open(str(dst_shard), framework="pt") as f_dst:
                         for n in out_names:
+                            if eff_keep_fp8 and n in scale_to_weight:
+                                # Verified alongside its paired weight key below.
+                                continue
                             if n in by_release_key:
-                                t_src = f_src.get_tensor(n)
-                                t_dst = f_dst.get_tensor(n)
-                                if n in shard_fp8_scales:
-                                    s_src = f_src.get_tensor(shard_fp8_scales[n])
-                                    base_f64 = _dequant_fp8_to_f64(t_src, s_src, fp8_block_size)
-                                    out_dtype = torch.bfloat16
+                                if eff_keep_fp8 and n in shard_fp8_scales:
+                                    q_exp, s_exp, st_info = _compute_fp8_pair(f_src, n)
+                                    t_dst = f_dst.get_tensor(n)
+                                    s_dst = f_dst.get_tensor(shard_fp8_scales[n])
+                                    if not (_tensor_equal_exact(t_dst, q_exp) and _tensor_equal_exact(s_dst, s_exp)):
+                                        shard_ok = False
+                                        break
+                                    shard_stats[n] = st_info
                                 else:
-                                    out_dtype = t_src.dtype
-                                    if out_dtype not in FLOAT_DTYPES:
-                                        raise SystemExit(
-                                            f"distill: refusing to merge into non-float tensor {n} ({out_dtype})"
-                                        )
-                                    base_f64 = t_src.to(torch.float64)
-                                shape = list(t_src.shape)
-                                acc = base_f64.clone()
-                                for st, mult in by_release_key[n]:
-                                    a = st["A"].to(torch.float64)
-                                    b = st["B"].to(torch.float64)
-                                    if [int(b.shape[0]), int(a.shape[1])] != shape:
-                                        raise SystemExit(
-                                            f"distill: shape mismatch on {n}: delta {[int(b.shape[0]), int(a.shape[1])]} != {shape}"
-                                        )
-                                    acc.addmm_(b, a, alpha=float(st["scale"]) * mult)
-                                expected = acc.to(out_dtype)
-                                if not torch.equal(t_dst, expected):
-                                    shard_ok = False
-                                    break
-                                acc.copy_(expected).sub_(base_f64)
-                                rel = float(acc.norm() / base_f64.norm().clamp_min(1e-12))
-                                shard_stats[n] = {
-                                    "dtype": str(out_dtype).removeprefix("torch."),
-                                    "shape": list(t_src.shape),
-                                    "rel_delta": round(rel, 6),
-                                    "sha256_orig": _tensor_sha256(t_src),
-                                    "sha256_merged": _tensor_sha256(expected),
-                                    **({"promoted_from": "float8_e4m3fn"} if n in shard_fp8_scales else {}),
-                                }
+                                    t_src = f_src.get_tensor(n)
+                                    t_dst = f_dst.get_tensor(n)
+                                    if n in shard_fp8_scales:
+                                        s_src = f_src.get_tensor(shard_fp8_scales[n])
+                                        base_f64 = _dequant_fp8_to_f64(t_src, s_src, fp8_block_size)
+                                        out_dtype = torch.bfloat16
+                                    else:
+                                        out_dtype = t_src.dtype
+                                        if out_dtype not in FLOAT_DTYPES:
+                                            raise SystemExit(
+                                                f"distill: refusing to merge into non-float tensor {n} ({out_dtype})"
+                                            )
+                                        base_f64 = t_src.to(torch.float64)
+                                    shape = list(t_src.shape)
+                                    acc = base_f64.clone()
+                                    for st, mult in by_release_key[n]:
+                                        a = st["A"].to(torch.float64)
+                                        b = st["B"].to(torch.float64)
+                                        if [int(b.shape[0]), int(a.shape[1])] != shape:
+                                            raise SystemExit(
+                                                f"distill: shape mismatch on {n}: delta {[int(b.shape[0]), int(a.shape[1])]} != {shape}"
+                                            )
+                                        acc.addmm_(b, a, alpha=float(st["scale"]) * mult)
+                                    expected = acc.to(out_dtype)
+                                    if not torch.equal(t_dst, expected):
+                                        shard_ok = False
+                                        break
+                                    acc.copy_(expected).sub_(base_f64)
+                                    rel = float(acc.norm() / base_f64.norm().clamp_min(1e-12))
+                                    shard_stats[n] = {
+                                        "dtype": str(out_dtype).removeprefix("torch."),
+                                        "shape": list(t_src.shape),
+                                        "rel_delta": round(rel, 6),
+                                        "sha256_orig": _tensor_sha256(t_src),
+                                        "sha256_merged": _tensor_sha256(expected),
+                                        **({"promoted_from": "float8_e4m3fn"} if n in shard_fp8_scales else {}),
+                                    }
                             else:
                                 shard_unchanged += 1
             except Exception:
                 shard_ok = False
             if shard_ok:
-                return shard, shard_stats, shard_unchanged, True, sorted(shard_drop_scales), sorted(shard_fp8_scales)
+                return shard, shard_stats, shard_unchanged, True, sorted(shard_drop_scales), shard_promoted, shard_kept_fp8
 
         entries = [
             (
                 n,
-                torch.bfloat16 if n in shard_fp8_scales else SAFE_TO_TORCH[src_header[n]["dtype"]],
+                torch.bfloat16 if (not eff_keep_fp8 and n in shard_fp8_scales) else SAFE_TO_TORCH[src_header[n]["dtype"]],
                 list(src_header[n]["shape"]),
             )
             for n in out_names
@@ -848,6 +1141,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
         partial = dst_release / (shard + ".partial")
         shard_stats = {}
         shard_unchanged = 0
+        pending_fp8_tensors: dict[str, torch.Tensor] = {}
         writer = StreamingWriter(partial, entries, metadata={"format": "pt"})
         try:
             with safe_open(str(src_shard), framework="pt") as f, open(src_shard, "rb") as src_fp:
@@ -858,7 +1152,15 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                         pass
                 try:
                     for n, out_dtype, shape in entries:
-                        if n in by_release_key:
+                        if eff_keep_fp8 and (n in shard_fp8_scales or n in scale_to_weight):
+                            if n not in pending_fp8_tensors:
+                                w_key = n if n in shard_fp8_scales else scale_to_weight[n]
+                                q_f8, s_new, st_info = _compute_fp8_pair(f, w_key)
+                                shard_stats[w_key] = st_info
+                                pending_fp8_tensors[w_key] = q_f8
+                                pending_fp8_tensors[shard_fp8_scales[w_key]] = s_new
+                            writer.write(n, pending_fp8_tensors.pop(n))
+                        elif n in by_release_key:
                             if n in shard_fp8_scales:
                                 t = f.get_tensor(n)
                                 s_t = f.get_tensor(shard_fp8_scales[n])
@@ -911,7 +1213,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
             partial.unlink(missing_ok=True)
             raise
         partial.rename(dst_shard)
-        return shard, shard_stats, shard_unchanged, False, sorted(shard_drop_scales), sorted(shard_fp8_scales)
+        return shard, shard_stats, shard_unchanged, False, sorted(shard_drop_scales), shard_promoted, shard_kept_fp8
 
     edited_list = [s for s in all_shards if s in edited_shards]
     max_workers = max(1, min(int(workers), 16, len(edited_list))) if edited_list else 1
@@ -926,11 +1228,12 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
     else:
         shard_results = [_merge_one_shard(s) for s in edited_list]
 
-    for shard, shard_stats, shard_unchanged, was_resumed, dropped_s, promoted_k in shard_results:
+    for shard, shard_stats, shard_unchanged, was_resumed, dropped_s, promoted_k, kept_k in shard_results:
         edited_stats.update(shard_stats)
         unchanged_count += shard_unchanged
         dropped_scale_keys.update(dropped_s)
         promoted_bf16_keys.extend(promoted_k)
+        kept_fp8_keys.extend(kept_k)
         if was_resumed and verbose:
             print(
                 f"[distill/merge] {shard}: verified existing ({len(shard_stats)} edited tensors bit-exact)",
@@ -1008,6 +1311,8 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
         "unchanged_tensors": unchanged_count,
         "edited_shards": len(edited_shards),
         "total_shards": len(all_shards),
+        "kept_fp8_tensors": len(kept_fp8_keys),
+        "promoted_bf16_tensors": len(promoted_bf16_keys),
         "mean_rel_delta": round(sum(rels) / len(rels), 6) if rels else 0.0,
         "max_rel_delta": round(max(rels), 6) if rels else 0.0,
         "elapsed_s": round(time.time() - t0, 2),
@@ -1021,26 +1326,37 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
         spec_s = " + ".join(
             f"{p.name}*{m}" if isinstance(m, dict) else f"{p.name}*{m:g}" for p, m in adapter_specs
         )
-        print(f"[distill/merge] {dst_release.name}: {len(edited_stats)} attention tensors merged in single fp64 "
-              f"rounding ({spec_s}; {unchanged_count} untouched; mean_rel={summary['mean_rel_delta']:.5f}, "
+        mode_s = f"native block-FP8 ({len(kept_fp8_keys)} tensors)" if kept_fp8_keys else "single fp64 rounding"
+        print(f"[distill/merge] {dst_release.name}: {len(edited_stats)} attention tensors merged in {mode_s} "
+              f"({spec_s}; {unchanged_count} untouched; mean_rel={summary['mean_rel_delta']:.5f}, "
               f"max_rel={summary['max_rel_delta']:.5f}) in {summary['elapsed_s']:.1f}s", flush=True)
+        if promoted_bf16_keys:
+            print(
+                f"[distill/merge] WARNING: promoted {len(promoted_bf16_keys)} FP8 attention tensors to BF16 "
+                f"and added them to quantization_config.ignored_layers (fused FP8 attention kernels that "
+                f"ignore ignored_layers may fail; train with --fp8-qat to keep native FP8).",
+                flush=True,
+            )
     return summary
 
 
 def merge_adapter_to_release(adapter_path: Path, src_release: Path, dst_release: Path,
                              mult: float | dict[str, float] = 1.0, write_manifest: bool = True,
                              verbose: bool = True, resume: bool = False,
-                             workers: int | None = None, symlink_untouched: bool = False) -> dict:
+                             workers: int | None = None, symlink_untouched: bool = False,
+                             keep_fp8: bool | None = None) -> dict:
     """Single-adapter convenience wrapper around `merge_adapters_to_release`."""
     return merge_adapters_to_release([(adapter_path, mult)], src_release, dst_release,
                                      write_manifest=write_manifest, verbose=verbose, resume=resume,
-                                     workers=workers, symlink_untouched=symlink_untouched)
+                                     workers=workers, symlink_untouched=symlink_untouched,
+                                     keep_fp8=keep_fp8)
 
 
 @contextlib.contextmanager
 def fast_merge_context(adapter_specs: list[tuple[Path, float | dict[str, float]]],
                        src_release: Path, *, tmp_dir: Path | None = None,
-                       verbose: bool = True, workers: int | None = None):
+                       verbose: bool = True, workers: int | None = None,
+                       keep_fp8: bool | None = None):
     """Merge only edited attention shards in `fp64` into a temporary directory while
     symlinking untouched shards from `src_release`, cleaning up on exit.
 
@@ -1098,6 +1414,7 @@ def fast_merge_context(adapter_specs: list[tuple[Path, float | dict[str, float]]
         info = merge_adapters_to_release(
             adapter_specs, src_release, dst,
             write_manifest=False, verbose=verbose, workers=workers, symlink_untouched=True,
+            keep_fp8=keep_fp8,
         )
         yield dst, info
     finally:

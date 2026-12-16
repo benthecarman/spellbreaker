@@ -594,3 +594,149 @@ def test_deepseek_v41_gradient_checkpointing_and_fp8_engram_parity(tmp_path):
     assert "layers.0.attn.fused_wqa_wkv" in variants
     assert "language_model.model.layers.0.attn.fused_wqa_wkv" in variants
     assert "language_model.layers.0.attn.wq_a" in variants
+
+
+def test_quantize_block_fp8_ue8m0_and_float32_and_non_divisible():
+    torch.manual_seed(0)
+    # 1. UE8M0 32x32 including non-divisible shape (45 x 70) + round-trip idempotence
+    w = torch.randn(45, 70) * 0.1
+    q1, s1, dq1 = targets.quantize_block_fp8(w, block_size=(32, 32), scale_fmt="ue8m0", scale_dtype=torch.uint8)
+    assert q1.dtype == torch.float8_e4m3fn and q1.shape == (45, 70)
+    assert s1.dtype == torch.uint8 and s1.shape == (2, 3)
+    # Re-quantizing an already-quantized UE8M0 FP8 tensor must be bit-exact!
+    q2, s2, dq2 = targets.quantize_block_fp8(dq1, block_size=(32, 32), scale_fmt="ue8m0", scale_dtype=torch.uint8)
+    assert targets._tensor_equal_exact(q1, q2)
+    assert targets._tensor_equal_exact(s1, s2)
+    assert torch.equal(dq1, dq2)
+    # Dequantized fp64 helper matches dq1 bit-for-bit
+    dq_ref = targets._dequant_fp8_to_f64(q1, s1, (32, 32)).to(torch.float32)
+    assert torch.equal(dq_ref, dq1)
+
+    # 2. Float32 block scales (e.g. 128x128)
+    w_big = torch.randn(140, 260) * 0.05
+    qf, sf, dqf = targets.quantize_block_fp8(w_big, block_size=(128, 128), scale_fmt="float32", scale_dtype=torch.float32)
+    assert qf.dtype == torch.float8_e4m3fn and qf.shape == (140, 260)
+    assert sf.dtype == torch.float32 and sf.shape == (2, 3)
+    dqf_ref = targets._dequant_fp8_to_f64(qf, sf, (128, 128)).to(torch.float32)
+    assert torch.allclose(dqf_ref, dqf, atol=1e-7)
+
+
+def test_deepseek_v41_fp8_ste_qat_bit_exact_native_merge_and_warning(tmp_path, capsys):
+    src = tmp_path / "base"
+    _build_synthetic_dsv41_checkpoint(src)
+
+    # 1. detect_fp8_attention_spec detects 32x32 ue8m0 FP8 attention on DeepSeek-V4.1
+    spec = targets.detect_fp8_attention_spec(src)
+    assert spec == {"block_size": (32, 32), "scale_fmt": "ue8m0"}
+
+    # 2. Warm-start + FP8-STE QAT forward/backward + bit-exact parity with native FP8 merge
+    torch.manual_seed(7)
+    model = dsv41.load_quantized_for_training(str(src), dtype=torch.bfloat16)
+    wrapped = targets.attach_attention_lora(model, r=4, alpha=8.0, exclude_gate=True, fp8_qat=spec)
+    for m in wrapped.values():
+        torch.nn.init.normal_(m.lora_B, std=0.05)
+
+    input_ids = torch.tensor([[1, 5, 12, 7, 3, 9, 2, 4]], dtype=torch.long)
+    qat_logits = model(input_ids=input_ids).logits
+    assert torch.isfinite(qat_logits).all()
+    qat_logits.float().pow(2).mean().backward()
+    for name, m in wrapped.items():
+        assert m.lora_A.grad is not None and torch.isfinite(m.lora_A.grad).all(), name
+        assert m.lora_B.grad is not None and torch.isfinite(m.lora_B.grad).all(), name
+
+    qat_adapter = tmp_path / "qat_adapter.pt"
+    st = targets.save_adapter(wrapped, qat_adapter)
+    assert st["fp8_qat"] == {"block_size": [32, 32], "scale_fmt": "ue8m0"}
+    assert st["fp8_changed_frac"] > 0.0
+
+    # Verify load_adapter_into_lora warm-starts a fresh LoRA with identical QAT forward logits
+    model2 = dsv41.load_quantized_for_training(str(src), dtype=torch.bfloat16)
+    wrapped2 = targets.attach_attention_lora(model2, r=4, alpha=16.0, exclude_gate=True, fp8_qat=spec)
+    assert targets.load_adapter_into_lora(wrapped2, qat_adapter) == len(wrapped)
+    with torch.no_grad():
+        warm_logits = model2(input_ids=input_ids).logits
+    assert torch.equal(warm_logits, qat_logits)
+
+    # 3. Auto native FP8 merge (`keep_fp8=None` picks up `fp8_qat` metadata!)
+    merged_fp8 = tmp_path / "merged_fp8"
+    summary = targets.merge_adapter_to_release(qat_adapter, src, merged_fp8, workers=2)
+    assert summary["kept_fp8_tensors"] == 8
+    assert summary["promoted_bf16_tensors"] == 0
+    # config.json and model.safetensors.index.json remain completely untouched (zero ignored_layers!)
+    assert json.loads((merged_fp8 / "config.json").read_text()) == json.loads((src / "config.json").read_text())
+    assert json.loads((merged_fp8 / "model.safetensors.index.json").read_text()) == json.loads(
+        (src / "model.safetensors.index.json").read_text()
+    )
+    with safe_open(str(merged_fp8 / "model-00002-of-00003.safetensors"), framework="pt") as fm:
+        assert fm.get_tensor("layers.0.attn.wq_a.weight").dtype == torch.float8_e4m3fn
+        assert "layers.0.attn.wq_a.scale" in fm.keys()
+
+    # Reloading the merged native-FP8 checkpoint produces BIT-IDENTICAL logits to the QAT forward pass!
+    reloaded = dsv41.load_quantized_for_training(str(merged_fp8), dtype=torch.bfloat16)
+    with torch.no_grad():
+        reloaded_logits = reloaded(input_ids=input_ids).logits
+    assert torch.equal(reloaded_logits, qat_logits)
+
+    # Resume=True verifies native FP8 weight + scale bit-exact without rewriting
+    summary_res = targets.merge_adapter_to_release(qat_adapter, src, merged_fp8, resume=True, workers=2)
+    assert summary_res["kept_fp8_tensors"] == 8
+
+    # 4. Non-FP8-QAT BF16 promotion emits a clear serving-kernel warning
+    capsys.readouterr()
+    merged_bf16 = tmp_path / "merged_bf16"
+    targets.merge_adapter_to_release(qat_adapter, src, merged_bf16, keep_fp8=False, workers=2)
+    out = capsys.readouterr().out
+    assert "WARNING: promoted 8 FP8 attention tensors to BF16" in out
+    assert "--fp8-qat" in out
+
+
+def test_train_and_merge_cli_fp8_qat_flags(tmp_path, monkeypatch):
+    import argparse
+    from spellbreaker.distill import run as distill_run, train as train_mod
+
+    seen_train: dict = {}
+
+    def _fake_train(model, dataset, out_dir, **kw):
+        seen_train["fp8_qat"] = kw.get("fp8_qat")
+        seen_train["init_adapter"] = kw.get("init_adapter")
+        return {"final_adapter": str(out_dir / "ad.pt")}
+
+    monkeypatch.setattr(train_mod, "train_zerosft_ipo", _fake_train)
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    distill_run.add_agent_parsers(sub)
+
+    args = parser.parse_args([
+        "train", "/models/dsv41",
+        "--dataset", str(tmp_path / "ds.json"),
+        "--out", str(tmp_path / "out"),
+        "--fp8-qat",
+        "--init-adapter", str(tmp_path / "bf16.pt"),
+    ])
+    distill_run.cmd_train(args)
+    assert seen_train == {"fp8_qat": "on", "init_adapter": tmp_path / "bf16.pt"}
+
+    args_auto = parser.parse_args([
+        "train", "/models/dsv41",
+        "--dataset", str(tmp_path / "ds.json"),
+        "--out", str(tmp_path / "out2"),
+        "--fp8-qat", "auto",
+    ])
+    distill_run.cmd_train(args_auto)
+    assert seen_train["fp8_qat"] == "auto"
+
+    seen_merge: dict = {}
+
+    def _fake_merge(specs, src, dst, **kw):
+        seen_merge["keep_fp8"] = kw.get("keep_fp8")
+        return {"edited_tensors": 1, "max_rel_delta": 0.01}
+
+    monkeypatch.setattr(targets, "merge_adapters_to_release", _fake_merge)
+    m_args = parser.parse_args([
+        "merge", str(tmp_path / "ad.pt"),
+        "--onto", str(tmp_path / "rel"),
+        "--out", str(tmp_path / "dst"),
+        "--keep-fp8",
+    ])
+    distill_run.cmd_merge(m_args)
+    assert seen_merge["keep_fp8"] is True
