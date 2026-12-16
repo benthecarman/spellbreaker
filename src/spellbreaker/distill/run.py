@@ -218,7 +218,7 @@ def cmd_qualify(args: argparse.Namespace, *, server_launcher=None) -> None:
         run_gpqa=args.gpqa,
         gpqa_effort=args.gpqa_effort,
         gpqa_limit=args.gpqa_limit,
-        run_simpleqa=args.simpleqa,
+        run_simpleqa=(args.simpleqa or args.frontier),
         simpleqa_limit=(args.simpleqa_limit or None),
         simpleqa_judge=args.simpleqa_judge,
         run_ruler=args.ruler,
@@ -243,6 +243,20 @@ def cmd_qualify(args: argparse.Namespace, *, server_launcher=None) -> None:
         run_coding=args.coding,
         coding_effort=args.coding_effort,
         coding_limit=args.coding_limit,
+        run_livecodebench=(args.livecodebench or args.frontier),
+        livecodebench_release=args.livecodebench_release,
+        livecodebench_difficulty=args.livecodebench_difficulty,
+        livecodebench_limit=(args.livecodebench_limit or None),
+        livecodebench_effort=args.livecodebench_effort,
+        run_aime=(args.aime or args.frontier),
+        aime_years=tuple(y.strip() for y in args.aime_years.split(",") if y.strip()),
+        aime_samples=args.aime_samples,
+        aime_limit=(args.aime_limit or None),
+        aime_effort=args.aime_effort,
+        run_supergpqa=(args.supergpqa or args.frontier),
+        supergpqa_limit=(args.supergpqa_limit or None),
+        supergpqa_difficulty=args.supergpqa_difficulty,
+        supergpqa_effort=args.supergpqa_effort,
         run_multilingual=args.multilingual,
         multilingual_langs=(
             tuple(s.strip() for s in args.multilingual_langs.split(",") if s.strip())
@@ -673,6 +687,31 @@ def add_agent_parsers(commands) -> None:
                    help="also run HumanEval+ executable Python coding benchmark (164 tasks, EvalPlus tests)")
     q.add_argument("--coding-effort", help="reasoning effort for --coding (default: primary eval effort)")
     q.add_argument("--coding-limit", type=int, help="optional cap on HumanEval+ tasks")
+    q.add_argument("--frontier", action="store_true",
+                   help="enable frontier capability tier (--livecodebench --aime --supergpqa --simpleqa)")
+    q.add_argument("--livecodebench", action="store_true",
+                   help="also run LiveCodeBench competitive Python coding benchmark (code_generation_lite)")
+    q.add_argument("--livecodebench-release", default="v6",
+                   help="LiveCodeBench release split (v1..v6, default v6: 175 problems)")
+    q.add_argument("--livecodebench-difficulty",
+                   help="optional LiveCodeBench difficulty filter (easy, medium, hard, or comma-separated)")
+    q.add_argument("--livecodebench-limit", type=int, help="optional cap on LiveCodeBench problems")
+    q.add_argument("--livecodebench-effort", help="reasoning effort for --livecodebench (default: high)")
+    q.add_argument("--aime", action="store_true",
+                   help="also run AIME competition math benchmark (avg@k, maj@k, pass@k)")
+    q.add_argument("--aime-years", default="2025,2026",
+                   help="comma-separated AIME years from 2024,2025,2026 (default 2025,2026)")
+    q.add_argument("--aime-samples", type=int, default=4,
+                   help="independent rollouts per AIME problem (default 4)")
+    q.add_argument("--aime-limit", type=int, help="optional cap on number of AIME problems")
+    q.add_argument("--aime-effort", help="reasoning effort for --aime (default: max/high)")
+    q.add_argument("--supergpqa", action="store_true",
+                   help="also run SuperGPQA graduate 10-choice MCQ benchmark (stratified across 13 disciplines)")
+    q.add_argument("--supergpqa-limit", type=int, default=300,
+                   help="stratified SuperGPQA question count (default 300; 0 for all 26,529)")
+    q.add_argument("--supergpqa-difficulty",
+                   help="optional SuperGPQA difficulty filter (easy, medium, hard)")
+    q.add_argument("--supergpqa-effort", help="reasoning effort for --supergpqa (default: max/high)")
     q.add_argument("--multilingual", action="store_true",
                    help="also run MGSM multilingual math reasoning & script fidelity benchmark")
     q.add_argument("--multilingual-langs", default="zh,ja,es,ru",

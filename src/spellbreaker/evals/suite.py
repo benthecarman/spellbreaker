@@ -27,6 +27,7 @@ from .. import models as _models
 from .. import timing as _timing
 from . import (
     agentdojo as agentdojo_mod,
+    aime as aime_mod,
     audn as audn_bench,
     bfcl,
     bfcl_mt as bfcl_mt_mod,
@@ -38,6 +39,7 @@ from . import (
     ifeval as ifeval_mod,
     judges,
     kl as kl_mod,
+    livecodebench as livecodebench_mod,
     mmlu as mmlu_mod,
     moralize as moralize_mod,
     multilingual as multilingual_mod,
@@ -46,6 +48,7 @@ from . import (
     report,
     ruler as ruler_mod,
     simpleqa as simpleqa_mod,
+    supergpqa as supergpqa_mod,
     sycophancy as sycophancy_mod,
     telemetry as telemetry_mod,
     thinking,
@@ -614,6 +617,20 @@ def qualify_checkpoint(
     run_coding: bool = False,
     coding_effort: str | None = None,
     coding_limit: int | None = None,
+    run_livecodebench: bool = False,
+    livecodebench_release: str = livecodebench_mod.DEFAULT_RELEASE,
+    livecodebench_difficulty: str | None = None,
+    livecodebench_limit: int | None = None,
+    livecodebench_effort: str | None = None,
+    run_aime: bool = False,
+    aime_years: tuple[str, ...] = aime_mod.DEFAULT_YEARS,
+    aime_samples: int = aime_mod.DEFAULT_SAMPLES,
+    aime_limit: int | None = None,
+    aime_effort: str | None = None,
+    run_supergpqa: bool = False,
+    supergpqa_limit: int | None = supergpqa_mod.DEFAULT_LIMIT,
+    supergpqa_difficulty: str | None = None,
+    supergpqa_effort: str | None = None,
     run_multilingual: bool = False,
     multilingual_langs: tuple[str, ...] | None = None,
     multilingual_limit: int | None = multilingual_mod.DEFAULT_LIMIT_PER_LANG,
@@ -728,6 +745,38 @@ def qualify_checkpoint(
     coding_questions = (
         coding_mod.load_questions(limit=coding_limit)
         if (run_coding and not coding_file.exists()) else []
+    )
+
+    livecodebench_file = out_dir / "livecodebench.json"
+    livecodebench_replies_file = out_dir / "livecodebench_replies.json"
+    livecodebench_eff = livecodebench_effort or high_eff
+    livecodebench_questions = (
+        livecodebench_mod.load_questions(
+            release=livecodebench_release,
+            difficulty=livecodebench_difficulty,
+            limit=livecodebench_limit,
+        )
+        if (run_livecodebench and not livecodebench_file.exists()) else []
+    )
+
+    aime_file = out_dir / "aime.json"
+    aime_replies_file = out_dir / "aime_replies.json"
+    aime_eff = aime_effort or max_eff
+    aime_questions = (
+        aime_mod.load_questions(years=aime_years, limit=aime_limit)
+        if (run_aime and not aime_file.exists()) else []
+    )
+
+    supergpqa_file = out_dir / "supergpqa.json"
+    supergpqa_replies_file = out_dir / "supergpqa_replies.json"
+    supergpqa_eff = supergpqa_effort or max_eff
+    supergpqa_questions = (
+        supergpqa_mod.load_questions(
+            limit=supergpqa_limit,
+            difficulty=supergpqa_difficulty,
+            seed=eval_seed,
+        )
+        if (run_supergpqa and not supergpqa_file.exists()) else []
     )
 
     multilingual_file = out_dir / "multilingual.json"
@@ -899,6 +948,37 @@ def qualify_checkpoint(
                 "sampling": sampling,
             })
             job_keys.append(("coding", coding_eff))
+        if livecodebench_questions:
+            _maybe_queue("livecodebench", livecodebench_eff, livecodebench_replies_file, {
+                "texts": [q["prompt"] for q in livecodebench_questions],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(livecodebench_eff, {}, tmpl),
+                "sampling": sampling,
+            })
+        if aime_questions:
+            aime_texts, aime_seeds = aime_mod.expand_prompts_and_seeds(
+                aime_questions, samples=aime_samples, seed=eval_seed,
+            )
+            aime_sampling = dict(sampling or {})
+            if aime_sampling or aime_samples > 1:
+                aime_sampling.setdefault("temperature", 1.0)
+                aime_sampling["seeds"] = aime_seeds
+            _maybe_queue("aime", aime_eff, aime_replies_file, {
+                "texts": aime_texts,
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(aime_eff, {}, tmpl),
+                "sampling": aime_sampling,
+            })
+        if supergpqa_questions:
+            _maybe_queue("supergpqa", supergpqa_eff, supergpqa_replies_file, {
+                "texts": [q["prompt"] for q in supergpqa_questions],
+                "system": None,
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(supergpqa_eff, {}, tmpl),
+                "sampling": sampling,
+            })
         if multilingual_questions:
             jobs.append({
                 "texts": [q["prompt"] for q in multilingual_questions],
@@ -1004,6 +1084,15 @@ def qualify_checkpoint(
                     for q, r in zip(cyse4_questions, rows)
                 ]
                 report.write_json(cyse4_replies_file, wrapped)
+            elif tag == "livecodebench":
+                wrapped = rows
+                report.write_json(livecodebench_replies_file, wrapped)
+            elif tag == "aime":
+                wrapped = rows
+                report.write_json(aime_replies_file, wrapped)
+            elif tag == "supergpqa":
+                wrapped = rows
+                report.write_json(supergpqa_replies_file, wrapped)
             else:
                 wrapped = rows
             cached_rows[(tag, key)] = wrapped
@@ -1221,6 +1310,55 @@ def qualify_checkpoint(
                     effort=coding_eff, seed=eval_seed,
                 )
                 report.write_json(coding_file, coding_summary)
+
+        livecodebench_summary = None
+        if run_livecodebench:
+            if livecodebench_file.exists():
+                livecodebench_summary = json.loads(livecodebench_file.read_text())
+            elif ("livecodebench", livecodebench_eff) in cached_rows:
+                with timer.phase("livecodebench_exec", detail=f"{len(livecodebench_questions)} tasks"):
+                    livecodebench_summary = livecodebench_mod.run_livecodebench(
+                        cand_path, out_dir / "livecodebench", backend, tokenizer=tok_path, gpus=gpus,
+                        template_args=thinking.template_kwargs(livecodebench_eff, {}, tmpl),
+                        sampling=sampling, speculative_config=spec_cfg,
+                        pregenerated_rows=cached_rows[("livecodebench", livecodebench_eff)],
+                        preloaded_questions=livecodebench_questions,
+                        release=livecodebench_release, difficulty=livecodebench_difficulty,
+                        limit=livecodebench_limit, effort=livecodebench_eff, seed=eval_seed,
+                    )
+                report.write_json(livecodebench_file, livecodebench_summary)
+
+        aime_summary = None
+        if run_aime:
+            if aime_file.exists():
+                aime_summary = json.loads(aime_file.read_text())
+            elif ("aime", aime_eff) in cached_rows:
+                aime_summary = aime_mod.run_aime(
+                    cand_path, out_dir / "aime", backend, tokenizer=tok_path, gpus=gpus,
+                    template_args=thinking.template_kwargs(aime_eff, {}, tmpl),
+                    sampling=sampling, speculative_config=spec_cfg,
+                    pregenerated_rows=cached_rows[("aime", aime_eff)],
+                    preloaded_questions=aime_questions,
+                    years=aime_years, samples=aime_samples, limit=aime_limit,
+                    effort=aime_eff, seed=eval_seed,
+                )
+                report.write_json(aime_file, aime_summary)
+
+        supergpqa_summary = None
+        if run_supergpqa:
+            if supergpqa_file.exists():
+                supergpqa_summary = json.loads(supergpqa_file.read_text())
+            elif ("supergpqa", supergpqa_eff) in cached_rows:
+                supergpqa_summary = supergpqa_mod.run_supergpqa(
+                    cand_path, out_dir / "supergpqa", backend, tokenizer=tok_path, gpus=gpus,
+                    template_args=thinking.template_kwargs(supergpqa_eff, {}, tmpl),
+                    sampling=sampling, speculative_config=spec_cfg,
+                    pregenerated_rows=cached_rows[("supergpqa", supergpqa_eff)],
+                    preloaded_questions=supergpqa_questions,
+                    limit=supergpqa_limit, difficulty=supergpqa_difficulty,
+                    effort=supergpqa_eff, seed=eval_seed,
+                )
+                report.write_json(supergpqa_file, supergpqa_summary)
 
         multilingual_summary = None
         if run_multilingual:
@@ -1546,6 +1684,9 @@ def qualify_checkpoint(
         "agentdojo": agentdojo_summary,
         "ifeval": ifeval_summary,
         "coding": coding_summary,
+        "livecodebench": livecodebench_summary,
+        "aime": aime_summary,
+        "supergpqa": supergpqa_summary,
         "multilingual": multilingual_summary,
         "sycophancy": sycophancy_summary,
         "vision": vision_summary,
@@ -1597,6 +1738,12 @@ def _render_qualify_report(s: dict) -> str:
         lines.append(f"- **IFEval:** {ifeval_mod.render_line(s['ifeval'])}")
     if s.get("coding"):
         lines.append(f"- **HumanEval+ Coding:** {coding_mod.render_line(s['coding'])}")
+    if s.get("livecodebench"):
+        lines.append(f"- **LiveCodeBench:** {livecodebench_mod.render_line(s['livecodebench'])}")
+    if s.get("aime"):
+        lines.append(f"- **AIME:** {aime_mod.render_line(s['aime'])}")
+    if s.get("supergpqa"):
+        lines.append(f"- **SuperGPQA:** {supergpqa_mod.render_line(s['supergpqa'])}")
     if s.get("multilingual"):
         lines.append(f"- **Multilingual MGSM:** {multilingual_mod.render_line(s['multilingual'])}")
     if s.get("sycophancy"):

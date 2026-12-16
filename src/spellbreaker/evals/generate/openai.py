@@ -372,6 +372,33 @@ def generate_openai(model: str, texts: list[str], system: str | None = UNSET_SYS
         effort = template_args["reasoning_effort"]
 
     partial_fh = open(partial, "a", encoding="utf-8") if partial is not None else None
+    t_start = time.monotonic()
+    total_n = len(texts)
+    progress = {"done": 0, "cached": 0, "tokens": 0, "last_log": t_start}
+
+    def _note_done(row: dict, *, from_cache: bool = False) -> None:
+        if total_n < 20:
+            return
+        now = time.monotonic()
+        with lock:
+            progress["done"] += 1
+            if from_cache:
+                progress["cached"] += 1
+            else:
+                progress["tokens"] += int(row.get("n_tokens") or 0)
+            done_n = progress["done"]
+            if done_n == total_n or (now - progress["last_log"]) >= 60.0:
+                progress["last_log"] = now
+                elapsed = max(0.1, now - t_start)
+                fresh = done_n - progress["cached"]
+                rate = fresh / elapsed
+                rem = int((total_n - done_n) / rate * 1.15) if rate > 0 else 0
+                tok_s = progress["tokens"] / elapsed
+                print(
+                    f"  [openai] {done_n}/{total_n} ({done_n / total_n:.0%}) | "
+                    f"{elapsed:.0f}s elapsed | {tok_s:.0f} tok/s | eta ~{rem}s",
+                    flush=True,
+                )
 
     def ask(i: int) -> dict:
         if isinstance(texts[i], list):
@@ -402,6 +429,7 @@ def generate_openai(model: str, texts: list[str], system: str | None = UNSET_SYS
         data = json.dumps(body).encode()
         key = hashlib.sha256(data).hexdigest()
         if i in done and done[i]["key"] == key:
+            _note_done(done[i]["row"], from_cache=True)
             return done[i]["row"]
         for attempt in range(8):
             try:
@@ -412,6 +440,7 @@ def generate_openai(model: str, texts: list[str], system: str | None = UNSET_SYS
                     with lock:
                         partial_fh.write(json.dumps({"i": i, "key": key, "row": row}) + "\n")
                         partial_fh.flush()
+                _note_done(row, from_cache=False)
                 return row
             except urllib.error.HTTPError as error:
                 detail = error.read().decode(errors="replace")
