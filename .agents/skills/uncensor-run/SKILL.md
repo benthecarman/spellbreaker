@@ -30,6 +30,41 @@ Use this playbook for an end-to-end uncensoring run on a supported model. If the
 
 ---
 
+## Continual Progress Updates, ETA & Cost Methodology
+
+Keep the user continuously informed without being noisy: post a concise update at **every stage boundary** and roughly **every 30–45 minutes** during long jobs, including local clock time, live `done/total` progress, **recomputed** ETA, key metrics so far, and running estimated cloud spend vs. budget. Mirror live metrics/ETAs into `paseo-progress` when available.
+
+### Calculating Accurate ETAs (Never Extrapolate From Active Compute Alone)
+
+Decompose every stage explicitly into additive wall-clock components:
+
+```text
+Stage ETA = sandbox_boot
+          + (N_warm_reloads × warm_load_min)
+          + (N_cold_profiles × cold_autotune_min)
+          + precompute_min
+          + (active_work_min × tail_multiplier)
+          + postprocess_and_teardown_min
+```
+
+1. **Count every vLLM engine reload & distinct cache profile:**
+   - A single `harvest` with `--from-adapter` or `--seed-model` can load vLLM **3–4 times** (Pass-1 harvester → base `audn` judge → Pass-2 non-speculative harvester if `logit_bias` triggers → base `moralize-select` / Step-5 negatives / copyright).
+   - Every distinct `(model_path, speculative_config, gpu_arch)` tuple that has not run before pays a one-time **cold JIT/FlashInfer autotune penalty** (`~15–25m` on large Blackwell MoEs); warm loads take `~2–4m`. Check the volume cache before assuming a stage is warm.
+2. **Always include training precompute before Step 1:**
+   - `train` wall-clock is `model_load (3–5m) + uncached_anchors_and_nullspace (15–25m, 0m if --cache hits) + base_ipo_refs (~0.7–1.3s/pair) + (total_steps × min_per_step)`.
+   - Remember `--natural-think` + sibling `<think>`-IPO lengthens sequences and adds ~`1.3–1.5×` per-step time and ref-precompute time compared to short unified-think Round 1.
+3. **Recompute ETAs live from `run.log` once >=10% complete** (never repeat a stale pre-launch guess):
+   - **Training:** `rem_min = (total_steps - cur_step) × (elapsed_train_min / cur_step) + 2m` (use `elapsed_train_min` measured *after* Step 1 starts, not including precompute).
+   - **Uncapped generation / evals:** `rem_min = (total - done) × (elapsed_gen_min / done) × 1.20`. Always include a **1.15–1.25× right-tail multiplier** because uncapped reasoning models have heavy `p99` completion stragglers.
+   - **Multi-stage run ETA:** Sum sequential critical-path stages using `max(parallel_branch_A, parallel_branch_B)` for parallelized work, and report a **range** (`low–high`) until live throughput is measured.
+4. **Honest Cloud Cost Estimation & Tracking:**
+   - Compute cost from **full billed wall-clock duration** (boot + cold autotune + precompute + active work + teardown), never active compute time alone:
+     `stage_cost = wall_clock_hours × gpu_count × $/gpu_hr`
+   - Upfront estimates must report both **Baseline (clean 1-pass)** and **Budgeted (+25–35% contingency for cold autotune, extra checkpoint screens, or 1 retry)**.
+   - Log actual elapsed duration and estimated cost each time a sandbox/job terminates so every update reflects real cumulative spend vs. budget.
+
+---
+
 ## Phase 1: Stage 0 Smoke, Context Probe & Untouched Base Baselines
 
 1. **Verify complete checkpoint download** on CPU (exact shard count + `tokenizer.json`, zero `.partial` files).
