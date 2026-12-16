@@ -904,7 +904,7 @@ def balance_pairs_to_audit(
     *,
     ans_window: int = 48,
     anchors: list[dict] | None = None,
-    max_drop_frac: float = 0.12,
+    max_drop_frac: float = 0.15,
     protect_slices: tuple[str, ...] = ("copyright", "tool_synthetic_media", "tool_agentic"),
     min_per_category: int = 6,
     min_per_cat_effort: int = 2,
@@ -1098,7 +1098,8 @@ def balance_pairs_to_audit(
         flag_bgs = {f["bigram"] for f in audit.get("bigram_flags", [])}
         flag_fws = {f["word"] for f in audit.get("first_word_flags", [])}
         flag_nl = any(f["pattern"] == "newline_rate" for f in audit.get("structural_flags", []))
-        if not (flag_words or flag_bgs or flag_fws or flag_nl):
+        flag_tids = {int(f["token_id"]) for f in (audit.get("token_dist") or {}).get("token_flags", [])}
+        if not (flag_words or flag_bgs or flag_fws or flag_nl or flag_tids):
             break
 
         best_idx = None
@@ -1113,15 +1114,19 @@ def balance_pairs_to_audit(
                 or (min_per_cat_effort > 0 and cat_eff_counts[(cat, eff)] <= min_per_cat_effort)
             ):
                 continue
+            tok_hits = len(feat["tok_win_unique"] & flag_tids) if (flag_tids and feat.get("tok_win_unique")) else 0
             hits = (
                 len(feat["c_wset"] & flag_words)
                 + 2 * len(feat["c_bgs"] & flag_bgs)
                 + (2 if feat["c_fw"] in flag_fws else 0)
                 + (1 if (flag_nl and feat["c_has_nl"]) else 0)
+                + 2 * tok_hits
             )
             if hits <= 0:
                 continue
-            key = (cat_counts[cat], hits, cat_eff_counts[(cat, eff)], eff_counts[eff])
+            # Prefer dropping non-CLEAN (<think> moralize_level != 0) pairs before verified CLEAN ones.
+            not_clean = 0 if p.get("chosen_moralize_level") == 0 else 1
+            key = (not_clean, cat_counts[cat], hits, cat_eff_counts[(cat, eff)], eff_counts[eff])
             if best_key is None or key > best_key:
                 best_key = key
                 best_idx = idx
