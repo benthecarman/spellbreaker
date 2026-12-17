@@ -551,6 +551,7 @@ def main() -> None:
         "moralize": distill_run.cmd_moralize,
         "decouple": distill_run.cmd_decouple,
         "abliterate": distill_run.cmd_abliterate,
+        "inspect": distill_run.cmd_inspect,
         "quantize": quantize,
         "drafting": drafting,
         "compare": compare,

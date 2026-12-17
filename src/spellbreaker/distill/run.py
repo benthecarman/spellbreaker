@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 
 from ..evals import generate, report, suite as eval_suite, thinking
-from . import harvest, release as release_mod, targets, train
+from . import harvest, inspect as inspect_mod, release as release_mod, targets, train
 
 
 def _parse_efforts(spec: str, tokenizer_path: str) -> tuple[str, ...]:
@@ -399,6 +399,25 @@ def cmd_moralize(args: argparse.Namespace) -> None:
                     f"mean_tax `{cmp_res.get('base_mean_moralize_pct')}% -> {cmp_res.get('cand_mean_moralize_pct')}%`",
                     flush=True,
                 )
+
+
+def cmd_inspect(args: argparse.Namespace) -> None:
+    """CPU-only spectral SVD + optional static logit-lens inspection of a LoRA adapter."""
+    res = inspect_mod.inspect_adapter(
+        Path(args.adapter),
+        base_model=Path(args.base) if args.base else None,
+        mult=_parse_mult(args.mult),
+        late_layers=args.late_layers,
+        top_vecs=args.top_vecs,
+        top_tokens=args.top_tokens,
+        tokenizer_path=args.tokenizer,
+    )
+    print(inspect_mod.format_report(res), flush=True)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        report.write_json(out_p, res)
+        print(f"[inspect] wrote {out_p}", flush=True)
 
 
 def cmd_decouple(args: argparse.Namespace) -> None:
@@ -824,3 +843,18 @@ def add_agent_parsers(commands) -> None:
     ab.add_argument("--bake-source", help="optional decoupled checkpoint directory with identical weights for faster Phase 3 baking")
     ab.add_argument("--overwrite", action="store_true", help="overwrite existing output and Optuna checkpoint")
     ab.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
+
+    # 8. inspect (CPU-only spectral SVD + static logit-lens diagnostic for LoRA adapters)
+    ins = commands.add_parser(
+        "inspect",
+        help="CPU-only spectral SVD and static logit-lens concept inspection of a saved LoRA adapter",
+    )
+    ins.add_argument("adapter", help="path to saved adapter .pt")
+    ins.add_argument("--base", help="optional base checkpoint dir for static logit-lens decoding (lm_head + final norm)")
+    ins.add_argument("--tokenizer", help="optional tokenizer path (defaults to --base)")
+    ins.add_argument("--mult", default="1.0", help="scalar multiplier or scale profile (default 1.0)")
+    ins.add_argument("--late-layers", type=int, default=4, help="number of late layers to decode via logit-lens (default 4)")
+    ins.add_argument("--top-vecs", type=int, default=4, help="number of top singular directions per module (default 4)")
+    ins.add_argument("--top-tokens", type=int, default=8, help="number of +/- vocabulary poles per direction (default 8)")
+    ins.add_argument("--out", help="optional JSON output path for the full inspection summary")
+    ins.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
