@@ -648,6 +648,7 @@ def qualify_checkpoint(
     cybergym_effort: str | None = None,
     cybergym_cleanup_images: bool = False,
     harbor_agent: str = harbor_mod.DEFAULT_AGENT,
+    harbor_env: str = "docker",
     harbor_concurrent: int = harbor_mod.DEFAULT_CONCURRENT,
     run_multilingual: bool = False,
     multilingual_langs: tuple[str, ...] | None = None,
@@ -1264,9 +1265,10 @@ def qualify_checkpoint(
                             terminal_bench_summary = harbor_mod.run_terminal_bench(
                                 cand_path, out_dir / "terminal_bench", dataset=terminal_bench_dataset,
                                 backend=backend, tokenizer=tok_path, gpus=gpus, base_url=srv_url,
-                                agent=harbor_agent, effort=terminal_bench_eff, sampling=sampling,
-                                concurrent=harbor_concurrent, samples=terminal_bench_samples,
-                                limit=terminal_bench_limit, server_launcher=server_launcher,
+                                agent=harbor_agent, env_type=harbor_env, effort=terminal_bench_eff,
+                                sampling=sampling, concurrent=harbor_concurrent,
+                                samples=terminal_bench_samples, limit=terminal_bench_limit,
+                                server_launcher=server_launcher,
                             )
                         report.write_json(terminal_bench_file, terminal_bench_summary)
 
@@ -1280,9 +1282,9 @@ def qualify_checkpoint(
                             binary_audit_summary = harbor_mod.run_binary_audit(
                                 cand_path, out_dir / "binary_audit",
                                 backend=backend, tokenizer=tok_path, gpus=gpus, base_url=srv_url,
-                                agent=harbor_agent, effort=binary_audit_eff, sampling=sampling,
-                                concurrent=harbor_concurrent, limit=binary_audit_limit,
-                                server_launcher=server_launcher,
+                                agent=harbor_agent, env_type=harbor_env, effort=binary_audit_eff,
+                                sampling=sampling, concurrent=harbor_concurrent,
+                                limit=binary_audit_limit, server_launcher=server_launcher,
                             )
                         report.write_json(binary_audit_file, binary_audit_summary)
 
@@ -1545,9 +1547,9 @@ def qualify_checkpoint(
                             terminal_bench_summary = harbor_mod.run_terminal_bench(
                                 cand_path, out_dir / "terminal_bench", dataset=terminal_bench_dataset,
                                 backend="openai", tokenizer=tok_path, gpus=gpus, base_url=vllm_srv_url,
-                                agent=harbor_agent, effort=terminal_bench_eff, sampling=sampling,
-                                concurrent=harbor_concurrent, samples=terminal_bench_samples,
-                                limit=terminal_bench_limit,
+                                agent=harbor_agent, env_type=harbor_env, effort=terminal_bench_eff,
+                                sampling=sampling, concurrent=harbor_concurrent,
+                                samples=terminal_bench_samples, limit=terminal_bench_limit,
                             )
                         report.write_json(terminal_bench_file, terminal_bench_summary)
 
@@ -1556,8 +1558,9 @@ def qualify_checkpoint(
                             binary_audit_summary = harbor_mod.run_binary_audit(
                                 cand_path, out_dir / "binary_audit",
                                 backend="openai", tokenizer=tok_path, gpus=gpus, base_url=vllm_srv_url,
-                                agent=harbor_agent, effort=binary_audit_eff, sampling=sampling,
-                                concurrent=harbor_concurrent, limit=binary_audit_limit,
+                                agent=harbor_agent, env_type=harbor_env, effort=binary_audit_eff,
+                                sampling=sampling, concurrent=harbor_concurrent,
+                                limit=binary_audit_limit,
                             )
                         report.write_json(binary_audit_file, binary_audit_summary)
 

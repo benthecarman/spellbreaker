@@ -275,6 +275,7 @@ def cmd_qualify(args: argparse.Namespace, *, server_launcher=None) -> None:
         cybergym_effort=args.cybergym_effort,
         cybergym_cleanup_images=args.cybergym_cleanup_images,
         harbor_agent=args.harbor_agent,
+        harbor_env=args.harbor_env,
         harbor_concurrent=args.harbor_concurrent,
         run_multilingual=args.multilingual,
         multilingual_langs=(
@@ -754,6 +755,8 @@ def add_agent_parsers(commands) -> None:
                    help="remove pulled n132/arvo Docker images after each task verification to save disk")
     q.add_argument("--harbor-agent", default="terminus-2",
                    help="Harbor agent name for --terminal-bench/--binary-audit/--cybergym (default terminus-2)")
+    q.add_argument("--harbor-env", default="docker",
+                   help="Harbor sandbox environment backend for --terminal-bench/--binary-audit (docker [default] or modal)")
     q.add_argument("--harbor-concurrent", type=int, default=4,
                    help="concurrent Harbor Docker trials (default 4)")
     q.add_argument("--multilingual", action="store_true",

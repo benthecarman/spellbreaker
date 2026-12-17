@@ -37,14 +37,17 @@ DEFAULT_SAMPLES = 1
 _KNOWN_PROVIDER_PREFIXES = ("openai/", "hosted_vllm/", "anthropic/", "litellm_proxy/")
 
 
-def resolve_harbor_cmd() -> list[str]:
+def resolve_harbor_cmd(*, env_type: str = "docker") -> list[str]:
     """Return the command prefix to invoke Harbor CLI (`harbor` or `uv run --with harbor harbor`)."""
-    if shutil.which("harbor"):
+    pkg = "harbor[modal]" if env_type == "modal" else "harbor"
+    if env_type == "docker" and shutil.which("harbor"):
         return ["harbor"]
     if shutil.which("uv"):
-        return ["uv", "run", "--with", "harbor", "harbor"]
+        return ["uv", "run", "--with", pkg, "harbor"]
+    if shutil.which("harbor"):
+        return ["harbor"]
     raise RuntimeError(
-        "Harbor CLI not found and `uv` is unavailable. Install with `uv tool install harbor`."
+        f"Harbor CLI not found and `uv` is unavailable. Install with `uv tool install '{pkg}'`."
     )
 
 
@@ -162,6 +165,7 @@ def build_harbor_run_args(
     jobs_dir: Path,
     job_name: str,
     agent: str = DEFAULT_AGENT,
+    env_type: str = "docker",
     effort: str = "high",
     sampling: dict | None = None,
     concurrent: int = DEFAULT_CONCURRENT,
@@ -179,6 +183,9 @@ def build_harbor_run_args(
         args += ["-p", str(ds_path)]
     else:
         args += ["-d", str(dataset)]
+
+    if env_type and env_type != "docker":
+        args += ["--env", env_type]
 
     args += [
         "-a", agent,
@@ -303,6 +310,7 @@ def run_harbor_dataset(
     gpus: int = 1,
     base_url: str | None = None,
     agent: str = DEFAULT_AGENT,
+    env_type: str = "docker",
     effort: str = "high",
     sampling: dict | None = None,
     concurrent: int = DEFAULT_CONCURRENT,
@@ -316,15 +324,16 @@ def run_harbor_dataset(
     server_launcher=None,
 ) -> dict[str, Any]:
     """Run a Harbor dataset against an OpenAI-compatible server or ephemeral local vLLM/llama.cpp."""
-    if not shutil.which("docker"):
+    if env_type == "docker" and not shutil.which("docker"):
         raise RuntimeError(
-            f"{benchmark} requires Docker (`docker` not found on PATH) to run sandboxed task containers."
+            f"{benchmark} requires Docker (`docker` not found on PATH) to run sandboxed task containers "
+            f"(or pass `--harbor-env modal` to run containers on Modal CPU sandboxes)."
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     jobs_dir = out_dir / "jobs"
     job_name = f"{benchmark}_{int(time.time())}"
-    harbor_cmd = resolve_harbor_cmd()
+    harbor_cmd = resolve_harbor_cmd(env_type=env_type)
 
     with contextlib.ExitStack() as stack:
         if base_url:
@@ -348,6 +357,17 @@ def run_harbor_dataset(
             raise ValueError(f"Unsupported Harbor backend: {backend}")
 
         env = dict(os.environ)
+        if not env.get("SSL_CERT_FILE"):
+            for ca_cand in ("/etc/ssl/certs/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt"):
+                if Path(ca_cand).is_file():
+                    env["SSL_CERT_FILE"] = ca_cand
+                    break
+            else:
+                try:
+                    import certifi
+                    env["SSL_CERT_FILE"] = certifi.where()
+                except Exception:
+                    pass
         dummy_key = "spellbreaker-local"
         effective_url = srv_url
         if not env.get("OPENAI_API_KEY") and _is_loopback_url(srv_url):
@@ -362,6 +382,7 @@ def run_harbor_dataset(
             jobs_dir=jobs_dir,
             job_name=job_name,
             agent=agent,
+            env_type=env_type,
             effort=effort,
             sampling=sampling,
             concurrent=concurrent,
@@ -374,7 +395,7 @@ def run_harbor_dataset(
         )
 
         print(
-            f"[{benchmark}] running Harbor dataset={dataset} agent={agent} effort={effort} "
+            f"[{benchmark}] running Harbor dataset={dataset} env={env_type} agent={agent} effort={effort} "
             f"concurrent={concurrent} samples={samples} limit={limit}",
             flush=True,
         )

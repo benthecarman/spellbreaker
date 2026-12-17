@@ -57,9 +57,11 @@ def test_harbor_build_run_args_remote_and_local(tmp_path: Path):
         base_url="http://127.0.0.1:8888/v1",
         jobs_dir=tmp_path / "jobs",
         job_name="local_test",
+        env_type="modal",
         effort="off",
     )
     assert "-p" in args_local and str(local_ds) in args_local
+    assert "--env" in args_local and "modal" in args_local
     assert "reasoning_effort=none" in args_local
 
 
