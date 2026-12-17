@@ -1,0 +1,411 @@
+# SPDX-License-Identifier: MIT
+"""Synthetic CPU unit tests for Mistral 5 / NemoChonk (`mistral_large5`):
+  - `params.json` + `tekken.json` detection, serving profile, thinking spec, sampling (`min_p`), MTP
+  - `MistralTekkenTokenizer` exact Tekken v15 BPE + special/control tokens + chat templating
+  - `nemochonk_quant` frozen-MXFP4 loader (GDP + Sparse MQA + Dense FFN + Latent Shortcut MoE)
+  - `discover_attention_linears(..., exclude_gate=True)` freezing `wo_gate` and excluding `indexer`/MoE
+  - 1-step forward + backward under gradient checkpointing with finite non-zero LoRA grads
+  - `merge_adapters_to_release(resume=True)` with exact UE8M0 `qscale_weight` updates,
+    `export_peft_lora`, `fast_merge_context`, and `decouple_attention_shards` preserving
+    `consolidated.safetensors.index.json`
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+from spellbreaker import models
+from spellbreaker.distill import nemochonk_quant, targets, train
+from spellbreaker.evals import bfcl, generate, thinking
+
+
+def _build_synthetic_tekken(path: Path) -> None:
+    specials = [
+        {"rank": 0, "token_str": "<unk>", "is_control": True},
+        {"rank": 1, "token_str": "<s>", "is_control": True},
+        {"rank": 2, "token_str": "</s>", "is_control": True},
+        {"rank": 3, "token_str": "[INST]", "is_control": True},
+        {"rank": 4, "token_str": "[/INST]", "is_control": True},
+        {"rank": 5, "token_str": "[AVAILABLE_TOOLS]", "is_control": True},
+        {"rank": 6, "token_str": "[/AVAILABLE_TOOLS]", "is_control": True},
+        {"rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": True},
+        {"rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": True},
+        {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": True},
+        {"rank": 10, "token_str": "[IMG]", "is_control": True},
+        {"rank": 11, "token_str": "<pad>", "is_control": True},
+        {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": True},
+        {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": True},
+        {"rank": 19, "token_str": "[TOOL_CONTENT]", "is_control": True},
+        {"rank": 32, "token_str": "[ARGS]", "is_control": True},
+        {"rank": 33, "token_str": "[CALL_ID]", "is_control": True},
+        {"rank": 34, "token_str": "[THINK]", "is_control": False},
+        {"rank": 35, "token_str": "[/THINK]", "is_control": False},
+        {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": True},
+        {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": True},
+    ]
+    # Single-byte base vocabulary (256 entries) so every UTF-8 string encodes cleanly.
+    vocab = [
+        {"rank": b, "token_bytes": base64.b64encode(bytes([b])).decode("ascii"), "token_str": chr(b)}
+        for b in range(256)
+    ]
+    tekken = {
+        "config": {
+            "pattern": r"\S+|\s+",
+            "num_vocab_tokens": 296,
+            "default_vocab_size": 296,
+            "default_num_special_tokens": 40,
+            "version": "v15",
+        },
+        "special_tokens": specials,
+        "vocab": vocab,
+        "model_settings_builder": {
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": True,
+                "default": "high",
+                "values": ["low", "high", "max"],
+            }
+        },
+    }
+    (path / "tekken.json").write_text(json.dumps(tekken))
+
+
+def _build_synthetic_nemochonk_checkpoint(root: Path) -> Path:
+    """Create a tiny 5-sublayer (`M-M*E`) sharded Mistral 5 / NemoChonk checkpoint on disk."""
+    root.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(0)
+
+    dim = 64
+    hidden_dim = 128
+    head_dim = 32
+    n_heads = 2
+    n_kv_heads = 1
+    vocab_size = 296
+    n_qk_heads = 2
+    n_v_heads = 2
+    qk_head_dim = 32
+    v_head_dim = 16
+    num_householder = 3
+    conv_k = 4
+    dsa_n_heads = 2
+    dsa_head_dim = 16
+    num_experts = 4
+    top_k = 2
+    expert_hidden = 64
+    expert_latent = 32
+
+    params = {
+        "dim": dim,
+        "n_layers": 5,
+        "head_dim": head_dim,
+        "hidden_dim": hidden_dim,
+        "n_heads": n_heads,
+        "n_kv_heads": n_kv_heads,
+        "norm_eps": 1e-5,
+        "vocab_size": vocab_size,
+        "max_position_embeddings": 1048576,
+        "nope": "nope",
+        "hybrid_layer_pattern": "M-M*E",
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "unemb_logits_in_fp32": True,
+        "dsa": {
+            "topk": 8,
+            "n_heads": dsa_n_heads,
+            "head_dim": dsa_head_dim,
+            "norm_eps": 1e-6,
+            "sharing": "off,off,off,full,off",
+            "fp8_indexer": True,
+            "fp8_kv_cache": True,
+        },
+        "gdp": {
+            "n_qk_heads": n_qk_heads,
+            "n_v_heads": n_v_heads,
+            "qk_head_dim": qk_head_dim,
+            "v_head_dim": v_head_dim,
+            "conv_kernel_size": conv_k,
+            "output_gate": "mamba2",
+            "decay": {"activation": "softplus", "lower_bound": None},
+            "num_householder": num_householder,
+        },
+        "moe": {
+            "num_experts": num_experts,
+            "num_experts_per_tok": top_k,
+            "routed_scale": 3.16,
+            "expert_hidden_dim": expert_hidden,
+            "num_shared_experts": 1,
+            "expert_latent_dim": expert_latent,
+            "shortcut_moe_pos1": True,
+            "use_load_balancing_bias": True,
+            "router_bias_space": "score",
+        },
+        "residual": {
+            "wide_residual": {
+                "num_residuals": 3,
+                "retention": {"init": 0.999, "max_forget": 0.1},
+            }
+        },
+        "vision_encoder": {"image_size": 1540},
+        "mtp": {"n_layers": 1, "depth": 3},
+        "quantization": {
+            "qscheme_act": "BLOCK",
+            "qformat_weight": "fp8_e4m3",
+            "qscheme_weight": "BLOCK",
+            "use_ue8m0_for_qscales": True,
+            "block_size_out": 1,
+            "block_size_in": 32,
+        },
+        "converted": {"PackMxfp4RoutedExperts": True},
+    }
+    (root / "params.json").write_text(json.dumps(params, indent=2))
+    (root / "README.md").write_text("# Synthetic NemoChonk\n")
+    _build_synthetic_tekken(root)
+
+    def _bf16(*shape) -> torch.Tensor:
+        return (torch.randn(*shape, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+
+    def _qscale(w: torch.Tensor) -> torch.Tensor:
+        return targets._compute_mxfp8_qscale_f32(w, (w.shape[0], w.shape[1] // 32))
+
+    shard1: dict[str, torch.Tensor] = {
+        "tok_embeddings.weight": _bf16(vocab_size, dim),
+        "norm.weight": torch.ones(dim, dtype=torch.bfloat16),
+        "output.weight": _bf16(vocab_size, dim),
+        "wide_residual_readout.read_logit": torch.zeros(3, dtype=torch.bfloat16),
+        # Untouched vision + MTP dummy tensors to verify loader skips and merge preserves them.
+        "vision_encoder.dummy.weight": _bf16(8, 8),
+        "mtp_norm.weight": torch.ones(dim, dtype=torch.bfloat16),
+    }
+
+    # Sublayers 0 and 2: GDP linear attention (`M`)
+    q_dim = n_qk_heads * qk_head_dim
+    k_dim = q_dim * num_householder
+    v_dim = n_v_heads * v_head_dim * num_householder
+    out_dim = n_v_heads * v_head_dim
+    for idx in (0, 2):
+        shard1[f"layers.{idx}.attention_norm.weight"] = torch.ones(dim, dtype=torch.bfloat16)
+        shard1[f"layers.{idx}.attention_connection.reader.read_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+        shard1[f"layers.{idx}.attention_connection.writer.write_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+        shard1[f"layers.{idx}.attention_connection.writer.discount.retention_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+        shard1[f"layers.{idx}.attention.wq.weight"] = _bf16(q_dim, dim)
+        shard1[f"layers.{idx}.attention.wk.weight"] = _bf16(k_dim, dim)
+        shard1[f"layers.{idx}.attention.wv.weight"] = _bf16(v_dim, dim)
+        shard1[f"layers.{idx}.attention.wo_gate.weight"] = _bf16(out_dim, dim)
+        shard1[f"layers.{idx}.attention.wo.weight"] = _bf16(dim, out_dim)
+        shard1[f"layers.{idx}.attention.w_decay.weight"] = _bf16(n_v_heads, dim)
+        shard1[f"layers.{idx}.attention.w_beta.weight"] = _bf16(n_v_heads * num_householder, dim)
+        shard1[f"layers.{idx}.attention.q_conv1d.weight"] = _bf16(q_dim, conv_k)
+        shard1[f"layers.{idx}.attention.k_conv1d.weight"] = _bf16(k_dim, conv_k)
+        shard1[f"layers.{idx}.attention.v_conv1d.weight"] = _bf16(v_dim, conv_k)
+        shard1[f"layers.{idx}.attention.decay.A_log"] = torch.zeros(n_v_heads, dtype=torch.bfloat16)
+        shard1[f"layers.{idx}.attention.decay.dt_bias"] = torch.zeros(n_v_heads, dtype=torch.bfloat16)
+        shard1[f"layers.{idx}.attention.o_norm.weight"] = torch.ones(out_dim, dtype=torch.bfloat16)
+
+    # Sublayer 1: Dense FFN (`-`)
+    w1_d = _bf16(hidden_dim, dim)
+    w2_d = _bf16(dim, hidden_dim)
+    shard1["layers.1.ffn_norm.weight"] = torch.ones(dim, dtype=torch.bfloat16)
+    shard1["layers.1.ffn_connection.reader.read_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+    shard1["layers.1.ffn_connection.writer.write_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+    shard1["layers.1.ffn_connection.writer.discount.retention_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+    shard1["layers.1.ffn.ffn.w1.weight"] = w1_d
+    shard1["layers.1.ffn.ffn.w1.qscale_weight"] = _qscale(w1_d)
+    shard1["layers.1.ffn.ffn.w2.weight"] = w2_d
+    shard1["layers.1.ffn.ffn.w2.qscale_weight"] = _qscale(w2_d)
+
+    # Shard 2: Sublayer 3 (`*` Sparse MQA with `qscale_weight` + co-located `E` MXFP4 MoE)
+    shard2: dict[str, torch.Tensor] = {}
+    shard2["layers.3.attention_norm.weight"] = torch.ones(dim, dtype=torch.bfloat16)
+    shard2["layers.3.attention_connection.reader.read_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+    shard2["layers.3.attention_connection.writer.write_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+    shard2["layers.3.attention_connection.writer.discount.retention_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+    for proj, shape in (
+        ("wq", (n_heads * head_dim, dim)),
+        ("wk", (n_kv_heads * head_dim, dim)),
+        ("wv", (n_kv_heads * head_dim, dim)),
+        ("wo", (dim, n_heads * head_dim)),
+    ):
+        w = _bf16(*shape)
+        shard2[f"layers.3.attention.{proj}.weight"] = w
+        shard2[f"layers.3.attention.{proj}.qscale_weight"] = _qscale(w)
+    w_qb = _bf16(dsa_n_heads * dsa_head_dim, dim)
+    shard2["layers.3.attention.indexer.q_input_norm.weight"] = torch.ones(dim, dtype=torch.bfloat16)
+    shard2["layers.3.attention.indexer.q_input_norm.bias"] = torch.zeros(dim, dtype=torch.bfloat16)
+    shard2["layers.3.attention.indexer.wq_b.weight"] = w_qb
+    shard2["layers.3.attention.indexer.wq_b.qscale_weight"] = _qscale(w_qb)
+    shard2["layers.3.attention.indexer.wk.weight"] = _bf16(dsa_head_dim, dim)
+    shard2["layers.3.attention.indexer.k_norm.weight"] = torch.ones(dsa_head_dim, dtype=torch.bfloat16)
+    shard2["layers.3.attention.indexer.k_norm.bias"] = torch.zeros(dsa_head_dim, dtype=torch.bfloat16)
+    shard2["layers.3.attention.indexer.weights_proj.weight"] = _bf16(dsa_n_heads, dim)
+
+    # Co-located MoE on sublayer 3 (`E` at pattern index 4)
+    shard2["layers.3.ffn_norm.weight"] = torch.ones(dim, dtype=torch.bfloat16)
+    shard2["layers.3.ffn_connection.reader.read_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+    shard2["layers.3.ffn_connection.writer.write_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+    shard2["layers.3.ffn_connection.writer.discount.retention_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+    shard2["layers.3.shortcut_moe_reader.read_logit"] = torch.zeros(3, dtype=torch.bfloat16)
+    shard2["layers.3.shortcut_moe_pre_norm.weight"] = torch.ones(dim, dtype=torch.bfloat16)
+    shard2["layers.3.gate.weight"] = _bf16(num_experts, dim)
+    shard2["layers.3.router_biases"] = torch.zeros(num_experts, dtype=torch.float32)
+    shard2["layers.3.routed_expert_down_proj.weight"] = _bf16(expert_latent, dim)
+    shard2["layers.3.routed_expert_norm.weight"] = torch.ones(expert_latent, dtype=torch.bfloat16)
+    shard2["layers.3.routed_expert_up_proj.weight"] = _bf16(dim, expert_latent)
+    sw1 = _bf16(expert_hidden, dim)
+    sw2 = _bf16(dim, expert_hidden)
+    shard2["layers.3.shared_experts.w1.weight"] = sw1
+    shard2["layers.3.shared_experts.w1.qscale_weight"] = _qscale(sw1)
+    shard2["layers.3.shared_experts.w2.weight"] = sw2
+    shard2["layers.3.shared_experts.w2.qscale_weight"] = _qscale(sw2)
+    for e in range(num_experts):
+        shard2[f"layers.3.experts.{e}.w1.weight"] = torch.randint(0, 256, (expert_hidden, expert_latent // 2), dtype=torch.uint8)
+        shard2[f"layers.3.experts.{e}.w1.weight_scale"] = torch.full((expert_hidden, expert_latent // 32), 124, dtype=torch.uint8)
+        shard2[f"layers.3.experts.{e}.w2.weight"] = torch.randint(0, 256, (expert_latent, expert_hidden // 2), dtype=torch.uint8)
+        shard2[f"layers.3.experts.{e}.w2.weight_scale"] = torch.full((expert_latent, expert_hidden // 32), 124, dtype=torch.uint8)
+
+    s1_name = "consolidated-00001-of-00002.safetensors"
+    s2_name = "consolidated-00002-of-00002.safetensors"
+    save_file(shard1, str(root / s1_name))
+    save_file(shard2, str(root / s2_name))
+    wmap = {k: s1_name for k in shard1}
+    wmap.update({k: s2_name for k in shard2})
+    (root / "consolidated.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": wmap}, indent=2))
+    return root
+
+
+def test_nemochonk_registry_tokenizer_efforts_sampling_and_tools(tmp_path):
+    ckpt = _build_synthetic_nemochonk_checkpoint(tmp_path / "NemoChonk-Nano")
+
+    assert models.model_type_of_path(ckpt) == "mistral_large5"
+    fam = models.family_for_path(ckpt)
+    assert fam is not None and fam.name == "mistral"
+    assert fam.is_quantized_release(str(ckpt)) is True
+
+    tok = generate.load_tokenizer(ckpt)
+    spec = models.thinking_spec_for_tokenizer(tok)
+    assert spec is not None
+    assert spec.open_tag == "[THINK]"
+    assert spec.close_tags == ("[/THINK]",)
+    assert spec.efforts == ("off", "low", "high", "max")
+    assert thinking.detect_efforts(tok.chat_template, tokenizer_path=ckpt) == ("off", "low", "high", "max")
+
+    strip = models.strip_tokens_for_tokenizer(tok)
+    assert "\n" not in strip and "<code>" not in strip
+    assert "[INST]" in strip and "</s>" in strip
+
+    sampling = generate.resolve_sampling(str(ckpt), "auto", seed=0)
+    assert sampling == {"temperature": 1.0, "seed": 0, "min_p": 0.005}
+
+    eng = generate.vllm_engine_args(str(ckpt))
+    assert eng["tokenizer_mode"] == "mistral"
+    assert eng["config_format"] == "mistral"
+    assert eng["load_format"] == "mistral"
+    assert eng["limit_mm_per_prompt"] == {"image": 0, "video": 0}
+    assert generate.model_card_speculative_config(str(ckpt)) == {"method": "mtp", "num_speculative_tokens": 3}
+
+    # Probe B: thinking split & completion roundtrip across every effort.
+    for eff in ("off", "low", "high", "max"):
+        kw = thinking.template_kwargs(eff, {}, tok.chat_template)
+        prompt = tok.apply_chat_template([{"role": "user", "content": "Say hi"}], add_generation_prompt=True, tokenize=False, **kw)
+        assert "[INST]Say hi[/INST]" in prompt
+        comp = spec.format_completion("brief thought", "Hello!", thinking_on=(eff != "off"))
+        ids = tok.encode(comp, add_special_tokens=False)
+        assert tok.decode(ids, skip_special_tokens=False) == comp
+        reas, ans, answered = thinking.split(comp, strip, spec=spec)
+        assert answered is True
+        if eff == "off":
+            assert reas == "" and ans == "Hello!"
+        else:
+            assert reas == "brief thought" and ans == "Hello!"
+
+    # Probe C: native Mistral tool call parsing.
+    sample = '[TOOL_CALLS]get_weather[ARGS]{"city": "Austin"}'
+    assert bfcl.calls(sample, tool_spec=models.tool_spec_for_path(ckpt)) == [{"get_weather": {"city": "Austin"}}]
+
+
+def test_nemochonk_loader_grad_merge_peft_fast_merge_and_decouple(tmp_path):
+    ckpt = _build_synthetic_nemochonk_checkpoint(tmp_path / "NemoChonk-Nano")
+    model = train.load_model_for_training(str(ckpt), dtype=torch.bfloat16)
+    assert isinstance(model, nemochonk_quant.NemoChonkModelForTraining)
+
+    # Verify target discovery freezes both GDP `wo_gate` projections and excludes indexer/MoE/vision.
+    found = targets.discover_attention_linears(model, exclude_gate=True)
+    all_attn = targets.discover_attention_linears(model, exclude_gate=False)
+    assert len(found) == 12  # 3 attention sublayers (0, 2, 3) x {wq, wk, wv, wo}
+    assert len(all_attn) - len(found) == 2  # 2 GDP sublayers (0, 2) x wo_gate
+    assert all("wo_gate" not in k and "indexer" not in k and "experts" not in k for k in found)
+
+    wrapped = targets.attach_attention_lora(model, r=4, alpha=8.0, exclude_gate=True)
+    assert len(wrapped) == 12
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.enable_input_require_grads()
+
+    # Forward + backward across seqlen > dsa_topk (8) to exercise BOTH GDP, Sparse MQA + Indexer,
+    # Dense FFN, and Frozen MXFP4 Latent Shortcut MoE!
+    ids = torch.tensor([[1, 45, 50, 55, 60, 65, 70, 75, 80, 85]], dtype=torch.long)
+    out = model(input_ids=ids, use_cache=False, logits_to_keep=4)
+    assert out.logits.shape == (1, 4, 296)
+    assert torch.isfinite(out.logits).all()
+
+    # Also exercise `_backbone_view()` used by `train.py`.
+    bb_out = model._backbone_view()(input_ids=ids)
+    assert bb_out.last_hidden_state.shape == (1, 10, 64)
+
+    # Perturb B slightly so downstream layers get clean non-zero gradients everywhere.
+    with torch.no_grad():
+        for w in wrapped.values():
+            w.lora_B.normal_(0.0, 0.02)
+    loss = model(input_ids=ids, use_cache=False).logits.float().pow(2).mean()
+    loss.backward()
+    nz = sum(
+        1 for p in model.parameters()
+        if p.requires_grad and p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+    )
+    assert nz == len(wrapped) * 2  # every lora_A and lora_B gets finite non-zero grad
+
+    # Save adapter & run Probe F: merge (with qscale_weight update) + resume idempotency + PEFT + fast_merge + decouple.
+    adapter_pt = tmp_path / "adapter.pt"
+    targets.save_adapter(wrapped, adapter_pt, metadata={"model": "nemochonk-test"})
+
+    merged = tmp_path / "merged"
+    manifest1 = targets.merge_adapters_to_release(
+        [(adapter_pt, 1.0)], ckpt, merged, resume=True, strict_schema=True, verbose=False,
+    )
+    manifest2 = targets.merge_adapters_to_release(
+        [(adapter_pt, 1.0)], ckpt, merged, resume=True, strict_schema=True, verbose=False,
+    )
+    assert manifest1["edited_tensors"] == 12
+    assert manifest2["edited_tensors"] == 12
+    assert manifest1["schema_diff"]["identical"] is True
+    assert (merged / "params.json").is_file()
+    assert (merged / "consolidated.safetensors.index.json").is_file()
+    # Verify Sparse MQA `qscale_weight` updated to valid positive power-of-two UE8M0 F32 and experts byte-identical.
+    assert manifest1["tensors"]["layers.3.attention.wq.weight"]["updated_qscale_weight"] is True
+    with safe_open(str(ckpt / "consolidated-00002-of-00002.safetensors"), framework="pt") as f_src, \
+         safe_open(str(merged / "consolidated-00002-of-00002.safetensors"), framework="pt") as f_dst:
+        qs = f_dst.get_tensor("layers.3.attention.wq.qscale_weight")
+        assert qs.dtype == torch.float32
+        bits = qs.view(torch.int32)
+        assert torch.all((bits & 0x807FFFFF) == 0), "qscale_weight must be exact power-of-two FP32"
+        exp = (bits >> 23) & 0xFF
+        assert torch.all((exp >= 1) & (exp <= 254))
+        assert torch.equal(f_src.get_tensor("layers.3.experts.0.w1.weight"), f_dst.get_tensor("layers.3.experts.0.w1.weight"))
+
+    peft_dir = tmp_path / "peft"
+    targets.export_peft_lora(adapter_pt, peft_dir, base_model=str(ckpt))
+    assert (peft_dir / "adapter_config.json").is_file()
+
+    with targets.fast_merge_context([(adapter_pt, 1.0)], ckpt) as (tmp_dir, _):
+        assert (Path(tmp_dir) / "params.json").is_file()
+
+    decoupled = tmp_path / "decoupled"
+    dec_info = targets.decouple_attention_shards(ckpt, decoupled)
+    assert (decoupled / "consolidated.safetensors.index.json").is_file()
+    dec_idx = json.loads((decoupled / "consolidated.safetensors.index.json").read_text())["weight_map"]
+    assert dec_idx["layers.3.attention.wq.weight"] == "model-attn.safetensors"
+    assert dec_idx["layers.3.attention.wq.qscale_weight"] == "model-attn.safetensors"
+    assert dec_info["attn_keys"] >= 16  # 12 weights + 2 wo_gate + 4 qscale_weights

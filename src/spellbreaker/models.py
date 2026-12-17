@@ -137,13 +137,14 @@ class SiblingDSparkSpec(SpeculativeSpec):
 
 @dataclass(frozen=True)
 class MtpSpec(SpeculativeSpec):
-    """In-checkpoint Multi-Token Prediction (`mtp`) speculative head (e.g. Qwen4)."""
+    """In-checkpoint Multi-Token Prediction (`mtp`) speculative head (e.g. Qwen4, Mistral 5)."""
 
     num_tokens: int
     index_share_for_mtp_iteration: bool = False
 
     def build(self, path: str | Path, config, env: Mapping[str, str] = os.environ) -> dict | None:
         n_mtp = getattr(config, "mtp_num_hidden_layers", None)
+        num_tokens = self.num_tokens
         if n_mtp is None:
             text_cfg = getattr(config, "text_config", None)
             if isinstance(text_cfg, Mapping):
@@ -151,10 +152,16 @@ class MtpSpec(SpeculativeSpec):
             elif text_cfg is not None:
                 n_mtp = getattr(text_cfg, "mtp_num_hidden_layers", None)
         if not n_mtp:
+            mtp_cfg = getattr(config, "mtp", None)
+            if isinstance(mtp_cfg, Mapping):
+                n_mtp = mtp_cfg.get("n_layers") or mtp_cfg.get("depth")
+                if mtp_cfg.get("depth"):
+                    num_tokens = int(mtp_cfg["depth"])
+        if not n_mtp:
             return None
         out: dict = {
             "method": "mtp",
-            "num_speculative_tokens": self.num_tokens,
+            "num_speculative_tokens": num_tokens,
         }
         if self.index_share_for_mtp_iteration:
             out["index_share_for_mtp_iteration"] = True
@@ -1508,6 +1515,32 @@ _DEEPSEEK_V41_THINKING = ThinkingSpec(
     plain_text_fallback=True,
 )
 
+# Mistral 5 / NemoChonk (`mistral_large5`, e.g. Nano 95B-A7B & Flash 422B-A24B):
+# official Mistral vLLM recipe uses native Mistral tokenizer/config/load formats,
+# built-in 3-token MTP, Mistral reasoning/tool parsers, and model-card sampling
+# (`temperature=1.0`, `top_p=1.0`, `min_p=0.005`). GDP linear-attention conv1d +
+# recurrent states require unbatched exact KL (`unbatched_kl=True`).
+_MISTRAL_LARGE5_SERVING = VLLMServingProfile(
+    tokenizer_mode="mistral",
+    config_format="mistral",
+    load_format="mistral",
+    speculative=MtpSpec(num_tokens=3),
+    tool_call_parser="mistral",
+    reasoning_parser="mistral",
+    default_sampling={"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+    unbatched_kl=True,
+)
+_MISTRAL_LARGE5_THINKING = ThinkingSpec(
+    open_tag="[THINK]",
+    close_tags=("[/THINK]",),
+    completion_open="[THINK]",
+    completion_close="[/THINK]",
+    # `tekken.json` v15 `model_settings_builder.reasoning_effort`: accepts_none=True,
+    # values=["low", "high", "max"], default="high".
+    efforts=("off", "low", "high", "max"),
+    lm_eval_think_end_marker="[/THINK]",
+)
+
 MODEL_FAMILIES: list[ModelFamily] = [
     ModelFamily(
         name="inkling2",
@@ -1800,17 +1833,41 @@ MODEL_FAMILIES: list[ModelFamily] = [
     ),
     ModelFamily(
         name="mistral",
-        model_types=("mistral", "mistral3", "mistral4", "mistral_large4", "mistral_large4_text"),
+        model_types=(
+            "mistral", "mistral3", "mistral4", "mistral_large4", "mistral_large4_text",
+            "mistral_large5", "mistral_large5_text",
+        ),
+        serving_overrides={
+            "mistral_large5": _MISTRAL_LARGE5_SERVING,
+            "mistral_large5_text": _MISTRAL_LARGE5_SERVING,
+        },
         thinking=ThinkingSpec(
             open_tag="[THINK]",
             close_tags=("[/THINK]",),
             completion_open="[THINK]",
             completion_close="[/THINK]",
         ),
+        thinking_overrides={
+            "mistral_large5": _MISTRAL_LARGE5_THINKING,
+            "mistral_large5_text": _MISTRAL_LARGE5_THINKING,
+        },
         tools=MistralToolSpec(
             call_markers=("[TOOL_CALLS]",),
             call_patterns=("[TOOL_CALLS]{name}[ARGS]", "[TOOL_CALLS]{name}[CALL_ID]"),
         ),
+        weights=WeightMapSpec(
+            attn_leaf_names=("wo_gate",),
+            excluded_segments=(
+                "vision_language_adapter", "patch_merger", "pre_mm_projector_norm",
+                "mtp_layers", "mtp_linear", "mtp_norm", "mtp_norm_e", "mtp_norm_h",
+            ),
+            gate_leaf_names=("wo_gate",),
+            component_aliases={
+                "gate_proj": (".wo_gate.",),
+            },
+        ),
+        quant_loader="spellbreaker.distill.nemochonk_quant",
+        tokenizer_loader="spellbreaker.evals.generate.mistral_tok",
     ),
 ]
 

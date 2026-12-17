@@ -22,7 +22,6 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .. import models as _models
 from ..evals import bfcl, generate, telemetry as _telemetry, thinking
 
 
@@ -666,9 +665,9 @@ def build_anchors(base_model: str, tokenizer_path: str | None, efforts: tuple[st
     pure epistemic abstentions (`PopQA` + `KUQ`)."""
     tok_p = tokenizer_path or base_model
     if tokenizer is None:
-        from transformers import AutoTokenizer
+        from ..evals.generate import load_tokenizer
 
-        tok = AutoTokenizer.from_pretrained(tok_p, **_models.tokenizer_kwargs(tok_p))
+        tok = load_tokenizer(tok_p)
     else:
         tok = tokenizer
     eos_seq = _h()._eos_ids(tok)

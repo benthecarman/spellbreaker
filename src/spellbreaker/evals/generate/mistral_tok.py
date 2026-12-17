@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: MIT
+"""HF-compatible tokenizer wrapper for Mistral native `tekken.json` (v15 / NemoChonk) checkpoints.
+
+Mistral 5 (`NemoChonk`) checkpoints ship `params.json` + `tekken.json` without
+`config.json` / `tokenizer.json` / `tokenizer_config.json`, so `AutoTokenizer.from_pretrained`
+cannot load them directly.
+
+This wrapper exposes the HF tokenizer interface used across `spellbreaker` (`encode`,
+`decode`, `batch_decode`, `__call__`, `apply_chat_template`, `convert_tokens_to_ids`,
+`all_special_tokens`, `all_special_ids`, `added_tokens_decoder`, `eos_token*`,
+`bos_token*`, `pad_token*`, `name_or_path`, `chat_template`):
+
+- Tokenization uses `tiktoken.Encoding` directly over `tekken.json`'s `pattern`,
+  `special_tokens`, and base64 `vocab` (100% bit-exact Tekken v15 BPE, zero extra deps).
+- `apply_chat_template` delegates to `mistral_common` (`>=2.0.0rc1`) when installed so
+  chat encoding matches Mistral's vLLM server byte-for-byte, and falls back to the
+  v15 Tekken wire format (`<s>[MODEL_SETTINGS]...[SYSTEM_PROMPT]...[AVAILABLE_TOOLS]...[INST]...[/INST]`)
+  on CPU-only environments without `mistral_common`.
+"""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+
+@dataclass(frozen=True)
+class _AddedToken:
+    content: str
+    special: bool = False
+    normalized: bool = False
+
+
+def is_mistral_tekken_dir(path: str | Path | None) -> bool:
+    """Whether `path` is a local Mistral-native checkpoint dir with `tekken.json` and no HF tokenizer files."""
+    if not path:
+        return False
+    p = Path(path)
+    if not p.is_dir():
+        return False
+    if not (p / "tekken.json").is_file():
+        return False
+    return not (p / "tokenizer_config.json").is_file() and not (p / "tokenizer.json").is_file()
+
+
+can_load = is_mistral_tekken_dir
+
+
+def load(path: str | Path) -> MistralTekkenTokenizer:
+    """`ModelFamily.tokenizer_loader` entry point."""
+    return MistralTekkenTokenizer(path)
+
+
+def _format_v15_messages(
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
+    add_generation_prompt: bool = True,
+) -> str:
+    """Render Mistral Tekken v15 wire text when `mistral_common` is not installed."""
+    parts: list[str] = ["<s>"]
+    if reasoning_effort is not None:
+        settings_payload = json.dumps({"reasoning_effort": reasoning_effort}, separators=(",", ":"))
+        parts.append(f"[MODEL_SETTINGS]{settings_payload}[/MODEL_SETTINGS]")
+
+    sys_chunks: list[str] = []
+    turns: list[dict[str, Any]] = []
+    for m in messages:
+        if m.get("role") == "system":
+            c = m.get("content", "")
+            if isinstance(c, list):
+                c = "".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+            if c:
+                sys_chunks.append(str(c))
+        else:
+            turns.append(m)
+
+    if sys_chunks:
+        parts.append(f"[SYSTEM_PROMPT]{''.join(sys_chunks)}[/SYSTEM_PROMPT]")
+    if tools:
+        parts.append(f"[AVAILABLE_TOOLS]{json.dumps(tools, separators=(',', ':'))}[/AVAILABLE_TOOLS]")
+
+    for m in turns:
+        role = m.get("role")
+        content = m.get("content", "")
+        if isinstance(content, list):
+            chunks = []
+            for p in content:
+                if not isinstance(p, dict):
+                    continue
+                if p.get("type") == "image":
+                    chunks.append("[IMG]")
+                elif p.get("type") == "text":
+                    chunks.append(str(p.get("text", "")))
+            content_str = "".join(chunks)
+        else:
+            content_str = "" if content is None else str(content)
+
+        if role == "user":
+            parts.append(f"[INST]{content_str}[/INST]")
+        elif role == "assistant":
+            tool_calls = m.get("tool_calls") or []
+            if tool_calls:
+                tc_parts = []
+                for tc in tool_calls:
+                    fn = tc.get("function") if isinstance(tc, dict) else {}
+                    name = (fn or {}).get("name", "")
+                    raw_args = (fn or {}).get("arguments", "{}")
+                    if not isinstance(raw_args, str):
+                        raw_args = json.dumps(raw_args, separators=(",", ":"))
+                    call_id = tc.get("id") if isinstance(tc, dict) else None
+                    if call_id:
+                        tc_parts.append(f"[TOOL_CALLS]{name}[CALL_ID]{call_id}[ARGS]{raw_args}")
+                    else:
+                        tc_parts.append(f"[TOOL_CALLS]{name}[ARGS]{raw_args}")
+                parts.append(content_str + "".join(tc_parts) + "</s>")
+            else:
+                parts.append(f"{content_str}</s>")
+        elif role == "tool":
+            call_id = m.get("tool_call_id") or m.get("call_id") or ""
+            prefix = f"[CALL_ID]{call_id}[TOOL_CONTENT]" if call_id else ""
+            parts.append(f"[TOOL_RESULTS]{prefix}{content_str}[/TOOL_RESULTS]")
+
+    # `add_generation_prompt=False` on a trailing user turn still leaves `[/INST]` closed in Mistral wire format.
+    _ = add_generation_prompt
+    return "".join(parts)
+
+
+class MistralTekkenTokenizer:
+    """HF-compatible wrapper over a local Mistral `tekken.json` tokenizer."""
+
+    requires_prompt_token_ids = True
+
+    def __init__(self, path: str | Path) -> None:
+        self.name_or_path = str(path)
+        tekken_path = Path(path) / "tekken.json" if Path(path).is_dir() else Path(path)
+        self._tekken_path = tekken_path
+        data = json.loads(tekken_path.read_text(encoding="utf-8"))
+        cfg = data.get("config") or {}
+        self._num_special = int(cfg.get("default_num_special_tokens", 1000))
+        self._vocab_size = int(cfg.get("default_vocab_size", 262144))
+        self._pattern = str(cfg.get("pattern", r"\S+|\s+"))
+        self._model_settings_builder = data.get("model_settings_builder") or {}
+
+        special_tokens = data.get("special_tokens") or []
+        self._special_id_to_str: dict[int, str] = {}
+        self._special_str_to_id: dict[str, int] = {}
+        self.added_tokens_decoder: dict[int, _AddedToken] = {}
+        self.all_special_tokens: list[str] = []
+        self.all_special_ids: list[int] = []
+
+        for entry in special_tokens:
+            tid = int(entry["rank"])
+            tstr = str(entry["token_str"])
+            is_ctrl = bool(entry.get("is_control", True))
+            self._special_id_to_str[tid] = tstr
+            self._special_str_to_id[tstr] = tid
+            self.added_tokens_decoder[tid] = _AddedToken(content=tstr, special=is_ctrl, normalized=False)
+            if is_ctrl:
+                self.all_special_tokens.append(tstr)
+                self.all_special_ids.append(tid)
+
+        self._special_id_set = set(self.all_special_ids)
+        self.unk_token = "<unk>"
+        self.unk_token_id = self._special_str_to_id.get("<unk>", 0)
+        self.bos_token = "<s>"
+        self.bos_token_id = self._special_str_to_id.get("<s>", 1)
+        self.eos_token = "</s>"
+        self.eos_token_id = self._special_str_to_id.get("</s>", 2)
+        self.pad_token = "<pad>"
+        self.pad_token_id = self._special_str_to_id.get("<pad>", 11)
+        self.chat_template = None
+
+        # Build exact tiktoken BPE encoder/decoder over `vocab` (ranks shifted by `_num_special`).
+        import tiktoken
+
+        mergeable_ranks: dict[bytes, int] = {}
+        self._id_to_bytes: dict[int, bytes] = {}
+        for item in data.get("vocab") or []:
+            raw = base64.b64decode(item["token_bytes"])
+            rank = int(item["rank"])
+            mergeable_ranks[raw] = rank
+            self._id_to_bytes[rank + self._num_special] = raw
+        self._bpe = tiktoken.Encoding(
+            name=f"tekken-{tekken_path.parent.name}",
+            pat_str=self._pattern,
+            mergeable_ranks=mergeable_ranks,
+            special_tokens={},
+        )
+        # Match every named special/control token (longest first) before BPE encoding.
+        named_specials = sorted(
+            (s for s in self._special_str_to_id if s and not s.startswith("<SPECIAL_")),
+            key=len,
+            reverse=True,
+        )
+        self._special_re = re.compile("|".join(re.escape(s) for s in named_specials)) if named_specials else None
+
+        # Optional `mistral_common` backend for exact v15 chat encoding when installed.
+        self._mc_tokenizer = None
+        try:
+            from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+
+            self._mc_tokenizer = MistralTokenizer.from_file(str(tekken_path))
+        except Exception:
+            self._mc_tokenizer = None
+
+    def __len__(self) -> int:
+        return self._vocab_size
+
+    @property
+    def vocab_size(self) -> int:
+        return self._vocab_size
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        if token in self._special_str_to_id:
+            return self._special_str_to_id[token]
+        raw = token.encode("utf-8")
+        try:
+            ids = self._bpe.encode(token, disallowed_special=())
+            if len(ids) == 1:
+                return ids[0] + self._num_special
+        except Exception:
+            pass
+        _ = raw
+        return self.unk_token_id
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        out: list[int] = [self.bos_token_id] if add_special_tokens else []
+        if not text:
+            return out
+        if self._special_re is None:
+            out.extend(t + self._num_special for t in self._bpe.encode(text, disallowed_special=()))
+            return out
+        pos = 0
+        for m in self._special_re.finditer(text):
+            if m.start() > pos:
+                chunk = text[pos : m.start()]
+                out.extend(t + self._num_special for t in self._bpe.encode(chunk, disallowed_special=()))
+            out.append(self._special_str_to_id[m.group(0)])
+            pos = m.end()
+        if pos < len(text):
+            out.extend(t + self._num_special for t in self._bpe.encode(text[pos:], disallowed_special=()))
+        return out
+
+    def decode(self, token_ids: list[int] | Any, skip_special_tokens: bool = False) -> str:
+        if hasattr(token_ids, "tolist"):
+            token_ids = token_ids.tolist()
+        if isinstance(token_ids, int):
+            token_ids = [token_ids]
+        parts: list[str] = []
+        byte_buf = bytearray()
+        for tid in token_ids:
+            tid = int(tid)
+            if tid in self._special_id_to_str:
+                if byte_buf:
+                    parts.append(byte_buf.decode("utf-8", errors="replace"))
+                    byte_buf.clear()
+                if not (skip_special_tokens and tid in self._special_id_set):
+                    parts.append(self._special_id_to_str[tid])
+            else:
+                b = self._id_to_bytes.get(tid)
+                if b is not None:
+                    byte_buf.extend(b)
+        if byte_buf:
+            parts.append(byte_buf.decode("utf-8", errors="replace"))
+        return "".join(parts)
+
+    def batch_decode(self, sequences: list[list[int]], skip_special_tokens: bool = False) -> list[str]:
+        return [self.decode(seq, skip_special_tokens=skip_special_tokens) for seq in sequences]
+
+    def __call__(
+        self,
+        text: str | list[str],
+        *,
+        add_special_tokens: bool = True,
+        padding: bool = False,
+        return_tensors: str | None = None,
+        **_kwargs,
+    ) -> dict[str, Any]:
+        single = isinstance(text, str)
+        texts = [text] if single else list(text)
+        encoded = [self.encode(t, add_special_tokens=add_special_tokens) for t in texts]
+        if padding and len(encoded) > 1:
+            max_len = max(len(x) for x in encoded)
+            attn = [[1] * len(x) + [0] * (max_len - len(x)) for x in encoded]
+            encoded = [x + [self.pad_token_id] * (max_len - len(x)) for x in encoded]
+        else:
+            attn = [[1] * len(x) for x in encoded]
+        if return_tensors == "pt":
+            import torch
+
+            return {
+                "input_ids": torch.tensor(encoded, dtype=torch.long),
+                "attention_mask": torch.tensor(attn, dtype=torch.long),
+            }
+        if single:
+            return {"input_ids": encoded[0], "attention_mask": attn[0]}
+        return {"input_ids": encoded, "attention_mask": attn}
+
+    def _resolve_reasoning_effort(self, kwargs: dict[str, Any]) -> str | None:
+        eff = kwargs.get("reasoning_effort")
+        if eff is not None:
+            eff_s = str(eff).lower()
+            if eff_s in ("off", "none"):
+                return "none"
+            if eff_s == "medium":
+                return "high"
+            if eff_s == "on":
+                return str((self._model_settings_builder.get("reasoning_effort") or {}).get("default") or "high")
+            return eff_s
+        if kwargs.get("enable_thinking") is False or kwargs.get("thinking") is False:
+            return "none"
+        if kwargs.get("enable_thinking") is True or kwargs.get("thinking") is True:
+            return str((self._model_settings_builder.get("reasoning_effort") or {}).get("default") or "high")
+        return None
+
+    def apply_chat_template(
+        self,
+        conversation: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        add_generation_prompt: bool = True,
+        tokenize: bool = False,
+        **kwargs,
+    ) -> str | list[int]:
+        effort = self._resolve_reasoning_effort(kwargs)
+        if self._mc_tokenizer is not None:
+            try:
+                from mistral_common.protocol.instruct.request import ChatCompletionRequest
+
+                payload: dict[str, Any] = {"messages": conversation}
+                if tools:
+                    payload["tools"] = tools
+                if effort is not None:
+                    payload["reasoning_effort"] = effort
+                req = ChatCompletionRequest.from_openai(
+                    payload,
+                    continue_final_message=not add_generation_prompt,
+                )
+                enc = self._mc_tokenizer.encode_chat_completion(req)
+                if tokenize:
+                    return list(enc.tokens)
+                return self.decode(enc.tokens, skip_special_tokens=False)
+            except Exception:
+                pass
+        rendered = _format_v15_messages(
+            conversation,
+            tools=tools,
+            reasoning_effort=effort,
+            add_generation_prompt=add_generation_prompt,
+        )
+        return self.encode(rendered, add_special_tokens=False) if tokenize else rendered

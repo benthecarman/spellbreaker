@@ -2543,12 +2543,11 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         )
     eos_ids: tuple[int, ...] = ()
     if Path(model_path).exists():
-        from transformers import AutoTokenizer
-        from .. import models as _models
+        from ..evals.generate import load_tokenizer
         from . import harvest
 
         with timer.phase("audit"):
-            tok = AutoTokenizer.from_pretrained(model_path, **_models.tokenizer_kwargs(model_path))
+            tok = load_tokenizer(model_path)
             eos_ids = tuple(harvest._eos_ids(tok))
             if strict_lexical_audit:
                 audit = harvest.audit_lexical_shortcuts(dpo_pairs, tok, ans_window=ans_window, anchors=anc_raw)

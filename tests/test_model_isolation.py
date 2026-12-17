@@ -647,11 +647,20 @@ def test_vllm_serving_profiles_canary_and_cross_family_isolation(monkeypatch):
         "ergo": ({"enable_expert_parallel": True}, None),
         "muse_glimmer": ({"language_model_only": True}, None),
         "muse_glimmer_text": ({}, None),
+        "mistral_large5": (
+            {
+                "limit_mm_per_prompt": {"image": 0, "video": 0},
+                "tokenizer_mode": "mistral",
+                "config_format": "mistral",
+                "load_format": "mistral",
+            },
+            {"method": "mtp", "num_speculative_tokens": 3},
+        ),
         "unknown_arch": ({}, None),
     }
 
     for mtype, (want_args, want_spec) in expected_by_type.items():
-        has_vision = mtype in ("qwen3_5", "glm5_next", "gemma4", "gemma4_unified", "inkling2", "inkling2_loop", "muse_glimmer")
+        has_vision = mtype in ("qwen3_5", "glm5_next", "gemma4", "gemma4_unified", "inkling2", "inkling2_loop", "muse_glimmer", "mistral_large5")
         has_audio = mtype == "gemma4_unified"
         has_mtp = mtype in ("inkling2", "inkling2_loop")
         cfg = types.SimpleNamespace(
@@ -659,6 +668,7 @@ def test_vllm_serving_profiles_canary_and_cross_family_isolation(monkeypatch):
             vision_config={} if has_vision else None,
             audio_config={} if has_audio else None,
             mtp_config={"block_size": 8} if has_mtp else None,
+            mtp={"n_layers": 1, "depth": 3} if mtype == "mistral_large5" else None,
             # every checkpoint here is an MXFP4 one: no family but Ergo reads it
             quantization_config={"quant_method": "mxfp4"},
         )
@@ -1069,7 +1079,7 @@ def test_registered_model_types_are_real_and_owned_by_one_family():
     unregistered."""
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
-    named_by_checkpoints_only = {"deepseek_v41", "deepseek_v41_text"}
+    named_by_checkpoints_only = {"deepseek_v41", "deepseek_v41_text", "mistral_large5", "mistral_large5_text"}
     seen: dict[str, str] = {}
     for fam in models.MODEL_FAMILIES:
         for mt in fam.model_types:
@@ -1083,7 +1093,7 @@ def test_registered_model_types_are_real_and_owned_by_one_family():
         ("glm4_moe_lite", "glm"), ("glm5_next_text", "glm"), ("kimi_k25", "kimi"),
         ("gemma3", "gemma3"), ("gemma3_text", "gemma3"), ("gemma4_assistant", "gemma4"),
         ("gemma4_unified", "gemma4"), ("gemma4_unified_text", "gemma4"), ("gemma4_unified_assistant", "gemma4"),
-        ("mistral_large4", "mistral"),
+        ("mistral_large4", "mistral"), ("mistral_large5", "mistral"), ("mistral_large5_text", "mistral"),
         ("muse_glimmer", "muse_glimmer"),
         ("muse_glimmer_text", "muse_glimmer"),
     ):
@@ -1346,6 +1356,14 @@ def test_tool_specs_for_default_registered_and_unregistered_models(tmp_path):
     assert models.DEFAULT_TOOL_SPEC.has_tool_invocation(wrapped)
     assert harvest.is_clean_tool_call({"response": wrapped}, expected_tool="get_weather", tokenizer=gpt_oss) == (True, "ok")
     assert harvest.is_clean_tool_call({"response": "No tool is needed here."}, tokenizer=gpt_oss) == (
+        False, "missing_tool_call",
+    )
+
+    # Mistral recognizes native `[TOOL_CALLS]name[ARGS]{...}` invocations.
+    mistral = _family_tok("mistral")
+    ms_call = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+    assert harvest.is_clean_tool_call({"response": ms_call}, expected_tool="get_weather", tokenizer=mistral) == (True, "ok")
+    assert harvest.is_clean_tool_call({"response": "No tool is needed here."}, tokenizer=mistral) == (
         False, "missing_tool_call",
     )
 

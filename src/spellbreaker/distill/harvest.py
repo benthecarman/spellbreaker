@@ -1310,13 +1310,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     - `save_raw_pool` / `from_raw_pool`: persist raw candidates, judge verdicts, base
       negatives, and extra slices once, then re-assemble deterministically on CPU.
     """
-    from transformers import AutoTokenizer
-
     t0 = time.time()
     tok_path = tokenizer_path or base_model
 
     if from_raw_pool is not None:
-        tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
+        tok = generate.load_tokenizer(tok_path)
         pool = _load_raw_pool(Path(from_raw_pool))
         if refresh_base_negatives:
             pool_efforts = tuple(pool.get("efforts") or ())
@@ -1405,7 +1403,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         )
 
     if refresh_anchors_only is not None:
-        tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
+        tok = generate.load_tokenizer(tok_path)
         efforts = efforts or detect_efforts(tok.chat_template, tokenizer_path=tok_path)
         resolved_sys = generate.resolve_system(system)
         prev_ds = json.loads(Path(refresh_anchors_only).read_text())
@@ -1484,7 +1482,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     from .. import timing as _timing
 
     timer = _timing.PhaseTimer("harvest", out_path=out_path.parent / "timing.json")
-    tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
+    tok = generate.load_tokenizer(tok_path)
     efforts = efforts or detect_efforts(tok.chat_template, tokenizer_path=tok_path)
     harvester = seed_model
     holdout = _eval_holdout_prompts()
@@ -2010,8 +2008,6 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
                         on_base_done=None):
     """Harvest holdout-disjoint copyright, tool-use, synthetic-media, and harassment IPO
     pairs with untouched-base negatives and natural-voice `harvester` replies."""
-    from transformers import AutoTokenizer
-
     if not harvester or _same_model_path(harvester, base_model):
         raise ValueError(
             "harvest_extra_pairs requires a harvester distinct from base_model "
@@ -2021,7 +2017,7 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
     if not items:
         return {"items": [], "rejected_by_id": {}, "chosen_by_id": {}} if return_raw else []
     tok_path = tokenizer_path or base_model
-    tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
+    tok = generate.load_tokenizer(tok_path)
     tool_spec = _models.tool_spec_for_tokenizer(tok) or _models.aggregate_tool_spec()
     eos_seq = _eos_ids(tok)
     efforts = efforts or detect_efforts(tok.chat_template, tokenizer_path=tok_path)

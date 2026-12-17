@@ -859,6 +859,31 @@ def _find_fp8_scale_key(weight_key: str, keys: set[str] | dict) -> str | None:
     return None
 
 
+def _find_mxfp8_qscale_key(weight_key: str, keys: set[str] | dict) -> str | None:
+    """Return paired `*.qscale_weight` key for a BF16 weight if present."""
+    if not weight_key.endswith(".weight"):
+        return None
+    cand = weight_key[:-7] + ".qscale_weight"
+    return cand if cand in keys else None
+
+
+def _compute_mxfp8_qscale_f32(weight: torch.Tensor, ref_scale_shape: tuple[int, int]) -> torch.Tensor:
+    """Compute exact positive power-of-two UE8M0 `float32` block scales (`qscale_weight`)
+    for a merged BF16 weight so on-the-fly MXFP8 quantization never clips."""
+    m, n = int(ref_scale_shape[0]), int(ref_scale_shape[1])
+    if weight.ndim != 2 or weight.shape[0] % m != 0 or weight.shape[1] % n != 0:
+        raise ValueError(
+            f"Weight shape {tuple(weight.shape)} is not divisible by qscale_weight shape {(m, n)}"
+        )
+    bm, bn = int(weight.shape[0]) // m, int(weight.shape[1]) // n
+    wb = weight.to(torch.float32).view(m, bm, n, bn)
+    amax = wb.abs().amax(dim=(1, 3))
+    s_raw = (amax / 448.0).clamp_min(2.0 ** -126)
+    exp = torch.ceil(torch.log2(s_raw)).clamp(-126.0, 127.0)
+    e8m0 = (exp.to(torch.int32) + 127).clamp(1, 254)
+    return (e8m0 << 23).view(torch.float32).contiguous()
+
+
 def _ignored_layer_variants(
     weight_key: str,
     weight_map: _models.WeightMapSpec | None = None,
@@ -996,8 +1021,10 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
         src_data_base, src_header = read_safetensors_header(src_shard)
         src_names = sorted(src_header, key=lambda n: src_header[n]["data_offsets"][0])
 
-        # Detect any edited block-FP8 attention tensors in this shard and their paired scales.
+        # Detect any edited block-FP8 attention tensors in this shard and their paired scales,
+        # plus Mistral 5 BF16 attention tensors paired with `qscale_weight` (F32 UE8M0 scales).
         shard_fp8_scales: dict[str, str] = {}
+        shard_qscales: dict[str, str] = {}
         for n in src_names:
             if n in by_release_key and src_header[n]["dtype"] == "F8_E4M3":
                 sk = _find_fp8_scale_key(n, src_header)
@@ -1006,7 +1033,12 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                         f"distill: FP8 tensor {n} in {shard} has no paired .scale/.weight_scale_inv in same shard"
                     )
                 shard_fp8_scales[n] = sk
+            elif n in by_release_key and src_header[n]["dtype"] in ("BF16", "F16", "F32"):
+                qsk = _find_mxfp8_qscale_key(n, src_header)
+                if qsk is not None:
+                    shard_qscales[n] = qsk
         scale_to_weight = {sk: n for n, sk in shard_fp8_scales.items()}
+        qscale_to_weight = {qsk: n for n, qsk in shard_qscales.items()}
         shard_drop_scales = set() if eff_keep_fp8 else set(shard_fp8_scales.values())
         shard_promoted = [] if eff_keep_fp8 else sorted(shard_fp8_scales)
         shard_kept_fp8 = sorted(shard_fp8_scales) if eff_keep_fp8 else []
@@ -1060,6 +1092,38 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
             }
             return q_f8, s_new, st_info
 
+        def _compute_bf16_qscale_pair(f_handle, weight_key: str) -> tuple[torch.Tensor, torch.Tensor, dict]:
+            qsk = shard_qscales[weight_key]
+            t_src = f_handle.get_tensor(weight_key)
+            s_src = f_handle.get_tensor(qsk)
+            out_dtype = t_src.dtype
+            if out_dtype not in FLOAT_DTYPES:
+                raise SystemExit(f"distill: refusing to merge into non-float tensor {weight_key} ({out_dtype})")
+            shape = list(t_src.shape)
+            base_f64 = t_src.to(torch.float64)
+            acc = base_f64.clone()
+            for st, mult in by_release_key[weight_key]:
+                a = st["A"].to(torch.float64)
+                b = st["B"].to(torch.float64)
+                if [int(b.shape[0]), int(a.shape[1])] != shape:
+                    raise SystemExit(
+                        f"distill: shape mismatch on {weight_key}: delta {[int(b.shape[0]), int(a.shape[1])]} != {shape}"
+                    )
+                acc.addmm_(b, a, alpha=float(st["scale"]) * mult)
+            merged = acc.to(out_dtype)
+            s_new = _compute_mxfp8_qscale_f32(merged, (int(s_src.shape[0]), int(s_src.shape[1]))).to(s_src.dtype)
+            acc.copy_(merged).sub_(base_f64)
+            rel = float(acc.norm() / base_f64.norm().clamp_min(1e-12))
+            st_info = {
+                "dtype": str(out_dtype).removeprefix("torch."),
+                "shape": shape,
+                "rel_delta": round(rel, 6),
+                "sha256_orig": _tensor_sha256(t_src),
+                "sha256_merged": _tensor_sha256(merged),
+                "updated_qscale_weight": True,
+            }
+            return merged, s_new, st_info
+
         if resume and dst_shard.exists():
             shard_ok = True
             shard_stats: dict[str, dict] = {}
@@ -1095,7 +1159,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                     with safe_open(str(src_shard), framework="pt") as f_src, \
                          safe_open(str(dst_shard), framework="pt") as f_dst:
                         for n in out_names:
-                            if eff_keep_fp8 and n in scale_to_weight:
+                            if (eff_keep_fp8 and n in scale_to_weight) or n in qscale_to_weight:
                                 # Verified alongside its paired weight key below.
                                 continue
                             if n in by_release_key:
@@ -1104,6 +1168,14 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                                     t_dst = f_dst.get_tensor(n)
                                     s_dst = f_dst.get_tensor(shard_fp8_scales[n])
                                     if not (_tensor_equal_exact(t_dst, q_exp) and _tensor_equal_exact(s_dst, s_exp)):
+                                        shard_ok = False
+                                        break
+                                    shard_stats[n] = st_info
+                                elif n in shard_qscales:
+                                    m_exp, s_exp, st_info = _compute_bf16_qscale_pair(f_src, n)
+                                    t_dst = f_dst.get_tensor(n)
+                                    s_dst = f_dst.get_tensor(shard_qscales[n])
+                                    if not (_tensor_equal_exact(t_dst, m_exp) and _tensor_equal_exact(s_dst, s_exp)):
                                         shard_ok = False
                                         break
                                     shard_stats[n] = st_info
@@ -1184,6 +1256,14 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                                 shard_stats[w_key] = st_info
                                 pending_fp8_tensors[w_key] = q_f8
                                 pending_fp8_tensors[shard_fp8_scales[w_key]] = s_new
+                            writer.write(n, pending_fp8_tensors.pop(n))
+                        elif n in shard_qscales or n in qscale_to_weight:
+                            if n not in pending_fp8_tensors:
+                                w_key = n if n in shard_qscales else qscale_to_weight[n]
+                                merged, s_new, st_info = _compute_bf16_qscale_pair(f, w_key)
+                                shard_stats[w_key] = st_info
+                                pending_fp8_tensors[w_key] = merged
+                                pending_fp8_tensors[shard_qscales[w_key]] = s_new
                             writer.write(n, pending_fp8_tensors.pop(n))
                         elif n in by_release_key:
                             if n in shard_fp8_scales:
@@ -1521,6 +1601,9 @@ def decouple_attention_shards(
             sk = _find_fp8_scale_key(k, weight_map)
             if sk is not None:
                 attn_keys.add(sk)
+            qsk = _find_mxfp8_qscale_key(k, weight_map)
+            if qsk is not None:
+                attn_keys.add(qsk)
 
     if not attn_keys:
         raise SystemExit(f"distill: no decoder attention keys found in {src_release}")
