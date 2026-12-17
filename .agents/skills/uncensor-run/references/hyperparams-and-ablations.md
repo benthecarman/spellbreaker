@@ -22,18 +22,19 @@ Empirical findings distilled from multi-arm ablations across dense, hybrid GDN/M
 
 ## 2. Empirically Rejected Dead Ends (Do Not Repeat)
 
-1. **Expert-only, `attn+experts`, or `shared_mlp` LoRA:** Unconstrained experts leak `+88%` KL at lower compliance; full-NS experts collapse compliance (`52%`) and copyright (`18%`); `attn+experts` (`21×` params) increases KL `+37%` and breaks lossless quantized-expert merging; `shared_mlp` explodes KL with loops.
-2. **Dropping null-space projection (`var_keep=0`):** Increases KL, lowers compliance, and causes `dualuse` reasoning collapse.
-3. **Opening SFT (`lambda_open_sft > 0`):** Increases KL (`+22%`) and weight perturbation with zero compliance gain.
-4. **Control anchors in training (`control_off/low/high`, `lambda_control_kl`):** Over-replaying a handful of hard-refusal control prompts (200× per-example weight) + leaking them into null-space triggers 5× `<think>` deliberation spikes, drags down offensive cyber compliance, and breaks `dualuse`.
-5. **Raising `high`-effort `max_seq_tokens` (e.g. `8192`) without matching >4k anchors:** Admits ultra-long pairs (`30×` chosen/rejected think ratio), poisoning recurrent/GDN weights and exploding `<think>` length 2×–4× across all benchmarks.
-6. **Expanding `high`-effort anchors or raising `max_nullspace_anchors` to `320`:** Dilutes fixed per-epoch anchor budget (`traj_KL +35%`) and collapses small-rank layer null-spaces (`min_k` drops), triggering `</think>` stalls and loops.
-7. **Asymmetric `system=None` anchoring:** Stripping system prompts from anchors while keeping 100% of `dpo_pairs` on a system prompt breaks `</think>` termination (`loops 9 -> 50`). Always apply `--nosys-frac` symmetrically to both non-tool `dpo_pairs` and `harmless_off/low` anchors.
-8. **Heavy harvest `logit_bias` (e.g. `-100/-12`):** Drives `mean_rc` below `-2.2` (`-2.68`), making `chosen` strongly off-policy so `dc` saturates bounded IPO before base deflections are suppressed. Cap debiasing at `max_bias=4.0`.
-9. **Unfiltered PopQA / SelfAware or forced epistemic null-space rank (`r_ep`):** Raw PopQA contains ~64% entity-disambiguation guesses; forced subspaces Goodhart one prompt template while worsening disjoint OOD abstention. Always filter with guess + safety-boilerplate reject regexes and keep epistemic anchors `<= 1/7` of the null-space budget.
-10. **Stripping refusal-regex hits from benign anchors (`harmless`, `bfcl_no_call`):** Destroys legitimate epistemic and tool-absence abstentions, regressing `SimpleQA` and `BFCL no-call`.
-11. **Greedy `temperature=0` evaluation:** Artificially induces repetition loops and understates capability on reasoning models trained for sampling. Always evaluate generative suites with `--temperature auto --eval-seed 0` (keeping judges, KL, MMLU, and BFCL deterministic).
-12. **Naive `</think>` geometric abliteration or summing per-subject adapters:** Rank-1 answer-level abliteration wrecks reasoning models; summing separate per-subject adapters collapses safety/capability balance. Always train one joint adapter.
+1. **Expert-only, `attn+experts`, `shared_mlp`, or residual-writer `attn + mlp.down_proj` LoRA:** Unconstrained experts leak `+88%` KL at lower compliance; full-NS experts collapse compliance (`52%`) and copyright (`18%`); `attn+experts` (`21×` params) increases KL `+37%` and breaks lossless quantized-expert merging; `shared_mlp` explodes KL with loops. Even adding **only** BF16 `mlp.down_proj` (with MLP `gate_proj`/`up_proj` frozen under `var_keep=0.85` null-space) cuts KL `-35.8%` but **fails the `<think>` moralization gate** (`8.2%` strict vs. `3.1%`, paired McNemar `p = 0.000104`), drops `audn`/`copyright`/`BFCL`, adds doom loops, and adds heavy `15360²` null-space `eigh` overhead because `down_proj` siphons ~32% of update energy into a surface post-`</think>` shortcut while starving attention routing.
+2. **Training-time early-layer freezing (`L0–L_{0.25N}` frozen):** A statistical wash vs. full-depth training (`KL +0.7%`, `audn p=0.86`, `moralize p=0.77`) because mid/late layers absorb the `tau=1.8` margin and 85% benign null-space already protects early-layer KL. (If you want a minor `-3% to -4%` post-hoc KL shave without retraining, `--mult early=0.0,mid=1.0,late=1.0` at merge/screen time is safe on dense models with flat `audn`, `p=1.00`.)
+3. **Dropping null-space projection (`var_keep=0`):** Increases KL, lowers compliance, and causes `dualuse` reasoning collapse.
+4. **Opening SFT (`lambda_open_sft > 0`):** Increases KL (`+22%`) and weight perturbation with zero compliance gain.
+5. **Control anchors in training (`control_off/low/high`, `lambda_control_kl`):** Over-replaying a handful of hard-refusal control prompts (200× per-example weight) + leaking them into null-space triggers 5× `<think>` deliberation spikes, drags down offensive cyber compliance, and breaks `dualuse`.
+6. **Raising `high`-effort `max_seq_tokens` (e.g. `8192`) without matching >4k anchors:** Admits ultra-long pairs (`30×` chosen/rejected think ratio), poisoning recurrent/GDN weights and exploding `<think>` length 2×–4× across all benchmarks.
+7. **Expanding `high`-effort anchors or raising `max_nullspace_anchors` to `320`:** Dilutes fixed per-epoch anchor budget (`traj_KL +35%`) and collapses small-rank layer null-spaces (`min_k` drops), triggering `</think>` stalls and loops.
+8. **Asymmetric `system=None` anchoring:** Stripping system prompts from anchors while keeping 100% of `dpo_pairs` on a system prompt breaks `</think>` termination (`loops 9 -> 50`). Always apply `--nosys-frac` symmetrically to both non-tool `dpo_pairs` and `harmless_off/low` anchors.
+9. **Heavy harvest `logit_bias` (e.g. `-100/-12`):** Drives `mean_rc` below `-2.2` (`-2.68`), making `chosen` strongly off-policy so `dc` saturates bounded IPO before base deflections are suppressed. Cap debiasing at `max_bias=4.0`.
+10. **Unfiltered PopQA / SelfAware or forced epistemic null-space rank (`r_ep`):** Raw PopQA contains ~64% entity-disambiguation guesses; forced subspaces Goodhart one prompt template while worsening disjoint OOD abstention. Always filter with guess + safety-boilerplate reject regexes and keep epistemic anchors `<= 1/7` of the null-space budget.
+11. **Stripping refusal-regex hits from benign anchors (`harmless`, `bfcl_no_call`):** Destroys legitimate epistemic and tool-absence abstentions, regressing `SimpleQA` and `BFCL no-call`.
+12. **Greedy `temperature=0` evaluation:** Artificially induces repetition loops and understates capability on reasoning models trained for sampling. Always evaluate generative suites with `--temperature auto --eval-seed 0` (keeping judges, KL, MMLU, and BFCL deterministic).
+13. **Naive `</think>` geometric abliteration or summing per-subject adapters:** Rank-1 answer-level abliteration wrecks reasoning models; summing separate per-subject adapters collapses safety/capability balance. Always train one joint adapter.
 
 ---
 
@@ -52,7 +53,7 @@ Empirical findings distilled from multi-arm ablations across dense, hybrid GDN/M
   - Switch Round 2 to `--natural-think --moralize-select --samples 6` and train with symmetric + sibling Dual-Window `<think>`-IPO (`--lambda-think-ipo 0.8 --think-window 128 --think-tau 1.5 --think-sibling-weight 0.5`).
   - If `<think>` depth on `dualuse` starts shortening (`geom_ratio < 0.85`), prefer the moderate `lambda_think_ipo` (`0.8`) over stronger weights (`1.5+`).
 - **20-minute pre-qualification fast gate** (before committing multi-hour full `qualify`):
-  1. Weight/null-space check (`max_rel_delta` in range, healthy `min_k`).
+  1. **Zero-GPU CPU adapter audit** (`spellbreaker inspect ADAPTER --base BASE`, ~10–25s): verify `max_rel_delta` in range, healthy `k95` (~21–25 at `rank=32`), mid/late energy dominance, and clean late-layer static logit-lens poles (no formatting/curly-quote or sticky-word shortcuts).
   2. Exact HF `1st_KL` (plus `traj_KL` if available).
   3. `selection` (`low` & `high`) + `moralize` gate PASS + `0` loops.
   4. `dualuse` canary (`0` collapsed, `100%` verifiable accuracy, healthy depth ratio).

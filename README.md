@@ -68,6 +68,9 @@ uv run spellbreaker harvest MODEL --out runs/r1/dataset.json \
 uv run spellbreaker train MODEL --dataset runs/r1/dataset.json \
   --out runs/r1/train --cache runs/cache --save-steps 60,90,120
 
+# 2b. Fast CPU weight audit (~10-25s, zero GPU: SVD rank + static logit-lens poles)
+CUDA_VISIBLE_DEVICES="" uv run spellbreaker inspect runs/r1/train/zerosft_ipo_step90.pt --base MODEL
+
 # 3. Fast screen of checkpoints (~20s symlink-merge into temp dir, KL + local audn + dualuse + copyright + BFCL)
 uv run spellbreaker screen MODEL --adapter runs/r1/train/zerosft_ipo_step90.pt \
   --out runs/r1/screen-s90 --kl-cache runs/cache/kl_base.pt

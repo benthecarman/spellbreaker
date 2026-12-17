@@ -11,6 +11,10 @@ Composable Zero-SFT Bounded-IPO workflow (recommended for agents and iterative r
       train attention-only FP32 LoRA with Zero-SFT Bounded-IPO, frozen gate_proj, and
       benign null-space projection (reuses cached anchors & null-space across rounds).
 
+  spellbreaker inspect ADAPTER [--base MODEL] [--out JSON]
+      zero-GPU CPU spectral SVD and static logit-lens audit of a saved LoRA adapter
+      (effective rank, layer-band energy, and late-layer vocabulary poles).
+
   spellbreaker screen MODEL --out DIR [--adapter PT --mult 1.0] [--base BASE]
       fast holdout-disjoint screen: exact KL + selection (local base audn) + dualuse
       (high) + copyright-eval (60) + BFCL selection, with ~20s temp symlink-merge.

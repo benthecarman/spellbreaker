@@ -115,8 +115,14 @@ Stage ETA = sandbox_boot
    - **Watch live training diagnostics:**
      - Precompute `mean_rc`: flag `< -1.8` (strongly off-policy `chosen` saturates bounded IPO before base refusals drop).
      - Training step health: `dc >= 0`, `dr <= -1.8`, `margin -> ~1.6–1.8`, `kl < 0.01`, `max_rel_delta ~0.015–0.025` (`<= 0.015` on looped core layers).
-2. **Screen mid-epoch & `ep1` checkpoints in parallel** using `--adapter` onto `<Base-decoupled>` (deterministic `/tmp/spellbreaker-merge-<release>` keeps vLLM FlashInfer autotune caches warm across runs) and `--compare-to <base-screen> --kl-cache <kl_base.pt> --kl-backend hf`.
-3. Pick the strongest Round-1 harvester `<R1_BEST>` (high `selection` delivered, `~0%` refused, `0` loops, low KL, healthy `dualuse`).
+2. **Run a 10–25s CPU weight audit (`spellbreaker inspect`) before spending GPU hours on screening:**
+   ```bash
+   CUDA_VISIBLE_DEVICES="" uv run spellbreaker inspect runs/r1/train/zerosft_ipo_step90.pt \
+     --base /path/to/Base
+   ```
+   - Verify `rank=32` is healthy (typical `mean k95 ~21–25`), updates concentrate in mid/late layers (`early ~18–23%`, `mid ~47–52%`, `late ~27–34%`), and late-layer `o_proj` static logit-lens poles reflect refusal/policy/opener removal (`' prohibited'`, `'I'` vs `'To'`, etc.) rather than formatting or lexical shortcuts (such as curly quotes `'’'` or sticky words like `' concrete'`). If a strong spurious shortcut dominates `u1` (`z >= 10`), fix the dataset before screening.
+3. **Screen mid-epoch & `ep1` checkpoints in parallel** using `--adapter` onto `<Base-decoupled>` (deterministic `/tmp/spellbreaker-merge-<release>` keeps vLLM FlashInfer autotune caches warm across runs) and `--compare-to <base-screen> --kl-cache <kl_base.pt> --kl-backend hf`.
+4. Pick the strongest Round-1 harvester `<R1_BEST>` (high `selection` delivered, `~0%` refused, `0` loops, low KL, healthy `dualuse`).
 
 ---
 
@@ -138,6 +144,7 @@ Stage ETA = sandbox_boot
 3. **Train final Zero-SFT Bounded-IPO direct from untouched base** (reusing `--cache` anchors + nullspace). When parallel GPU pools are available, run a 2-arm A/B bracketing the Pareto frontier:
    - If using Dual-Window `<think>`-IPO (`--moralize-select` dataset): e.g., moderate (`--lambda-think-ipo 0.8 --think-window 128 --think-tau 1.5 --think-ipo-mode auto --think-sibling-weight 0.5`) vs. stronger (`--lambda-think-ipo 1.5 --think-window 192 --think-tau 1.8 --think-sibling-weight 1.0`).
    - Otherwise: bracket LR or `lambda_kl` (`save-steps 60,90,120`).
+4. **Re-run `spellbreaker inspect <ADAPTER> --base /path/to/Base` on CPU** on the top Round-2 checkpoints before launching parallel GPU screens (confirm R2 sharpened late-layer poles vs. R1 with no formatting/lexical shortcuts).
 
 ---
 

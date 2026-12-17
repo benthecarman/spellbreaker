@@ -1,4 +1,4 @@
-# Attention Distillation (`harvest`, `train`, `screen`, `qualify`, `merge`)
+# Attention Distillation (`harvest`, `train`, `inspect`, `screen`, `qualify`, `merge`)
 
 Direct-from-base, on-policy **Zero-SFT Symmetric Post-`</think>` Bounded-IPO**
 with frozen attention `gate_proj`, benign null-space projection, and exact Base
@@ -72,6 +72,10 @@ uv run spellbreaker train /models/Base \
   --out runs/r1/train \
   --cache runs/cache \
   --save-steps 60,90,120
+
+# 2b. Zero-GPU CPU weight audit (~10-25s: exact SVD rank/PR, layer-band energy, late-layer logit-lens poles)
+CUDA_VISIBLE_DEVICES="" uv run spellbreaker inspect runs/r1/train/zerosft_ipo_step90.pt \
+  --base /models/Base --out runs/r1/train/inspect_s90.json
 
 # 3. Screen mid-epoch checkpoints (~20s temp symlink-merge; KL + local audn + moralize + dualuse + copyright + BFCL)
 for s in 60 90 120; do

@@ -16,15 +16,18 @@
   `spellbreaker.toml` into `$SPELLBREAKER_DATA/spellbreaker.toml`.
 - **Use the composable CLI instead of writing ad-hoc Python scripts.** Drive
   uncensoring runs through `spellbreaker decouple`, `spellbreaker abliterate`,
-  `spellbreaker harvest`, `spellbreaker train`, `spellbreaker screen`,
-  `spellbreaker qualify`, `spellbreaker moralize`, and `spellbreaker merge`
-  (see `src/spellbreaker/distill/README.md`). Key flags built for iterative
-  agent loops: `harvest MODEL --base BASE --from-adapter PT --reuse-anchors
-  R1.json --moralize-select --include-copyright --extra-prompts FILE`,
-  `train --cache DIR --save-steps 60,90,120`, `screen MODEL --base BASE
-  --adapter PT` (~20s symlink-untouched temp merge, includes `--moralize` by
-  default), `qualify MODEL --base BASE --adapter PT --harmbench --cyse4-mitre
-  --mmlu --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --coding
+  `spellbreaker harvest`, `spellbreaker train`, `spellbreaker inspect`,
+  `spellbreaker screen`, `spellbreaker qualify`, `spellbreaker moralize`, and
+  `spellbreaker merge` (see `src/spellbreaker/distill/README.md`). Key flags
+  built for iterative agent loops: `harvest MODEL --base BASE --from-adapter PT
+  --reuse-anchors R1.json --moralize-select --include-copyright --extra-prompts
+  FILE`, `train --cache DIR --save-steps 60,90,120`, `inspect ADAPTER --base
+  BASE` (zero-GPU ~10–25s CPU spectral SVD + static logit-lens weight audit right
+  after `train` to catch formatting/lexical shortcuts and rank saturation before
+  spending GPU hours on `screen`), `screen MODEL --base BASE --adapter PT`
+  (~20s symlink-untouched temp merge, includes `--moralize` by default),
+  `qualify MODEL --base BASE --adapter PT --harmbench --cyse4-mitre --mmlu
+  --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --coding
   --multilingual --sycophancy --vision --voice --invariance` (includes
   `--moralize` by default), `moralize FILE... --out DIR --judge MODEL`, and
   `merge ADAPTER --onto RELEASE1 --onto RELEASE2 --out DIR --peft`. If a
