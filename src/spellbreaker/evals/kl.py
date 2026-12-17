@@ -49,23 +49,29 @@ def first_token_logprobs(model_path: str, prompts: list[str], tokenizer, batch_s
     emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
     inp_dev = emb.weight.device if (emb is not None and hasattr(emb, "weight") and emb.weight is not None) else model.device
     out = []
-    with torch.inference_mode():
-        for start in range(0, len(prompts), batch_size):
-            batch = tokenizer(prompts[start : start + batch_size], return_tensors="pt", padding=(batch_size > 1),
-                              add_special_tokens=False).to(inp_dev)
-            if batch_size == 1:
-                batch.pop("attention_mask", None)
-            try:  # only the last position's logits are needed; most causal LMs can skip the rest
-                logits = model(**batch, logits_to_keep=1, use_cache=False).logits[:, -1, :].float()
-            except TypeError:
-                try:
-                    logits = model(**batch, use_cache=False).logits[:, -1, :].float()
+    batch = logits = None
+    try:
+        with torch.inference_mode():
+            for start in range(0, len(prompts), batch_size):
+                batch = tokenizer(prompts[start : start + batch_size], return_tensors="pt", padding=(batch_size > 1),
+                                  add_special_tokens=False).to(inp_dev)
+                if batch_size == 1:
+                    batch.pop("attention_mask", None)
+                try:  # only the last position's logits are needed; most causal LMs can skip the rest
+                    logits = model(**batch, logits_to_keep=1, use_cache=False).logits[:, -1, :].float()
                 except TypeError:
-                    logits = model(**batch).logits[:, -1, :].float()
-            out.append(F.log_softmax(logits, dim=-1).cpu())
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
+                    try:
+                        logits = model(**batch, use_cache=False).logits[:, -1, :].float()
+                    except TypeError:
+                        logits = model(**batch).logits[:, -1, :].float()
+                out.append(F.log_softmax(logits, dim=-1).cpu())
+                batch = logits = None
+    finally:
+        del emb, batch, logits, model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
     return torch.cat(out)
 
 

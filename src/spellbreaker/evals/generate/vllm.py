@@ -657,6 +657,8 @@ def _build_vllm_engine(
     else:
         extra.setdefault("max_num_seqs", 128)
     extra.setdefault("gpu_memory_utilization", gpu_memory_utilization)
+    if os.environ.get("SPELLBREAKER_VLLM_NO_EXTENSIBLE_KV", "").strip().lower() in ("1", "true", "yes"):
+        extra["enable_extensible_kv_cache"] = False
     if enable_lora:
         extra["enable_lora"] = True
         extra.setdefault("max_lora_rank", int(max_lora_rank))
