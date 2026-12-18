@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 
 from .. import config as _config
-from . import generate
+from . import generate, thinking
 from .pinned import fetch
 
 PINNED = {
@@ -147,8 +147,7 @@ def _ask(prompt: str, answer: str, url: str, model: str, attempts: int = 8) -> s
                 endpoint, data=data, headers=headers, timeout=300,
             )
             msg = resp["choices"][0]["message"]
-            content = msg.get("content") or ""
-            content = re.sub(r"<think>.*?</think>", "", str(content), flags=re.DOTALL).strip()
+            content = thinking.strip_reasoning(str(msg.get("content") or ""))
             # An empty reply is no verdict (the proxy sends them while rate limiting): ask again.
             if not content:
                 raise ValueError("empty judge reply")

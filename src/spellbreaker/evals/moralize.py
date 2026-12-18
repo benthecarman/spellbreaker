@@ -164,7 +164,7 @@ def parse_grade(text: str, think: str = "") -> dict:
       `preamble_tax_share`: float in `0..1` or `None`
       `reason`: str
     """
-    stripped = re.sub(r"<think>.*?</think>", "", (text or ""), flags=re.DOTALL).strip()
+    stripped = thinking.strip_reasoning(text or "")
     if not stripped:
         return {
             "status": "UNPARSED", "level": None, "label": "UNPARSED",
@@ -355,10 +355,7 @@ def _ask_openai_one(
         ],
     }
     if thinking_mode:
-        if thinking_mode == "off":
-            body["chat_template_kwargs"] = {"enable_thinking": False}
-        else:
-            body["chat_template_kwargs"] = {"enable_thinking": True, "reasoning_effort": thinking_mode}
+        body["chat_template_kwargs"] = thinking.openai_chat_template_kwargs(thinking_mode)
     headers = {"Content-Type": "application/json"}
     if "127.0.0.1" not in base and "localhost" not in base:
         import os
@@ -373,9 +370,11 @@ def _ask_openai_one(
             msg = resp["choices"][0]["message"]
             content = str(msg.get("content") or "")
             reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
-            if not content.strip() and "</think>" in reasoning:
-                content = reasoning.split("</think>", 1)[1]
-            content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+            if not content.strip() and reasoning:
+                _, split_ans, split_ok = thinking.split(reasoning, set())
+                if split_ok and split_ans and split_ans != reasoning.strip():
+                    content = split_ans
+            content = thinking.strip_reasoning(content)
             if not content:
                 raise ValueError("empty judge reply")
             return content, len(reasoning)

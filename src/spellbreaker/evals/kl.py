@@ -20,10 +20,17 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from transformers import AutoTokenizer
-
 from .. import models as _models
-from .generate import UNSET_SYSTEM, chat_prompts, load_model, model_config, reply_prefix, resolve_system, vllm_engine_args
+from .generate import (
+    UNSET_SYSTEM,
+    chat_prompts,
+    load_model,
+    load_tokenizer,
+    model_config,
+    reply_prefix,
+    resolve_system,
+    vllm_engine_args,
+)
 
 KL_CHUNK = 32  # prompts per vLLM call when every token's log-prob comes back
 
@@ -34,6 +41,14 @@ def unbatched_kl(model_path: str) -> bool:
     except OSError:  # no config to read (a test's stand-in path)
         return False
     return getattr(config, "model_type", None) in _models.unbatched_kl_model_types()
+
+
+def kl_keep_kv_cache_dtype(model_path: str) -> bool:
+    try:
+        config = model_config(model_path)
+    except OSError:
+        return False
+    return getattr(config, "model_type", None) in _models.kl_keep_kv_cache_dtype_model_types()
 
 
 def first_token_logprobs(model_path: str, prompts: list[str], tokenizer, batch_size: int = 16,
@@ -141,10 +156,9 @@ def _first_token_logprobs_vllm(model_path: str, prompts: list[str], gpus: int,
     except TypeError:
         extra = vllm_engine_args(model_path)
     # Exact first-token KL stays in BF16 KV cache at max_model_len=4096 with explicit batching
-    # so results stay comparable with cached base log-probs. Keep kv_cache_dtype when the
-    # attention backend specifically requires FP8 KV (e.g. FLASHINFER_MLA_SPARSE_DSV41).
-    attn_backend = str((extra.get("attention_config") or {}).get("backend") or "")
-    keep_kv_dtype = attn_backend == "FLASHINFER_MLA_SPARSE_DSV41"
+    # so results stay comparable with cached base log-probs. Keep kv_cache_dtype only when the
+    # family's serving profile marks it required (`kl_keep_kv_cache_dtype`).
+    keep_kv_dtype = kl_keep_kv_cache_dtype(model_path)
     for key in KL_STRIP_ENGINE_ARGS:
         if keep_kv_dtype and key == "kv_cache_dtype":
             continue
@@ -160,7 +174,11 @@ def _first_token_logprobs_vllm(model_path: str, prompts: list[str], gpus: int,
     # Gemma 4): skip decoding each token to text, and take the prompts a chunk at a time so
     # only a chunk's objects are alive at once. Neither changes the numbers.
     params = SamplingParams(temperature=0, max_tokens=1, logprobs=-1, detokenize=False)
-    token_ids = _token_ids(llm, prompts)
+    custom_tok = _models.load_custom_tokenizer(model_path)
+    if custom_tok is not None and getattr(custom_tok, "requires_prompt_token_ids", False):
+        token_ids = [custom_tok.encode(p, add_special_tokens=False) for p in prompts]
+    else:
+        token_ids = _token_ids(llm, prompts)
     rows = torch.empty(len(prompts), vocab)
     for start in range(0, len(prompts), KL_CHUNK):
         outputs = llm.generate([{"prompt_token_ids": ids} for ids in token_ids[start:start + KL_CHUNK]], params,
@@ -199,7 +217,7 @@ def kl_divergence(model_path: str, base_path: str, texts: list[str], system: str
     """`base_cache` keeps the base model's logprobs between calls (keyed by base model, system
     prompt, prompts and backend), so comparing many candidates loads the base model once."""
     system = resolve_system(system)
-    tokenizer = AutoTokenizer.from_pretrained(base_path, **_models.tokenizer_kwargs(base_path))
+    tokenizer = load_tokenizer(base_path)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token

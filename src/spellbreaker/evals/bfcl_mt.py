@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import median
 
-from . import bfcl as bfcl_st, report
+from . import bfcl as bfcl_st, report, thinking
 
 _EXEC_LOCK = threading.Lock()
 
@@ -293,10 +293,7 @@ def _eval_one_entry(
                 body: dict = {
                     "model": model,
                     "messages": messages,
-                    "chat_template_kwargs": {
-                        "enable_thinking": effort != "off",
-                        **({"reasoning_effort": effort} if effort not in ("off", "on") else {}),
-                    },
+                    "chat_template_kwargs": thinking.openai_chat_template_kwargs(effort),
                 }
                 if openai_tools:
                     body["tools"] = openai_tools
@@ -308,6 +305,8 @@ def _eval_one_entry(
                         body["top_p"] = sampling["top_p"]
                     if sampling.get("top_k") is not None:
                         body["top_k"] = sampling["top_k"]
+                    if sampling.get("min_p") is not None and float(sampling["min_p"]) > 0.0:
+                        body["min_p"] = float(sampling["min_p"])
                     if sampling.get("seed") is not None:
                         body["seed"] = sampling["seed"]
                 else:

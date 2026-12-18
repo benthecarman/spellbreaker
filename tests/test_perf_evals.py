@@ -545,7 +545,7 @@ def test_kl_use_cache_false_batch_token_ids_and_eager_cache_key(monkeypatch, tmp
         def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
             return "|".join(m["content"] for m in messages) + ">"
 
-    monkeypatch.setattr(kl.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tok())
+    monkeypatch.setattr(kl, "load_tokenizer", lambda *a, **k: _Tok())
     legacy_key = hashlib.sha256(json.dumps(["base", "sys", ["sys|hi>"], "vllm"]).encode()).hexdigest()[:16]
     cache = tmp_path / "kl_base.pt"
     torch.save({"key": legacy_key, "logprobs": torch.zeros(1, 3)}, cache)

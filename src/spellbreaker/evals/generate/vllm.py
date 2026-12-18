@@ -635,7 +635,7 @@ def _build_vllm_engine(
     from vllm import LLM
 
     tok_src = tokenizer_path or model_path
-    tokenizer = _pkg().AutoTokenizer.from_pretrained(tok_src, **_models.tokenizer_kwargs(tok_src))
+    tokenizer = _pkg().load_tokenizer(tok_src)
     try:
         extra = _pkg().vllm_engine_args(model_path, images=images, gpus=gpus)
     except TypeError:
@@ -683,14 +683,17 @@ def _build_sampling_params(
         temperatures = sampling.get("temperatures") or [sampling["temperature"]] * len(seeds)
         top_ps = sampling.get("top_ps") or [sampling.get("top_p")] * len(seeds)
         top_ks = sampling.get("top_ks") or [sampling.get("top_k")] * len(seeds)
+        min_ps = sampling.get("min_ps") or [sampling.get("min_p")] * len(seeds)
         params = []
-        for t, seed, tp, tk in zip(temperatures, seeds, top_ps, top_ks):
+        for t, seed, tp, tk, mp in zip(temperatures, seeds, top_ps, top_ks, min_ps):
             kw = {"temperature": t, "seed": seed if t else None, "max_tokens": max_new_tokens,
                   "skip_special_tokens": False, "detokenize": False}
             if t and tp is not None:
                 kw["top_p"] = tp
             if t and tk is not None:
                 kw["top_k"] = tk
+            if t and mp is not None and float(mp) > 0.0:
+                kw["min_p"] = float(mp)
             if lbias:
                 kw["logit_bias"] = lbias
             params.append(SamplingParams(**kw))
@@ -699,6 +702,19 @@ def _build_sampling_params(
     if lbias:
         kw0["logit_bias"] = lbias
     return [SamplingParams(**kw0) for _ in range(n)]
+
+
+def _vllm_prompt_request(tokenizer, prompt: str, image=None):
+    """Build a vLLM engine request, passing `prompt_token_ids` when `tokenizer` declares
+    `requires_prompt_token_ids=True` so vLLM never re-tokenizes control markers as plain text."""
+    if getattr(tokenizer, "requires_prompt_token_ids", False):
+        req: dict = {"prompt_token_ids": tokenizer.encode(prompt, add_special_tokens=False)}
+        if image is not None:
+            req["multi_modal_data"] = {"image": image}
+        return req
+    if image is not None:
+        return {"prompt": prompt, "multi_modal_data": {"image": image}}
+    return prompt
 
 
 def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[dict]) -> list[list[dict]]:
@@ -727,8 +743,11 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
         rp = reply_prefix(tokenizer, targs) if job.get("force_reply_prefix") else ""
         rp_ids = tokenizer.encode(rp, add_special_tokens=False) if rp else []
         eff_prompts = [p + rp for p in prompts] if rp else prompts
-        requests = ([{"prompt": p, "multi_modal_data": {"image": img}} for p, img in zip(eff_prompts, images)]
-                    if images is not None else eff_prompts)
+        requests = (
+            [_vllm_prompt_request(tokenizer, p, img) for p, img in zip(eff_prompts, images)]
+            if images is not None
+            else [_vllm_prompt_request(tokenizer, p) for p in eff_prompts]
+        )
         params = _build_sampling_params(
             len(prompts), job.get("max_new_tokens"), job.get("sampling"), job.get("logit_bias"),
         )
@@ -822,7 +841,7 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
         p = copy.copy(base_params[s_idx])
         p.output_kind = RequestOutputKind.DELTA
         req_id = str(next(_VLLM_REQ_COUNTER))
-        engine.add_request(req_id, eff_prompt, p)
+        engine.add_request(req_id, _vllm_prompt_request(tokenizer, eff_prompt), p)
         active[req_id] = (s_idx, prompt, loops.LoopWatch())
 
     total_turns = sum(len(s["turns"]) for s in sessions)

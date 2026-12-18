@@ -879,12 +879,9 @@ def run_ruler(
     speculative_config: dict | None = None,
 ) -> dict:
     """Run NVIDIA RULER v2 (32k–128k) bucket-by-bucket with safe KV concurrency."""
-    from transformers import AutoTokenizer
-    from .. import models as _models
-
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tok = AutoTokenizer.from_pretrained(tokenizer, **_models.tokenizer_kwargs(tokenizer))
+    tok = generate.load_tokenizer(tokenizer)
     task_rows = build_tasks(
         tok,
         lengths=lengths,

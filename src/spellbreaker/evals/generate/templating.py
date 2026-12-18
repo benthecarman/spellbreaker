@@ -60,9 +60,13 @@ def _pkg():
 
 def model_config(path: str):
     """The checkpoint's config, or for a model type this transformers does not know
-    (Inkling 2 Mini's `inkling2_loop`, which only vLLM runs) its config.json's top-level
-    fields as attributes: enough to read its model type and whether it has a vision
-    tower."""
+    (or non-HF `params.json` checkpoints) its normalized config dict as attributes: enough
+    to read its model type and whether it has a vision tower."""
+    p = Path(path)
+    if p.is_dir() and not (p / "config.json").is_file():
+        raw = _models.read_checkpoint_config(p)
+        if raw is not None:
+            return SimpleNamespace(**raw)
     try:
         return _pkg().AutoConfig.from_pretrained(path)
     except ValueError as e:
@@ -72,6 +76,15 @@ def model_config(path: str):
 
         with open(cached_file(path, "config.json")) as f:
             return SimpleNamespace(**json.load(f))
+
+
+def load_tokenizer(path: str | Path):
+    """Load a checkpoint's tokenizer, dispatching any `ModelFamily.tokenizer_loader` hook
+    before falling back to `AutoTokenizer.from_pretrained`."""
+    custom = _models.load_custom_tokenizer(path)
+    if custom is not None:
+        return custom
+    return _pkg().AutoTokenizer.from_pretrained(path, **_models.tokenizer_kwargs(path))
 
 
 def multimodal(path: str) -> bool:
@@ -155,8 +168,9 @@ def vllm_engine_args(path: str, images: int = 0, *, gpus: int | None = None) -> 
     """
     config = _pkg().model_config(path)
     args: dict = {}
+    qmethod = _models.quant_method_of_config(config)
     profile = _models.serving_profile(getattr(config, "model_type", None)) or _models.DEFAULT_SERVING_PROFILE
-    profile = profile.for_quant(_models.quant_method_of_config(config))
+    profile = profile.for_quant(qmethod)
     has_vision = getattr(config, "vision_config", None) is not None
     has_audio = getattr(config, "audio_config", None) is not None
     if has_vision or has_audio:
@@ -171,8 +185,16 @@ def vllm_engine_args(path: str, images: int = 0, *, gpus: int | None = None) -> 
                 mm_limits["audio"] = 0
             args["limit_mm_per_prompt"] = mm_limits
     mem_gib = _pkg()._gpu_memory_gib()
-    args.update(profile.engine_args(mem_gib=mem_gib))
     n_gpus_eff = int(gpus) if gpus is not None else max(1, _gpu_device_count())
+    cc = _pkg()._gpu_compute_capability()
+    args.update(profile.engine_args(
+        mem_gib=mem_gib,
+        n_gpus=n_gpus_eff,
+        compute_capability=cc,
+        host_ram_gib=_host_ram_gib(),
+        mem_available_gib=_mem_available_gib(),
+        quant_method=qmethod,
+    ))
     env_dcar = os.environ.get("SPELLBREAKER_VLLM_DISABLE_CUSTOM_ALL_REDUCE", "").strip().lower()
     if env_dcar in ("1", "true", "yes"):
         if n_gpus_eff > 1:
@@ -183,65 +205,6 @@ def vllm_engine_args(path: str, images: int = 0, *, gpus: int | None = None) -> 
         args["disable_custom_all_reduce"] = True
     if os.environ.get("SPELLBREAKER_VLLM_PREFETCH", "").strip().lower() in ("1", "true", "yes"):
         args.setdefault("safetensors_load_strategy", "prefetch")
-    cc = _pkg()._gpu_compute_capability()
-    if args.get("kv_cache_dtype") == "nvfp4":
-        if cc is not None and cc < (10, 0):
-            if cc >= (8, 9):
-                args["kv_cache_dtype"] = "fp8"
-            else:
-                args.pop("kv_cache_dtype", None)
-    mtype = getattr(config, "model_type", None)
-    # DeepSeek-V4.1: speed-first HBM Engram when total VRAM holds the 475 GiB checkpoint + KV
-    # (>= 680 GiB, e.g. 4x B200 / 4x B300 / 8x H200); otherwise UVA CPU offload. Also adapt
-    # Blackwell-only attention backend and H100 indexer-buffer batch limit.
-    if mtype in ("deepseek_v41", "deepseek_v41_text"):
-        total_vram_gib = (mem_gib * n_gpus_eff) if mem_gib is not None else 0.0
-        # On 4x B300+ (>= 900 GiB VRAM), scale default batch concurrency to 256 unless overridden.
-        if (
-            total_vram_gib >= 900.0
-            and not os.environ.get("SPELLBREAKER_VLLM_MAX_NUM_SEQS", "").strip()
-            and args.get("max_num_seqs") == 128
-        ):
-            args["max_num_seqs"] = 256
-        if cc is not None and cc < (10, 0):
-            attn_cfg = dict(args.get("attention_config") or {})
-            if attn_cfg.get("backend") == "FLASHINFER_MLA_SPARSE_DSV41":
-                attn_cfg.pop("backend", None)
-                if attn_cfg:
-                    args["attention_config"] = attn_cfg
-                else:
-                    args.pop("attention_config", None)
-            if cc < (8, 9) and args.get("kv_cache_dtype") == "fp8":
-                args.pop("kv_cache_dtype", None)
-            if cc == (9, 0) and mem_gib is not None and mem_gib < 100.0:
-                args.setdefault("max_num_batched_tokens", 4096)
-        if "engram_config" not in args:
-            env_offload = os.environ.get("SPELLBREAKER_ENGRAM_CPU_OFFLOAD", "").strip().lower()
-            if env_offload in ("1", "true", "yes"):
-                cpu_offload = True
-            elif env_offload in ("0", "false", "no"):
-                cpu_offload = False
-            else:
-                # Default to HBM (cpu_offload=False) whenever total VRAM >= 680 GiB;
-                # otherwise offload 189 GiB Engram tables to host DRAM.
-                cpu_offload = not (total_vram_gib >= 680.0)
-            if cpu_offload:
-                engram_cfg: dict[str, object] = {"cpu_offload": True}
-                if cc is not None and cc >= (10, 0):
-                    engram_cfg["use_thp"] = True
-                args["engram_config"] = engram_cfg
-            else:
-                # Explicit False required: vLLM's EngramConfig defaults cpu_offload to True!
-                args["engram_config"] = {"cpu_offload": False}
-    # Qwen4 PLE tables are ~32-38 GiB; vLLM pins them in host memory, which OOMs 64 GiB hosts
-    # on BF16 (rounds up to a 64 GiB buffer) or on NVFP4 when another Qwen4 instance is already
-    # resident on a second GPU (MemAvailable < 45 GiB). Use `disk_offload: True` in either case.
-    if mtype in ("qwen4_moe", "qwen4_moe_text") and "engram_config" not in args:
-        host_ram_gib = _host_ram_gib()
-        if 0.0 < host_ram_gib < 96.0 and (
-            not _models.quant_method_of_config(config) or 0.0 < _mem_available_gib() < 45.0
-        ):
-            args["engram_config"] = {"disk_offload": True}
     return args
 
 
@@ -867,6 +830,8 @@ def resolve_sampling(model_path: str, temperature: str | float | None = "auto",
                                 out["top_p"] = float(ds["top_p"])
                             if ds.get("top_k") is not None and int(ds["top_k"]) > 0:
                                 out["top_k"] = int(ds["top_k"])
+                            if ds.get("min_p") is not None and float(ds["min_p"]) > 0.0:
+                                out["min_p"] = float(ds["min_p"])
                             return out
                 except Exception:
                     pass
@@ -879,6 +844,8 @@ def resolve_sampling(model_path: str, temperature: str | float | None = "auto",
             out["top_p"] = float(cfg["top_p"])
         if cfg.get("top_k") is not None and int(cfg["top_k"]) > 0:
             out["top_k"] = int(cfg["top_k"])
+        if cfg.get("min_p") is not None and float(cfg["min_p"]) > 0.0:
+            out["min_p"] = float(cfg["min_p"])
         return out
     val = float(temperature)
     if val <= 0:

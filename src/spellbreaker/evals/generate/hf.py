@@ -65,7 +65,7 @@ class HFSession:
             model = _pkg().load_model(self.model_path, keep_vision=True, gpus=self.gpus)
         else:
             processor = None
-            tokenizer = _pkg().AutoTokenizer.from_pretrained(tok_src, **_models.tokenizer_kwargs(tok_src))
+            tokenizer = _pkg().load_tokenizer(tok_src)
             tokenizer.padding_side = "left"
             model = _pkg().load_model(self.model_path, gpus=self.gpus)
         if tokenizer.pad_token is None:

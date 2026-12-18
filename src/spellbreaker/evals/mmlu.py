@@ -163,14 +163,12 @@ def _lm_eval_tokenizer(path: str, copy: Path) -> tuple[str, str | None]:
       text it also does in a run that skips them. Prompts tokenize the same either way.
       The same for Amazon Ergo's <ctrl2>: Ergo always reasons (run_mmlu leaves thinking on).
     """
-    from transformers import AutoTokenizer
-
     from .. import models as _models
     from . import generate
 
-    if not Path(path).is_dir():
+    if not Path(path).is_dir() or not (Path(path) / "tokenizer_config.json").is_file():
         return path, None
-    tokenizer = AutoTokenizer.from_pretrained(path, **_models.tokenizer_kwargs(path))
+    tokenizer = generate.load_tokenizer(path)
     eos = None
     if tokenizer.eos_token is None:
         eos = getattr(generate.model_config(path), "eos_token_id", None)
@@ -236,7 +234,7 @@ def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None =
         # engine settings our own engines take (text only, an attention backend), which
         # lm-eval's key=value form cannot hold.
         from .. import models as _models
-        from .thinking import chat_template_of, effort_turns_off
+        from .thinking import chat_template_of, detect_efforts, minimal_effort, template_kwargs
 
         tokenizer_source = tokenizer or model
         # A Hub repo id ("Amazon-FMR/Ergo") is read from its snapshot in the local cache when
@@ -259,11 +257,7 @@ def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None =
             or _models.family_for_path(model_dir)
         )
         if fam is None and answer_starts:
-            fam = next(
-                (f for f in _models.MODEL_FAMILIES
-                 if f.thinking is not None and f.thinking.lm_eval_think_end_marker == answer_starts),
-                None,
-            )
+            fam = _models.family_for_lm_eval_marker(answer_starts)
         if fam is None and model_dir is None:
             # A Hub repo id with nothing of it on this machine: its family is in the config
             # the engine arguments below are read from as well.
@@ -273,15 +267,16 @@ def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None =
                 fam = _models.family_for_model_type(getattr(model_config(model), "model_type", None))
             except (OSError, ValueError):  # not a checkpoint to read a config from
                 fam = None
-        # A model that cannot answer without reasoning (Amazon Ergo: "always reasons") keeps
+        # A model that cannot answer without reasoning (`always_reasons=True`) keeps
         # thinking on and is scored on what follows its reasoning; turning it off through the
         # template would measure a mode the model card does not offer.
-        always_reasons = fam is not None and fam.thinking is not None and fam.thinking.always_reasons
+        tspec = _models.thinking_spec_for_path(model) or (fam.thinking if fam is not None else None)
+        always_reasons = tspec is not None and tspec.always_reasons
         if always_reasons and not answer_starts:
             # No tokenizer on this machine to copy with the marker as plain text (a repo id,
             # or a snapshot with the config alone): lm-eval's vLLM backend keeps special tokens
             # in the text, so the family's own marker still shows it where the answer starts.
-            answer_starts = fam.thinking.lm_eval_think_end_marker
+            answer_starts = tspec.lm_eval_think_end_marker
         always_reasons = bool(always_reasons and answer_starts)
         try:
             eng_args = vllm_engine_args(model, gpus=gpus)
@@ -313,9 +308,11 @@ def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None =
             gen_kwargs = {"until": ["</s>", "\n", *extra_stops]}
         if gpus > 1:  # a model across GPUs (Inkling 2's release takes four)
             args["tensor_parallel_size"] = gpus
-        if effort_turns_off(chat_template_of(tokenizer or model)):
-            # Templates that ignore enable_thinking (Inkling 2's) think unless the effort is "none".
-            args["chat_template_args"] = {"reasoning_effort": "none"}
+        tmpl = chat_template_of(tokenizer or model)
+        min_eff = minimal_effort(detect_efforts(tmpl, tokenizer_path=read_from))
+        min_kw = template_kwargs(min_eff, {}, tmpl)
+        if "reasoning_effort" in min_kw:
+            args["chat_template_args"] = {"reasoning_effort": min_kw["reasoning_effort"]}
         model_args = json.dumps(args)
     lm_eval_model, batch = backend, "auto"
     if backend in ("llamacpp", "exl3", "openai"):
@@ -334,11 +331,13 @@ def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None =
         if tok_src:
             from .. import models as _models
 
+            fam = _models.family_for_path(_local_checkpoint_dir(tok_src))
+            tmpl = _thinking.chat_template_of(tok_src)
+            mode = _thinking.minimal_effort(_thinking.detect_efforts(tmpl, tokenizer_path=tok_src))
             try:
-                off_kw = _thinking.template_kwargs("off", {}, _thinking.chat_template_of(tok_src))
+                off_kw = _thinking.template_kwargs(mode, {}, tmpl)
             except Exception:
                 off_kw = {}
-            fam = _models.family_for_path(_local_checkpoint_dir(tok_src))
             extra_stops = [fam.eot_tokens[0]] if (fam is not None and fam.eot_tokens) else []
             kw: dict = {}
             if off_kw:

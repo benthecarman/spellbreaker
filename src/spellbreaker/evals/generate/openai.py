@@ -352,11 +352,7 @@ def generate_openai(model: str, texts: list[str], system: str | None = UNSET_SYS
     # which has no limit). A queued request waits for the server to admit it, which can
     # take long with many in flight.
     timeout = _config.runtime_int("openai_timeout", 600, env_var="SPELLBREAKER_OPENAI_TIMEOUT")
-    tokenizer = (
-        _pkg().AutoTokenizer.from_pretrained(tokenizer_path, **_models.tokenizer_kwargs(tokenizer_path))
-        if tokenizer_path
-        else None
-    )
+    tokenizer = _pkg().load_tokenizer(tokenizer_path) if tokenizer_path else None
     if tokenizer is None:
         print("  no --tokenizer: the loop rule cannot run on hosted replies, and a loop runs to the "
               "server's length limit", flush=True)

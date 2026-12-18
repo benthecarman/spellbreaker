@@ -27,7 +27,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from .. import models as _models
-from ..safetensors_io import SAFE_TO_TORCH, StreamingWriter, read_safetensors_header
+from ..safetensors_io import SAFE_TO_TORCH, StreamingWriter, find_index_file, read_safetensors_header
 
 FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -200,12 +200,13 @@ def _infer_total_layers(keys: list[str] | set[str]) -> int | None:
     return (max(indices) + 1) if indices else None
 
 def is_attention_linear(name: str, module: nn.Module, *, include_shared_mlp: bool = False,
-                        extra_leaf_names: frozenset[str] | set[str] | None = None) -> bool:
+                        extra_leaf_names: frozenset[str] | set[str] | None = None,
+                        extra_excluded_segments: frozenset[str] | set[str] | None = None) -> bool:
     """Whether `module` at dotted `name` is a floating-point language-decoder attention Linear
     (or, when `include_shared_mlp=True`, also a floating-point dense/shared MLP Linear).
 
-    When `extra_leaf_names` is supplied (as in `discover_attention_linears()`), only that
-    model family's custom attention leaf names are permitted alongside `ATTN_LEAF_NAMES`.
+    When `extra_leaf_names` / `extra_excluded_segments` are supplied (as in
+    `discover_attention_linears()`), only that model family's custom names apply.
     """
     if not isinstance(module, nn.Linear):
         return False
@@ -214,8 +215,12 @@ def is_attention_linear(name: str, module: nn.Module, *, include_shared_mlp: boo
     parts = name.split(".")
     leaf = parts[-1]
     parent = parts[-2] if len(parts) >= 2 else ""
+    extra_excl = (
+        extra_excluded_segments if extra_excluded_segments is not None
+        else _models.extra_excluded_segments()
+    )
     if ATTN_BLOCK_RE.search(name):
-        if any(p in EXCLUDED_SEGMENTS for p in parts):
+        if any(p in EXCLUDED_SEGMENTS or p in extra_excl for p in parts):
             return False
         if leaf == "linear":
             return parent in ("q_proj", "k_proj", "v_proj", "o_proj")
@@ -223,7 +228,7 @@ def is_attention_linear(name: str, module: nn.Module, *, include_shared_mlp: boo
         leaf_names = ATTN_LEAF_NAMES | extra
         return leaf in leaf_names or parent in leaf_names
     if include_shared_mlp and SHARED_MLP_BLOCK_RE.search(name):
-        if any(p in ALWAYS_EXCLUDED_SEGMENTS for p in parts):
+        if any(p in ALWAYS_EXCLUDED_SEGMENTS or p in extra_excl for p in parts):
             return False
         return leaf in SHARED_MLP_LEAF_NAMES
     return False
@@ -238,8 +243,9 @@ def discover_attention_linears(model: nn.Module, include_regex: str | None = Non
     """Return `{module_name: nn.Linear}` for every floating-point decoder attention projection
     (and optionally floating-point dense/shared MLP projections).
 
-    When `exclude_gate=True`, attention gating projections (`gate_proj`/`gate_attn`/`g_proj`)
-    are kept frozen to prevent reasoning-depth collapse and reduce KL drift.
+    When `exclude_gate=True`, attention gating projections (`gate_proj`/`gate_attn`/`g_proj`
+    plus any family-specific `WeightMapSpec.gate_leaf_names`) are kept frozen to prevent
+    reasoning-depth collapse and reduce KL drift.
     """
     mtype = getattr(getattr(model, "config", None), "model_type", None)
     wmap = _models.weight_map_for_model_type(mtype)
@@ -249,14 +255,17 @@ def discover_attention_linears(model: nn.Module, include_regex: str | None = Non
             f"(shared MLP release weights are transposed and not mapped for merge)"
         )
     extra_leaves = frozenset(wmap.attn_leaf_names)
+    extra_excl = frozenset(wmap.excluded_segments)
+    gate_leaves = GATE_LEAF_NAMES | frozenset(wmap.gate_leaf_names)
     rx = re.compile(include_regex) if include_regex else None
     found: dict[str, nn.Linear] = {}
     for name, module in model.named_modules():
         if not is_attention_linear(
-            name, module, include_shared_mlp=include_shared_mlp, extra_leaf_names=extra_leaves,
+            name, module, include_shared_mlp=include_shared_mlp,
+            extra_leaf_names=extra_leaves, extra_excluded_segments=extra_excl,
         ):
             continue
-        if exclude_gate and name.split(".")[-1] in GATE_LEAF_NAMES and ATTN_BLOCK_RE.search(name):
+        if exclude_gate and name.split(".")[-1] in gate_leaves and ATTN_BLOCK_RE.search(name):
             continue
         if rx and not rx.search(name):
             continue
@@ -570,8 +579,8 @@ def export_peft_lora(adapter_path: Path, out_dir: Path, base_model: str | None =
 
 def _shard_index(release: Path) -> dict[str, str]:
     """Return `{tensor_name: shard_filename}` for either sharded or single-file safetensors."""
-    idx_file = release / "model.safetensors.index.json"
-    if idx_file.exists():
+    idx_file = find_index_file(release)
+    if idx_file is not None:
         return json.loads(idx_file.read_text())["weight_map"]
     single = release / "model.safetensors"
     if single.exists():
@@ -850,7 +859,10 @@ def _find_fp8_scale_key(weight_key: str, keys: set[str] | dict) -> str | None:
     return None
 
 
-def _ignored_layer_variants(weight_key: str) -> list[str]:
+def _ignored_layer_variants(
+    weight_key: str,
+    weight_map: _models.WeightMapSpec | None = None,
+) -> list[str]:
     """Return exact vLLM `ignored_layers` variants for a promoted attention weight key."""
     mod = weight_key.removesuffix(".weight")
     bare = mod.removeprefix("language_model.").removeprefix("model.")
@@ -861,10 +873,9 @@ def _ignored_layer_variants(weight_key: str) -> list[str]:
         f"language_model.{bare}",
         f"language_model.model.{bare}",
     ]
-    # vLLM DeepSeek-V4.1 fuses `attn.wq_a` + `attn.wkv` into `attn.fused_wqa_wkv`;
-    # register all fused module prefixes so `DeepseekV4FP8Config` loads them as BF16.
-    if bare.endswith((".attn.wq_a", ".attn.wkv")):
-        fused_bare = bare.rsplit(".", 1)[0] + ".fused_wqa_wkv"
+    wmap = weight_map if weight_map is not None else _models.weight_map_for_model_type(None)
+    fused_bare = wmap.fused_module_for(bare)
+    if fused_bare is not None:
         variants.extend([
             fused_bare,
             f"model.{fused_bare}",
@@ -942,16 +953,11 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
 
     eff_keep_fp8 = any_fp8_qat if keep_fp8 is None else bool(keep_fp8)
 
-    # Co-promote paired DeepSeek-V4.1 fused `wq_a` / `wkv` siblings when promoting to BF16
-    # so vLLM's `fused_wqa_wkv` module never sees mixed BF16 + FP8 weights.
+    # Co-promote paired vLLM-fused attention siblings declared on `WeightMapSpec.fused_attn_groups`
+    # when promoting to BF16 so fused modules never see mixed BF16 + FP8 weights.
     if not eff_keep_fp8:
         for rel_k in list(by_release_key):
-            if rel_k.endswith(".attn.wq_a.weight"):
-                sib = rel_k[:-len(".attn.wq_a.weight")] + ".attn.wkv.weight"
-                if sib in release_keys and sib not in by_release_key:
-                    by_release_key[sib] = []
-            elif rel_k.endswith(".attn.wkv.weight"):
-                sib = rel_k[:-len(".attn.wkv.weight")] + ".attn.wq_a.weight"
+            for sib in wmap.co_promotion_siblings(rel_k):
                 if sib in release_keys and sib not in by_release_key:
                     by_release_key[sib] = []
 
@@ -1268,8 +1274,11 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
             )
 
     skip_link_names = set()
+    src_idx_file = find_index_file(src_release)
     if promoted_bf16_keys:
-        skip_link_names.update({"config.json", "model.safetensors.index.json"})
+        skip_link_names.add("config.json")
+        if src_idx_file is not None:
+            skip_link_names.add(src_idx_file.name)
 
     for item in src_release.iterdir():
         if (item.name in all_shards or item.name.startswith(".")
@@ -1290,17 +1299,16 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
             shutil.copytree(item, dst)
 
     if promoted_bf16_keys:
-        # Update model.safetensors.index.json removing dropped FP8 scale keys.
+        # Update safetensors index removing dropped FP8 scale keys.
         # Always unlink first so writing never mutates the base checkpoint through a link!
-        src_idx_p = src_release / "model.safetensors.index.json"
-        if src_idx_p.is_file():
-            idx_obj = json.loads(src_idx_p.read_text())
+        if src_idx_file is not None and src_idx_file.is_file():
+            idx_obj = json.loads(src_idx_file.read_text())
             wmap_new = {k: v for k, v in (idx_obj.get("weight_map") or {}).items() if k not in dropped_scale_keys}
             idx_obj["weight_map"] = wmap_new
             idx_meta = idx_obj.get("metadata")
             if isinstance(idx_meta, dict) and isinstance(idx_meta.get("total_size"), int):
                 idx_meta["total_size"] = max(0, int(idx_meta["total_size"]) + int(weight_bytes_delta))
-            dst_idx_p = dst_release / "model.safetensors.index.json"
+            dst_idx_p = dst_release / src_idx_file.name
             dst_idx_p.unlink(missing_ok=True)
             dst_idx_p.write_text(json.dumps(idx_obj, indent=2) + "\n")
         # Update config.json adding promoted BF16 attention modules to quantization_config.ignored_layers.
@@ -1319,7 +1327,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                 existing = list(qcfg.get("ignored_layers") or [])
                 existing_set = set(existing)
                 for k in sorted(promoted_bf16_keys):
-                    for var in _ignored_layer_variants(k):
+                    for var in _ignored_layer_variants(k, weight_map=wmap):
                         if var not in existing_set:
                             existing.append(var)
                             existing_set.add(var)
@@ -1491,13 +1499,14 @@ def decouple_attention_shards(
     t0 = time.time()
     src_release = Path(src_release)
     dst_release = Path(dst_release)
-    idx_path = src_release / "model.safetensors.index.json"
-    if not idx_path.is_file():
-        raise SystemExit(f"distill: decouple_attention_shards requires a sharded checkpoint ({idx_path} missing)")
+    idx_path = find_index_file(src_release)
+    if idx_path is None:
+        raise SystemExit(f"distill: decouple_attention_shards requires a sharded checkpoint (safetensors index missing in {src_release})")
     idx_data = json.loads(idx_path.read_text())
     weight_map: dict[str, str] = dict(idx_data.get("weight_map") or {})
     wmap_spec = _models.weight_map_for_path(src_release)
     leaf_names = (ATTN_LEAF_NAMES | frozenset(wmap_spec.attn_leaf_names)) - {"wo_a"}
+    excl_segs = EXCLUDED_SEGMENTS | frozenset(wmap_spec.excluded_segments)
 
     attn_keys: set[str] = set()
     for k in weight_map:
@@ -1505,7 +1514,7 @@ def decouple_attention_shards(
             continue
         mod = k[:-7]
         parts = mod.split(".")
-        if not ATTN_BLOCK_RE.search(mod) or any(p in EXCLUDED_SEGMENTS for p in parts):
+        if not ATTN_BLOCK_RE.search(mod) or any(p in excl_segs for p in parts):
             continue
         if parts[-1] in leaf_names:
             attn_keys.add(k)
@@ -1608,10 +1617,10 @@ def decouple_attention_shards(
     new_wmap = {k: (attn_shard_name if k in attn_keys else v) for k, v in weight_map.items()}
     new_idx = dict(idx_data)
     new_idx["weight_map"] = new_wmap
-    (dst_release / "model.safetensors.index.json").write_text(json.dumps(new_idx, indent=2) + "\n")
+    (dst_release / idx_path.name).write_text(json.dumps(new_idx, indent=2) + "\n")
 
     for item in src_release.iterdir():
-        if (item.name in all_shards or item.name == "model.safetensors.index.json"
+        if (item.name in all_shards or item.name == idx_path.name
                 or item.name.startswith(".") or item.name == "download.log" or item.name.endswith(".partial")):
             continue
         dst = dst_release / item.name

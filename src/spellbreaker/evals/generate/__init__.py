@@ -77,6 +77,7 @@ from .templating import (
     context_length as context_length,
     default_system as default_system,
     load_model as load_model,
+    load_tokenizer as load_tokenizer,
     model_card_speculative_config as model_card_speculative_config,
     model_config as model_config,
     multimodal as multimodal,

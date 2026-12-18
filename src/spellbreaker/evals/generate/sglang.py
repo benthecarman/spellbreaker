@@ -378,7 +378,7 @@ def _build_sglang_engine(
     import sglang as sgl
 
     tok_src = tokenizer_path or model_path
-    tokenizer = _pkg().AutoTokenizer.from_pretrained(tok_src, **_models.tokenizer_kwargs(tok_src))
+    tokenizer = _pkg().load_tokenizer(tok_src)
     ctx_env = vllm_context()
     ctx_len = (max_new_tokens + 4096) if max_new_tokens is not None else (ctx_env if ctx_env > 0 else None)
     eng_kw: dict = {

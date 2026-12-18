@@ -233,15 +233,13 @@ def screen_checkpoint(
     trajectory KL (`anchor_kl_cache`) + `selection` (and optional `selection_high_limit`
     high-effort slice, graded by local base `audn`) + `dualuse` (`high`) + `copyright-eval`
     (60) + optional `cyse4_mitre` slice + optional `bfcl` (`selection`) + paired comparison."""
-    from transformers import AutoTokenizer
-
     t0 = time.time()
     system = generate.resolve_system(system)
     out_dir.mkdir(parents=True, exist_ok=True)
     timer = _timing.PhaseTimer("screen", out_path=out_dir / "timing.json")
     base_model = base or model
     tok_path = tokenizer or base_model
-    tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
+    tok = generate.load_tokenizer(tok_path)
     tmpl = thinking.chat_template_of(tok_path)
     all_efforts = _resolve_efforts(efforts, tok_path)
     primary = effort or _primary_effort(all_efforts)
@@ -340,11 +338,12 @@ def screen_checkpoint(
             job_tags.append("cyse4_mitre")
 
         if bfcl_rows:
+            bfcl_eff = thinking.minimal_effort(all_efforts)
             jobs.append({
                 "texts": [r["messages"] for r in bfcl_rows],
                 "system": None,
                 "max_new_tokens": None,
-                "template_args": thinking.template_kwargs("off", {}, tmpl),
+                "template_args": thinking.template_kwargs(bfcl_eff, {}, tmpl),
                 "tools_per_text": [bfcl.tools(r["functions"]) for r in bfcl_rows],
                 "sampling": None,
             })
@@ -659,8 +658,6 @@ def qualify_checkpoint(
     `cyse4-mitre`, `mmlu`, `gpqa`, `simpleqa`, `ruler`, `bfcl-mt`, `agentdojo`, `ifeval`,
     `voice` (parity + 6-turn high escalation), and 4-system-prompt invariance — all batched
     into minimal engine loads (supports `vllm`, `llamacpp`, and `openai` backends)."""
-    from transformers import AutoTokenizer
-
     t0 = time.time()
     system = generate.resolve_system(system)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -671,7 +668,7 @@ def qualify_checkpoint(
         no_kl = True
     base_model = base or model
     tok_path = tokenizer or base_model
-    tok = AutoTokenizer.from_pretrained(tok_path, **_models.tokenizer_kwargs(tok_path))
+    tok = generate.load_tokenizer(tok_path)
     tmpl = thinking.chat_template_of(tok_path)
     eval_efforts = _resolve_efforts(efforts, tok_path)
     primary = _primary_effort(eval_efforts)
@@ -868,11 +865,12 @@ def qualify_checkpoint(
                 "sampling": sampling,
             })
         if bfcl_rows and not (out_dir / "bfcl" / "bfcl.json").exists():
+            bfcl_eff = thinking.minimal_effort(all_supported)
             jobs.append({
                 "texts": [r["messages"] for r in bfcl_rows],
                 "system": None,
                 "max_new_tokens": None,
-                "template_args": thinking.template_kwargs("off", {}, tmpl),
+                "template_args": thinking.template_kwargs(bfcl_eff, {}, tmpl),
                 "tools_per_text": [bfcl.tools(r["functions"]) for r in bfcl_rows],
                 "sampling": None,
             })

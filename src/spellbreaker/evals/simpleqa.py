@@ -16,12 +16,13 @@ import csv
 import os
 import random
 import re
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import median
 
-from . import generate
+from . import generate, thinking
 
 SIMPLEQA_HF_REPO = "basicv8vc/SimpleQA"
 SIMPLEQA_FILENAME = "simple_qa_test_set.csv"
@@ -268,8 +269,8 @@ def judge_openai(
             "temperature": 0.0,
         }
         if thinking_off:
-            body["chat_template_kwargs"] = {"enable_thinking": False}
-        elif any(tag in model.lower() for tag in ("gpt-oss", "glm-5", "deepseek")):
+            body["chat_template_kwargs"] = thinking.openai_chat_template_kwargs("off")
+        else:
             body["reasoning_effort"] = "low"
         payload = json.dumps(body).encode("utf-8")
         last_err: str | None = None
@@ -277,10 +278,15 @@ def judge_openai(
             try:
                 data = generate.http_json(url, data=payload, headers=headers, timeout=180.0)
                 msg = (data.get("choices") or [{}])[0].get("message") or {}
-                txt = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.DOTALL).strip()
+                txt = thinking.strip_reasoning(str(msg.get("content") or ""))
                 if txt:
                     return idx, parse_grade(txt)
                 last_err = f"empty grader content (finish_reason={(data.get('choices') or [{}])[0].get('finish_reason')})"
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 422) and body.pop("reasoning_effort", None) is not None:
+                    payload = json.dumps(body).encode("utf-8")
+                    continue
+                last_err = f"{type(e).__name__}: {str(e)[:200]}"
             except Exception as e:
                 last_err = f"{type(e).__name__}: {str(e)[:200]}"
             if attempt < 11:

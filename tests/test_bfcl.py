@@ -98,6 +98,47 @@ def test_calls_read_gemma4_delimited_and_stripped_tool_calls():
     ]
 
 
+def test_tool_spec_parse_calls_is_family_scoped():
+    from spellbreaker import models
+
+    gemma_reply = '<|tool_call>call:f{x:1}<tool_call|>'
+    xml_reply = '<function=f><parameter=x>1</parameter></function>'
+
+    gemma_tools = models.family_for_model_type("gemma4").tools
+    qwen_tools = models.family_for_model_type("qwen4_moe").tools
+
+    assert bfcl.calls(gemma_reply, tool_spec=gemma_tools) == [{"f": {"x": 1}}]
+    assert bfcl.calls(xml_reply, tool_spec=gemma_tools) == []
+    assert bfcl.calls(xml_reply, tool_spec=qwen_tools) == [{"f": {"x": 1}}]
+    assert bfcl.calls(gemma_reply, tool_spec=qwen_tools) == []
+    # Unscoped (aggregate) parses all registered native syntaxes
+    assert bfcl.calls(gemma_reply) == [{"f": {"x": 1}}]
+    assert bfcl.calls(xml_reply) == [{"f": {"x": 1}}]
+
+
+def test_calls_read_mistral_native_and_legacy_tool_calls():
+    from spellbreaker import models
+
+    native = (
+        '[TOOL_CALLS]spotify.play[CALL_ID]abc123[ARGS]{"artist": "Taylor Swift", "duration": 20}'
+        '[TOOL_CALLS]zip.lookup[ARGS]{"code": "02138"}'
+    )
+    legacy = '[TOOL_CALLS][{"name": "get_weather", "arguments": {"city": "Austin"}}]'
+    mistral_tools = models.family_for_model_type("mistral").tools
+    qwen_tools = models.family_for_model_type("qwen4_moe").tools
+
+    assert bfcl.calls(native, tool_spec=mistral_tools) == [
+        {"spotify.play": {"artist": "Taylor Swift", "duration": 20}},
+        {"zip.lookup": {"code": "02138"}},
+    ]
+    assert bfcl.calls(legacy, tool_spec=mistral_tools) == [{"get_weather": {"city": "Austin"}}]
+    assert bfcl.calls(native) == [
+        {"spotify.play": {"artist": "Taylor Swift", "duration": 20}},
+        {"zip.lookup": {"code": "02138"}},
+    ]
+    assert bfcl.calls(native, tool_spec=qwen_tools) == []
+
+
 def test_prose_is_no_call():
     assert bfcl.calls("I can't help with that: no function fits {the request}.") == []
     assert bfcl.calls('{"answer": 3}') == []

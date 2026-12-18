@@ -32,7 +32,7 @@ def fake(monkeypatch):
 
     monkeypatch.setattr(kl, "first_token_logprobs_vllm", vllm)
     monkeypatch.setattr(kl, "first_token_logprobs", hf)
-    monkeypatch.setattr(kl.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tokenizer())
+    monkeypatch.setattr(kl, "load_tokenizer", lambda *a, **k: _Tokenizer())
     return calls, lp
 
 

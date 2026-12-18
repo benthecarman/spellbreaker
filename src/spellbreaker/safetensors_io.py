@@ -43,6 +43,23 @@ _SENDFILE_FALLBACK_ERRNOS = frozenset({
 })
 
 
+INDEX_FILENAMES: tuple[str, ...] = (
+    "model.safetensors.index.json",
+    "consolidated.safetensors.index.json",
+)
+
+
+def find_index_file(release: Path | str) -> Path | None:
+    """Return the safetensors index file in `release` (`model.safetensors.index.json` or
+    Mistral's `consolidated.safetensors.index.json`), or None if absent."""
+    root = Path(release)
+    for name in INDEX_FILENAMES:
+        cand = root / name
+        if cand.is_file():
+            return cand
+    return None
+
+
 def read_safetensors_header(path: Path) -> tuple[int, dict[str, dict]]:
     """Return `(data_start_offset, tensor_header_dict)` for a safetensors file."""
     with open(path, "rb") as f:

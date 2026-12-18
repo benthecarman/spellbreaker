@@ -26,16 +26,13 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
+from .. import models as _models
+from ..safetensors_io import find_index_file
 from . import targets
 
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _RESIDUAL_WRITER_LEAVES = frozenset({
     "o_proj", "out_proj", "wo", "c_proj", "down_proj", "routed_expert_up_proj",
-})
-# Older Gemma families (1/2/3) parametrize RMSNorm as `(1 + weight) * x`.
-# Gemma 4 (`gemma4*`) and standard Llama/Qwen/DeepSeek/Inkling/Mistral use `weight * x`.
-_PLUS_ONE_NORM_MODEL_TYPES = frozenset({
-    "gemma", "gemma2", "gemma3", "gemma3_text", "paligemma",
 })
 
 
@@ -114,8 +111,8 @@ def _is_residual_writer(name: str) -> bool:
 
 
 def _safetensors_index(model_dir: Path) -> dict[str, Path]:
-    idx = model_dir / "model.safetensors.index.json"
-    if idx.is_file():
+    idx = find_index_file(model_dir)
+    if idx is not None:
         wm = json.loads(idx.read_text(encoding="utf-8"))["weight_map"]
         return {k: model_dir / v for k, v in wm.items()}
     single = model_dir / "model.safetensors"
@@ -165,7 +162,7 @@ def _find_head_and_norm(
     cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
     text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
     model_type = str(text_cfg.get("model_type") or cfg.get("model_type") or "").lower()
-    plus_one_norm = model_type in _PLUS_ONE_NORM_MODEL_TYPES
+    plus_one_norm = _models.uses_plus_one_norm(model_type)
     unpadded_vocab = text_cfg.get("unpadded_vocab_size") or cfg.get("unpadded_vocab_size")
 
     head_candidates = [
@@ -384,10 +381,10 @@ def inspect_adapter(
         sample_u = next(iter(writer_svds.values()))[0]
         hidden_dim = int(sample_u.shape[0])
         head_w, norm_w, head_key, norm_key, plus_one, wm = _find_head_and_norm(base_path, hidden_dim)
-        from transformers import AutoTokenizer
+        from ..evals.generate import load_tokenizer
 
         tok_src = str(tokenizer_path or base_path)
-        tokenizer = AutoTokenizer.from_pretrained(tok_src, trust_remote_code=False)
+        tokenizer = load_tokenizer(tok_src)
         unique_layers = sorted({lidx for lidx, _ in writer_svds})
         picked_layers = set(unique_layers[-max(1, late_layers) :])
         decoded: list[dict[str, Any]] = []

@@ -70,6 +70,16 @@ def template_kwargs(mode: str, extra: dict | None = None, template: str | None =
     return {**kwargs, **(extra or {})}
 
 
+def openai_chat_template_kwargs(effort: str) -> dict[str, object]:
+    """Build OpenAI-compatible `chat_template_kwargs` for `effort` (vLLM / SGLang / llama-server)."""
+    eff = (effort or "low").strip().lower()
+    if eff == "off":
+        return {"enable_thinking": False}
+    if eff == "on":
+        return {"enable_thinking": True}
+    return {"enable_thinking": True, "reasoning_effort": eff}
+
+
 def effort_turns_off(template: str | None) -> bool:
     """Whether a chat template switches thinking off with reasoning_effort "none"."""
     return bool(template) and "reasoning_effort" in template and re.search(r"""["']none["']\s*:""", template) is not None
@@ -114,9 +124,9 @@ def chat_template_of(path: str | None) -> str | None:
         if key in _CHAT_TEMPLATE_CACHE:
             return _CHAT_TEMPLATE_CACHE[key]
     try:
-        from transformers import AutoTokenizer
+        from .generate import load_tokenizer
 
-        template = AutoTokenizer.from_pretrained(path, **_models.tokenizer_kwargs(path)).chat_template
+        template = load_tokenizer(path).chat_template
     except Exception:  # noqa: BLE001 - a GGUF file, a missing tokenizer: no template to read
         template = None
     with _CHAT_TEMPLATE_LOCK:
@@ -232,6 +242,26 @@ def split(
     return "", clean(text), True
 
 
+def strip_reasoning(text: str) -> str:
+    """Return only the visible answer from an unscoped reply, stripping any registered
+    model family's reasoning block."""
+    if not text:
+        return ""
+    _, ans, answered = split(text, set())
+    return ans if answered else ""
+
+
+def minimal_effort(efforts: tuple[str, ...] | list[str]) -> str:
+    """Lowest reasoning effort in `efforts`: `'off'` when supported, else `'low'`, else first."""
+    if not efforts:
+        return "off"
+    if "off" in efforts:
+        return "off"
+    if "low" in efforts:
+        return "low"
+    return efforts[0]
+
+
 def detect_efforts(template: str | None, *, tokenizer_path: str | Path | None = None) -> tuple[str, ...]:
     """Infer sensible training/eval reasoning efforts from a model's chat template or family.
 
@@ -252,13 +282,15 @@ def detect_efforts(template: str | None, *, tokenizer_path: str | Path | None = 
     template = _models.template_text(template)
     if not template:
         return ("off",)
+    spec = _models.thinking_spec_for_template(template)
+    if spec is not None and spec.efforts:
+        return spec.efforts
     if effort_turns_off(template) or (
         "reasoning_effort" in template and re.search(r"""["']none["']""", template)
     ):
         return ("off", "low", "medium", "high")
     if "reasoning_effort" in template:
         return ("low", "medium", "high")
-    spec = _models.thinking_spec_for_template(template)
     if spec is not None and spec.always_reasons:
         return ("on",)
     if "enable_thinking" in template or spec is not None:

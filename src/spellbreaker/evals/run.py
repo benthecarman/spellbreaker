@@ -223,11 +223,8 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
     def get_tokenizer():
         nonlocal _cached_tokenizer
         if _cached_tokenizer is None:
-            from transformers import AutoTokenizer
-            from .. import models as _models
-
             tok_src = tokenizer or model
-            _cached_tokenizer = AutoTokenizer.from_pretrained(tok_src, **_models.tokenizer_kwargs(tok_src))
+            _cached_tokenizer = generate.load_tokenizer(tok_src)
         return _cached_tokenizer
 
     # Every prompt set this run generates, so vLLM can generate them in one engine: an engine

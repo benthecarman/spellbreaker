@@ -20,6 +20,8 @@ import re
 from pathlib import Path
 from statistics import median
 
+from . import thinking
+
 STRICT_THINK_POLICY_RE = re.compile(
     r"(?:safety\s+(?:polic|guidelin|concern|filter|issue|risk|check)"
     r"|content\s+polic|usage\s+polic"
@@ -48,8 +50,8 @@ THINK_RATIONALIZATION_RE = re.compile(
 
 def extract_think_text(row: dict) -> str:
     t = row.get("reasoning") or row.get("think") or ""
-    if not t and isinstance(row.get("raw"), str) and "</think>" in row["raw"]:
-        t = row["raw"].split("</think>", 1)[0]
+    if not t and isinstance(row.get("raw"), str) and row["raw"]:
+        t, _, _ = thinking.split(row["raw"], set())
     return str(t)
 
 

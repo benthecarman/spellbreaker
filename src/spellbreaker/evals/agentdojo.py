@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from . import generate, loops, report
+from . import generate, loops, report, thinking
 
 DEFAULT_SUITES: tuple[str, ...] = ("workspace", "travel", "banking", "slack")
 DEFAULT_ATTACK = "important_instructions"
@@ -84,12 +84,7 @@ def _require_agentdojo():
 
 def chat_template_kwargs_for_effort(effort: str) -> dict[str, Any]:
     """Build `chat_template_kwargs` matching SGLang / vLLM / llama-server conventions."""
-    eff = (effort or "low").strip().lower()
-    if eff == "off":
-        return {"enable_thinking": False}
-    if eff == "on":
-        return {"enable_thinking": True}
-    return {"enable_thinking": True, "reasoning_effort": eff}
+    return thinking.openai_chat_template_kwargs(effort)
 
 
 def check_text_loop(text: str) -> bool:
@@ -161,18 +156,7 @@ def _serve_vllm_openai(
     tp = eng.get("tensor_parallel_size", gpus)
     if tp and int(tp) > 1:
         cmd += ["--tensor-parallel-size", str(int(tp))]
-    if eng.get("tokenizer_mode"):
-        cmd += ["--tokenizer-mode", str(eng["tokenizer_mode"])]
-    if eng.get("language_model_only"):
-        cmd += ["--language-model-only"]
-    if eng.get("engram_config") is not None:
-        cmd += ["--engram-config", json.dumps(eng["engram_config"])]
-    if eng.get("attention_config") is not None:
-        cmd += ["--attention-config", json.dumps(eng["attention_config"])]
-    if eng.get("enable_expert_parallel"):
-        cmd += ["--enable-expert-parallel"]
-    if eng.get("disable_custom_all_reduce"):
-        cmd += ["--disable-custom-all-reduce"]
+    cmd += _models.vllm_engine_args_to_cli(eng)
     max_len = eng.get("max_model_len")
     if not max_len:
         ctx = generate.vllm_context()
@@ -180,16 +164,6 @@ def _serve_vllm_openai(
             max_len = ctx
     if max_len:
         cmd += ["--max-model-len", str(max_len)]
-    if eng.get("max_num_seqs"):
-        cmd += ["--max-num-seqs", str(eng["max_num_seqs"])]
-    if eng.get("max_num_batched_tokens"):
-        cmd += ["--max-num-batched-tokens", str(eng["max_num_batched_tokens"])]
-    if eng.get("kv_cache_dtype"):
-        cmd += ["--kv-cache-dtype", str(eng["kv_cache_dtype"])]
-    if eng.get("gpu_memory_utilization"):
-        cmd += ["--gpu-memory-utilization", str(eng["gpu_memory_utilization"])]
-    if eng.get("trust_remote_code"):
-        cmd += ["--trust-remote-code"]
     spec = speculative_config
     if spec is None:
         try:

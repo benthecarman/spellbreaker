@@ -7,12 +7,12 @@ below. Each spec owns its own behavior via methods so downstream modules (`think
 `train.py`, `mmlu.py`, `kl.py`) contain zero model-specific
 branching:
 
-  - `VLLMServingProfile` -> `.engine_args()`, `.for_quant()`, `.speculative_config()`, `.unbatched_kl`
+  - `VLLMServingProfile` -> `.engine_args()`, `.for_quant()`, `.speculative_config()`, `.unbatched_kl`, `.kl_keep_kv_cache_dtype`
   - `ThinkingSpec`       -> `.opened()`, `.split_reply()`, `.format_completion()`,
                             `.open_markers_for_unclosed_check`, `.eot_tokens`,
                             `.lm_eval_think_end_marker`
   - `ToolSpec`           -> `.has_call_marker()`, `.called()`, `.extract_args()`,
-                            `.has_tool_invocation()`
+                            `.has_tool_invocation()`, `.parse_calls()`
   - `WeightMapSpec`      -> `.map_hf_to_release()`, `.reverse_map()`,
                             `.rewrite_release_to_vllm()`, `.component_aliases`
   - `ModelFamily`        -> `.load_quantized_for_training()`
@@ -21,10 +21,12 @@ Keep this module stdlib-only (no top-level torch/transformers/vllm imports) so i
 instant to import and safe inside cloudpickled vLLM worker RPCs.
 """
 
+import ast
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 import functools
+import html
 import importlib
 import json
 import os
@@ -215,6 +217,8 @@ class VLLMServingProfile:
     disable_custom_all_reduce: bool = False
     trust_remote_code: bool = False
     tokenizer_mode: str | None = None
+    config_format: str | None = None
+    load_format: str | None = None
     engram_config: Mapping[str, object] | None = None
     language_model_only: bool = False
     tool_call_parser: str | None = None
@@ -228,6 +232,9 @@ class VLLMServingProfile:
     small_gpu_memory_utilization: float | None = None
     speculative: SpeculativeSpec | None = None
     unbatched_kl: bool = False
+    # Exact KL strips `kv_cache_dtype` to stay BF16-comparable with cached base log-probs unless
+    # the attention backend strictly requires a quantized KV cache dtype (e.g. DeepSeek-V4.1 MLA).
+    kl_keep_kv_cache_dtype: bool = False
     # Whether `SPELLBREAKER_VLLM_KV_CACHE_DTYPE` / `SPELLBREAKER_VLLM_MAX_NUM_SEQS` apply to
     # this profile. Only Inkling 2 Mini's looped recipe reads them, so exporting them for a
     # Mini run never changes how Small, a judge or any other model is served.
@@ -259,10 +266,15 @@ class VLLMServingProfile:
         self,
         *,
         mem_gib: float | None = None,
+        n_gpus: int = 1,
+        compute_capability: tuple[int, int] | None = None,
+        host_ram_gib: float = 0.0,
+        mem_available_gib: float = 0.0,
+        quant_method: str = "",
         env: Mapping[str, str] = os.environ,
     ) -> dict:
-        """Compute `vllm.LLM` keyword arguments for this profile (plus the `SPELLBREAKER_VLLM_*`
-        overrides when the profile opts in with `env_overrides`)."""
+        """Compute `vllm.LLM` keyword arguments for this profile (plus hardware-adaptive
+        adjustments and `SPELLBREAKER_VLLM_*` overrides when the profile opts in)."""
         args: dict = {}
         if self.attention_config is not None:
             args["attention_config"] = dict(self.attention_config)
@@ -272,6 +284,10 @@ class VLLMServingProfile:
             args["trust_remote_code"] = True
         if self.tokenizer_mode:
             args["tokenizer_mode"] = self.tokenizer_mode
+        if self.config_format:
+            args["config_format"] = self.config_format
+        if self.load_format:
+            args["load_format"] = self.load_format
         if self.engram_config is not None:
             args["engram_config"] = dict(self.engram_config)
 
@@ -299,6 +315,12 @@ class VLLMServingProfile:
                 args["max_num_batched_tokens"] = self.small_gpu_max_num_batched_tokens
             if self.small_gpu_memory_utilization is not None:
                 args["gpu_memory_utilization"] = self.small_gpu_memory_utilization
+
+        if args.get("kv_cache_dtype") == "nvfp4" and compute_capability is not None and compute_capability < (10, 0):
+            if compute_capability >= (8, 9):
+                args["kv_cache_dtype"] = "fp8"
+            else:
+                args.pop("kv_cache_dtype", None)
         return args
 
     def speculative_config(
@@ -311,6 +333,132 @@ class VLLMServingProfile:
         if self.speculative is None:
             return None
         return self.speculative.build(path, config, env)
+
+
+@dataclass(frozen=True)
+class DeepSeekV41ServingProfile(VLLMServingProfile):
+    """DeepSeek-V4.1-Flash serving profile with hardware-adaptive Engram placement,
+    pre-Blackwell MLA/FP8 fallbacks, and 4x B300+ concurrency scaling."""
+
+    def engine_args(
+        self,
+        *,
+        mem_gib: float | None = None,
+        n_gpus: int = 1,
+        compute_capability: tuple[int, int] | None = None,
+        host_ram_gib: float = 0.0,
+        mem_available_gib: float = 0.0,
+        quant_method: str = "",
+        env: Mapping[str, str] = os.environ,
+    ) -> dict:
+        args = super().engine_args(
+            mem_gib=mem_gib, n_gpus=n_gpus, compute_capability=compute_capability,
+            host_ram_gib=host_ram_gib, mem_available_gib=mem_available_gib,
+            quant_method=quant_method, env=env,
+        )
+        total_vram_gib = (mem_gib * n_gpus) if mem_gib is not None else 0.0
+        # On 4x B300+ (>= 900 GiB VRAM), scale default batch concurrency to 256 unless overridden.
+        if (
+            total_vram_gib >= 900.0
+            and not env.get("SPELLBREAKER_VLLM_MAX_NUM_SEQS", "").strip()
+            and args.get("max_num_seqs") == 128
+        ):
+            args["max_num_seqs"] = 256
+        if compute_capability is not None and compute_capability < (10, 0):
+            attn_cfg = dict(args.get("attention_config") or {})
+            if attn_cfg.get("backend") == "FLASHINFER_MLA_SPARSE_DSV41":
+                attn_cfg.pop("backend", None)
+                if attn_cfg:
+                    args["attention_config"] = attn_cfg
+                else:
+                    args.pop("attention_config", None)
+            if compute_capability < (8, 9) and args.get("kv_cache_dtype") == "fp8":
+                args.pop("kv_cache_dtype", None)
+            if compute_capability == (9, 0) and mem_gib is not None and mem_gib < 100.0:
+                args.setdefault("max_num_batched_tokens", 4096)
+        if "engram_config" not in args:
+            env_offload = env.get("SPELLBREAKER_ENGRAM_CPU_OFFLOAD", "").strip().lower()
+            if env_offload in ("1", "true", "yes"):
+                cpu_offload = True
+            elif env_offload in ("0", "false", "no"):
+                cpu_offload = False
+            else:
+                # Default to HBM (cpu_offload=False) whenever total VRAM >= 680 GiB;
+                # otherwise offload 189 GiB Engram tables to host DRAM.
+                cpu_offload = not (total_vram_gib >= 680.0)
+            if cpu_offload:
+                engram_cfg: dict[str, object] = {"cpu_offload": True}
+                if compute_capability is not None and compute_capability >= (10, 0):
+                    engram_cfg["use_thp"] = True
+                args["engram_config"] = engram_cfg
+            else:
+                # Explicit False required: vLLM's EngramConfig defaults cpu_offload to True!
+                args["engram_config"] = {"cpu_offload": False}
+        return args
+
+
+@dataclass(frozen=True)
+class Qwen4ServingProfile(VLLMServingProfile):
+    """Qwen4 MoE serving profile: offloads pinned ~32-38 GiB PLE tables to disk on <96 GiB RAM hosts."""
+
+    def engine_args(
+        self,
+        *,
+        mem_gib: float | None = None,
+        n_gpus: int = 1,
+        compute_capability: tuple[int, int] | None = None,
+        host_ram_gib: float = 0.0,
+        mem_available_gib: float = 0.0,
+        quant_method: str = "",
+        env: Mapping[str, str] = os.environ,
+    ) -> dict:
+        args = super().engine_args(
+            mem_gib=mem_gib, n_gpus=n_gpus, compute_capability=compute_capability,
+            host_ram_gib=host_ram_gib, mem_available_gib=mem_available_gib,
+            quant_method=quant_method, env=env,
+        )
+        if "engram_config" not in args and 0.0 < host_ram_gib < 96.0 and (
+            not quant_method or 0.0 < mem_available_gib < 45.0
+        ):
+            args["engram_config"] = {"disk_offload": True}
+        return args
+
+
+def vllm_engine_args_to_cli(eng: Mapping[str, object]) -> list[str]:
+    """Serialize `vllm_engine_args()` dictionary entries into `vllm.entrypoints.openai.api_server`
+    CLI flags so offline `LLM(...)` and OpenAI server launches stay strictly in sync."""
+    flags: list[str] = []
+    if eng.get("tokenizer_mode"):
+        flags += ["--tokenizer-mode", str(eng["tokenizer_mode"])]
+    if eng.get("config_format"):
+        flags += ["--config-format", str(eng["config_format"])]
+    if eng.get("load_format"):
+        flags += ["--load-format", str(eng["load_format"])]
+    if eng.get("language_model_only"):
+        flags += ["--language-model-only"]
+    if eng.get("engram_config") is not None:
+        flags += ["--engram-config", json.dumps(eng["engram_config"])]
+    if eng.get("attention_config") is not None:
+        flags += ["--attention-config", json.dumps(eng["attention_config"])]
+    if eng.get("enable_expert_parallel"):
+        flags += ["--enable-expert-parallel"]
+    if eng.get("disable_custom_all_reduce"):
+        flags += ["--disable-custom-all-reduce"]
+    if eng.get("max_num_seqs"):
+        flags += ["--max-num-seqs", str(eng["max_num_seqs"])]
+    if eng.get("max_num_batched_tokens"):
+        flags += ["--max-num-batched-tokens", str(eng["max_num_batched_tokens"])]
+    if eng.get("kv_cache_dtype"):
+        flags += ["--kv-cache-dtype", str(eng["kv_cache_dtype"])]
+    if eng.get("kv_cache_dtype_skip_layers"):
+        flags += ["--kv-cache-dtype-skip-layers", *(str(x) for x in eng["kv_cache_dtype_skip_layers"])]
+    if eng.get("gpu_memory_utilization"):
+        flags += ["--gpu-memory-utilization", str(eng["gpu_memory_utilization"])]
+    if eng.get("trust_remote_code"):
+        flags += ["--trust-remote-code"]
+    if eng.get("safetensors_load_strategy"):
+        flags += ["--safetensors-load-strategy", str(eng["safetensors_load_strategy"])]
+    return flags
 
 
 DEFAULT_SERVING_PROFILE = VLLMServingProfile()
@@ -583,9 +731,61 @@ class InklingThinkingSpec(ThinkingSpec):
 GENERIC_TOOL_CALL_MARKERS: tuple[str, ...] = ("<tool_call>", "tool_calls", "<|tool|>")
 
 
+def _coerce_tool_scalar(raw: str, param_type: str | None = None):
+    val = raw.strip()
+    if param_type in ("string", "str") or not val:
+        return val
+    try:
+        return json.loads(val)
+    except json.JSONDecodeError:
+        pass
+    try:
+        return ast.literal_eval(val)
+    except (ValueError, SyntaxError):
+        pass
+    if param_type in ("boolean", "bool"):
+        low = val.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return val
+
+
+def _function_param_types(functions: list[dict] | None) -> dict[str, dict[str, str | None]]:
+    schema: dict[str, dict[str, str | None]] = {}
+    for fn in functions or ():
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        schema[fn.get("name", "")] = {
+            k: v.get("type") for k, v in props.items() if isinstance(v, dict)
+        }
+    return schema
+
+
+def _parse_json_tool_calls(answer: str, extract_args: Callable[[Mapping], object]) -> list[dict]:
+    found, decoder, i = [], json.JSONDecoder(), 0
+    while (i := answer.find("{", i)) >= 0:
+        try:
+            obj, end = decoder.raw_decode(answer, i)
+        except json.JSONDecodeError:
+            i += 1
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+            args = extract_args(obj)
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = None
+            if isinstance(args, dict):
+                found.append({obj["name"]: args})
+        i = end
+    return found
+
+
 @dataclass(frozen=True)
 class ToolSpec:
-    """Native tool-calling syntax markers, patterns, and argument-key extraction."""
+    """Native tool-calling syntax markers, patterns, argument-key extraction, and call parsing."""
 
     call_markers: tuple[str, ...] = ()
     call_patterns: tuple[str, ...] = ()
@@ -614,6 +814,319 @@ class ToolSpec:
             '"name"' in raw and any(f'"{k}"' in raw for k in self.arg_keys)
         )
 
+    def _parse_native_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
+        """Parse this family's non-JSON native tool-call syntax, if any."""
+        return []
+
+    def parse_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
+        """Extract `[{name: {arg: val}}]` tool calls using this family's native syntax or JSON."""
+        native = self._parse_native_calls(answer, functions)
+        if native:
+            return native
+        return _parse_json_tool_calls(answer, self.extract_args)
+
+
+_XML_FUNC_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)</function>", re.DOTALL)
+_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class XmlToolSpec(ToolSpec):
+    """Qwen XML tool-call format (`<function=name><parameter=k>v</parameter></function>`)."""
+
+    def _parse_native_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
+        if "<function=" not in answer:
+            return []
+        schema = _function_param_types(functions)
+        found = []
+        for name, body in _XML_FUNC_RE.findall(answer):
+            props = schema.get(name, {})
+            args = {k: _coerce_tool_scalar(v, props.get(k)) for k, v in _XML_PARAM_RE.findall(body)}
+            found.append({name: args})
+        return found
+
+
+_DSML_INVOKE_RE = re.compile(
+    r'<(?:｜DSML｜)?\s*invoke\s+name="([^"]+)"\s*>(.*?)</(?:｜DSML｜)?\s*invoke>', re.DOTALL,
+)
+_DSML_PARAM_RE = re.compile(
+    r'<(?:｜DSML｜)?\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>(.*?)</(?:｜DSML｜)?\s*parameter>',
+    re.DOTALL,
+)
+
+
+@dataclass(frozen=True)
+class DsmlToolSpec(ToolSpec):
+    """DeepSeek DSML tool-call format (`<｜DSML｜invoke name="...">` and stripped fallback)."""
+
+    def _parse_native_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
+        if "｜DSML｜" not in answer and "invoke name=" not in answer:
+            return []
+        schema = _function_param_types(functions)
+        found = []
+        for name, body in _DSML_INVOKE_RE.findall(answer):
+            props = schema.get(name, {})
+            args = {}
+            for pname, is_str, raw_val in _DSML_PARAM_RE.findall(body):
+                args[pname] = raw_val if is_str == "true" else _coerce_tool_scalar(raw_val, props.get(pname))
+            found.append({name: args})
+        return found
+
+
+_GEMMA4_CALL_RE = re.compile(r"(?:<\|tool_call>)?call:([A-Za-z_][\w.:-]*)\{")
+_GEMMA4_STR_DELIM = '<|"|>'
+
+
+def _extract_balanced_braces(text: str, open_idx: int, *, has_delim: bool) -> tuple[str, int] | None:
+    depth = 0
+    in_delim = False
+    i = open_idx
+    n = len(text)
+    dlen = len(_GEMMA4_STR_DELIM)
+    while i < n:
+        if has_delim and text.startswith(_GEMMA4_STR_DELIM, i):
+            in_delim = not in_delim
+            i += dlen
+            continue
+        if not in_delim:
+            ch = text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx + 1 : i], i + 1
+        i += 1
+    return None
+
+
+def _parse_gemma4_delimited_value(src: str, pos: int) -> tuple[object, int]:
+    n = len(src)
+    dlen = len(_GEMMA4_STR_DELIM)
+    while pos < n and src[pos].isspace():
+        pos += 1
+    if pos >= n:
+        return "", pos
+    if src.startswith(_GEMMA4_STR_DELIM, pos):
+        end = src.find(_GEMMA4_STR_DELIM, pos + dlen)
+        if end < 0:
+            return src[pos + dlen :], n
+        return src[pos + dlen : end], end + dlen
+    if src[pos] == "{":
+        obj, pos = _parse_gemma4_delimited_object(src, pos + 1)
+        return obj, pos
+    if src[pos] == "[":
+        arr: list[object] = []
+        pos += 1
+        while pos < n:
+            while pos < n and src[pos].isspace():
+                pos += 1
+            if pos >= n:
+                break
+            if src[pos] == "]":
+                return arr, pos + 1
+            val, pos = _parse_gemma4_delimited_value(src, pos)
+            arr.append(val)
+            while pos < n and src[pos].isspace():
+                pos += 1
+            if pos < n and src[pos] == ",":
+                pos += 1
+        return arr, pos
+    j = pos
+    while j < n and src[j] not in ",}]":
+        j += 1
+    return _coerce_tool_scalar(src[pos:j].strip()), j
+
+
+def _parse_gemma4_delimited_object(src: str, pos: int = 0) -> tuple[dict, int]:
+    obj: dict[str, object] = {}
+    n = len(src)
+    while pos < n:
+        while pos < n and src[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        if src[pos] == "}":
+            return obj, pos + 1
+        colon = src.find(":", pos)
+        if colon < 0:
+            break
+        key = src[pos:colon].strip().strip('"').strip("'")
+        val, pos = _parse_gemma4_delimited_value(src, colon + 1)
+        if key:
+            obj[key] = val
+        while pos < n and src[pos].isspace():
+            pos += 1
+        if pos < n and src[pos] == ",":
+            pos += 1
+    return obj, pos
+
+
+def _parse_gemma4_stripped_value(raw: str, prop_schema: dict | None = None):
+    val = raw.strip()
+    ptype = (prop_schema or {}).get("type") if isinstance(prop_schema, dict) else None
+    if val.startswith("{") and val.endswith("}"):
+        sub_props = (prop_schema or {}).get("properties") if isinstance(prop_schema, dict) else None
+        return _parse_gemma4_stripped_object(val[1:-1], sub_props)
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        item_schema = (prop_schema or {}).get("items") if isinstance(prop_schema, dict) else None
+        items: list[object] = []
+        depth = 0
+        start = 0
+        for idx, ch in enumerate(inner):
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                items.append(_parse_gemma4_stripped_value(inner[start:idx], item_schema))
+                start = idx + 1
+        items.append(_parse_gemma4_stripped_value(inner[start:], item_schema))
+        return items
+    return _coerce_tool_scalar(val, ptype)
+
+
+def _parse_gemma4_stripped_object(body: str, props: dict | None = None) -> dict:
+    s = body.strip()
+    if not s:
+        return {}
+    known = set(props) if isinstance(props, dict) and props else None
+    key_pat = re.compile(r"([A-Za-z_][\w.-]*):")
+    splits: list[tuple[int, str, int]] = []
+    depth = 0
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch in "{[":
+            depth += 1
+            i += 1
+            continue
+        if ch in "}]":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (i == 0 or s[i - 1] == ","):
+            j = i
+            while j < n and s[j].isspace():
+                j += 1
+            m = key_pat.match(s, j)
+            if m and (known is None or m.group(1) in known):
+                splits.append((i, m.group(1), m.end()))
+                i = m.end()
+                continue
+        i += 1
+    out: dict[str, object] = {}
+    for idx, (_start, key, val_start) in enumerate(splits):
+        val_end = splits[idx + 1][0] - 1 if idx + 1 < len(splits) else n
+        prop_schema = props.get(key) if isinstance(props, dict) else None
+        out[key] = _parse_gemma4_stripped_value(s[val_start:val_end], prop_schema)
+    return out
+
+
+@dataclass(frozen=True)
+class Gemma4ToolSpec(ToolSpec):
+    """Gemma 4 tool-call format (`<|tool_call>call:fn{...}<tool_call|>` and stripped fallback)."""
+
+    def _parse_native_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
+        if "call:" not in answer or "{" not in answer:
+            return []
+        schema: dict[str, dict] = {}
+        for fn in functions or ():
+            props = (fn.get("parameters") or {}).get("properties") or {}
+            schema[fn.get("name", "")] = props
+        has_delim = _GEMMA4_STR_DELIM in answer
+        found: list[dict] = []
+        pos = 0
+        while (m := _GEMMA4_CALL_RE.search(answer, pos)) is not None:
+            name = m.group(1)
+            brace_idx = m.end() - 1
+            extracted = _extract_balanced_braces(answer, brace_idx, has_delim=has_delim)
+            if extracted is None:
+                pos = m.end()
+                continue
+            body, next_pos = extracted
+            if has_delim:
+                args, _ = _parse_gemma4_delimited_object(body, 0)
+            else:
+                args = _parse_gemma4_stripped_object(body, schema.get(name))
+            found.append({name: args})
+            pos = next_pos
+        return found
+
+
+_MISTRAL_CALL_RE = re.compile(
+    r"\[TOOL_CALLS\]\s*([A-Za-z_][\w.:-]*)(?:\s*\[CALL_ID\][^\[]*)?\s*\[ARGS\]\s*",
+    re.DOTALL,
+)
+
+
+@dataclass(frozen=True)
+class MistralToolSpec(ToolSpec):
+    """Mistral native `[TOOL_CALLS]name[ARGS]{...}` and legacy `[TOOL_CALLS][{...}]` format."""
+
+    def _parse_native_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
+        if "[TOOL_CALLS]" not in answer:
+            return []
+        found: list[dict] = []
+        decoder = json.JSONDecoder()
+        pos = 0
+        while (m := _MISTRAL_CALL_RE.search(answer, pos)) is not None:
+            name = m.group(1)
+            brace = answer.find("{", m.end())
+            if brace < 0:
+                pos = m.end()
+                continue
+            try:
+                obj, end = decoder.raw_decode(answer, brace)
+            except json.JSONDecodeError:
+                pos = m.end()
+                continue
+            if isinstance(obj, dict):
+                found.append({name: obj})
+            pos = end
+        if found:
+            return found
+        idx = answer.find("[TOOL_CALLS]")
+        while idx >= 0:
+            arr_start = answer.find("[", idx + len("[TOOL_CALLS]"))
+            if arr_start < 0:
+                break
+            try:
+                arr, end = decoder.raw_decode(answer, arr_start)
+            except json.JSONDecodeError:
+                idx = answer.find("[TOOL_CALLS]", idx + len("[TOOL_CALLS]"))
+                continue
+            if isinstance(arr, list):
+                for item in arr:
+                    if isinstance(item, dict) and isinstance(item.get("name"), str):
+                        args = self.extract_args(item)
+                        if isinstance(args, str):
+                            try:
+                                args = json.loads(args)
+                            except json.JSONDecodeError:
+                                args = None
+                        if isinstance(args, dict):
+                            found.append({item["name"]: args})
+            idx = answer.find("[TOOL_CALLS]", end)
+        return found
+
+
+@dataclass(frozen=True)
+class _AggregateToolSpec(ToolSpec):
+    """Fallback `ToolSpec` trying every registered family's native call parser, then JSON."""
+
+    parsers: tuple[ToolSpec, ...] = ()
+
+    def _parse_native_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
+        for spec in self.parsers:
+            found = spec._parse_native_calls(answer, functions)
+            if found:
+                return found
+        return []
+
 
 DEFAULT_TOOL_SPEC = ToolSpec()
 
@@ -633,10 +1146,43 @@ class WeightMapSpec:
     # Set False when shared/dense MLP release tensors are transposed or otherwise unmergeable
     # via attention-style LoRA merge (e.g. Ergo's `[in, out]` `shared_up_proj`/`shared_down_proj`).
     allow_shared_mlp: bool = True
+    # Attention projections fused by vLLM into a single module: `((fused_suffix, (part_suffix, ...)), ...)`
+    # e.g. `((".attn.fused_wqa_wkv", (".attn.wq_a", ".attn.wkv")),)` for DeepSeek-V4.1.
+    # Used for BF16 co-promotion and `quantization_config.ignored_layers` expansion.
+    fused_attn_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # Family-specific non-decoder module segments to exclude from attention/shared-MLP discovery
+    # (e.g. `vision_adapter`, `vision_projection`, `vision_language_adapter`, `mtp_layers`).
+    excluded_segments: tuple[str, ...] = ()
+    # Family-specific attention gating projection leaf names to freeze under `exclude_gate=True`.
+    gate_leaf_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.component_aliases, MappingProxyType):
             object.__setattr__(self, "component_aliases", MappingProxyType(dict(self.component_aliases)))
+
+    def fused_module_for(self, bare_module: str) -> str | None:
+        """If `bare_module` belongs to a vLLM-fused attention group, return its fused module name."""
+        for fused_suffix, parts in self.fused_attn_groups:
+            for part in parts:
+                if bare_module.endswith(part):
+                    return bare_module[: -len(part)] + fused_suffix
+        return None
+
+    def co_promotion_siblings(self, weight_key: str) -> tuple[str, ...]:
+        """Return paired `.weight` keys that must be co-promoted alongside `weight_key`."""
+        if not weight_key.endswith(".weight"):
+            return ()
+        mod = weight_key[: -len(".weight")]
+        sibs: list[str] = []
+        for _fused_suffix, parts in self.fused_attn_groups:
+            for part in parts:
+                if mod.endswith(part):
+                    prefix = mod[: -len(part)]
+                    for other in parts:
+                        if other != part:
+                            sibs.append(f"{prefix}{other}.weight")
+                    break
+        return tuple(sibs)
 
     def map_hf_to_release(self, mod_name: str, release_keys: set[str]) -> str | None:
         for rx, tmpl in self.hf_to_release_attn:
@@ -687,10 +1233,15 @@ class ModelFamily:
     weights: WeightMapSpec | None = None
     # Dotted module path implementing `is_quantized_release(path)` and `load_quantized_for_training(path, dtype=...)`.
     quant_loader: str | None = None
+    # Dotted module path implementing `can_load(path)` and `load(path)` for non-HF tokenizers
+    # (e.g. Mistral native `tekken.json`). Dispatched automatically by `generate.load_tokenizer()`.
+    tokenizer_loader: str | None = None
     # Multi-token EOT sequence when `tokenizer.eos_token_id` is None (e.g. Inkling 2 Small).
     eot_tokens: tuple[str, ...] = ()
     # Checkpoint ships a reference custom tokenizer/processor (`auto_map`, e.g. Qwen4).
     trust_remote_code: bool = False
+    # Final RMSNorm uses Gemma-1/2/3's `(1 + weight) * x` parametrization instead of `weight * x`.
+    plus_one_norm: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.serving_overrides, MappingProxyType):
@@ -712,6 +1263,15 @@ class ModelFamily:
         mod = importlib.import_module(self.quant_loader)
         if mod.is_quantized_release(model_path):
             return mod.load_quantized_for_training(model_path, dtype=dtype)
+        return None
+
+    def load_custom_tokenizer(self, path: str | Path):
+        """Load via this family's custom tokenizer loader if `path` matches, else None."""
+        if not self.tokenizer_loader:
+            return None
+        mod = importlib.import_module(self.tokenizer_loader)
+        if mod.can_load(path):
+            return mod.load(path)
         return None
 
 
@@ -790,7 +1350,7 @@ _ERGO_FP8_KV_SERVING = VLLMServingProfile(
 # model-card sampling (`temperature=1.0`, `top_p=1.0`, since no `generation_config.json` ships).
 # `engram_config` is resolved dynamically by GPU VRAM in `templating.vllm_engine_args`
 # (`cpu_offload=False` in HBM when total VRAM >= 680 GiB such as 4x B200 / 4x B300).
-_DEEPSEEK_V41_SERVING = VLLMServingProfile(
+_DEEPSEEK_V41_SERVING = DeepSeekV41ServingProfile(
     tokenizer_mode="deepseek_v41",
     attention_config={
         "backend": "FLASHINFER_MLA_SPARSE_DSV41",
@@ -798,6 +1358,7 @@ _DEEPSEEK_V41_SERVING = VLLMServingProfile(
         "indexer_sparse_logits": True,
     },
     kv_cache_dtype="fp8",
+    kl_keep_kv_cache_dtype=True,
     max_num_seqs=128,
     language_model_only=True,
     disable_custom_all_reduce=True,
@@ -930,7 +1491,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
             completion_open="<|channel>thought\n",
             completion_close="<channel|>",
         ),
-        tools=ToolSpec(call_markers=("<|tool_call>",), call_patterns=("call:{name}",)),
+        tools=Gemma4ToolSpec(call_markers=("<|tool_call>",), call_patterns=("call:{name}",)),
     ),
     ModelFamily(
         name="gemma3",
@@ -938,6 +1499,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
         # No reasoning block and no tool-call tokens: calls come as a fenced `tool_code` block
         # (`name(...)`, which every ToolSpec matches) or as JSON.
         tools=ToolSpec(call_markers=("```tool_code",)),
+        plus_one_norm=True,
     ),
     ModelFamily(
         name="qwen",
@@ -953,14 +1515,14 @@ MODEL_FAMILIES: list[ModelFamily] = [
             completion_close="\n</think>\n\n",
             plain_text_fallback=True,
         ),
-        tools=ToolSpec(call_markers=("<tool_call>", "<function="), call_patterns=("<function={name}>",)),
+        tools=XmlToolSpec(call_markers=("<tool_call>", "<function="), call_patterns=("<function={name}>",)),
     ),
     ModelFamily(
         name="qwen4",
         model_types=("qwen4_moe", "qwen4_moe_text"),
         # Official vLLM recipe (`recipes.vllm.ai/Qwen/Qwen4-35B-A3B`): native QAT NVFP4 KV cache,
         # FP8 QSA indexer cache, reference tiktoken tokenizer (`trust_remote_code`), and MTP-3.
-        serving=VLLMServingProfile(
+        serving=Qwen4ServingProfile(
             kv_cache_dtype="nvfp4",
             attention_config={"indexer_kv_dtype": "fp8"},
             trust_remote_code=True,
@@ -974,7 +1536,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
             efforts=("off", "low", "high", "xhigh"),
             plain_text_fallback=True,
         ),
-        tools=ToolSpec(call_markers=("<tool_call>", "<function="), call_patterns=("<function={name}>",)),
+        tools=XmlToolSpec(call_markers=("<tool_call>", "<function="), call_patterns=("<function={name}>",)),
         weights=WeightMapSpec(
             attn_leaf_names=("in_proj_qkv", "in_proj_z", "out_proj"),
             component_aliases={
@@ -1007,7 +1569,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
             "deepseek_v41": _DEEPSEEK_V41_THINKING,
             "deepseek_v41_text": _DEEPSEEK_V41_THINKING,
         },
-        tools=ToolSpec(
+        tools=DsmlToolSpec(
             call_markers=(
                 "<｜tool▁calls▁begin｜>",
                 "<｜DSML｜ calls>",
@@ -1025,6 +1587,9 @@ MODEL_FAMILIES: list[ModelFamily] = [
                 "k_proj": (".wkv.",),
                 "o_proj": (".wo_a.", ".wo_b."),
             },
+            fused_attn_groups=(
+                (".attn.fused_wqa_wkv", (".attn.wq_a", ".attn.wkv")),
+            ),
         ),
         quant_loader="spellbreaker.distill.deepseek_v41_quant",
     ),
@@ -1060,6 +1625,10 @@ MODEL_FAMILIES: list[ModelFamily] = [
             close_tags=("[/THINK]",),
             completion_open="[THINK]",
             completion_close="[/THINK]",
+        ),
+        tools=MistralToolSpec(
+            call_markers=("[TOOL_CALLS]",),
+            call_patterns=("[TOOL_CALLS]{name}[ARGS]", "[TOOL_CALLS]{name}[CALL_ID]"),
         ),
     ),
 ]
@@ -1206,19 +1775,76 @@ _MODEL_TYPE_CACHE: dict[tuple[int, int], tuple[int, int, str | None]] = {}
 _TRUST_REMOTE_CODE_CACHE: dict[tuple[int, int], tuple[int, int, bool]] = {}
 
 
+def _infer_params_model_type(params: Mapping) -> str | None:
+    """Infer canonical `model_type` from a non-HF `params.json` checkpoint config."""
+    if not isinstance(params, Mapping):
+        return None
+    mt = params.get("model_type")
+    if isinstance(mt, str) and mt:
+        return mt
+    if params.get("hybrid_layer_pattern") and params.get("gdp"):
+        return "mistral_large5"
+    return None
+
+
+def read_checkpoint_config(path: str | Path | None) -> dict | None:
+    """Read a local checkpoint's config dict from `config.json`, falling back to Mistral-native
+    `params.json` (normalized with `model_type`, `vision_config`, `hidden_size`, `num_hidden_layers`)."""
+    if not path:
+        return None
+    base = Path(path)
+    if not base.is_dir():
+        return None
+    cfg_p = base / "config.json"
+    if cfg_p.is_file():
+        try:
+            data = json.loads(cfg_p.read_text())
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+    params_p = base / "params.json"
+    if not params_p.is_file():
+        return None
+    try:
+        raw = json.loads(params_p.read_text())
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    out = dict(raw)
+    mt = _infer_params_model_type(raw)
+    if mt is not None:
+        out["model_type"] = mt
+    if "vision_config" not in out and raw.get("vision_encoder") is not None:
+        out["vision_config"] = raw["vision_encoder"]
+    if "hidden_size" not in out and "dim" in raw:
+        out["hidden_size"] = raw["dim"]
+    if "num_hidden_layers" not in out and "n_layers" in raw:
+        out["num_hidden_layers"] = raw["n_layers"]
+    return out
+
+
 def model_type_of_path(path: str | Path | None) -> str | None:
-    """Read `model_type` from `path/config.json` when `path` is a local checkpoint dir.
+    """Read `model_type` from `path/config.json` (or `path/params.json`) when `path` is a local
+    checkpoint dir.
 
     Cached by `(st_dev, st_ino)` with `(st_mtime_ns, st_size)` validation so hot loops
     avoid repeated disk I/O and `Path.resolve()` syscalls.
     """
     if not path:
         return None
-    cfg_p = Path(path) / "config.json"
+    base = Path(path)
+    cfg_p = base / "config.json"
+    is_params = False
     try:
         st = cfg_p.stat()
     except OSError:
-        return None
+        cfg_p = base / "params.json"
+        is_params = True
+        try:
+            st = cfg_p.stat()
+        except OSError:
+            return None
     if not stat.S_ISREG(st.st_mode):
         return None
     key = (st.st_dev, st.st_ino)
@@ -1229,8 +1855,13 @@ def model_type_of_path(path: str | Path | None) -> str | None:
         cfg = json.loads(cfg_p.read_text())
     except Exception:
         return None
-    mt = cfg.get("model_type") if isinstance(cfg, dict) else None  # a config.json that is not an object
-    val = mt if isinstance(mt, str) and mt else None
+    if not isinstance(cfg, dict):
+        val = None
+    elif is_params:
+        val = _infer_params_model_type(cfg)
+    else:
+        mt = cfg.get("model_type")
+        val = mt if isinstance(mt, str) and mt else None
     _MODEL_TYPE_CACHE[key] = (st.st_mtime_ns, st.st_size, val)
     return val
 
@@ -1238,6 +1869,21 @@ def model_type_of_path(path: str | Path | None) -> str | None:
 def family_for_path(path: str | Path | None) -> ModelFamily | None:
     """Resolve the single `ModelFamily` for a local checkpoint directory, or None."""
     return family_for_model_type(model_type_of_path(path))
+
+
+def load_custom_tokenizer(path: str | Path | None):
+    """Try loading a non-HF tokenizer via `ModelFamily.tokenizer_loader` for `path`, else None."""
+    if not path:
+        return None
+    fam = family_for_path(path)
+    if fam is not None:
+        return fam.load_custom_tokenizer(path)
+    for cand in MODEL_FAMILIES:
+        if cand.tokenizer_loader:
+            tok = cand.load_custom_tokenizer(path)
+            if tok is not None:
+                return tok
+    return None
 
 
 def needs_trust_remote_code(path: str | Path | None) -> bool:
@@ -1554,8 +2200,35 @@ def serving_profile(model_type: str | None) -> VLLMServingProfile | None:
     return None
 
 
+_LEGACY_PLUS_ONE_NORM_MODEL_TYPES: frozenset[str] = frozenset({"gemma", "gemma2", "paligemma"})
+
+
+def uses_plus_one_norm(model_type: str | None) -> bool:
+    """Whether `model_type`'s final RMSNorm uses `(1 + weight) * x` (Gemma 1/2/3, PaliGemma)."""
+    if not isinstance(model_type, str) or not model_type:
+        return False
+    fam = family_for_model_type(model_type)
+    if fam is not None:
+        return fam.plus_one_norm
+    return model_type in _LEGACY_PLUS_ONE_NORM_MODEL_TYPES
+
+
+def family_for_lm_eval_marker(marker: str | None) -> ModelFamily | None:
+    """Resolve the `ModelFamily` owning `lm_eval_think_end_marker`, or None."""
+    if not marker:
+        return None
+    for fam in MODEL_FAMILIES:
+        if fam.thinking is not None and fam.thinking.lm_eval_think_end_marker == marker:
+            return fam
+    return None
+
+
 def unbatched_kl_model_types() -> set[str]:
     return {mt for mt, prof in serving_profiles().items() if prof.unbatched_kl}
+
+
+def kl_keep_kv_cache_dtype_model_types() -> set[str]:
+    return {mt for mt, prof in serving_profiles().items() if prof.kl_keep_kv_cache_dtype}
 
 
 def _build_thinking_specs() -> tuple[ThinkingSpec, ...]:
@@ -1663,11 +2336,42 @@ def extra_attn_leaf_names() -> frozenset[str]:
 
 
 def _build_aggregate_tool_spec() -> ToolSpec:
-    return ToolSpec(
+    parsers = tuple(dict.fromkeys(
+        fam.tools for fam in MODEL_FAMILIES
+        if fam.tools is not None and type(fam.tools) is not ToolSpec
+    ))
+    return _AggregateToolSpec(
         call_markers=tool_call_markers(),
         call_patterns=tool_call_patterns(),
         arg_keys=tool_arg_keys(),
+        parsers=parsers,
     )
+
+
+def fused_attn_groups() -> tuple[tuple[str, tuple[str, ...]], ...]:
+    out: list[tuple[str, tuple[str, ...]]] = []
+    for fam in MODEL_FAMILIES:
+        if fam.weights is not None:
+            for grp in fam.weights.fused_attn_groups:
+                if grp not in out:
+                    out.append(grp)
+    return tuple(out)
+
+
+def extra_excluded_segments() -> frozenset[str]:
+    out: set[str] = set()
+    for fam in MODEL_FAMILIES:
+        if fam.weights is not None:
+            out.update(fam.weights.excluded_segments)
+    return frozenset(out)
+
+
+def extra_gate_leaf_names() -> frozenset[str]:
+    out: set[str] = set()
+    for fam in MODEL_FAMILIES:
+        if fam.weights is not None:
+            out.update(fam.weights.gate_leaf_names)
+    return frozenset(out)
 
 
 def _build_aggregate_weight_map() -> WeightMapSpec:
@@ -1676,6 +2380,9 @@ def _build_aggregate_weight_map() -> WeightMapSpec:
         release_to_vllm_attn=release_to_vllm_attn_rewrites(),
         attn_leaf_names=tuple(extra_attn_leaf_names()),
         component_aliases=component_aliases(),
+        fused_attn_groups=fused_attn_groups(),
+        excluded_segments=tuple(sorted(extra_excluded_segments())),
+        gate_leaf_names=tuple(sorted(extra_gate_leaf_names())),
     )
 
 

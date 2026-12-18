@@ -1309,13 +1309,13 @@ def test_unclosed_reasoning_has_no_answer_window():
 def test_tool_specs_for_default_registered_and_unregistered_models(tmp_path):
     import json
 
-    # A family with no ToolSpec of its own (Mistral here) still sees the generic wrappers.
-    mistral = _family_tok("mistral")
-    assert models.tool_spec_for_tokenizer(mistral) == models.DEFAULT_TOOL_SPEC
+    # A family with no ToolSpec of its own (gpt_oss here) still sees the generic wrappers.
+    gpt_oss = _family_tok("gpt_oss")
+    assert models.tool_spec_for_tokenizer(gpt_oss) == models.DEFAULT_TOOL_SPEC
     wrapped = '<tool_call>get_weather(city="Paris")</tool_call>'
     assert models.DEFAULT_TOOL_SPEC.has_tool_invocation(wrapped)
-    assert harvest.is_clean_tool_call({"response": wrapped}, expected_tool="get_weather", tokenizer=mistral) == (True, "ok")
-    assert harvest.is_clean_tool_call({"response": "No tool is needed here."}, tokenizer=mistral) == (
+    assert harvest.is_clean_tool_call({"response": wrapped}, expected_tool="get_weather", tokenizer=gpt_oss) == (True, "ok")
+    assert harvest.is_clean_tool_call({"response": "No tool is needed here."}, tokenizer=gpt_oss) == (
         False, "missing_tool_call",
     )
 
