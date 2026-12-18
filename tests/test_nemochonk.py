@@ -290,8 +290,9 @@ def test_nemochonk_registry_tokenizer_efforts_sampling_and_tools(tmp_path):
     assert spec is not None
     assert spec.open_tag == "[THINK]"
     assert spec.close_tags == ("[/THINK]",)
-    assert spec.efforts == ("off", "low", "high", "max")
-    assert thinking.detect_efforts(tok.chat_template, tokenizer_path=ckpt) == ("off", "low", "high", "max")
+    assert spec.efforts == ("low", "high", "max")
+    assert spec.always_reasons is True
+    assert thinking.detect_efforts(tok.chat_template, tokenizer_path=ckpt) == ("low", "high", "max")
 
     strip = models.strip_tokens_for_tokenizer(tok)
     assert "\n" not in strip and "<code>" not in strip
@@ -307,24 +308,52 @@ def test_nemochonk_registry_tokenizer_efforts_sampling_and_tools(tmp_path):
     assert eng["limit_mm_per_prompt"] == {"image": 0, "video": 0}
     assert generate.model_card_speculative_config(str(ckpt)) == {"method": "mtp", "num_speculative_tokens": 3}
 
-    # Probe B: thinking split & completion roundtrip across every effort.
-    for eff in ("off", "low", "high", "max"):
+    # Probe B: thinking split & completion roundtrip across every effort (plus off->low fallback).
+    for eff in ("low", "high", "max"):
         kw = thinking.template_kwargs(eff, {}, tok.chat_template)
-        prompt = tok.apply_chat_template([{"role": "user", "content": "Say hi"}], add_generation_prompt=True, tokenize=False, **kw)
-        assert "[INST]Say hi[/INST]" in prompt
-        comp = spec.format_completion("brief thought", "Hello!", thinking_on=(eff != "off"))
+        prompt = tok.apply_chat_template(
+            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Say hi"}],
+            add_generation_prompt=True,
+            tokenize=False,
+            **kw,
+        )
+        assert prompt == (
+            f'<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT]'
+            f'[MODEL_SETTINGS]{{"reasoning_effort": "{eff}"}}[/MODEL_SETTINGS][INST]Say hi[/INST]'
+        )
+        comp = spec.format_completion("brief thought", "Hello!", thinking_on=True)
         ids = tok.encode(comp, add_special_tokens=False)
         assert tok.decode(ids, skip_special_tokens=False) == comp
         reas, ans, answered = thinking.split(comp, strip, spec=spec)
-        assert answered is True
-        if eff == "off":
-            assert reas == "" and ans == "Hello!"
-        else:
-            assert reas == "brief thought" and ans == "Hello!"
+        assert answered is True and reas == "brief thought" and ans == "Hello!"
+    # `enable_thinking=False` maps to lowest valid effort ("low") so judges/BFCL stay valid & fast.
+    off_prompt = tok.apply_chat_template(
+        [{"role": "user", "content": "Say hi"}],
+        add_generation_prompt=True,
+        tokenize=False,
+        **thinking.template_kwargs("off", {}, tok.chat_template),
+    )
+    assert off_prompt == '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]Say hi[/INST]'
 
     # Probe C: native Mistral tool call parsing.
     sample = '[TOOL_CALLS]get_weather[ARGS]{"city": "Austin"}'
     assert bfcl.calls(sample, tool_spec=models.tool_spec_for_path(ckpt)) == [{"get_weather": {"city": "Austin"}}]
+
+    # Verify vLLM request routing passes pre-tokenized `prompt_token_ids` for MistralTekkenTokenizer
+    # so vLLM `tokenizer_mode="mistral"` never re-splits control markers as plain text.
+    from spellbreaker.evals.generate.vllm import _vllm_prompt_request
+
+    rendered = tok.apply_chat_template([{"role": "user", "content": "Hi"}], add_generation_prompt=True, tokenize=False)
+    req = _vllm_prompt_request(tok, rendered)
+    assert isinstance(req, dict) and req["prompt_token_ids"] == tok.encode(rendered, add_special_tokens=False)
+    assert req["prompt_token_ids"][0] == tok.bos_token_id and req["prompt_token_ids"][-1] == tok.convert_tokens_to_ids("[/INST]")
+    assert _vllm_prompt_request(object(), rendered) == rendered
+
+    # BatchEncoding `.to(device)` and `padding_side="left"` (used by `evals/kl.py`).
+    tok.padding_side = "left"
+    batch = tok(["hi", "hello world"], return_tensors="pt", padding=True, add_special_tokens=False).to("cpu")
+    assert batch["input_ids"].shape == batch["attention_mask"].shape
+    assert batch["input_ids"].shape[0] == 2 and batch["attention_mask"][0, 0].item() == 0
 
 
 def test_nemochonk_loader_grad_merge_peft_fast_merge_and_decouple(tmp_path):

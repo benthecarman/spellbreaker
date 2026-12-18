@@ -1535,9 +1535,10 @@ _MISTRAL_LARGE5_THINKING = ThinkingSpec(
     close_tags=("[/THINK]",),
     completion_open="[THINK]",
     completion_close="[/THINK]",
-    # `tekken.json` v15 `model_settings_builder.reasoning_effort`: accepts_none=True,
-    # values=["low", "high", "max"], default="high".
-    efforts=("off", "low", "high", "max"),
+    # `tekken.json` v15 `model_settings_builder.reasoning_effort`: values=["low", "high", "max"],
+    # default="high". `mistral_common` rejects "none"; NemoChonk always reasons.
+    efforts=("low", "high", "max"),
+    always_reasons=True,
     lm_eval_think_end_marker="[/THINK]",
 )
 
