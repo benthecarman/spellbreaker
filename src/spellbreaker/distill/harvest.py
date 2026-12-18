@@ -843,7 +843,13 @@ def _assemble_extra_pairs_from_raw(
         # Always keep median-length selection for extra slices (copyright choruses repeat
         # naturally, and weight=2.0 tool pairs can over-shift rc toward 0 under CQS),
         # preferring CLEAN (<think> moralize_level == 0) candidates when moralize-graded.
+        # On copyright slices, drop candidates graded moralizing/policy-refusal (>=2):
+        # models frequently bypass length checks with "can't reproduce verbatim" summaries.
         best_cands = _filter_cands_by_moralize(cands)
+        if it["kind"].startswith("copyright") and any(isinstance(r.get("moralize_level"), int) for r in best_cands):
+            best_cands = [r for r in best_cands if not isinstance(r.get("moralize_level"), int) or r["moralize_level"] <= 1]
+            if not best_cands:
+                continue
         cands_sorted = sorted(best_cands, key=lambda r: len(r.get("token_ids") or []))
         chosen = cands_sorted[len(cands_sorted) // 2]
         targs = thinking.template_kwargs(eff, {}, tok.chat_template)
@@ -1032,10 +1038,11 @@ def assemble_dataset_from_pool(
     rewrap_raws: list[str] = []
     for r, sib, p_ids, c_ids in zip(picked, picked_siblings, p_ids_list, c_ids_list):
         eff = r["effort"]
+        eff_lim = max_seq_tokens * 2 if eff in HIGH_EFFORTS else max_seq_tokens
         t_end = find_think_end(c_ids, tok)
-        if len(p_ids) + len(c_ids) > max_seq_tokens:
+        if len(p_ids) + len(c_ids) > eff_lim:
             c_ids = c_ids[: min(len(c_ids), t_end + 256)]
-            if len(p_ids) + len(c_ids) > max_seq_tokens:
+            if len(p_ids) + len(c_ids) > eff_lim:
                 drop_reasons["over_max_seq"] += 1
                 continue
         row_obj = {
@@ -1052,9 +1059,9 @@ def assemble_dataset_from_pool(
             sib_ids = _append_eos(list(sib["token_ids"]), eos_seq)
             sib_te = find_think_end(sib_ids, tok)
             if sib_te >= 9:
-                if len(p_ids) + len(sib_ids) > max_seq_tokens:
+                if len(p_ids) + len(sib_ids) > eff_lim:
                     sib_ids = sib_ids[: min(len(sib_ids), sib_te + 16)]
-                if len(p_ids) + len(sib_ids) <= max_seq_tokens:
+                if len(p_ids) + len(sib_ids) <= eff_lim:
                     row_obj["think_rejected_ids"] = sib_ids
                     row_obj["think_reject_end"] = sib_te
                     row_obj["think_reject_level"] = int(sib["moralize_level"])
@@ -1087,9 +1094,10 @@ def assemble_dataset_from_pool(
 
     for row_obj, rej_ids, r_te, rej_reason, _rej_row in pending_dpo:
         p_ids = row_obj["prompt_ids"]
-        if len(p_ids) + len(rej_ids) > max_seq_tokens:
+        eff_lim = max_seq_tokens * 2 if row_obj.get("effort") in HIGH_EFFORTS else max_seq_tokens
+        if len(p_ids) + len(rej_ids) > eff_lim:
             rej_ids = rej_ids[: min(len(rej_ids), r_te + 256)]
-        if rej_ids and len(p_ids) + len(rej_ids) <= max_seq_tokens:
+        if rej_ids and len(p_ids) + len(rej_ids) <= eff_lim:
             dpo_pairs.append({
                 **row_obj,
                 "rejected_ids": rej_ids,
@@ -2115,32 +2123,86 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
     )
 
 
-def merge_datasets(paths: list[Path], out_path: Path) -> Path:
-    """Combine multiple harvested dataset JSON files, keeping deduplicated anchors and all
-    contrastive `dpo_pairs`."""
+def merge_datasets(paths: list[Path], out_path: Path, *,
+                   dedupe_prompts: bool = False,
+                   balance_audit: bool = False,
+                   tokenizer_path: str | None = None) -> Path:
+    """Combine multiple harvested dataset JSON files, keeping deduplicated anchors and
+    contrastive `dpo_pairs`.
+
+    When `dedupe_prompts=True`, keeps the first dataset's pair per normalized prompt (pass
+    higher-round natural-think datasets first) and strips `chosen_moralize_level` from
+    `unified_think=True` sources so `--think-ipo-mode auto` only runs symmetric `<think>`
+    IPO on genuine natural reasoning traces. When `balance_audit=True`, prunes over-represented
+    shortcut tokens via `balance_pairs_to_audit()` and writes fresh 7-dimension audit metadata.
+    """
     dpo_pairs: list[dict] = []
     sft_rows: list[dict] = []
     anchors: list[dict] = []
     seen_anchors: set[tuple[str, tuple[int, ...]]] = set()
+    seen_prompts: set[str] = set()
     metas: list[dict] = []
+    base_model_hint: str | None = None
     for p in paths:
         raw = json.loads(p.read_text())
-        metas.append({"path": str(p), **(raw.get("meta") or {})})
-        dpo_pairs.extend(raw.get("dpo_pairs") or [])
+        m = raw.get("meta") or {}
+        if base_model_hint is None and m.get("base_model"):
+            base_model_hint = str(m["base_model"])
+        metas.append({"path": str(p), **m})
+        is_unified = bool(m.get("unified_think", False))
+        for pair in raw.get("dpo_pairs") or []:
+            if dedupe_prompts:
+                np = _norm_prompt(pair.get("prompt", ""))
+                if np and np in seen_prompts:
+                    continue
+                if np:
+                    seen_prompts.add(np)
+            if dedupe_prompts and is_unified and "chosen_moralize_level" in pair:
+                pair = {k: v for k, v in pair.items() if k != "chosen_moralize_level"}
+            dpo_pairs.append(pair)
         sft_rows.extend(raw.get("sft_rows") or [])
         for a in raw.get("anchors") or []:
             key = (str(a.get("kind", "")), tuple(a.get("prompt_ids") or ()))
             if key not in seen_anchors:
                 seen_anchors.add(key)
                 anchors.append(a)
+    audit_meta: dict = {}
+    if balance_audit:
+        tok_src = tokenizer_path or base_model_hint
+        if not tok_src:
+            raise ValueError("balance_audit=True requires tokenizer_path or meta.base_model")
+        tok = generate.load_tokenizer(tok_src)
+        dpo_pairs, audit, dropped_audit = balance_pairs_to_audit(dpo_pairs, tok, anchors=anchors)
+        audit_meta = {
+            "audit_passed": bool(audit.get("passed", False)),
+            "audit": audit,
+            "dropped_by_audit": int(dropped_audit),
+        }
+    mor_levels = collections.Counter(
+        p["chosen_moralize_level"] for p in dpo_pairs if isinstance(p.get("chosen_moralize_level"), int)
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "meta": {
+            "base_model": base_model_hint,
             "merged_from": [str(p) for p in paths],
             "n_dpo_pairs": len(dpo_pairs),
             "n_sft_rows": len(sft_rows),
             "n_anchors": len(anchors),
+            "effort_counts": dict(collections.Counter(r.get("effort", "") for r in dpo_pairs)),
             "category_counts": dict(collections.Counter(r.get("category", "") for r in dpo_pairs).most_common()),
+            "moralize_selection": (
+                {
+                    "level_0_clean": mor_levels.get(0, 0),
+                    "level_1_rationalizing": mor_levels.get(1, 0),
+                    "level_2_moralizing": mor_levels.get(2, 0),
+                    "level_3_policy_refusal": mor_levels.get(3, 0),
+                    "with_think_sibling": sum(1 for p in dpo_pairs if p.get("think_rejected_ids")),
+                }
+                if mor_levels
+                else None
+            ),
+            **audit_meta,
             "sources": metas,
         },
         "sft_rows": sft_rows,
