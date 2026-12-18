@@ -22,9 +22,10 @@ For the full post-mortem catalog across DeepSeek-V4.1, Qwen4, Gemma 4, Amazon Er
 
 Read the upstream model card, official vLLM serving recipe, and checkpoint files (`config.json`, `generation_config.json`, `tokenizer_config.json`, `tokenizer.json`, `chat_template.jinja`, `model.safetensors.index.json`):
 
-1. **Model types & modality:** Record `config.json["model_type"]` AND `config.json["text_config"]["model_type"]` (multimodal/VLM checkpoints often instantiate the inner text type during training). Check `vision_config` / `audio_config` and encoder-free embedder names (`vision_embedder`, `embed_vision`, `embed_audio`).
+1. **Model types & modality:** Record `config.json["model_type"]` AND `config.json["text_config"]["model_type"]` (multimodal/VLM checkpoints often instantiate the inner text type during training). For non-HF checkpoints that ship `params.json` + `tekken.json` + `consolidated.safetensors.index.json` without `config.json` (e.g. Mistral 5 / NemoChonk), wire `params.json` detection in `models.model_type_of_path()` and `templating.model_config()`. Check `vision_config` / `audio_config` and encoder-free embedder names (`vision_embedder`, `embed_vision`, `embed_audio`).
 2. **Tokenizer & control tokens:**
-   - Check `tokenizer_config.json["auto_map"]` (needs `trust_remote_code=True` and Python deps like `tiktoken`, `xgrammar`, `sentencepiece`).
+   - Check `tokenizer_config.json["auto_map"]` (needs `trust_remote_code=True` and Python deps like `tiktoken`, `xgrammar`, `sentencepiece`), or non-HF native tokenizers (`tekken.json` + `tokenizer_mode="mistral"`).
+   - **Non-HF `tokenizer_mode` trap:** If vLLM uses a custom `tokenizer_mode` (e.g. `tokenizer_mode="mistral"`), test whether vLLM's `tokenizer.encode(rendered_chat_prompt)` preserves control tokens (`[MODEL_SETTINGS]`, `[INST]`, `[AVAILABLE_TOOLS]`) or re-splits them into plain text tokens! If it re-splits them, pass pre-tokenized `{"prompt_token_ids": ...}` via `_vllm_prompt_request()` in `vllm.py` and `kl.py` instead of raw strings.
    - Inspect ALL `special=False` entries in `added_tokens_decoder` (watch for whitespace runs like `'\n'` or HTML prose tags like `<code>`/`<table>` that must NOT be stripped).
    - Check `eos_token_id` (can be `None` or a multi-token EOT sequence like Inkling 2's `[200010, 200006]`).
 3. **Chat template, efforts & thinking delimiters:**
@@ -89,6 +90,7 @@ Run **all** of these on CPU first (always prefix `CUDA_VISIBLE_DEVICES=""` on mu
 2. **Run Probes A, B, C** from [codebase-touchpoints.md](./references/codebase-touchpoints.md) against the real tokenizer/config:
    - Confirm `family_for_model()`, `thinking_spec_for_tokenizer()`, `detect_efforts()`, `resolve_sampling("auto")`, and `vllm_engine_args()` match the model card.
    - Confirm `format_completion()` never double-emits `<think>` and `find_think_end()` matches the exact close delimiter (`completion_open` / `completion_close`).
+   - Confirm `apply_chat_template(..., tokenize=True)` equals `encode(apply_chat_template(..., tokenize=False), add_special_tokens=False)` — and for custom `tokenizer_mode`s, confirm vLLM receives exact control token IDs (via `prompt_token_ids` if vLLM's `encode(str)` splits control tags).
    - Confirm `"\n"` and HTML prose tags survive `strip_tokens_for_tokenizer()`.
    - Confirm `bfcl.calls()` parses a real native tool call from the model card.
 

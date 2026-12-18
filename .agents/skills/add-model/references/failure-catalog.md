@@ -1,6 +1,6 @@
-# Failure & Snag Catalog (Post-Mortems Across 5 Model Families)
+# Failure & Snag Catalog (Post-Mortems Across 6 Model Families)
 
-Real bugs encountered while bringing up **DeepSeek-V4.1-Flash**, **Qwen4-35B-A3B**, **Gemma 4 12B**, **Amazon Ergo 1.1T**, and **Inkling 2 Mini & Small** — grouped by failure domain.
+Real bugs encountered while bringing up **Mistral 5 / NemoChonk**, **DeepSeek-V4.1-Flash**, **Qwen4-35B-A3B**, **Gemma 4 12B**, **Amazon Ergo 1.1T**, and **Inkling 2 Mini & Small** — grouped by failure domain.
 
 ---
 
@@ -8,6 +8,7 @@ Real bugs encountered while bringing up **DeepSeek-V4.1-Flash**, **Qwen4-35B-A3B
 
 | Model(s) | Symptom | Root Cause | Prevention / Fix |
 |---|---|---|---|
+| **Mistral 5 / NemoChonk** | 0/3 Base BFCL (`raw='</s>'`), missing `[THINK]` at `low`/`high`, prompt echo at `max` | Passing pre-rendered chat strings (`<s>[MODEL_SETTINGS]...[INST]...[/INST]`) to vLLM with `tokenizer_mode="mistral"` made vLLM's `MistralTokenizer.encode(str)` re-split control tags into literal BPE text tokens instead of control IDs (`[1, 36, ..., 37, 3, ..., 4]`) | Pass pre-tokenized `{"prompt_token_ids": ...}` from `MistralTekkenTokenizer` via `vllm.py:_vllm_prompt_request()` and `kl.py`; verify in Phase 3/4 that vLLM receives exact control IDs and Base BFCL smoke > 0%. |
 | **DeepSeek-V4.1** | 7-dim lexical audit failed (`entropy_chosen=2.427`, `"\n\n"` at `78.15%`) | `_DEEPSEEK_V41_THINKING` copied Qwen's `"\n</think>\n\n"`, AND `thinking_spec_for_tokenizer()` ignored `fam.thinking_overrides` | Set `completion_open="<think>"`, `completion_close="</think>"` (zero surrounding newlines) and check `thinking_overrides` before `fam.thinking` (`aea0906`, `b2ec088`). |
 | **Amazon Ergo** | Every `\n` and 48 HTML tags (`<code>`, `<table>`, `<h1>`–`<h6>`) vanished from replies | `specials()` stripped all `added_tokens_decoder`; Ergo stores whitespace runs & HTML prose tags with `special=False` | Exclude whitespace runs and `_HTML_PROSE_TAG_RE` in `strip_tokens_for_tokenizer()`; probe `"\n"` & `"<code>"` survival on CPU. |
 | **Amazon Ergo** | `harvest._post_think_answer_ids()` failed to skip leading `<ctrl0>`..`<ctrl99>` | `ErgoTokenizer.all_special_ids` omitted `special=True` entries from `added_tokens_decoder` | Union `all_special_ids` with all `special=True` IDs in `added_tokens_decoder`. |
@@ -50,6 +51,7 @@ Real bugs encountered while bringing up **DeepSeek-V4.1-Flash**, **Qwen4-35B-A3B
 
 | Model(s) | Symptom | Root Cause | Prevention / Fix |
 |---|---|---|---|
+| **Mistral 5 / NemoChonk** | Stock vendor vLLM fork threw `NotImplementedError` on local RTX PRO 6000 (`SM120`) | Fork hardcoded `capability.major in (9, 10)` in `sparse_mqa.py` and `is_device_capability(90)` in `mxfp4_routed_experts.py`/`moe.py` even though its Triton sparse-MQA, Humming MXFP4 MoE (`CLAMPED_RELU2_NO_MUL`), and `b12x` MXFP8 kernels support `SM120` | Audit vendor vLLM forks for `is_device_capability(90)` / `major in (9, 10)` gates and route `SM120` to Triton/Humming/b12x before assuming cloud GPUs are required. |
 | **DeepSeek-V4.1** | Production vLLM `v0.35.0` crashed at `flash_mla_mega_attn.py:229` (`permute_on_load(self.wq_b.weight_scale, ...)`) under `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla`; BF16 promotion also trimmed NVFP4 KV tokens by ~3% | Promoting 160 FP8 attention tensors to BF16 dropped `.scale` and relied on `ignored_layers`, which the custom mega-kernel did not check; eval on `v0.34.0` used `FLASHMLA_SPARSE_DSV41` and never exercised the mega-kernel | Prefer `--fp8-qat` (`99e7f21`, bit-exact native `32×32` UE8M0 FP8, validated `KL=0.0276` with `0` `ignored_layers` edits). Always audit `vllm/models/<family>/` for unguarded `.weight_scale`/`.scale` sites in Phase 1 and diff merged checkpoint schema (keys, dtypes, `config.json`) vs. upstream in Probe F. |
 | **DeepSeek-V4.1** | Every `screen`/`qualify`/`harvest` re-ran **25+ min** of Blackwell FlashInfer MoE autotuning | `vllm_config.compile_factors()` hashes `model_config.model`, so random `mkdtemp` dirs in `fast_merge_context` busted cache every run | Use deterministic `/tmp/spellbreaker-merge-<release_name>` (`2795bad`) with `$VOL/cache/{vllm,flashinfer}`. |
 | **Qwen4** | vLLM crashed on H100/H200 (SM 9.0) and Ada (SM 8.9) | `kv_cache_dtype="nvfp4"` is Blackwell (SM 10.0+) only | Query `torch.cuda.get_device_capability(0)` and downgrade `nvfp4 -> fp8` on SM 8.9/9.0 (`7684f62`). |
