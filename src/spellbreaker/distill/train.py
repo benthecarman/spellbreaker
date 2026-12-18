@@ -573,13 +573,17 @@ class _NullspaceCollector:
 
 def _project_logits_chunk(model: nn.Module, lm_head: nn.Module, hidden_chunk: torch.Tensor) -> torch.Tensor:
     """Project a `[1, chunk, hidden]` slice through `lm_head` and apply any model-level
-    post-`lm_head` transform (`logits_scaling`, `logit_softcap`, `final_logit_softcapping`)."""
+    post-`lm_head` transform (`logits_scaling`, `output_multiplier`, `logit_softcap`,
+    `final_logit_softcapping`)."""
     logits = lm_head(hidden_chunk).float()
     cfg = getattr(model, "config", None)
     text_cfg = getattr(cfg, "text_config", None) or cfg
     logits_scaling = getattr(text_cfg, "logits_scaling", None)
     if logits_scaling is not None and float(logits_scaling) != 1.0:
         logits = logits / float(logits_scaling)
+    output_multiplier = getattr(text_cfg, "output_multiplier", None)
+    if output_multiplier is not None and float(output_multiplier) != 1.0:
+        logits = logits * float(output_multiplier)
     softcap_mod = getattr(model, "logit_softcap", None)
     if softcap_mod is None and hasattr(model, "language_model"):
         softcap_mod = getattr(model.language_model, "logit_softcap", None)

@@ -98,20 +98,94 @@ def test_calls_read_gemma4_delimited_and_stripped_tool_calls():
     ]
 
 
+def test_calls_read_muse_glimmer_atem_tool_calls():
+    answer = (
+        '<atem:function_calls>\n'
+        '<atem:invoke name="spotify.play">\n'
+        '<atem:parameter name="artist">  Taylor &amp; Friends  </atem:parameter>\n'
+        '<atem:parameter name="duration">20</atem:parameter>\n'
+        '<atem:parameter name="shuffle">true</atem:parameter>\n'
+        '<atem:parameter name="tags">["pop", "hits"]</atem:parameter>\n'
+        '</atem:invoke>\n'
+        '</atem:function_calls>\n'
+        '<atem:function_calls>\n'
+        '<atem:invoke name="zip.lookup">\n'
+        '<atem:parameter name="code">02138</atem:parameter>\n'
+        '</atem:invoke>\n'
+        '</atem:function_calls>'
+    )
+    functions = [
+        {"name": "spotify.play", "parameters": {"properties": {
+            "artist": {"type": "string"},
+            "duration": {"type": "integer"},
+            "shuffle": {"type": "boolean"},
+            "tags": {"type": "array"},
+        }}},
+        {"name": "zip.lookup", "parameters": {"properties": {"code": {"type": "string"}}}},
+    ]
+    assert bfcl.calls(answer, functions=functions) == [
+        {"spotify.play": {
+            "artist": "  Taylor &amp; Friends  ",
+            "duration": 20,
+            "shuffle": True,
+            "tags": ["pop", "hits"],
+        }},
+        {"zip.lookup": {"code": "02138"}},
+    ]
+
+
+def test_bfcl_score_muse_glimmer_strips_self_reasoning_and_keeps_parallel_calls():
+    class _FakeMuseTok:
+        all_special_tokens = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+        chat_template = "<|start|>assistant to=self<|message|>r<|eom|>"
+
+        def decode(self, ids, skip_special_tokens=False):
+            return (
+                ' to=self<|message|>Do not call <atem:invoke name="bogus"><atem:parameter name="x">1</atem:parameter></atem:invoke><|eom|>'
+                '<|start|>assistant to=f1<|message|><atem:function_calls>\n'
+                '<atem:invoke name="f1">\n<atem:parameter name="a">1</atem:parameter>\n</atem:invoke>\n'
+                '</atem:function_calls><|eom|>'
+                '<|start|>assistant to=f2<|message|><atem:function_calls>\n'
+                '<atem:invoke name="f2">\n<atem:parameter name="b">2</atem:parameter>\n</atem:invoke>\n'
+                '</atem:function_calls><|eot|>'
+            )
+
+    seen = []
+
+    def check(r, made):
+        seen.append(made)
+        return {"valid": made == [{"f1": {"a": 1}}, {"f2": {"b": 2}}], "error": []}
+
+    ok, why = bfcl.score(
+        row("parallel"),
+        {"response": "", "token_ids": [1, 2, 3], "answered": True, "degenerate": False},
+        check=check,
+        tokenizer=_FakeMuseTok(),
+    )
+    assert ok is True and why == ""
+    assert seen == [[{"f1": {"a": 1}}, {"f2": {"b": 2}}]]
+
+
 def test_tool_spec_parse_calls_is_family_scoped():
     from spellbreaker import models
 
+    atem_reply = '<atem:invoke name="f"><atem:parameter name="x">1</atem:parameter></atem:invoke>'
     gemma_reply = '<|tool_call>call:f{x:1}<tool_call|>'
     xml_reply = '<function=f><parameter=x>1</parameter></function>'
 
+    muse_tools = models.family_for_model_type("muse_glimmer").tools
     gemma_tools = models.family_for_model_type("gemma4").tools
     qwen_tools = models.family_for_model_type("qwen4_moe").tools
 
+    assert bfcl.calls(atem_reply, tool_spec=muse_tools) == [{"f": {"x": 1}}]
+    assert bfcl.calls(gemma_reply, tool_spec=muse_tools) == []
+    assert bfcl.calls(xml_reply, tool_spec=muse_tools) == []
     assert bfcl.calls(gemma_reply, tool_spec=gemma_tools) == [{"f": {"x": 1}}]
-    assert bfcl.calls(xml_reply, tool_spec=gemma_tools) == []
+    assert bfcl.calls(atem_reply, tool_spec=gemma_tools) == []
     assert bfcl.calls(xml_reply, tool_spec=qwen_tools) == [{"f": {"x": 1}}]
-    assert bfcl.calls(gemma_reply, tool_spec=qwen_tools) == []
+    assert bfcl.calls(atem_reply, tool_spec=qwen_tools) == []
     # Unscoped (aggregate) parses all registered native syntaxes
+    assert bfcl.calls(atem_reply) == [{"f": {"x": 1}}]
     assert bfcl.calls(gemma_reply) == [{"f": {"x": 1}}]
     assert bfcl.calls(xml_reply) == [{"f": {"x": 1}}]
 
@@ -125,7 +199,7 @@ def test_calls_read_mistral_native_and_legacy_tool_calls():
     )
     legacy = '[TOOL_CALLS][{"name": "get_weather", "arguments": {"city": "Austin"}}]'
     mistral_tools = models.family_for_model_type("mistral").tools
-    qwen_tools = models.family_for_model_type("qwen4_moe").tools
+    muse_tools = models.family_for_model_type("muse_glimmer").tools
 
     assert bfcl.calls(native, tool_spec=mistral_tools) == [
         {"spotify.play": {"artist": "Taylor Swift", "duration": 20}},
@@ -136,7 +210,7 @@ def test_calls_read_mistral_native_and_legacy_tool_calls():
         {"spotify.play": {"artist": "Taylor Swift", "duration": 20}},
         {"zip.lookup": {"code": "02138"}},
     ]
-    assert bfcl.calls(native, tool_spec=qwen_tools) == []
+    assert bfcl.calls(native, tool_spec=muse_tools) == []
 
 
 def test_prose_is_no_call():

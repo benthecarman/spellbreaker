@@ -200,6 +200,52 @@ class DeepSeekV41DSparkSpec(SpeculativeSpec):
         }
 
 
+@dataclass(frozen=True)
+class SiblingDFlashSpec(SpeculativeSpec):
+    """Separately published DFlash-2 draft repo (sibling `<name><dir_suffix>` folder or env var)."""
+
+    dir_suffix: str
+    env_var: str
+    num_tokens: int = 15
+
+    def _hf_cache_sibling(self, snapshot: Path) -> Path | None:
+        """The draft's newest snapshot with weights when `snapshot` sits in a Hugging Face cache
+        (`models--Org--Name/snapshots/<rev>` -> `models--Org--Name<dir_suffix>/snapshots/<rev>`)."""
+        repo = snapshot.parent.parent
+        if snapshot.parent.name != "snapshots" or not repo.name.startswith("models--"):
+            return None
+        sibling = repo.parent / f"{repo.name}{self.dir_suffix}"
+        try:
+            snaps = [d for d in (sibling / "snapshots").iterdir() if SiblingDSparkSpec._is_draft_checkpoint(d)]
+        except OSError:
+            return None
+        return max(snaps, key=lambda d: d.stat().st_mtime_ns) if snaps else None
+
+    def build(self, path: str | Path, config, env: Mapping[str, str] = os.environ) -> dict | None:
+        raw_env = env.get(self.env_var, "").strip()
+        if raw_env.lower() in ("none", "off", "0", "false"):
+            return None
+        draft = raw_env
+        if not draft and Path(path).is_dir():
+            p = Path(path)
+            for base in (p, p.resolve()):
+                cand = base.parent / f"{base.name}{self.dir_suffix}"
+                if SiblingDSparkSpec._is_draft_checkpoint(cand):
+                    draft = str(cand)
+                    break
+                cand = self._hf_cache_sibling(base)
+                if cand is not None:
+                    draft = str(cand)
+                    break
+        if not draft:
+            return None
+        return {
+            "method": "dflash",
+            "model": draft,
+            "num_speculative_tokens": self.num_tokens,
+        }
+
+
 # ---------------------------------------------------------------------------
 # vLLM serving profile
 # ---------------------------------------------------------------------------
@@ -724,6 +770,61 @@ class InklingThinkingSpec(ThinkingSpec):
         return self.clean_reasoning(after[:at], clean), clean(before + after[at + len(opened_by):]), True
 
 
+_MUSE_HEADER_RE = re.compile(
+    r"(?:<\|start\|>\s*assistant)?[^\S\n]*to=(?P<recipient>[^\s<]+)<\|message\|>"
+)
+_MUSE_END_RE = re.compile(r"<\|eom\|>|<\|eot\|>")
+
+
+@dataclass(frozen=True)
+class MuseGlimmerThinkingSpec(ThinkingSpec):
+    """Muse Glimmer recipient-channel format (`to=self<|message|>...<|eom|>` -> `to=user` / tool)."""
+
+    @property
+    def supports_prompt_opened(self) -> bool:
+        return False
+
+    def opened(self, prompt: str) -> str | None:
+        return None
+
+    def split_reply(
+        self,
+        text: str,
+        clean: Callable[[str], str],
+        *,
+        prompt_opened: str | None = None,
+        scoped: bool = True,
+        prompt_known: bool = True,
+    ) -> tuple[str, str, bool] | None:
+        headers = list(_MUSE_HEADER_RE.finditer(text))
+        if not headers:
+            return None
+        reasoning_parts: list[str] = []
+        answer_parts: list[str] = []
+        has_answer_channel = False
+        for i, header in enumerate(headers):
+            end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
+            m_end = _MUSE_END_RE.search(text, header.end(), end)
+            body_end = m_end.start() if m_end is not None else end
+            body = text[header.end() : body_end]
+            recipient = header.group("recipient")
+            if recipient == "self":
+                cleaned = self.clean_reasoning(body, clean)
+                if cleaned:
+                    reasoning_parts.append(cleaned)
+            elif recipient == "developer":
+                continue
+            else:
+                has_answer_channel = True
+                cleaned = clean(body)
+                if cleaned:
+                    answer_parts.append(cleaned)
+        reasoning = "\n".join(reasoning_parts)
+        if not has_answer_channel:
+            return reasoning, "", False
+        return reasoning, "\n".join(answer_parts), True
+
+
 # ---------------------------------------------------------------------------
 # Tool-calling spec
 # ---------------------------------------------------------------------------
@@ -869,6 +970,35 @@ class DsmlToolSpec(ToolSpec):
             args = {}
             for pname, is_str, raw_val in _DSML_PARAM_RE.findall(body):
                 args[pname] = raw_val if is_str == "true" else _coerce_tool_scalar(raw_val, props.get(pname))
+            found.append({name: args})
+        return found
+
+
+_ATEM_INVOKE_RE = re.compile(
+    r'<atem:invoke\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)</atem:invoke>', re.DOTALL,
+)
+_ATEM_PARAM_RE = re.compile(
+    r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)</atem:parameter>', re.DOTALL,
+)
+
+
+@dataclass(frozen=True)
+class AtemToolSpec(ToolSpec):
+    """Muse Glimmer ATEM tool-call format (`<atem:invoke name="..."><atem:parameter name="...">`)."""
+
+    def _parse_native_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
+        if "<atem:invoke" not in answer:
+            return []
+        schema = _function_param_types(functions)
+        found = []
+        for raw_name, body in _ATEM_INVOKE_RE.findall(answer):
+            name = html.unescape(raw_name)
+            props = schema.get(name, {})
+            args = {}
+            for raw_pname, raw_val in _ATEM_PARAM_RE.findall(body):
+                pname = html.unescape(raw_pname)
+                ptype = props.get(pname)
+                args[pname] = raw_val if ptype in ("string", "str") else _coerce_tool_scalar(raw_val, ptype)
             found.append({name: args})
         return found
 
@@ -1616,6 +1746,57 @@ MODEL_FAMILIES: list[ModelFamily] = [
             plain_text_fallback=True,
         ),
         tools=ToolSpec(call_markers=("<|tool_calls_section_begin|>",)),
+    ),
+    ModelFamily(
+        name="muse_glimmer",
+        model_types=("muse_glimmer", "muse_glimmer_text"),
+        # Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B` & `-NVFP4`): multimodal ViT-G/14
+        # perception encoder (skipped on text-only calls via `language_model_only`), native
+        # `muse_glimmer` vLLM reasoning/tool parsers, model-card sampling (`temp=1.0`,
+        # `top_p=0.95`, `top_k=64`), and optional sibling DFlash-2 drafter (`*-assistant`).
+        serving=VLLMServingProfile(
+            language_model_only=True,
+            tool_call_parser="muse_glimmer",
+            reasoning_parser="muse_glimmer",
+            default_sampling={"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+            speculative=SiblingDFlashSpec(
+                dir_suffix="-assistant",
+                env_var="SPELLBREAKER_MUSE_GLIMMER_DRAFT_MODEL",
+                num_tokens=15,
+            ),
+        ),
+        thinking=MuseGlimmerThinkingSpec(
+            open_tag=" to=self<|message|>",
+            close_tags=(
+                " to=user<|message|>",
+                "to=user<|message|>",
+                " to=commentary<|message|>",
+                "to=commentary<|message|>",
+                "<atem:function_calls>",
+            ),
+            required_specials=("<|start|>", "<|message|>", "<|eom|>"),
+            think_open_markers=(
+                "<|start|>assistant to=self<|message|>",
+                " to=self<|message|>",
+                "to=self<|message|>",
+            ),
+            strip_answer_prefixes=("<|start|>assistant",),
+            strip_answer_prefix_trigger="<|eom|>",
+            completion_open=" to=self<|message|>",
+            completion_close="<|eom|><|start|>assistant to=user<|message|>",
+            completion_off_prefix=" to=user<|message|>",
+            lm_eval_think_end_marker="to=user<|message|>",
+            always_reasons=True,
+            efforts=("low", "medium", "high", "xhigh"),
+        ),
+        tools=AtemToolSpec(
+            call_markers=("<atem:function_calls>", "<atem:invoke"),
+            call_patterns=('<atem:invoke name="{name}">',),
+        ),
+        weights=WeightMapSpec(
+            excluded_segments=("vision_adapter", "vision_projection"),
+        ),
+        eot_tokens=("<|eot|>",),
     ),
     ModelFamily(
         name="mistral",

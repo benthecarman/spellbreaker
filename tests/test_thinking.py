@@ -213,3 +213,32 @@ def test_answer_prefix_tokens_never_leak_across_families():
         "", "assistant hello", True,
     )
     assert thinking.split("<|start|>assistant hello", {"<|start|>"}) == ("", "hello", True)
+
+
+MUSE_GLIMMER_SPECIALS = {"<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"}
+
+
+def test_muse_glimmer_thinking_and_tool_channels():
+    # Normal reasoning + final answer
+    text = " to=self<|message|>step 1<|eom|><|start|>assistant to=user<|message|>final answer<|eot|>"
+    assert thinking.split(text, MUSE_GLIMMER_SPECIALS) == ("step 1", "final answer", True)
+    # Direct answer without reasoning strips channel header
+    assert thinking.split(" to=user<|message|>direct<|eot|>", MUSE_GLIMMER_SPECIALS) == ("", "direct", True)
+    # Unclosed reasoning has no answer
+    assert thinking.split(" to=self<|message|>still thinking", MUSE_GLIMMER_SPECIALS) == ("still thinking", "", False)
+    # Closed reasoning with no follow-up channel has no answer
+    assert thinking.split(" to=self<|message|>only thought<|eom|>", MUSE_GLIMMER_SPECIALS) == ("only thought", "", False)
+    # Unterminated to=self followed immediately by tool call header (model-side defect)
+    tool_body = '<atem:function_calls>\n<atem:invoke name="get_weather">\n<atem:parameter name="city">Austin</atem:parameter>\n</atem:invoke>\n</atem:function_calls>'
+    unterm = f" to=self<|message|>need weather to=get_weather<|message|>{tool_body}<|eot|>"
+    assert thinking.split(unterm, MUSE_GLIMMER_SPECIALS) == ("need weather", tool_body, True)
+    # Commentary + parallel tool calls
+    parallel = (
+        " to=self<|message|>plan<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Checking...<|eom|>"
+        f"<|start|>assistant to=f1<|message|>{tool_body}<|eot|>"
+    )
+    assert thinking.split(parallel, MUSE_GLIMMER_SPECIALS) == ("plan", f"Checking...\n{tool_body}", True)
+    # Efforts detection from template alone
+    tmpl = "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}<|start|>assistant to=self<|message|>"
+    assert thinking.detect_efforts(tmpl) == ("low", "medium", "high", "xhigh")

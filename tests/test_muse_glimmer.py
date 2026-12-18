@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: MIT
+"""End-to-end CPU tests for Meta Muse Glimmer 1.5 (`muse_glimmer` / `muse_glimmer_text`).
+
+Covers:
+  - Synthetic 2-layer `MuseGlimmerForConditionalGeneration` attention discovery,
+    gate freezing (`self_attn.gate_proj`), vision exclusion (`vision_tower`,
+    `vision_adapter`, `vision_projection`), post-`lm_head` `output_multiplier` +
+    `final_logit_softcapping` parity in `_project_logits_chunk()`, gradient-checkpointed
+    backward pass, lossless merge + resume idempotency, PEFT export, and `fast_merge_context`.
+  - `SiblingDFlashSpec` resolution (local sibling `-assistant`, HF cache sibling, env override).
+  - `vllm_engine_args` (`language_model_only` for text-only, vision limit when `images > 0`),
+    `resolve_sampling("auto")` fallback, and `mmlu.run_mmlu` always-reasoning `low` effort.
+"""
+
+from __future__ import annotations
+
+import json
+import types
+from pathlib import Path
+
+import pytest
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+from transformers import (
+    MuseGlimmerConfig,
+    MuseGlimmerForConditionalGeneration,
+    MuseGlimmerTextConfig,
+    MuseGlimmerVisionConfig,
+)
+
+from spellbreaker import models
+from spellbreaker.distill import targets, train
+from spellbreaker.evals import generate, mmlu
+
+
+def _tiny_muse_glimmer() -> MuseGlimmerForConditionalGeneration:
+    torch.manual_seed(0)
+    text_cfg = MuseGlimmerTextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=256,
+        sliding_window=64,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[500000.0, 0],
+        final_logit_softcapping=20.0,
+        output_multiplier=0.19611613513818404,
+        qk_scale_factor=3.87,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=False,
+    )
+    vis_cfg = MuseGlimmerVisionConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=2,
+        num_hidden_layers=1,
+        patch_size=14,
+        pos_emb_height=4,
+        pos_emb_width=4,
+        merge_size=2,
+        layer_types=["full_attention"],
+    )
+    cfg = MuseGlimmerConfig(
+        text_config=text_cfg,
+        vision_config=vis_cfg,
+        out_hidden_size=128,
+        projector_hidden_size=32,
+        projector_hidden_act="gelu",
+    )
+    model = MuseGlimmerForConditionalGeneration(cfg).to(torch.bfloat16)
+    model.config.use_cache = False
+    model.config.text_config.use_cache = False
+    return model
+
+
+def test_muse_glimmer_discovery_logits_parity_backward_and_merge(tmp_path):
+    model = _tiny_muse_glimmer()
+
+    # 1. Attention discovery freezes `self_attn.gate_proj` and excludes vision + MLP
+    found = targets.discover_attention_linears(model, exclude_gate=True)
+    all_attn = targets.discover_attention_linears(model, exclude_gate=False)
+    assert len(all_attn) == 10  # 2 layers * (q, k, v, o, gate)
+    assert len(found) == 8      # 2 layers * (q, k, v, o)
+    assert len(all_attn) - len(found) == 2
+    assert all("gate_proj" not in name for name in found)
+    assert all("vision" not in name and ".mlp." not in name for name in found)
+
+    # 2. `_project_logits_chunk()` matches `MuseGlimmerForConditionalGeneration.forward()`
+    #    including BOTH `output_multiplier` and `final_logit_softcapping`!
+    ids = torch.tensor([[1, 5, 12, 33, 7]], dtype=torch.long)
+    model.eval()
+    with torch.no_grad():
+        ref_logits = model(input_ids=ids, use_cache=False).logits.float()
+        backbone, lm_head = train._resolve_backbone_and_head(model)
+        assert backbone is not None and lm_head is not None
+        hidden = backbone(input_ids=ids, use_cache=False).last_hidden_state
+        chunk_logits = train._project_logits_chunk(model, lm_head, hidden)
+    assert torch.allclose(chunk_logits, ref_logits, atol=2e-3, rtol=2e-2)
+
+    # Exact fp32 parity check (no BF16 rounding noise)
+    model_fp32 = _tiny_muse_glimmer().to(torch.float32).eval()
+    with torch.no_grad():
+        ref_fp32 = model_fp32(input_ids=ids, use_cache=False).logits
+        bb32, head32 = train._resolve_backbone_and_head(model_fp32)
+        chunk_fp32 = train._project_logits_chunk(model_fp32, head32, bb32(input_ids=ids, use_cache=False).last_hidden_state)
+    assert torch.allclose(chunk_fp32, ref_fp32, atol=1e-6, rtol=1e-6)
+
+    # Confirm omitting `output_multiplier` would have caused massive error (~5x before tanh)
+    raw_softcap_only = torch.tanh(lm_head(hidden).float() / 20.0) * 20.0
+    assert (raw_softcap_only - ref_logits).abs().max().item() > 0.5
+
+    # 3. LoRA attach + gradient checkpointing + 1-step backward produces finite non-zero grads
+    wrapped = targets.attach_attention_lora(model, r=4, alpha=8.0, exclude_gate=True)
+    assert len(wrapped) == 8
+    for p in model.parameters():
+        p.requires_grad_(False)
+    for mod in wrapped.values():
+        mod.lora_A.requires_grad_(True)
+        mod.lora_B.requires_grad_(True)
+        # Non-zero init on B so grads flow into A on step 1
+        with torch.no_grad():
+            mod.lora_B.normal_(0.0, 0.05)
+
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.enable_input_require_grads()
+    loss = model(input_ids=ids, use_cache=False).logits.float().mean()
+    loss.backward()
+    nz = sum(
+        1 for p in model.parameters()
+        if p.requires_grad and p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+    )
+    assert nz == 16  # 8 modules * (lora_A, lora_B)
+    # Gate and vision parameters stay completely frozen
+    for name, p in model.named_parameters():
+        if "gate_proj" in name or "vision" in name or ".mlp." in name:
+            assert p.grad is None
+
+    # 4. Save synthetic base checkpoint + adapter, verify merge, resume idempotency, PEFT, and fast_merge_context
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    base_model = _tiny_muse_glimmer()
+    base_model.config.save_pretrained(base_dir)
+    sd = {k: v.detach().cpu().contiguous() for k, v in base_model.state_dict().items()}
+    save_file(sd, str(base_dir / "model-00001-of-00001.safetensors"))
+    (base_dir / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": sum(t.numel() * t.element_size() for t in sd.values())},
+        "weight_map": {k: "model-00001-of-00001.safetensors" for k in sd},
+    }))
+    (base_dir / "README.md").write_text("# Base Muse Glimmer\n")
+
+    adapter_path = tmp_path / "adapter.pt"
+    targets.save_adapter(wrapped, adapter_path)
+
+    merged_dir = tmp_path / "merged"
+    targets.merge_adapters_to_release([(adapter_path, 1.0)], base_dir, merged_dir, resume=True, strict_schema=True)
+    # Second call with resume=True must succeed idempotently
+    targets.merge_adapters_to_release([(adapter_path, 1.0)], base_dir, merged_dir, resume=True, strict_schema=True)
+
+    # Schema parity: identical tensor keys, shapes, dtypes, and config.json (zero extra ignored_layers)
+    with safe_open(merged_dir / "model-00001-of-00001.safetensors", framework="pt", device="cpu") as sf:
+        merged_keys = set(sf.keys())
+        assert merged_keys == set(sd.keys())
+        changed = 0
+        for k in sd:
+            t_new = sf.get_tensor(k)
+            assert t_new.shape == sd[k].shape and t_new.dtype == sd[k].dtype
+            if not torch.equal(t_new, sd[k]):
+                changed += 1
+        assert changed == 8  # exactly the 8 LoRA-edited attention weights changed
+    assert json.loads((merged_dir / "config.json").read_text()) == json.loads((base_dir / "config.json").read_text())
+
+    # PEFT export & fast_merge_context round-trip
+    peft_dir = tmp_path / "peft"
+    targets.export_peft_lora(adapter_path, peft_dir, base_model=str(base_dir))
+    assert (peft_dir / "adapter_config.json").is_file()
+    assert (peft_dir / "adapter_model.safetensors").is_file()
+
+    with targets.fast_merge_context([(adapter_path, 1.0)], base_dir) as (tmp_dir, info):
+        assert Path(tmp_dir).is_dir()
+        assert info["edited_tensors"] == 8
+        assert info["schema_diff"]["identical"] is True
+
+
+def test_muse_glimmer_serving_profile_and_sibling_dflash(tmp_path, monkeypatch):
+    monkeypatch.delenv("SPELLBREAKER_MUSE_GLIMMER_DRAFT_MODEL", raising=False)
+    prof = models.serving_profile("muse_glimmer")
+    assert prof is not None
+    assert prof.tool_call_parser == "muse_glimmer"
+    assert prof.reasoning_parser == "muse_glimmer"
+    assert prof.language_model_only is True
+    assert dict(prof.default_sampling) == {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
+
+    # Text-only gets language_model_only; multimodal image eval loads vision tower with video=0
+    cfg = types.SimpleNamespace(model_type="muse_glimmer", vision_config={"depth": 50}, audio_config=None)
+    monkeypatch.setattr(generate, "model_config", lambda _p: cfg)
+    assert generate.vllm_engine_args("m", images=0) == {"language_model_only": True}
+    assert generate.vllm_engine_args("m", images=1) == {"limit_mm_per_prompt": {"image": 1, "video": 0}}
+
+    # Sibling DFlash-2 drafter resolution: absent -> None, present -> dflash config
+    model_dir = tmp_path / "Muse-Glimmer-1.5-30B"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}))
+    assert prof.speculative_config(model_dir, cfg, env={}) is None
+
+    draft_dir = tmp_path / "Muse-Glimmer-1.5-30B-assistant"
+    draft_dir.mkdir()
+    (draft_dir / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"]}))
+    (draft_dir / "model.safetensors").write_bytes(b"")
+    assert prof.speculative_config(model_dir, cfg, env={}) == {
+        "method": "dflash",
+        "model": str(draft_dir),
+        "num_speculative_tokens": 15,
+    }
+    # Explicit disable via env var
+    assert prof.speculative_config(model_dir, cfg, env={"SPELLBREAKER_MUSE_GLIMMER_DRAFT_MODEL": "off"}) is None
+    # Explicit override via env var
+    assert prof.speculative_config(
+        model_dir, cfg, env={"SPELLBREAKER_MUSE_GLIMMER_DRAFT_MODEL": "meta-models/Muse-Glimmer-1.5-30B-assistant"}
+    ) == {
+        "method": "dflash",
+        "model": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        "num_speculative_tokens": 15,
+    }
+
+    # Sampling auto fallback when generation_config.json is absent
+    assert generate.resolve_sampling(str(model_dir), "auto", seed=7) == {
+        "temperature": 1.0,
+        "seed": 7,
+        "top_p": 0.95,
+        "top_k": 64,
+    }
+
+
+def test_muse_glimmer_mmlu_uses_low_effort_and_eot_stop(tmp_path, monkeypatch):
+    model_dir = tmp_path / "Muse-Glimmer-1.5-30B"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({
+        "model_type": "muse_glimmer",
+        "vision_config": {"depth": 50},
+    }))
+    monkeypatch.setattr(
+        generate, "model_config",
+        lambda _p: types.SimpleNamespace(model_type="muse_glimmer", vision_config={"depth": 50}, audio_config=None),
+    )
+    monkeypatch.setattr(mmlu, "_lm_eval_tokenizer", lambda p, _c: (p, None))
+    monkeypatch.setattr(
+        "spellbreaker.evals.thinking.chat_template_of",
+        lambda _p: "{%- set reasoning_effort_map = {'low': 8, 'xhigh': 512} -%}<|start|>assistant to=self<|message|>",
+    )
+
+    seen = []
+
+    def fake_run(command, **_kwargs):
+        seen.append(command)
+        out = tmp_path / "out" / "m"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "results_1.json").write_text(json.dumps(
+            {"results": {"mmlu_generative": {"exact_match,get_response": 0.85, "sample_len": 4}}}
+        ))
+
+    monkeypatch.setattr(mmlu.subprocess, "run", fake_run)
+    res = mmlu.run_mmlu(str(model_dir), tmp_path / "out", backend="vllm")
+    assert res["accuracy"] == 0.85
+    cmd = seen[0]
+    margs = json.loads(cmd[cmd.index("--model_args") + 1])
+    assert margs["enable_thinking"] is True
+    assert margs["think_end_token"] == "to=user<|message|>"
+    assert margs["chat_template_args"] == {"reasoning_effort": "low"}
+    assert margs["language_model_only"] is True
+    gargs = json.loads(cmd[cmd.index("--gen_kwargs") + 1])
+    assert gargs == {"until": ["</s>", "\n", "<|eot|>"]}

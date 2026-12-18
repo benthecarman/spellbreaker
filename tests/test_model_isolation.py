@@ -194,6 +194,15 @@ def _build_families() -> list[_FamilySpec]:
         ),
         eos_token="<ctrl100>",
     )
+    muse_glimmer_tok = _FamilyTokenizer(
+        name="muse_glimmer",
+        specials=("<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"),
+        chat_template=(
+            "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+            "<|start|>assistant to=self<|message|>{{ r }}<|eom|><|start|>assistant to=user<|message|>{{ a }}<|eot|>"
+        ),
+        eos_token="<|end_of_text|>",
+    )
     plain_tok = _FamilyTokenizer(
         name="plain",
         specials=("<|begin_of_text|>", "<|eot_id|>"),
@@ -283,6 +292,22 @@ def _build_families() -> list[_FamilySpec]:
             own_markers=("<ctrl1>", "<ctrl2>"),
         ),
         _FamilySpec(
+            name="muse_glimmer",
+            tok=muse_glimmer_tok,
+            prompt_on="<|start|>user<|message|>hi<|eot|><|start|>assistant",
+            prompt_off="<|start|>user<|message|>hi<|eot|><|start|>assistant",
+            expected_opened_on=None,
+            wrap_on=lambda r, a: f" to=self<|message|>{r}<|eom|><|start|>assistant to=user<|message|>{a}<|eot|>",
+            wrap_unclosed=lambda r: f" to=self<|message|>{r}",
+            wrap_off=lambda a: f" to=user<|message|>{a}<|eot|>",
+            own_markers=(
+                " to=self<|message|>",
+                " to=user<|message|>",
+                "<|start|>assistant to=self<|message|>",
+                "<|start|>assistant",
+            ),
+        ),
+        _FamilySpec(
             name="plain",
             tok=plain_tok,
             prompt_on="<|begin_of_text|>User: hi\nAssistant:",
@@ -306,6 +331,7 @@ ALL_FOREIGN_TAGS = (
     "<thought>", "</thought>",
     "[THINK]", "[/THINK]",
     "<ctrl1>", "<ctrl2>",
+    " to=self<|message|>", " to=user<|message|>",
 )
 
 
@@ -454,7 +480,7 @@ def test_canary_common_english_words_cannot_leak_in_either_direction(monkeypatch
                 assert (r2, a2, ok2) == (text, english_reply, True), f"canary leaked into {fam.name} thinking-ON"
 
             ids_off = fam.tok.encode(fam.wrap_off(text))
-            if fam.name not in ("gpt_oss", "inkling2"):
+            if fam.name not in ("gpt_oss", "inkling2", "muse_glimmer"):
                 assert harvest.find_think_end(ids_off, fam.tok) == 0, f"canary leaked into {fam.name} find_think_end()"
             ans_win = harvest._post_think_answer_ids(fam.tok, ids_off, think_end=None, ans_window=16)
             assert len(ans_win) > 0, f"canary leaked into {fam.name} _post_think_answer_ids()"
@@ -619,11 +645,13 @@ def test_vllm_serving_profiles_canary_and_cross_family_isolation(monkeypatch):
             {"method": "dspark", "num_speculative_tokens": 7, "draft_sample_method": "probabilistic"},
         ),
         "ergo": ({"enable_expert_parallel": True}, None),
+        "muse_glimmer": ({"language_model_only": True}, None),
+        "muse_glimmer_text": ({}, None),
         "unknown_arch": ({}, None),
     }
 
     for mtype, (want_args, want_spec) in expected_by_type.items():
-        has_vision = mtype in ("qwen3_5", "glm5_next", "gemma4", "gemma4_unified", "inkling2", "inkling2_loop")
+        has_vision = mtype in ("qwen3_5", "glm5_next", "gemma4", "gemma4_unified", "inkling2", "inkling2_loop", "muse_glimmer")
         has_audio = mtype == "gemma4_unified"
         has_mtp = mtype in ("inkling2", "inkling2_loop")
         cfg = types.SimpleNamespace(
@@ -1056,6 +1084,8 @@ def test_registered_model_types_are_real_and_owned_by_one_family():
         ("gemma3", "gemma3"), ("gemma3_text", "gemma3"), ("gemma4_assistant", "gemma4"),
         ("gemma4_unified", "gemma4"), ("gemma4_unified_text", "gemma4"), ("gemma4_unified_assistant", "gemma4"),
         ("mistral_large4", "mistral"),
+        ("muse_glimmer", "muse_glimmer"),
+        ("muse_glimmer_text", "muse_glimmer"),
     ):
         assert models.family_for_model_type(mt).name == fam_name
     for phantom in ("qwen3_8", "qwen3_8_moe", "glm5", "kimi_k2", "kimi_k3", "mistral3_text"):
