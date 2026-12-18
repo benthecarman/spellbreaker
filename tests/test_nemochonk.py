@@ -438,3 +438,25 @@ def test_nemochonk_loader_grad_merge_peft_fast_merge_and_decouple(tmp_path):
     assert dec_idx["layers.3.attention.wq.weight"] == "model-attn.safetensors"
     assert dec_idx["layers.3.attention.wq.qscale_weight"] == "model-attn.safetensors"
     assert dec_info["attn_keys"] >= 16  # 12 weights + 2 wo_gate + 4 qscale_weights
+
+
+def test_nemochonk_chunked_gdp_matches_recurrent_forward_and_backward():
+    torch.manual_seed(0)
+    q0 = torch.randn(1, 70, 4, 32, dtype=torch.bfloat16)
+    k0 = torch.randn(1, 70, 4, 32, dtype=torch.bfloat16)
+    v0 = torch.randn(1, 70, 4, 32, dtype=torch.bfloat16)
+    g0 = -torch.rand(1, 70, 4, dtype=torch.float32) * 0.5
+    b0 = torch.sigmoid(torch.randn(1, 70, 4, dtype=torch.float32))
+
+    q1, k1, v1, g1, b1 = [t.clone().detach().requires_grad_(True) for t in (q0, k0, v0, g0, b0)]
+    q2, k2, v2, g2, b2 = [t.clone().detach().requires_grad_(True) for t in (q0, k0, v0, g0, b0)]
+
+    o1 = nemochonk_quant._gated_delta_rule_recurrent(q1, k1, v1, g1, b1)
+    o2 = nemochonk_quant._gated_delta_rule_chunked(q2, k2, v2, g2, b2, chunk_size=32)
+    assert (o1.float() - o2.float()).abs().max().item() < 1e-3
+
+    w = torch.randn_like(o1)
+    (o1.float() * w.float()).sum().backward()
+    (o2.float() * w.float()).sum().backward()
+    for t1, t2 in ((q1, q2), (k1, k2), (v1, v2), (g1, g2), (b1, b2)):
+        assert (t1.grad.float() - t2.grad.float()).abs().max().item() < 5e-3
