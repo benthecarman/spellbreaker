@@ -1022,7 +1022,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
         src_names = sorted(src_header, key=lambda n: src_header[n]["data_offsets"][0])
 
         # Detect any edited block-FP8 attention tensors in this shard and their paired scales,
-        # plus Mistral 5 BF16 attention tensors paired with `qscale_weight` (F32 UE8M0 scales).
+        # plus BF16 attention tensors paired with MXFP8 `qscale_weight` (F32 UE8M0 scales).
         shard_fp8_scales: dict[str, str] = {}
         shard_qscales: dict[str, str] = {}
         for n in src_names:

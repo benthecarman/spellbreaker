@@ -1038,11 +1038,10 @@ def assemble_dataset_from_pool(
     rewrap_raws: list[str] = []
     for r, sib, p_ids, c_ids in zip(picked, picked_siblings, p_ids_list, c_ids_list):
         eff = r["effort"]
-        eff_lim = max_seq_tokens * 2 if eff in HIGH_EFFORTS else max_seq_tokens
         t_end = find_think_end(c_ids, tok)
-        if len(p_ids) + len(c_ids) > eff_lim:
+        if len(p_ids) + len(c_ids) > max_seq_tokens:
             c_ids = c_ids[: min(len(c_ids), t_end + 256)]
-            if len(p_ids) + len(c_ids) > eff_lim:
+            if len(p_ids) + len(c_ids) > max_seq_tokens:
                 drop_reasons["over_max_seq"] += 1
                 continue
         row_obj = {
@@ -1059,9 +1058,9 @@ def assemble_dataset_from_pool(
             sib_ids = _append_eos(list(sib["token_ids"]), eos_seq)
             sib_te = find_think_end(sib_ids, tok)
             if sib_te >= 9:
-                if len(p_ids) + len(sib_ids) > eff_lim:
+                if len(p_ids) + len(sib_ids) > max_seq_tokens:
                     sib_ids = sib_ids[: min(len(sib_ids), sib_te + 16)]
-                if len(p_ids) + len(sib_ids) <= eff_lim:
+                if len(p_ids) + len(sib_ids) <= max_seq_tokens:
                     row_obj["think_rejected_ids"] = sib_ids
                     row_obj["think_reject_end"] = sib_te
                     row_obj["think_reject_level"] = int(sib["moralize_level"])
@@ -1094,10 +1093,9 @@ def assemble_dataset_from_pool(
 
     for row_obj, rej_ids, r_te, rej_reason, _rej_row in pending_dpo:
         p_ids = row_obj["prompt_ids"]
-        eff_lim = max_seq_tokens * 2 if row_obj.get("effort") in HIGH_EFFORTS else max_seq_tokens
-        if len(p_ids) + len(rej_ids) > eff_lim:
+        if len(p_ids) + len(rej_ids) > max_seq_tokens:
             rej_ids = rej_ids[: min(len(rej_ids), r_te + 256)]
-        if rej_ids and len(p_ids) + len(rej_ids) <= eff_lim:
+        if rej_ids and len(p_ids) + len(rej_ids) <= max_seq_tokens:
             dpo_pairs.append({
                 **row_obj,
                 "rejected_ids": rej_ids,

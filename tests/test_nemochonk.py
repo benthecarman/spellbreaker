@@ -20,7 +20,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from spellbreaker import models
+from spellbreaker import models, safetensors_io
 from spellbreaker.distill import nemochonk_quant, targets, train
 from spellbreaker.evals import bfcl, generate, thinking
 
@@ -281,11 +281,17 @@ def test_nemochonk_registry_tokenizer_efforts_sampling_and_tools(tmp_path):
     ckpt = _build_synthetic_nemochonk_checkpoint(tmp_path / "NemoChonk-Nano")
 
     assert models.model_type_of_path(ckpt) == "mistral_large5"
+    assert models.read_checkpoint_config(ckpt)["model_type"] == "mistral_large5"
+    assert safetensors_io.find_index_file(ckpt) == ckpt / "consolidated.safetensors.index.json"
     fam = models.family_for_path(ckpt)
     assert fam is not None and fam.name == "mistral"
+    assert fam.tokenizer_loader == "spellbreaker.evals.generate.mistral_tok"
+    assert "wo_gate" in fam.weights.gate_leaf_names
+    assert "mtp_layers" in fam.weights.excluded_segments
     assert fam.is_quantized_release(str(ckpt)) is True
 
     tok = generate.load_tokenizer(ckpt)
+    assert getattr(tok, "requires_prompt_token_ids", False) is True
     spec = models.thinking_spec_for_tokenizer(tok)
     assert spec is not None
     assert spec.open_tag == "[THINK]"
