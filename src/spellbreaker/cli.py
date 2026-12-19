@@ -3,9 +3,15 @@
 
 Composable Zero-SFT Bounded-IPO workflow (recommended for agents and iterative runs):
 
-  spellbreaker harvest MODEL --out DATASET.json [--from-adapter PT --reuse-anchors R1.json]
-      harvest on-policy contrastive IPO pairs + verbatim base KL anchors (Round 1 or
-      Round-2 natural-voice self-distillation, plus optional copyright / tool-use slices).
+  spellbreaker abliterate MODEL --out SEED_DIR [--bake-source DECOUPLED]
+      build a disposable abliterated Round-1 harvest seed via the bundled abliterix
+      submodule (discarded after Round-1 harvesting).
+
+  spellbreaker harvest MODEL --seed-model SEED_DIR --out DATASET.json
+  spellbreaker harvest MODEL --from-adapter PT --reuse-anchors R1.json --out DATASET.json
+      harvest on-policy contrastive IPO pairs + verbatim base KL anchors in natural voice
+      (Round 1 from an abliterated seed or Round 2 from a Round-1 adapter, plus optional
+      copyright / tool-use slices).
 
   spellbreaker train MODEL --dataset DATASET.json --out DIR [--cache CACHE_DIR]
       train attention-only FP32 LoRA with Zero-SFT Bounded-IPO, frozen gate_proj, and

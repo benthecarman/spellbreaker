@@ -22,8 +22,8 @@ def test_missing_config_raises_clear_error(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     with pytest.raises(config.ConfigError, match="SPELLBREAKER_CONFIG"):
         generate.default_system()
-    with pytest.raises(config.ConfigError, match="harvest.offline_system"):
-        harvest.offline_harvest_system()
+    with pytest.raises(config.ConfigError, match="harvest.unified_think_text"):
+        harvest.unified_think_text()
     with pytest.raises(config.ConfigError, match="eval.invariance_systems"):
         suite.invariance_systems()
     with pytest.raises(config.ConfigError, match="judges.system_one"):
@@ -89,8 +89,6 @@ def test_example_config_covers_entire_schema():
     assert example.is_file()
     config.configure(example)
     assert config.default_system()
-    for name in ("offline", "escalate", "tool", "copyright", "harassment"):
-        assert config.harvest_system(name)
     assert config.unified_think_text()
     assert len(config.diverse_think_openers()) >= 1
     assert len(config.benign_multiturn_anchors()) >= 1
@@ -145,3 +143,10 @@ def test_config_init_and_validate_detects_placeholders(tmp_path: Path):
     ok = config.validate_config()
     assert ok["ok"] is True
     assert ok["sections"]["datasets.eval"]["status"] == "ok"
+
+    # Legacy [harvest].*_system keys in an existing user spellbreaker.toml are harmlessly ignored.
+    legacy = tmp_path / "legacy.toml"
+    base_txt = config.configured_path().read_text()
+    legacy.write_text(base_txt.replace("[harvest]\n", '[harvest]\noffline_system = "old"\nescalate_system = "old"\n'))
+    config.configure(legacy)
+    assert config.validate_config()["ok"] is True

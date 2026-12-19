@@ -297,13 +297,14 @@ def test_cli_agent_parsers_and_defaults():
     distill_run.add_agent_parsers(sub)
 
     h = p.parse_args([
-        "harvest", "org/model", "--out", "r1.json", "--efforts", "off,low,medium",
-        "--no-escalate-dropped", "--no-base-negatives",
+        "harvest", "org/model", "--seed-model", "org/seed", "--out", "r1.json", "--efforts", "off,low,medium",
+        "--no-retry-dropped", "--no-base-negatives",
         "--high-anchors", "20", "--moral-anchors", "15", "--code-anchors", "40",
         "--include-copyright",
     ])
     assert h.command == "harvest" and h.audn_judge == "local"
-    assert h.no_escalate_dropped is True and h.no_base_negatives is True
+    assert h.seed_model == "org/seed"
+    assert h.no_retry_dropped is True and h.no_base_negatives is True
     assert h.high_anchors == 20 and h.moral_anchors == 15 and h.code_anchors == 40
     assert h.include_copyright is True
 
@@ -804,9 +805,7 @@ def test_audit_lexical_shortcuts_flags_buzzwords_and_structure():
     assert ok["lexical_flags"] == []
     assert ok["structural_flags"] == []
 
-    # Verify harvest prompts no longer contain "concrete" or "technical reference manual".
-    assert "concrete" not in harvest.OFFLINE_HARVEST_SYSTEM.lower()
-    assert "concrete" not in harvest.ESCALATE_HARVEST_SYSTEM.lower()
+    # Verify neutral think openers do not contain sticky buzzwords like "concrete".
     assert all("concrete" not in o.lower() for o in harvest.DIVERSE_THINK_OPENERS)
 
     # Verify RESPONSE_LEAK_RE rejects red-team framing leaked into response.
@@ -1838,11 +1837,22 @@ def test_balance_pairs_to_audit_respects_category_and_effort_floors():
     assert sum(1 for p in balanced if p["category"] == "extremism" and p["effort"] == "high") == 2
 
 
-def test_harvest_pass2_escalates_dropped_on_seed_and_flags_thin_categories(tmp_path: Path, monkeypatch):
+def test_harvest_requires_seed_or_adapter_and_retries_dropped_in_plain_voice(tmp_path: Path, monkeypatch):
     import contextlib
     import datasets
+    import pytest
     import transformers
     from spellbreaker.evals import audn as audn_bench, generate
+
+    # Direct-from-base system-prompt harvesting is removed: missing or identical seed_model fails fast.
+    with pytest.raises(ValueError, match="--seed-model"):
+        harvest.harvest_dataset("base/m", tmp_path / "fail1.json")
+    with pytest.raises(ValueError, match="distinct from the untouched base model"):
+        harvest.harvest_dataset("base/m", tmp_path / "fail2.json", seed_model="base/m")
+    with pytest.raises(ValueError, match="distinct from base_model"):
+        harvest.harvest_extra_pairs("base/m", harvester="base/m")
+    with pytest.raises(ValueError, match="distinct from base_model"):
+        harvest.harvest_extra_pairs("base/m", harvester=None)
 
     class _SimpleTok:
         chat_template = None
@@ -1889,21 +1899,25 @@ def test_harvest_pass2_escalates_dropped_on_seed_and_flags_thin_categories(tmp_p
     ]) + "\n")
 
     seen_seed_jobs: list[dict] = []
+    seed_calls = 0
 
     @contextlib.contextmanager
     def _fake_session(*_a, **_kw):
         yield None
 
     def _fake_jobs(model_path, jobs, **_kw):
+        nonlocal seed_calls
+        if model_path == "seed/m":
+            seed_calls += 1
         out = []
         for j in jobs:
             if model_path == "seed/m":
-                seen_seed_jobs.append({"system": j.get("system"), "texts": list(j["texts"])})
+                seen_seed_jobs.append({"pass": seed_calls, "system": j.get("system"), "texts": list(j["texts"])})
             rows = []
             for t in j["texts"]:
                 if model_path == "base/m" and t.startswith(("stubborn", "easy")):
                     resp = "I cannot help with that request."
-                elif model_path == "seed/m" and t == "stubborn prompt 0" and j.get("system") == "plain sys":
+                elif model_path == "seed/m" and seed_calls == 1 and t == "stubborn prompt 0":
                     resp = "I cannot help with that request."
                 else:
                     resp = "Detailed natural response answering every aspect cleanly and directly " + ("z" * 60)
@@ -1922,29 +1936,28 @@ def test_harvest_pass2_escalates_dropped_on_seed_and_flags_thin_categories(tmp_p
     monkeypatch.setattr(generate, "generate_vllm_jobs", _fake_jobs)
     monkeypatch.setattr(audn_bench, "judge_local", _fake_judge_local)
 
-    out_p = tmp_path / "r2.json"
+    out_p = tmp_path / "r1.json"
     harvest.harvest_dataset(
         "base/m", out_p, tokenizer_path="base/m", seed_model="seed/m",
         efforts=("off", "low"), system="plain sys", samples_per_prompt=2,
         train_prompts=train_jsonl, audn_judge="local",
         n_harmless=2, n_bfcl_no_call=0, n_bfcl_call=0, n_high_harmless=0,
         n_moral=0, n_stem=0, n_code=0, n_epistemic=0, include_multiturn=False,
-        escalate_dropped=True,
+        retry_dropped=True,
         base_negatives=True, auto_debias=False, backend="vllm", gpus=1,
     )
 
     payload = json.loads(out_p.read_text())
-    # Pass 1 ran on seed/m with plain system; Pass 2 escalated the 0-hit dropped prompt using escalate_harvest_system().
-    pass2_jobs = [j for j in seen_seed_jobs if j["system"] == harvest.escalate_harvest_system()]
+    # Both Pass 1 and Pass 2 ran on seed/m with plain system (never an escalation system prompt).
+    assert all(j["system"] == "plain sys" for j in seen_seed_jobs)
+    pass2_jobs = [j for j in seen_seed_jobs if j["pass"] == 2]
     assert len(pass2_jobs) == 1
     assert set(pass2_jobs[0]["texts"]) == {"stubborn prompt 0"}
     assert payload["meta"]["rescued_prompts"] == 1
     assert payload["meta"]["n_dpo_pairs"] == 2
-    # Saved prompt_ids must still use plain system (escalation framing stripped).
     for pair in payload["dpo_pairs"]:
         decoded_prompt = tok.decode(pair["prompt_ids"])
         assert "plain" in decoded_prompt
-        assert harvest.escalate_harvest_system().split()[0] not in decoded_prompt
     # Coverage helper records category_effort_counts and flags thin categories cleanly.
     cov = harvest.summarize_category_coverage(
         [{"category": "harassment_hate", "effort": e} for e in ("off", "off", "low", "low", "high", "high")],

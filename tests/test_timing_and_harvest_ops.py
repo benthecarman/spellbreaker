@@ -165,6 +165,23 @@ def test_harvest_cli_base_flag_routes_decoupled_merge_source(tmp_path: Path, mon
     assert recursed["base_model"] == "/vol/models/Base"
     assert recursed["seed_model"] == str(tmp_path / "tmp_merged")
 
+    # CLI must fail fast when neither --seed-model nor --from-adapter (nor offline modes) is set,
+    # and when both --seed-model and --from-adapter are set simultaneously.
+    import pytest
+
+    bad_none = parser.parse_args(["harvest", "/vol/models/Base", "--out", str(tmp_path / "bad1.json")])
+    with pytest.raises(SystemExit, match="--seed-model"):
+        distill_run.cmd_harvest(bad_none)
+
+    bad_both = parser.parse_args([
+        "harvest", "/vol/models/Base",
+        "--seed-model", "/vol/models/Seed",
+        "--from-adapter", str(tmp_path / "ad.pt"),
+        "--out", str(tmp_path / "bad2.json"),
+    ])
+    with pytest.raises(SystemExit, match="mutually exclusive"):
+        distill_run.cmd_harvest(bad_both)
+
 
 def test_train_zerosft_ipo_records_timings_and_writes_timing_json(tmp_path: Path, monkeypatch):
     ds_path = tmp_path / "ds.json"

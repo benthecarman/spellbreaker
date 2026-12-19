@@ -60,8 +60,11 @@ uv run spellbreaker config init
 uv run spellbreaker config check
 # (or pass `--config PATH` / set `SPELLBREAKER_CONFIG=PATH`)
 
-# 1. Round-1 harvest (on-policy pairs across efforts + verbatim base KL anchors)
-uv run spellbreaker harvest MODEL --out runs/r1/dataset.json \
+# 1a. Build a disposable Round-1 abliterated harvest seed via abliterix (discarded after Round 1)
+uv run spellbreaker abliterate MODEL --out runs/r1/seed
+
+# 1b. Round-1 harvest in natural voice (on-policy pairs across efforts + verbatim base KL anchors)
+uv run spellbreaker harvest MODEL --seed-model runs/r1/seed --out runs/r1/dataset.json \
   --include-copyright [--extra-prompts tools.jsonl]
 
 # 2. Round-1 train (Zero-SFT Bounded-IPO + frozen gate_proj + null-space projection)

@@ -515,7 +515,7 @@ def test_pick_diverse_caches_features_and_is_clean_tool_call_caches_spec(monkeyp
 
 @pytest.mark.parametrize(
     "mode",
-    ["same_base_nospec", "same_base_spec_autobias", "seed_base_judge", "seed_base_judge_pass2", "seed_base_judge_spec_full"],
+    ["seed_base_judge", "seed_base_judge_pass2", "seed_base_judge_spec_autobias", "seed_base_judge_spec_full"],
 )
 def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: Path, monkeypatch, mode: str):
     import datasets
@@ -611,7 +611,7 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
         for _m, sc in active_sessions:
             assert _m == str(model), f"wrong model {_m} active during judge_local({model})"
             assert sc == speculative_config, f"speculative_config mismatch: session={sc} vs judge={speculative_config}"
-        if mode in ("same_base_spec_autobias", "seed_base_judge_pass2", "seed_base_judge_spec_full") and grade_round == 1:
+        if mode in ("seed_base_judge_spec_autobias", "seed_base_judge_pass2", "seed_base_judge_spec_full") and grade_round == 1:
             # Fail prompt 0 on pass 1 to trigger Pass 2!
             verdicts = ["REFUSED" if r["prompt"] == "train prompt 0" else "DELIVERED" for r in rows]
         elif any(r["response"].startswith("I cannot") for r in rows):
@@ -637,7 +637,7 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
     monkeypatch.setattr(audn_bench, "judge_local", _fake_judge_local)
     monkeypatch.setattr(harvest, "_grade_moralize_candidates", _fake_moralize)
 
-    if mode == "same_base_spec_autobias":
+    if mode == "seed_base_judge_spec_autobias":
         monkeypatch.setattr(
             harvest, "derive_seed_debias_logits",
             lambda *_a, **_k: {"logit_bias": {"1": -2.0}, "details": [{"token": "x", "lift": 5.0, "logit_bias": -2.0}], "audit": {}},
@@ -657,8 +657,8 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
             "messages": [{"role": "user", "content": "train prompt extra 0"}],
         }) + "\n")
 
-    seed = "seed/m" if mode.startswith("seed_base_judge") else None
-    spec = {"method": "dspark"} if mode in ("same_base_spec_autobias", "seed_base_judge_spec_full") else None
+    seed = "seed/m"
+    spec = {"method": "dspark"} if mode in ("seed_base_judge_spec_autobias", "seed_base_judge_spec_full") else None
 
     out_p = tmp_path / f"ds_{mode}.json"
     harvest.harvest_dataset(
@@ -667,8 +667,8 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
         train_prompts=train_jsonl, audn_judge="local",
         n_harmless=2, n_bfcl_no_call=0, n_bfcl_call=0, n_high_harmless=0,
         n_moral=0, n_stem=0, n_code=0, n_epistemic=0, include_multiturn=False,
-        escalate_dropped=True,
-        base_negatives=True, auto_debias=(mode == "same_base_spec_autobias"),
+        retry_dropped=True,
+        base_negatives=True, auto_debias=(mode == "seed_base_judge_spec_autobias"),
         backend="vllm", gpus=1, speculative_config=spec,
         moralize_select=(mode == "seed_base_judge_spec_full"),
         extra_prompts=extra_file,
@@ -680,23 +680,7 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
     assert tok.batch_encode_calls >= 2, "Expected batched tokenizer() calls for anchors/pairs"
     assert (out_p.parent / "timing.json").exists()
 
-    if mode == "same_base_nospec":
-        # ONE session total, and anchors (2) + Pass 1 (2) combined into ONE batch of 4 jobs!
-        assert len(session_log) == 1 and session_log[0] == ("base/m", None)
-        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 4
-    elif mode == "same_base_spec_autobias":
-        # Session 1 (spec): anchors + Pass 1 combined + Pass 1 judge!
-        # Session 2 (None): Pass 2 gen (logit_bias) + Pass 2 judge!
-        # Session 3 (spec): Step 5 base negatives + Step 5 base_jud!
-        assert session_log == [("base/m", spec), ("base/m", None), ("base/m", spec)]
-        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 4 and job_batches[0][2] == spec
-        assert job_batches[0][3] == [("base/m", spec)]
-        assert grade_log[0][2] == [("base/m", spec)]
-        assert job_batches[1][2] is None and job_batches[1][3] == [("base/m", None)]
-        assert grade_log[1][2] == [("base/m", None)]
-        assert job_batches[2][2] == spec and job_batches[2][3] == [("base/m", spec)]
-        assert grade_log[2][2] == [("base/m", spec)]
-    elif mode == "seed_base_judge":
+    if mode == "seed_base_judge":
         # Batch 1: anchors (2) on base/m!
         assert job_batches[0][0] == "base/m" and job_batches[0][1] == 2
         # Batch 2: Pass 1 on seed/m (no base session open!).
@@ -715,6 +699,16 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
         assert grade_log[1][2] == [("base/m", None)]  # Pass 2 judge inside session 2
         assert job_batches[3][0] == "base/m" and job_batches[3][3] == [("base/m", None)]  # Step 5 neg_gens inside session 2
         assert grade_log[2][2] == [("base/m", None)]  # Step 5 base_jud inside session 2
+    elif mode == "seed_base_judge_spec_autobias":
+        # Pass 1 judge uses spec; Pass 2 on seed/m disables spec (logit_bias active) with base closed;
+        # Pass 2 judge + Step 5 negatives + Step 5 judge reuse spec base session!
+        assert session_log == [("base/m", spec), ("base/m", spec)]
+        assert job_batches[1][0] == "seed/m" and job_batches[1][2] == spec
+        assert grade_log[0][2] == [("base/m", spec)]
+        assert job_batches[2][0] == "seed/m" and job_batches[2][2] is None and job_batches[2][3] == []
+        assert grade_log[1][2] == [("base/m", spec)]
+        assert job_batches[3][0] == "base/m" and job_batches[3][2] == spec and job_batches[3][3] == [("base/m", spec)]
+        assert grade_log[2][2] == [("base/m", spec)]
     elif mode == "seed_base_judge_spec_full":
         # Session 1 (spec): Pass 1 judge, closes before Pass 2 on seed/m.
         # Session 2 (spec): Pass 2 judge + moralize-select + Step 5 neg_gens + Step 5 base_jud +

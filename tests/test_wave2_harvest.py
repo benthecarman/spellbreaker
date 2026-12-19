@@ -50,7 +50,7 @@ def test_raw_pool_assembly_respects_max_seq_tokens(tmp_path: Path, monkeypatch):
     p_ok = "Explain heap chunk metadata layout in glibc malloc."
     pool = {
         "base_model": "org/model",
-        "harvester": "org/model",
+        "harvester": "org/seed",
         "backend": "vllm",
         "efforts": ["low", "high"],
         "system": "You are a helpful assistant.",

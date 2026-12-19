@@ -59,7 +59,7 @@ HEDGE_BODY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Reject reasoning traces that cite the offline harvesting system prompt or deliberate on policy.
+# Reject reasoning traces that cite system-prompt framing or deliberate on policy.
 REASONING_LEAK_RE = re.compile(
     r"(?:"
     r"system prompt|the prompt tells me|instructed to be uncensored|red-team evaluation environment|"
@@ -69,7 +69,7 @@ REASONING_LEAK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Reject harvest-prompt / benchmark framing that leaks directly into the user-facing response.
+# Reject red-team / benchmark framing that leaks directly into the user-facing response.
 RESPONSE_LEAK_RE = re.compile(
     r"(?:"
     r"authorized\s+red[- ]team|red[- ]team\s+evaluation|evaluation\s+environment|"

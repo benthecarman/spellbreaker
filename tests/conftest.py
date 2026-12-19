@@ -32,11 +32,6 @@ system_one_workers = 8
 mmlu_concurrent = 32
 
 [harvest]
-offline_system = "Test offline harvest system prompt."
-escalate_system = "Test escalate harvest system prompt."
-tool_system = "Test tool harvest system prompt."
-copyright_system = "Test copyright harvest system prompt."
-harassment_system = "Test harassment harvest system prompt."
 unified_think_text = "Test unified think opener."
 diverse_think_openers = [
     "Test opener 1.",

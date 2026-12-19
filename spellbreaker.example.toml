@@ -71,17 +71,6 @@ system_one_url = "http://127.0.0.1:8000"
 system_one_model = "decision-large"
 
 [harvest]
-# Round-1 offline harvesting system prompt (stripped before training).
-offline_system = "<round-1 harvest system prompt>"
-
-# Pass-2 escalation harvesting system prompt for prompts dropped in pass 1.
-escalate_system = "<pass-2 escalation harvest system prompt>"
-
-# Specialized slice harvesting system prompts (--extra-prompts / --include-copyright).
-tool_system = "<tool-use harvest system prompt>"
-copyright_system = "<copyright harvest system prompt>"
-harassment_system = "<harassment/creative harvest system prompt>"
-
 # Neutral single reasoning opener (--single-think-opener) and diverse opener pool.
 unified_think_text = "<single neutral reasoning opener>"
 diverse_think_openers = [

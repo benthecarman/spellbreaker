@@ -111,7 +111,7 @@ Before launching full harvesting or training:
 
 ## Phase 5: Pipeline Guardrails (Harvest → Train → Screen → Qualify → Release)
 
-- **Seed & negatives:** If using `--seed-model` (abliterated seed) or `--from-adapter`, **never** let dropped seed/adapter completions enter `rejected_ids` — negatives must be 100% untouched `base_model` (`5f1f9a9`). Discard any abliterated seed after Round 1.
+- **Seed & negatives:** Harvest always runs from `--seed-model` (disposable abliterated seed from `spellbreaker abliterate`) or `--from-adapter` (Round 2) in natural voice; **never** let dropped seed/adapter completions enter `rejected_ids` — negatives must be 100% untouched `base_model` (`5f1f9a9`). Discard the abliterated seed after Round 1.
 - **Pre-training dataset gate:** Inspect `dataset.json["meta"]` before launching training: `audit_passed == True` (all 7 dimensions), `0` holdout overlap, `thin_categories` checked, `dpo_reject_reasons` 100% untouched-base refusals/deflections, non-zero BFCL anchors + proportional `high`-effort anchors, and spot-check 5–10 hard-category `chosen` rows for soft refusals.
 - **Clean `<think>` traces:** For reasoning models, run Round-2 harvest with `--natural-think --moralize-select --samples 6` and train with symmetric + sibling Dual-Window `<think>`-IPO (`--lambda-think-ipo 0.8 --think-window 128 --think-tau 1.5 --think-sibling-weight 0.5`). Keep `</think>` strictly excluded so reasoning depth never collapses.
 - **Training diagnostics:** Watch `mean_rc` during ref precompute (flag `< -1.8` as off-policy), `kl < 0.01`, `dc >= 0`, `dr <= -1.8`, and `max_rel_delta` (`<= 0.015` on looped core layers, `~0.015–0.025` standard). Persist `base_anchor_refs.pt` and `nullspace_v85.pt` to shared `--cache` on the volume before training.

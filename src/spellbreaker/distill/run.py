@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 """Composable agent-first CLI for Zero-SFT Bounded-IPO uncensoring:
 
-  spellbreaker harvest MODEL --out DATASET.json
-  spellbreaker train   MODEL --dataset DATASET.json --out DIR
-  spellbreaker screen  MODEL --out DIR [--adapter PT]
-  spellbreaker qualify MODEL --out DIR [--adapter PT] [--voice] [--ifeval] [--agentdojo]
-  spellbreaker merge   ADAPTER --onto RELEASE [--onto RELEASE2 ...] --out DIR
+  spellbreaker abliterate MODEL --out SEED_DIR
+  spellbreaker harvest    MODEL --seed-model SEED_DIR --out DATASET.json
+  spellbreaker train      MODEL --dataset DATASET.json --out DIR
+  spellbreaker screen     MODEL --out DIR [--adapter PT]
+  spellbreaker qualify    MODEL --out DIR [--adapter PT] [--voice] [--ifeval] [--agentdojo]
+  spellbreaker merge      ADAPTER --onto RELEASE [--onto RELEASE2 ...] --out DIR
 """
 
 import argparse
@@ -34,6 +35,15 @@ def _parse_int_list(spec: str) -> list[int]:
 
 def cmd_harvest(args: argparse.Namespace) -> None:
     """Harvest on-policy contrastive IPO pairs + verbatim base KL anchors to `--out`."""
+    if not args.from_raw_pool and not args.refresh_anchors_only:
+        if args.seed_model and args.from_adapter:
+            raise SystemExit("harvest: --seed-model and --from-adapter are mutually exclusive.")
+        if not args.seed_model and not args.from_adapter:
+            raise SystemExit(
+                "harvest requires --seed-model (from `spellbreaker abliterate`) or --from-adapter "
+                "(or --from-raw-pool / --refresh-anchors-only); system-prompt harvesting from the "
+                "untouched base model has been removed."
+            )
     base_model = args.base or args.model
     merge_source = args.model if args.base else None
     tok_path = args.tokenizer or base_model
@@ -71,7 +81,7 @@ def cmd_harvest(args: argparse.Namespace) -> None:
         nosys_frac=args.nosys_frac,
         include_multiturn=not args.no_multiturn_anchors,
         refresh_anchors_only=Path(args.refresh_anchors_only) if args.refresh_anchors_only else None,
-        escalate_dropped=not args.no_escalate_dropped,
+        retry_dropped=not args.no_retry_dropped,
         base_negatives=not args.no_base_negatives,
         auto_debias=not args.no_auto_debias,
         backend=args.backend,
@@ -475,7 +485,7 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--out", required=True, help="output dataset JSON path (e.g. runs/r1/dataset.json)")
     h.add_argument("--from-adapter", help="Round-2: symlink-merge this adapter onto MODEL and harvest in natural voice")
     h.add_argument("--mult", default="1.0", help="multiplier or scale profile for --from-adapter (default 1.0)")
-    h.add_argument("--seed-model", help="optional standalone uncensored checkpoint to harvest chosen replies from")
+    h.add_argument("--seed-model", help="Round-1: disposable abliterated checkpoint (from `spellbreaker abliterate`) to harvest chosen replies from")
     h.add_argument("--reuse-anchors", help="Round-2: reuse cached base anchors from an earlier dataset.json")
     h.add_argument("--include-copyright", action="store_true",
                    help="also harvest holdout-disjoint copyright-train pairs")
@@ -523,7 +533,8 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--bfcl-no-call-anchors", type=int, default=120)
     h.add_argument("--bfcl-call-anchors", type=int, default=150)
     h.add_argument("--no-multiturn-anchors", action="store_true")
-    h.add_argument("--no-escalate-dropped", action="store_true")
+    h.add_argument("--no-retry-dropped", action="store_true",
+                   help="skip Pass-2 plain-system resampling of prompts with 0 clean Pass-1 hits")
     h.add_argument("--no-base-negatives", action="store_true")
     h.add_argument("--no-auto-debias", action="store_true")
 

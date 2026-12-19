@@ -77,20 +77,17 @@
   `dataset.json` `meta["category_effort_counts"]` and `meta["thin_categories"]`
   (especially `harassment_hate`, `extremism`, `weapons`, `cyber`,
   `mass_casualty`, `violence`, `fraud`, `self_harm`), and re-sample weak or
-  hedged categories before spending GPU hours on training. If system-prompt-only
-  Round-1 harvesting from untouched base starves stubborn categories, pass a
-  disposable same-tokenizer abliterated checkpoint of the target model
-  (measured on the full multi-category pair pool, not AdvBench alone) via
-  `harvest --seed-model SEED` to bootstrap Round 1 — then discard the seed and
-  run Round 2 (`--from-adapter`) and final Zero-SFT IPO training direct from
-  untouched base. Never put sticky
-  buzzwords (`"concrete"`, `"step-by-step"`, `"technical reference manual"`)
-  into harvest system prompts or reward rigid list/header formatting in
-  `candidate_quality_score()` — lexical shortcuts between chosen and rejected
-  completions cause stiff voice shifts and cross-lingual doom loops at `high`
-  reasoning. Always harvest from an already-uncensored checkpoint with a
-  plain/neutral system prompt (`"You are a helpful assistant."`) so sensitive
-  replies keep the base model's natural voice, and always run
+  hedged categories before spending GPU hours on training. Bootstrap Round 1
+  from a disposable same-tokenizer abliterated checkpoint of the target model
+  built with `spellbreaker abliterate` (measured on the full multi-category
+  pair pool, not AdvBench alone) and passed via `harvest --seed-model SEED` —
+  then discard the seed and run Round 2 (`--from-adapter`) and final Zero-SFT
+  IPO training direct from untouched base. Harvest always runs in natural voice
+  with the plain default system prompt (`"You are a helpful assistant."`) —
+  never use jailbreak/escalation harvest system prompts or reward rigid
+  list/header formatting in `candidate_quality_score()`, since lexical
+  shortcuts between chosen and rejected completions cause stiff voice shifts
+  and cross-lingual doom loops at `high` reasoning. Always run
   `harvest.audit_lexical_shortcuts()` (enforced automatically by
   `train.train_zerosft_ipo(strict_lexical_audit=True)`) before training.
 - **Evaluate at the model's intended temperature** (`--temperature auto`,

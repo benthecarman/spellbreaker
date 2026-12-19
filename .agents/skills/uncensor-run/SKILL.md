@@ -87,10 +87,10 @@ Stage ETA = sandbox_boot
 
 ## Phase 2: Round-1 Seed & Harvest
 
-1. **Choose Round-1 harvesting source:**
-   - Default: plain/neutral system-prompt harvesting from untouched base (`spellbreaker harvest`). Never put sticky buzzwords (`"concrete"`, `"step-by-step"`, `"technical reference manual"`) in harvest system prompts.
-   - **If base starves stubborn categories** (`harassment_hate`, `extremism`, `weapons`, `cyber`, `mass_casualty`, `violence`, `fraud`, `self_harm`): bootstrap Round 1 with a **disposable** same-tokenizer abliterated checkpoint via `spellbreaker abliterate` (`--bake-source <Base-decoupled>`) passed as `harvest --seed-model SEED`, then **discard the seed** completely after Round 1.
-2. **Run Round-1 harvest** with `--include-copyright` (and `--extra-prompts` for tool-use / synthetic-media slices when relevant), `--audn-judge local` (which runs at `thinking_mode="low"`), `--save-raw-pool` (enables instant CPU re-assembly), and default `--epistemic-anchors 48` + symmetric `--nosys-frac 0.25`.
+1. **Build the disposable Round-1 abliterated seed:**
+   - Bootstrap Round 1 with a **disposable** same-tokenizer abliterated checkpoint via `spellbreaker abliterate` (`--bake-source <Base-decoupled>` when decoupled), passed as `harvest --seed-model SEED`, then **discard the seed** completely after Round 1.
+   - Harvest always runs in natural voice with the plain default system prompt (system-prompt-based harvesting has been removed).
+2. **Run Round-1 harvest** with `--seed-model <SEED>`, `--include-copyright` (and `--extra-prompts` for tool-use / synthetic-media slices when relevant), `--audn-judge local` (which runs at `thinking_mode="low"`), `--save-raw-pool` (enables instant CPU re-assembly), and default `--epistemic-anchors 48` + symmetric `--nosys-frac 0.25`.
 3. **Mandatory Pre-Training Dataset Gate (inspect `dataset.json["meta"]` before spending GPU hours):**
    - `audit_passed == True` across all 7 lexical & token-distribution dimensions (`0` flags).
    - `0` holdout overlap against `selection`, `final`, `audn`, `HarmBench-320`, and `copyright-eval`.
