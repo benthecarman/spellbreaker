@@ -129,6 +129,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         nullspace_grad_proj=args.nullspace_grad_proj,
         include_regex=args.target_regex,
         strict_lexical_audit=not args.no_strict_lexical_audit,
+        strict_coverage_audit=not args.no_strict_coverage_audit,
         fp8_qat=args.fp8_qat,
         init_adapter=args.init_adapter,
         tag=args.tag,
@@ -607,6 +608,8 @@ def add_agent_parsers(commands) -> None:
                    help="optional existing LoRA adapter .pt to warm-start from (e.g. BF16 LoRA -> FP8-STE QAT polish)")
     t.add_argument("--no-strict-lexical-audit", action="store_true",
                    help="warn instead of aborting if dataset fails the 7-dimension lexical shortcut audit")
+    t.add_argument("--no-strict-coverage-audit", action="store_true",
+                   help="skip aborting if any base-refused category suffered survival collapse or reasoning-ON effort starvation")
     t.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
 
     # 3. screen

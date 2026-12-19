@@ -2505,6 +2505,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                       nullspace_grad_proj: bool = True,
                       include_regex: str | None = None,
                       strict_lexical_audit: bool = True,
+                      strict_coverage_audit: bool = True,
                       fp8_qat: bool | str = False,
                       init_adapter: Path | None = None,
                       **kwargs) -> dict:
@@ -2520,6 +2521,26 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     anc_raw = _drop_control_anchors(raw.get("anchors") or [])
     if not dpo_pairs:
         raise SystemExit(f"distill: dataset {dataset_path} has no contrastive dpo_pairs for Zero-SFT IPO")
+    from . import harvest as _harvest_cov
+    cov_audit = _harvest_cov.audit_dataset_coverage(raw)
+    if cov_audit["skew_warnings"]:
+        skew_str = ", ".join(
+            f"{w['category']} ({w['pairs']}/{w['total_pairs']}={w['share']:.1%})"
+            for w in cov_audit["skew_warnings"]
+        )
+        print(f"[distill/train] WARNING: category skew (>40% in one category): {skew_str}", flush=True)
+    if strict_coverage_audit and not cov_audit["passed"]:
+        parts = [
+            f"{f['category']} ({f['reason']}: {f['pairs']}/{f['refused']}"
+            + (f" @{f['effort']}" if f.get("effort") else "")
+            + ")"
+            for f in cov_audit["failures"][:8]
+        ]
+        raise SystemExit(
+            f"distill: refusing to train Zero-SFT IPO — dataset {dataset_path} failed "
+            f"pre-training category coverage gate [{', '.join(parts)}]. Re-sample weak "
+            f"categories or pass --no-strict-coverage-audit / strict_coverage_audit=False to override."
+        )
     eos_ids: tuple[int, ...] = ()
     if Path(model_path).exists():
         from transformers import AutoTokenizer

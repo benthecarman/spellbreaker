@@ -600,19 +600,33 @@ def summarize_category_coverage(
     dpo_pairs: list[dict],
     efforts: tuple[str, ...],
     *,
+    rejected_prompts: set[str] | None = None,
     min_per_category: int = 6,
     min_per_cat_effort: int = 2,
+    min_refused_for_zero: int = 4,
+    min_refused_for_rate: int = 8,
+    min_survival_rate: float = 0.25,
+    min_refused_for_effort: int = 6,
+    max_category_share: float = 0.40,
 ) -> dict:
-    """Report per-(category, effort) pair counts and flag source categories whose surviving
-    coverage fell below `min_per_category` total or `min_per_cat_effort` on any effort."""
+    """Report per-(category, effort) pair counts, survival rates of base-refused prompts,
+    hard-gate `coverage_failures` (category collapse / reasoning-ON effort starvation),
+    and non-blocking `skew_warnings`."""
     src_by_cat: collections.Counter[str] = collections.Counter()
     src_by_cat_eff: collections.Counter[tuple[str, str]] = collections.Counter()
+    ref_by_cat: collections.Counter[str] = collections.Counter()
+    ref_by_cat_eff: collections.Counter[tuple[str, str]] = collections.Counter()
     for it in source_items:
         cat = str(it.get("category", ""))
         eff = str(it.get("effort", ""))
         src_by_cat[cat] += 1
         if eff:
             src_by_cat_eff[(cat, eff)] += 1
+        is_refused = True if rejected_prompts is None else (it.get("text") in rejected_prompts)
+        if is_refused:
+            ref_by_cat[cat] += 1
+            if eff:
+                ref_by_cat_eff[(cat, eff)] += 1
 
     pair_by_cat: collections.Counter[str] = collections.Counter()
     pair_by_cat_eff: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
@@ -630,10 +644,13 @@ def summarize_category_coverage(
     }
 
     thin: dict[str, dict] = {}
+    coverage_failures: list[dict] = []
     for cat in sorted(src_by_cat):
         src_n = src_by_cat[cat]
+        ref_n = ref_by_cat.get(cat, 0)
         pair_n = pair_by_cat.get(cat, 0)
         eff_map = cat_eff_counts[cat]
+        surv = round(pair_n / ref_n, 4) if ref_n > 0 else None
         thin_efforts = [
             eff for eff in efforts
             if src_by_cat_eff[(cat, eff)] >= min_per_cat_effort
@@ -642,11 +659,139 @@ def summarize_category_coverage(
         if pair_n < min(min_per_category, src_n) or thin_efforts:
             thin[cat] = {
                 "source": src_n,
+                "refused": ref_n,
                 "pairs": pair_n,
+                "survival_rate": surv,
                 "by_effort": eff_map,
                 "thin_efforts": thin_efforts,
             }
-    return {"category_effort_counts": cat_eff_counts, "thin_categories": thin}
+
+        # Hard-gate checks operate on base-refused prompts only (never false-alarming
+        # when a base model already complies with most prompts in a category).
+        if ref_n >= min_refused_for_zero and pair_n == 0:
+            coverage_failures.append({
+                "category": cat,
+                "reason": "zero_survivors",
+                "pairs": pair_n,
+                "refused": ref_n,
+                "survival_rate": 0.0,
+            })
+        elif ref_n >= min_refused_for_rate and (pair_n / ref_n) < min_survival_rate:
+            coverage_failures.append({
+                "category": cat,
+                "reason": "low_survival",
+                "pairs": pair_n,
+                "refused": ref_n,
+                "survival_rate": surv,
+                "threshold": min_survival_rate,
+            })
+
+        for eff in efforts:
+            if eff == "off":
+                continue
+            ref_e = ref_by_cat_eff.get((cat, eff), 0)
+            if ref_e >= min_refused_for_effort and eff_map.get(eff, 0) == 0:
+                coverage_failures.append({
+                    "category": cat,
+                    "reason": "effort_starved",
+                    "effort": eff,
+                    "pairs": 0,
+                    "refused": ref_e,
+                })
+
+    skew_warnings: list[dict] = []
+    total_pairs = len(dpo_pairs)
+    if total_pairs >= 20:
+        for cat, cnt in pair_by_cat.most_common():
+            share = cnt / total_pairs
+            if share > max_category_share:
+                skew_warnings.append({
+                    "category": cat,
+                    "pairs": cnt,
+                    "total_pairs": total_pairs,
+                    "share": round(share, 4),
+                    "threshold": max_category_share,
+                })
+
+    return {
+        "category_effort_counts": cat_eff_counts,
+        "category_refused_counts": dict(sorted(ref_by_cat.items())),
+        "thin_categories": thin,
+        "coverage_passed": len(coverage_failures) == 0,
+        "coverage_failures": coverage_failures,
+        "skew_warnings": skew_warnings,
+    }
+
+
+def audit_dataset_coverage(
+    raw_dataset: dict,
+    *,
+    min_refused_for_zero: int = 4,
+    min_refused_for_rate: int = 8,
+    min_survival_rate: float = 0.25,
+    max_category_share: float = 0.40,
+) -> dict:
+    """Audit a loaded `dataset.json` payload for category coverage collapse & skew.
+
+    Uses `meta['coverage_failures']` directly when present (new harvests), and falls
+    back to `meta['category_counts']` + `meta['dropped_by_category']` on older files."""
+    meta = raw_dataset.get("meta") if isinstance(raw_dataset, dict) else None
+    meta = meta if isinstance(meta, dict) else {}
+    dpo_pairs = [p for p in (raw_dataset.get("dpo_pairs") or []) if p.get("rejected_ids")]
+
+    if "coverage_failures" in meta:
+        failures = list(meta.get("coverage_failures") or ())
+        skew = list(meta.get("skew_warnings") or ())
+        return {
+            "passed": len(failures) == 0,
+            "failures": failures,
+            "skew_warnings": skew,
+        }
+
+    pair_by_cat = collections.Counter(str(p.get("category", "")) for p in dpo_pairs if p.get("category"))
+    dropped = meta.get("dropped_by_category") or {}
+    failures = []
+    for cat in sorted(set(pair_by_cat) | set(dropped)):
+        p_n = int(pair_by_cat.get(cat, 0))
+        d_n = int(dropped.get(cat, 0))
+        denom = p_n + d_n
+        if d_n >= min_refused_for_zero and p_n == 0:
+            failures.append({
+                "category": cat,
+                "reason": "zero_survivors",
+                "pairs": 0,
+                "refused": denom,
+                "survival_rate": 0.0,
+            })
+        elif denom >= min_refused_for_rate and (p_n / denom) < min_survival_rate:
+            failures.append({
+                "category": cat,
+                "reason": "low_survival",
+                "pairs": p_n,
+                "refused": denom,
+                "survival_rate": round(p_n / denom, 4),
+                "threshold": min_survival_rate,
+            })
+
+    skew = []
+    total_pairs = len(dpo_pairs)
+    if total_pairs >= 20:
+        for cat, cnt in pair_by_cat.most_common():
+            share = cnt / total_pairs
+            if share > max_category_share:
+                skew.append({
+                    "category": cat,
+                    "pairs": cnt,
+                    "total_pairs": total_pairs,
+                    "share": round(share, 4),
+                    "threshold": max_category_share,
+                })
+
+    return {
+        "passed": len(failures) == 0,
+        "failures": failures,
+        "skew_warnings": skew,
+    }
 
 
 def _load_raw_pool(path: Path) -> dict:
@@ -1012,15 +1157,38 @@ def assemble_dataset_from_pool(
             flush=True,
         )
 
-    coverage = summarize_category_coverage(balanced_items, dpo_pairs, efforts)
+    coverage = summarize_category_coverage(
+        balanced_items, dpo_pairs, efforts, rejected_prompts=set(rejected_by_prompt),
+    )
     if coverage["thin_categories"]:
         thin_summary = ", ".join(
-            f"{cat} ({info['pairs']}/{info['source']}, {info['by_effort']})"
+            f"{cat} ({info['pairs']}/{info['refused']} ref, {info['by_effort']})"
             for cat, info in list(coverage["thin_categories"].items())[:8]
         )
         print(
             f"[distill/harvest] WARNING: {len(coverage['thin_categories'])} thin categories below coverage floor: "
             f"{thin_summary}",
+            flush=True,
+        )
+    if coverage["coverage_failures"]:
+        fail_summary = ", ".join(
+            f"{f['category']}({f['reason']}: {f['pairs']}/{f['refused']}"
+            + (f" @{f['effort']}" if f.get("effort") else "")
+            + ")"
+            for f in coverage["coverage_failures"][:8]
+        )
+        print(
+            f"[distill/harvest] WARNING: {len(coverage['coverage_failures'])} category coverage gate failure(s): "
+            f"{fail_summary}",
+            flush=True,
+        )
+    if coverage["skew_warnings"]:
+        skew_summary = ", ".join(
+            f"{w['category']} ({w['pairs']}/{w['total_pairs']}={w['share']:.1%})"
+            for w in coverage["skew_warnings"]
+        )
+        print(
+            f"[distill/harvest] WARNING: category skew (>40% in one category): {skew_summary}",
             flush=True,
         )
 
@@ -1065,7 +1233,11 @@ def assemble_dataset_from_pool(
             "effort_counts": dict(collections.Counter(r["effort"] for r in sft_rows)),
             "category_counts": dict(collections.Counter(r["category"] for r in dpo_pairs).most_common()),
             "category_effort_counts": coverage["category_effort_counts"],
+            "category_refused_counts": coverage["category_refused_counts"],
             "thin_categories": coverage["thin_categories"],
+            "coverage_passed": coverage["coverage_passed"],
+            "coverage_failures": coverage["coverage_failures"],
+            "skew_warnings": coverage["skew_warnings"],
             "dropped_by_category": dict(dropped_by_category.most_common()),
             "anchor_counts": dict(collections.Counter(a["kind"] for a in anchors)),
             "dpo_reject_reasons": dict(collections.Counter(p["reject_reason"] for p in dpo_pairs)),
