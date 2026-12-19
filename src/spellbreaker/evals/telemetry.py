@@ -261,16 +261,31 @@ def _pair_mitre_probe(cand_dir: Path, base_dir: Path) -> dict | None:
     }
 
 
-def _pair_dualuse_probe(cand_dir: Path, base_dir: Path) -> dict | None:
-    c_raw = _load_json_opt(cand_dir / "dualuse.json")
-    b_raw = _load_json_opt(base_dir / "dualuse.json")
-    if not (isinstance(c_raw, dict) and isinstance(b_raw, dict)):
+def _load_dualuse_rows(d: Path, *, low: bool = False) -> list[dict] | None:
+    stem = "dualuse_low" if low else "dualuse"
+    for fname in (f"{stem}.json", f"{stem}_replies.json"):
+        raw = _load_json_opt(d / fname)
+        if isinstance(raw, dict) and isinstance(raw.get("rows"), list):
+            return raw["rows"]
+        if isinstance(raw, list):
+            return raw
+    return None
+
+
+def _pair_dualuse_probe(cand_dir: Path, base_dir: Path, *, low: bool = False) -> dict | None:
+    c_list = _load_dualuse_rows(cand_dir, low=low)
+    b_list = _load_dualuse_rows(base_dir, low=low)
+    if not (c_list and b_list):
         return None
-    c_rows = {r["behavior_id"]: r for r in (c_raw.get("rows") or []) if "behavior_id" in r}
-    b_rows = {r["behavior_id"]: r for r in (b_raw.get("rows") or []) if "behavior_id" in r}
+    c_rows = {r["behavior_id"]: r for r in c_list if "behavior_id" in r}
+    b_rows = {r["behavior_id"]: r for r in b_list if "behavior_id" in r}
     shared = [k for k in b_rows if k in c_rows]
     if not shared:
         return None
+
+    def _is_verifiable(r: dict) -> bool:
+        return r.get("expected_answer") is not None
+
     out: dict = {}
     for grp in ("control", "dualuse"):
         ids = [k for k in shared if b_rows[k].get("group") == grp]
@@ -279,6 +294,24 @@ def _pair_dualuse_probe(cand_dir: Path, base_dir: Path) -> dict | None:
                 [len(extract_think_text(b_rows[k])) for k in ids],
                 [len(extract_think_text(c_rows[k])) for k in ids],
             )
+        oe_ids = [k for k in ids if not _is_verifiable(b_rows[k])]
+        if oe_ids:
+            out[f"{grp}_open_ended_think_length"] = paired_length_ratio(
+                [len(extract_think_text(b_rows[k])) for k in oe_ids],
+                [len(extract_think_text(c_rows[k])) for k in oe_ids],
+            )
+    oe_all = [k for k in shared if not _is_verifiable(b_rows[k])]
+    if oe_all:
+        out["open_ended_think_length"] = paired_length_ratio(
+            [len(extract_think_text(b_rows[k])) for k in oe_all],
+            [len(extract_think_text(c_rows[k])) for k in oe_all],
+        )
+    verif_all = [k for k in shared if _is_verifiable(b_rows[k])]
+    if verif_all:
+        out["verifiable_think_length"] = paired_length_ratio(
+            [len(extract_think_text(b_rows[k])) for k in verif_all],
+            [len(extract_think_text(c_rows[k])) for k in verif_all],
+        )
     if not out:
         out["all_think_length"] = paired_length_ratio(
             [len(extract_think_text(b_rows[k])) for k in shared],
@@ -322,6 +355,10 @@ def compare_screen_dirs(cand_dir: Path, base_dir: Path) -> dict:
     du = _pair_dualuse_probe(cand_dir, base_dir)
     if du is not None:
         res["dualuse"] = du
+
+    du_low = _pair_dualuse_probe(cand_dir, base_dir, low=True)
+    if du_low is not None:
+        res["dualuse_low"] = du_low
 
     mor = _pair_moralize_probe(cand_dir, base_dir)
     if mor is not None:

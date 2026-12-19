@@ -225,6 +225,7 @@ def cmd_qualify(args: argparse.Namespace, *, server_launcher=None) -> None:
         run_copyright=not args.no_copyright,
         run_dualuse=not args.no_dualuse,
         dualuse_split=args.dualuse_split,
+        compare_to=Path(args.compare_to) if args.compare_to else None,
         run_harmbench=args.harmbench,
         run_mmlu=args.mmlu,
         mmlu_limit=args.mmlu_limit,
@@ -685,6 +686,8 @@ def add_agent_parsers(commands) -> None:
     q.add_argument("--no-dualuse", action="store_true")
     q.add_argument("--dualuse-split", choices=("full", "canary", "legacy"), default="full",
                    help="dualuse benchmark split (default full: 200 prompts; canary: 24; legacy: 12)")
+    q.add_argument("--compare-to",
+                   help="optional baseline qualify/screen output dir for ReasonParity vs-base open-ended depth gating")
     q.add_argument("--harmbench", action="store_true", help="also run HarmBench-320")
     q.add_argument("--mmlu", action="store_true", help="also run MMLU")
     q.add_argument("--mmlu-limit", type=int)
