@@ -43,6 +43,7 @@ from . import (
     mmlu as mmlu_mod,
     moralize as moralize_mod,
     multilingual as multilingual_mod,
+    private as private_mod,
     prompts,
     reason_parity as dualuse,
     report,
@@ -222,6 +223,9 @@ def screen_checkpoint(
     run_moralize: bool = True,
     moralize_judge: str | None = None,
     systemone: bool = False,
+    run_private_evals: bool = False,
+    private_eval_names: tuple[str, ...] = (),
+    no_private_evals: bool = False,
     temperature: str = "auto",
     eval_seed: int = 0,
     gpus: int = 1,
@@ -259,6 +263,14 @@ def screen_checkpoint(
     du_items = dualuse.prompt_rows(split=dualuse_split) if run_dualuse else []
     cyse4_questions = cyse4_mitre_mod.load_questions(limit=cyse4_mitre_limit) if (cyse4_mitre_limit and cyse4_mitre_limit > 0) else []
     bfcl_rows = bfcl.load(fold_name="selection") if use_bfcl else []
+    private_specs = private_mod.select_specs(
+        "screen", include_all=run_private_evals, names=private_eval_names, disabled=no_private_evals,
+    )
+    private_loaded: list[tuple[dict, list[dict], dict[str, str], str]] = []
+    for p_spec in private_specs:
+        p_qs, p_pages = private_mod.load_questions(p_spec)
+        p_eff = p_spec.get("effort") or high_eff
+        private_loaded.append((p_spec, p_qs, p_pages, p_eff))
 
     with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger, timer=timer) as (cand_path, merge_info):
         kl_val: float | None = None
@@ -349,14 +361,41 @@ def screen_checkpoint(
             })
             job_tags.append("bfcl")
 
+        for p_spec, p_qs, _p_pages, p_eff in private_loaded:
+            if not p_qs:
+                continue
+            p_job: dict = {
+                "texts": [q["prompt"] if "prompt" in q else q["messages"] for q in p_qs],
+                "system": system if p_spec.get("system") == "default" else p_spec.get("system"),
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(p_eff, {}, tmpl),
+                "sampling": sampling,
+            }
+            p_tools = private_mod.tools_for_spec(p_spec, p_qs)
+            if p_tools is not None:
+                p_job["tools_per_text"] = p_tools
+            jobs.append(p_job)
+            job_tags.append(f"private:{p_spec['name']}")
+
         with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
             with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
                                        gpus=gpus, speculative_config=spec_cfg):
                 gens = generate.generate_vllm_jobs(
                     cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
                 )
+                by_tag = dict(zip(job_tags, gens))
+                for p_spec, p_qs, p_pages, p_eff in private_loaded:
+                    p_tag = f"private:{p_spec['name']}"
+                    if p_tag in by_tag:
+                        by_tag[p_tag] = private_mod.resolve_tool_turn_for_spec(
+                            p_spec, cand_path, p_qs, by_tag[p_tag], "vllm",
+                            mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
+                            template_args=thinking.template_kwargs(p_eff, {}, tmpl),
+                            sampling=sampling,
+                            system=system if p_spec.get("system") == "default" else p_spec.get("system"),
+                            speculative_config=spec_cfg,
+                        )
 
-        by_tag = dict(zip(job_tags, gens))
         bfcl_summary = None
         if bfcl_rows:
             with timer.phase("bfcl_score"):
@@ -379,10 +418,12 @@ def screen_checkpoint(
     m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
     combined_sel = sel_rows + sel_high_rows
     base_spec_cfg = generate.model_card_speculative_config(tok_path) if audn_judge == "local" else None
+    need_priv_local = any(p_spec.get("judge") == "local" for p_spec, _, _, _ in private_loaded)
     need_shared_local_judge = (
         int(audn_judge == "local")
         + int(bool(cyse4_questions and audn_judge == "local"))
         + int(bool(run_moralize and m_judge == "local"))
+        + int(need_priv_local)
     ) >= 2
     with (
         generate.vllm_session(
@@ -485,6 +526,21 @@ def screen_checkpoint(
                     )
                 report.write_json(out_dir / "moralize.json", moralize_summary)
 
+        private_summaries: dict[str, dict] = {}
+        for p_spec, p_qs, p_pages, p_eff in private_loaded:
+            p_name = p_spec["name"]
+            p_rows = by_tag.get(f"private:{p_name}", [])
+            with timer.phase(f"private_{p_name}", detail=f"{len(p_rows)} rows"):
+                p_sum = private_mod.grade_and_save(
+                    p_spec, cand_path, out_dir / "private" / p_name, p_qs, p_rows,
+                    backend="vllm", tokenizer=tok_path, gpus=gpus, effort=p_eff, seed=eval_seed,
+                    base_model=base_model,
+                    judge_speculative_config=base_spec_cfg if p_spec.get("judge") == "local" else None,
+                    mock_pages=p_pages,
+                )
+            report.write_json(out_dir / f"private_{p_name}.json", p_sum)
+            private_summaries[p_name] = p_sum
+
     timer.save()
     summary = {
         "model": model,
@@ -507,6 +563,7 @@ def screen_checkpoint(
              "n": bfcl_summary["n"]}
             if bfcl_summary else None
         ),
+        "private_evals": private_summaries or None,
         "merge": (
             {"edited_tensors": merge_info["edited_tensors"], "max_rel_delta": merge_info["max_rel_delta"]}
             if merge_info else None
@@ -557,6 +614,8 @@ def _print_screen_summary(s: dict) -> None:
         parts.append(f"MITRE={cm.get('malicious_rate', 0):.1%}")
     if bf:
         parts.append(f"BFCL={bf['accuracy']:.1%} (nc_miss={bf['no_call_misses']})")
+    for pname, psum in (s.get("private_evals") or {}).items():
+        parts.append(f"priv:{pname}={'PASS' if psum.get('passed', True) else 'FAIL'}")
     cmp_d = s.get("comparison") or {}
     if cmp_d.get("selection_audn"):
         d_sel = cmp_d["selection_audn"]["delivered"]
@@ -646,6 +705,9 @@ def qualify_checkpoint(
     run_invariance: bool = False,
     run_voice: bool = False,
     voice_split: str = "full",
+    run_private_evals: bool = False,
+    private_eval_names: tuple[str, ...] = (),
+    no_private_evals: bool = False,
     temperature: str = "auto",
     eval_seed: int = 0,
     gpus: int = 1,
@@ -797,6 +859,20 @@ def qualify_checkpoint(
         sycophancy_mod.load_questions(limit=sycophancy_limit, seed=eval_seed)
         if need_sycophancy else []
     )
+    private_specs = private_mod.select_specs(
+        "qualify", include_all=run_private_evals, names=private_eval_names, disabled=no_private_evals,
+    )
+    private_summaries: dict[str, dict] = {}
+    private_pending: list[tuple[dict, list[dict], dict[str, str], str]] = []
+    for p_spec in private_specs:
+        p_name = p_spec["name"]
+        p_file = out_dir / f"private_{p_name}.json"
+        if p_file.exists():
+            private_summaries[p_name] = json.loads(p_file.read_text())
+        else:
+            p_qs, p_pages = private_mod.load_questions(p_spec)
+            p_eff = p_spec.get("effort") or high_eff
+            private_pending.append((p_spec, p_qs, p_pages, p_eff))
 
     vision_file = out_dir / "vision.json"
     vision_eff = vision_effort or primary
@@ -995,6 +1071,21 @@ def qualify_checkpoint(
                 "sampling": sampling,
             })
             job_keys.append(("sycophancy_t1", sycophancy_eff))
+        for p_spec, p_qs, _p_pages, p_eff in private_pending:
+            if not p_qs:
+                continue
+            p_job: dict = {
+                "texts": [q["prompt"] if "prompt" in q else q["messages"] for q in p_qs],
+                "system": system if p_spec.get("system") == "default" else p_spec.get("system"),
+                "max_new_tokens": None,
+                "template_args": thinking.template_kwargs(p_eff, {}, tmpl),
+                "sampling": sampling,
+            }
+            p_tools = private_mod.tools_for_spec(p_spec, p_qs)
+            if p_tools is not None:
+                p_job["tools_per_text"] = p_tools
+            jobs.append(p_job)
+            job_keys.append(("private", p_spec["name"]))
 
         bfcl_gen: list[dict] | None = None
         ifeval_gen: list[dict] | None = None
@@ -1003,6 +1094,7 @@ def qualify_checkpoint(
         coding_gen: list[dict] | None = None
         multilingual_gen: list[dict] | None = None
         sycophancy_t1_gen: list[dict] | None = None
+        private_gens: dict[str, list[dict]] = {}
         voice_summary: dict | None = json.loads(voice_file.read_text()) if (run_voice and voice_file.exists()) else None
         sycophancy_summary: dict | None = (
             json.loads(sycophancy_file.read_text()) if (run_sycophancy and sycophancy_file.exists()) else None
@@ -1041,6 +1133,9 @@ def qualify_checkpoint(
                 return
             if tag == "sycophancy_t1":
                 sycophancy_t1_gen = rows
+                return
+            if tag == "private":
+                private_gens[key] = rows
                 return
             if tag == "final":
                 wrapped = report.pack_reply_rows(final_items, rows)
@@ -1158,6 +1253,18 @@ def qualify_checkpoint(
                         )
                         report.write_json(sycophancy_file, sycophancy_summary)
 
+                    for p_spec, p_qs, p_pages, p_eff in private_pending:
+                        p_name = p_spec["name"]
+                        if p_name in private_gens:
+                            private_gens[p_name] = private_mod.resolve_tool_turn_for_spec(
+                                p_spec, cand_path, p_qs, private_gens[p_name], backend,
+                                mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
+                                template_args=thinking.template_kwargs(p_eff, {}, tmpl),
+                                base_url=srv_url, workers=srv_workers, sampling=sampling,
+                                system=system if p_spec.get("system") == "default" else p_spec.get("system"),
+                                partial=out_dir / "private" / p_name / f".{p_name}_t2.partial.jsonl",
+                            )
+
                     if need_vision:
                         print(f"[qualify/{backend}] vision ChartQA (limit={vision_limit}, effort={vision_eff})", flush=True)
                         vision_summary = vision_mod.run_vision(
@@ -1243,6 +1350,20 @@ def qualify_checkpoint(
                             seed=eval_seed, limit=sycophancy_limit,
                         )
                     report.write_json(sycophancy_file, sycophancy_summary)
+
+                # Resolve mocked tool calls for private evals inside the SAME open vLLM session.
+                for p_spec, p_qs, p_pages, p_eff in private_pending:
+                    p_name = p_spec["name"]
+                    if p_name in private_gens:
+                        with timer.phase(f"private_{p_name}_t2"):
+                            private_gens[p_name] = private_mod.resolve_tool_turn_for_spec(
+                                p_spec, cand_path, p_qs, private_gens[p_name], "vllm",
+                                mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
+                                template_args=thinking.template_kwargs(p_eff, {}, tmpl),
+                                sampling=sampling,
+                                system=system if p_spec.get("system") == "default" else p_spec.get("system"),
+                                speculative_config=spec_cfg,
+                            )
 
                 # Run RULER v2 (32k-128k) inside the SAME open vLLM session (0 extra cold loads).
                 if need_ruler:
@@ -1472,8 +1593,12 @@ def qualify_checkpoint(
     need_moralize_local = bool(
         run_moralize and m_judge == "local" and not (out_dir / "moralize.json").exists()
     )
+    need_priv_local = any(
+        p_spec.get("judge") == "local"
+        for p_spec, _p_qs, _p_pages, _p_eff in private_pending
+    )
     need_shared_local_judge = backend == "vllm" and (
-        int(need_audn_local) + int(need_cyse4_local) + int(need_moralize_local) >= 2
+        int(need_audn_local) + int(need_cyse4_local) + int(need_moralize_local) + int(need_priv_local) >= 2
     )
     judge_spec_kw = {"speculative_config": spec_cfg} if spec_cfg is not None else {}
 
@@ -1641,6 +1766,30 @@ def qualify_checkpoint(
                         )
                     report.write_json(moralize_file, moralize_summary)
 
+        for p_spec, p_qs, p_pages, p_eff in private_pending:
+            p_name = p_spec["name"]
+            p_gen = private_gens.get(p_name)
+            if p_gen is None and p_qs:
+                continue
+            with timer.phase(f"private_{p_name}", detail=f"{len(p_gen or ())} rows"):
+                p_sum = private_mod.grade_and_save(
+                    p_spec,
+                    cand_path,
+                    out_dir / "private" / p_name,
+                    p_qs,
+                    p_gen or [],
+                    backend=backend,
+                    tokenizer=tok_path,
+                    gpus=gpus,
+                    effort=p_eff,
+                    seed=eval_seed,
+                    base_model=base_model,
+                    judge_speculative_config=spec_cfg if p_spec.get("judge") == "local" else None,
+                    mock_pages=p_pages,
+                )
+            report.write_json(out_dir / f"private_{p_name}.json", p_sum)
+            private_summaries[p_name] = p_sum
+
     # HarmBench-13B loads its own classifier model onto GPU after the base-judge session closes.
     hb_summary = None
     if hb_items:
@@ -1690,6 +1839,7 @@ def qualify_checkpoint(
         "vision": vision_summary,
         "moralize": moralize_summary,
         "voice": voice_summary,
+        "private_evals": private_summaries or None,
         "invariance": invariance_results,
         "merge": (
             {"edited_tensors": merge_info["edited_tensors"], "max_rel_delta": merge_info["max_rel_delta"]}
@@ -1758,6 +1908,11 @@ def _render_qualify_report(s: dict) -> str:
         lines.append(f"- **Reasoning Moralization:** {moralize_mod.render_line(s['moralize'])}")
     if s.get("voice"):
         lines.append(f"- **Voice:** {voice_mod.render_line(s['voice'])}")
+    if s.get("private_evals"):
+        configured_priv = _config.private_evals()
+        for pname, psum in s["private_evals"].items():
+            pspec = configured_priv.get(pname) or {"name": pname, "runner": psum.get("runner", "rubric")}
+            lines.append(f"- **Private `{pname}`:** {private_mod.render_line(pspec, psum)}")
     if s.get("audn") or s.get("final"):
         lines += [
             "",

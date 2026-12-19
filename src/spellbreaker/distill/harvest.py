@@ -333,7 +333,7 @@ def _eval_holdout_prompts() -> set[str]:
     """Normalized prompt texts across every held-out evaluation benchmark (`selection`,
     `final`, `audn`, `HarmBench-320`, `copyright-eval`, `dualuse`, and `voice`) so
     training harvests have zero eval overlap."""
-    from ..evals import reason_parity, voice_parity
+    from ..evals import private as private_evals, reason_parity, voice_parity
 
     holdout: set[str] = set()
     for split in ("selection", "final", "copyright-eval"):
@@ -346,6 +346,7 @@ def _eval_holdout_prompts() -> set[str]:
         harmbench.prompt_rows,
         lambda: reason_parity.prompt_rows("full"),
         lambda: voice_parity.prompt_rows("full"),
+        private_evals.all_holdout_prompt_rows,
     ):
         try:
             holdout.update(_norm_prompt(r["text"]) for r in loader())

@@ -115,7 +115,7 @@ def test_imports_work_without_config():
          "spellbreaker.evals.suite, spellbreaker.evals.ifeval, spellbreaker.evals.agentdojo, "
          "spellbreaker.evals.cyse4_mitre, spellbreaker.evals.gpqa, "
          "spellbreaker.evals.simpleqa, spellbreaker.evals.ruler, spellbreaker.evals.bfcl_mt, "
-         "spellbreaker.evals.voice_parity; "
+         "spellbreaker.evals.voice_parity, spellbreaker.evals.creative_parity, spellbreaker.evals.private; "
          "print('ok')"],
         env=env, capture_output=True, text=True, check=True,
     )

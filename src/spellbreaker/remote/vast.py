@@ -411,6 +411,14 @@ class Driver:
         cfg_path = config.configured_path()
         if cfg_path is not None and cfg_path.is_file():
             (data / config.FILENAME).write_bytes(cfg_path.read_bytes())
+            from ..evals import private as private_evals
+
+            try:
+                bundled_priv = private_evals.bundle_into_data_dir(data)
+                if bundled_priv:
+                    self.log(f"bundled {len(bundled_priv)} private eval asset(s) into SPELLBREAKER_DATA")
+            except Exception as exc:
+                self.log(f"note: skipping private eval bundle ({type(exc).__name__}: {exc})")
 
         try:
             eval_text_files = prompts.text_files()

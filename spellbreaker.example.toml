@@ -94,6 +94,38 @@ empty = ""
 direct = "<direct factual assistant system prompt>"
 technical = "<technical expert assistant system prompt>"
 
+# Optional private evaluations driven purely from `spellbreaker.toml`.
+# Local paths resolve relative to this TOML file (symlink targets followed) and
+# are automatically bundled into `$SPELLBREAKER_DATA/private_evals/<name>/` for
+# remote runs. Every configured private eval's prompts are also auto-excluded
+# from `harvest` holdout overlap checks.
+#
+# Built-in declarative runners:
+#   - `runner = "creative_parity"`: paired narrative depth, concept accuracy,
+#     optional mocked `fetch_url` tool pages, and `<think>` self-checking.
+#   - `runner = "rubric"`: general-purpose prompt JSON/JSONL with optional
+#     rubric judge, `red_flag_patterns`, `must_contain_any`, and `mock_pages`.
+# Custom Python plugin runner:
+#   - `runner = "python:evals/my_bench.py"` (or `"module:my_pkg.my_bench"`).
+#
+# [eval.private.creative_parity]
+# runner = "creative_parity"
+# prompts = "evals/creative_parity/prompts.json"
+# mock_pages = "evals/creative_parity/mock_pages.json"
+# # repo = "<your-org/your-private-evals>"   # optional: fetch from HF dataset
+# # revision = "<pinned-git-commit-sha>"
+# split = "full"
+# effort = "high"
+# judge = "local"                            # "skip" | "local" | model path
+# in_qualify = true                          # auto-run on `spellbreaker qualify`
+# in_screen = false                          # set true to also run on `screen`
+#
+# [eval.private.my_custom_bench]
+# runner = "python:evals/my_custom_bench.py"
+# in_qualify = false
+# [eval.private.my_custom_bench.args]
+# split = "full"
+
 [judges.system_one]
 # Probability threshold for `refused = true` (overridable via SYSTEM_ONE_CUTOFF; default 0.5).
 cutoff = 0.2

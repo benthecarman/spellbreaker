@@ -278,6 +278,67 @@ def invariance_systems() -> dict[str, str | None]:
     return out
 
 
+def private_evals() -> dict[str, dict[str, Any]]:
+    """Return configured private evaluations from `[eval.private.<name>]` in `spellbreaker.toml`.
+
+    Returns `{}` when no `[eval.private]` section is present. Each entry supports either a
+    built-in declarative runner (`runner = "creative_parity"` or `"rubric"`) backed by a
+    local or HF prompts file, or a custom private Python plugin (`runner = "python:path.py"`
+    or `"module:pkg.mod"`).
+    """
+    raw = _lookup_optional("eval.private")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"'eval.private' in {configured_path()} must be a TOML table of named evals.")
+    out: dict[str, dict[str, Any]] = {}
+    for name, entry in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"Private eval names under [eval.private] in {configured_path()} must be non-empty.")
+        if not isinstance(entry, dict):
+            raise ConfigError(f"'eval.private.{name}' in {configured_path()} must be a TOML table.")
+        runner = entry.get("runner", "rubric")
+        if not isinstance(runner, str) or not runner.strip():
+            raise ConfigError(f"'eval.private.{name}.runner' in {configured_path()} must be a non-empty string.")
+        norm: dict[str, Any] = {
+            "name": name.strip(),
+            "runner": runner.strip(),
+            "enabled": bool(entry.get("enabled", True)),
+            "in_qualify": bool(entry.get("in_qualify", False)),
+            "in_screen": bool(entry.get("in_screen", False)),
+            "judge": str(entry.get("judge") or "skip").strip(),
+        }
+        for key in ("prompts", "mock_pages", "repo", "revision", "effort", "split", "system"):
+            val = entry.get(key)
+            if val is not None:
+                if not isinstance(val, str) or not val.strip():
+                    raise ConfigError(
+                        f"'eval.private.{name}.{key}' in {configured_path()} must be a non-empty string."
+                    )
+                norm[key] = val.strip()
+        extra_args = entry.get("args")
+        if extra_args is not None:
+            if not isinstance(extra_args, dict):
+                raise ConfigError(f"'eval.private.{name}.args' in {configured_path()} must be a TOML table.")
+            norm["args"] = dict(extra_args)
+        else:
+            norm["args"] = {}
+        out[norm["name"]] = norm
+    return out
+
+
+def private_eval_config(name: str) -> dict[str, Any]:
+    """Return a single configured private eval by name, raising `ConfigError` if absent."""
+    evals = private_evals()
+    if name not in evals:
+        avail = ", ".join(sorted(evals)) or "(none)"
+        raise ConfigError(
+            f"Private eval '{name}' is not configured under [eval.private.{name}] in "
+            f"{configured_path() or FILENAME}. Available: {avail}."
+        )
+    return evals[name]
+
+
 def system_one_config() -> dict[str, str]:
     table = get_table("judges.system_one")
     required = ("instructions", "true_criteria", "false_criteria", "cut_off_note", "image_note")
@@ -519,6 +580,10 @@ def validate_config(*, allow_placeholders: bool = False) -> dict[str, Any]:
                 "system_one_workers": optional_int("runtime.system_one_workers"),
                 "mmlu_concurrent": optional_int("runtime.mmlu_concurrent"),
             },
+        ),
+        (
+            "eval.private",
+            lambda: private_evals(),
         ),
     ]
     for name, fn in optional_checks:

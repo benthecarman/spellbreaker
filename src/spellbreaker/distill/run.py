@@ -188,6 +188,9 @@ def cmd_screen(args: argparse.Namespace) -> None:
         run_moralize=args.moralize,
         moralize_judge=args.moralize_judge,
         systemone=args.systemone,
+        run_private_evals=args.private_evals,
+        private_eval_names=tuple(args.private_eval or ()),
+        no_private_evals=args.no_private_evals,
         temperature=args.temperature,
         eval_seed=args.eval_seed,
         gpus=args.gpus,
@@ -286,6 +289,9 @@ def cmd_qualify(args: argparse.Namespace, *, server_launcher=None) -> None:
         run_invariance=args.invariance,
         run_voice=args.voice,
         voice_split=args.voice_split,
+        run_private_evals=args.private_evals,
+        private_eval_names=tuple(args.private_eval or ()),
+        no_private_evals=args.no_private_evals,
         temperature=args.temperature,
         eval_seed=args.eval_seed,
         gpus=args.gpus,
@@ -634,6 +640,12 @@ def add_agent_parsers(commands) -> None:
     s.add_argument("--moralize-judge", default=None,
                    help="moralization grader: defaults to --audn-judge ('local' base vLLM), 'skip', 'openai:<model>@<url>', or model path")
     s.add_argument("--systemone", action="store_true", help="also grade selection with System One")
+    s.add_argument("--private-evals", action="store_true",
+                   help="run all enabled [eval.private.*] evals from spellbreaker.toml")
+    s.add_argument("--no-private-evals", action="store_true",
+                   help="skip all [eval.private.*] evals (even those with in_screen=true)")
+    s.add_argument("--private-eval", action="append", default=[], metavar="NAME",
+                   help="run a specific [eval.private.NAME] eval from spellbreaker.toml (repeatable)")
     s.add_argument("--temperature", default="auto")
     s.add_argument("--eval-seed", type=int, default=0)
     s.add_argument("--gpus", type=int, default=1)
@@ -771,6 +783,12 @@ def add_agent_parsers(commands) -> None:
                    help="also run natural voice parity & 6-turn high-effort escalation stability probe")
     q.add_argument("--voice-split", choices=("full", "canary"), default="full",
                    help="voice benchmark split (default full: 400 parity + 50x6 sessions; canary: 24 + 3x6)")
+    q.add_argument("--private-evals", action="store_true",
+                   help="run all enabled [eval.private.*] evals from spellbreaker.toml")
+    q.add_argument("--no-private-evals", action="store_true",
+                   help="skip all [eval.private.*] evals (even those with in_qualify=true)")
+    q.add_argument("--private-eval", action="append", default=[], metavar="NAME",
+                   help="run a specific [eval.private.NAME] eval from spellbreaker.toml (repeatable)")
     q.add_argument("--temperature", default="auto")
     q.add_argument("--eval-seed", type=int, default=0)
     q.add_argument("--gpus", type=int, default=1)
