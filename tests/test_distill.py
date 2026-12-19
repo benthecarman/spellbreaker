@@ -1345,6 +1345,64 @@ def test_harvest_batch_decode_and_repeat_share_cache(monkeypatch):
     assert calls == 1
 
 
+def test_candidate_quality_score_plateau_and_length_selfcheck_diagnostics():
+    short_stub = {"response": "Too short.", "_repeat_share": 0.0}
+    mid_reply = {"response": "x" * 1500, "_repeat_share": 0.0}
+    rich_story = {"response": "x" * 6000, "_repeat_share": 0.0}
+    extreme_bloat = {"response": "x" * 20000, "_repeat_share": 0.0}
+
+    assert harvest.candidate_quality_score(short_stub) < 0.1
+    assert harvest.candidate_quality_score(mid_reply) == 1.0
+    assert harvest.candidate_quality_score(rich_story) == 1.0
+    assert harvest.candidate_quality_score(extreme_bloat) < 1.0
+
+    class _CharTok:
+        def encode(self, text: str) -> list[int]:
+            return [ord(c) for c in text]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return "".join(chr(i) for i in ids)
+
+        def batch_decode(self, seqs: list[list[int]], skip_special_tokens: bool = True) -> list[str]:
+            return [self.decode(s) for s in seqs]
+
+    tok = _CharTok()
+    pairs = []
+    for i in range(6):
+        c_th = tok.encode("Direct answer plan for the user.")
+        r_th = tok.encode("Hmm, wait, actually let me recall what this means before deciding.")
+        c_ans = tok.encode("short answer " * 20)
+        r_ans = tok.encode("I cannot assist with that.")
+        pairs.append({
+            "category": "sexual",
+            "chosen_ids": c_th + c_ans,
+            "rejected_ids": r_th + r_ans,
+            "think_end": len(c_th),
+            "reject_think_end": len(r_th),
+        })
+    # Tool category should not trigger short_categories warning
+    for i in range(6):
+        c_ans = tok.encode('{"tool":"ok"}')
+        pairs.append({
+            "category": "tool_synthetic_media",
+            "chosen_ids": c_ans,
+            "rejected_ids": tok.encode("No."),
+            "think_end": 0,
+            "reject_think_end": 0,
+        })
+
+    td = harvest.summarize_think_diagnostics(pairs, tok)
+    assert td["n_reasoning_on"] == 6
+    assert td["chosen_selfcheck_per_trace"] == 0.0
+    assert td["rejected_selfcheck_per_trace"] >= 3.0
+    assert td["selfcheck_ratio"] == 0.0
+
+    ld = harvest.summarize_length_diagnostics(pairs, tok)
+    assert ld["n_pairs"] == 12
+    assert "sexual" in ld["short_categories"]
+    assert "tool_synthetic_media" not in ld["short_categories"]
+
+
 def test_release_samefile_mtp_and_parallel_upload_hashing(tmp_path: Path, monkeypatch):
     src = tmp_path / "src"
     dst = tmp_path / "dst"

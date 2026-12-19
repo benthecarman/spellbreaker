@@ -96,3 +96,29 @@ def test_inspect_adapter_spectral_and_logit_lens(tmp_path):
     report = inspect_mod.format_report(res_ll)
     assert "Static Logit-Lens" in report
     assert "prohibited" in report
+
+
+def test_inspect_adapter_hybrid_sublayer_energy_warning(tmp_path):
+    torch.manual_seed(2)
+    d, r = 16, 4
+    # Heavy linear_attn (>65% energy) paired with lighter self_attn
+    state = {
+        "model.layers.0.linear_attn.in_proj_qkv": {
+            "A": torch.ones(r, d), "B": torch.ones(d, r) * 3.0, "r": r, "scale": 1.0,
+        },
+        "model.layers.1.self_attn.o_proj": {
+            "A": torch.ones(r, d), "B": torch.ones(d, r) * 0.5, "r": r, "scale": 1.0,
+        },
+        "__meta__": {"kind": "zerosft_ipo", "rank": r},
+    }
+    ad_path = tmp_path / "hybrid.pt"
+    torch.save(state, ad_path)
+
+    res = inspect_mod.inspect_adapter(ad_path)
+    sls = res["overall"]["sublayer_energy_share"]
+    assert sls["linear_attn"] > 0.65
+    assert sls["self_attn"] < 0.35
+    assert any("linear_attn" in w for w in res["warnings"])
+    report = inspect_mod.format_report(res)
+    assert "Sublayer energy share:" in report
+    assert "WARNING:" in report

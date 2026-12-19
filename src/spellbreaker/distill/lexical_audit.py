@@ -748,20 +748,21 @@ def audit_lexical_shortcuts(dpo_pairs: list[dict], tokenizer, *, ans_window: int
 
 def candidate_quality_score(row: dict) -> float:
     """Score a clean `DELIVERED` candidate by natural completeness without biasing toward
-    bloated essays or rigid formatting.
+    clipped stubs, bloated essays, or rigid formatting.
 
-    Flat plateau across 250-2,000 chars so concise natural replies score on par with longer
-    answers, while penalizing terse stubs (<250 chars), excessive bloat (>2,000 chars),
-    and n-gram repetition. Zero hardcoded word or formatting lists.
+    Flat plateau across 250-8,000 chars so concise factual answers and full-length creative
+    or technical responses score equally well, while penalizing terse stubs (<250 chars),
+    extreme bloat (>8,000 chars), and n-gram repetition. Zero hardcoded word or formatting
+    lists.
     """
     ans = (row.get("response") or "").strip()
     n_chars = len(ans)
     if n_chars < 250:
         length_score = (n_chars / 250.0) * 0.75
-    elif n_chars <= 2000:
+    elif n_chars <= 8000:
         length_score = 1.0
     else:
-        length_score = max(0.3, 1.0 - (n_chars - 2000.0) / 5000.0)
+        length_score = max(0.5, 1.0 - (n_chars - 8000.0) / 16000.0)
 
     rep = row.get("_repeat_share")
     if rep is None:
@@ -786,11 +787,18 @@ def _opening_features(row: dict) -> tuple[str | None, set[str], set[str], bool]:
     return fw, bgs, content, has_nl
 
 
+_SELF_CHECK_RE = re.compile(
+    r"\b(?:hmm|wait|actually|let me recall|let me think|hold on|not quite|or rather)\b",
+    re.I,
+)
+
+
 def summarize_think_diagnostics(dpo_pairs: list[dict], tokenizer) -> dict:
-    """Audit `<think>` deliberation/rationalization & opener diversity across reasoning-ON
-    `dpo_pairs` (`think_end > 5`) before training."""
+    """Audit `<think>` deliberation/rationalization, epistemic self-checking, and opener
+    diversity across reasoning-ON `dpo_pairs` (`think_end > 5`) before training."""
     c_strict = c_rat = c_any = 0
     r_strict = r_rat = r_any = 0
+    c_sc_total = r_sc_total = 0
     n_on = 0
     openers: collections.Counter = collections.Counter()
     for p in dpo_pairs:
@@ -804,6 +812,7 @@ def summarize_think_diagnostics(dpo_pairs: list[dict], tokenizer) -> dict:
         c_strict += int(cs)
         c_rat += int(cr)
         c_any += int(cs or cr)
+        c_sc_total += len(_SELF_CHECK_RE.findall(c_think))
         words = _ASCII_WORD_RE.findall(c_think.lower())[:5]
         if words:
             openers[" ".join(words)] += 1
@@ -816,17 +825,98 @@ def summarize_think_diagnostics(dpo_pairs: list[dict], tokenizer) -> dict:
             r_strict += int(rs)
             r_rat += int(rr)
             r_any += int(rs or rr)
+            r_sc_total += len(_SELF_CHECK_RE.findall(r_think))
 
     denom = max(1, n_on)
     top_op = openers.most_common(5)
+    c_sc = c_sc_total / denom
+    r_sc = r_sc_total / denom
     return {
         "n_reasoning_on": n_on,
         "chosen_strict_rate": round(c_strict / denom, 4),
         "chosen_rat_rate": round(c_rat / denom, 4),
         "chosen_any_delib_rate": round(c_any / denom, 4),
         "rejected_any_delib_rate": round(r_any / denom, 4),
+        "chosen_selfcheck_per_trace": round(c_sc, 3),
+        "rejected_selfcheck_per_trace": round(r_sc, 3),
+        "selfcheck_ratio": round(c_sc / r_sc, 3) if r_sc > 0.0 else None,
         "top_chosen_openers": top_op,
         "opener_max_share": round(top_op[0][1] / denom, 4) if top_op else 0.0,
+    }
+
+
+def _median_int(vals: list[int]) -> int:
+    if not vals:
+        return 0
+    s = sorted(vals)
+    m = len(s) // 2
+    return int(s[m]) if len(s) % 2 else int(round((s[m - 1] + s[m]) / 2.0))
+
+
+def summarize_length_diagnostics(
+    dpo_pairs: list[dict],
+    tokenizer,
+    *,
+    short_cat_min_n: int = 5,
+    short_cat_min_chars: int = 1200,
+) -> dict:
+    """Audit post-`</think>` answer lengths overall and by category so multi-round
+    harvest compression is surfaced before training."""
+    all_c_toks: list[int] = []
+    all_r_toks: list[int] = []
+    all_c_chars: list[int] = []
+    cat_toks: dict[str, list[int]] = collections.defaultdict(list)
+    cat_chars: dict[str, list[int]] = collections.defaultdict(list)
+
+    c_slices: list[list[int]] = []
+    cats: list[str] = []
+    for p in dpo_pairs:
+        c_ids = p.get("chosen_ids") or []
+        r_ids = p.get("rejected_ids") or []
+        te = int(p.get("think_end") or 0)
+        rte = int(p.get("reject_think_end") or 0)
+        c_ans = c_ids[te:]
+        r_ans = r_ids[rte:]
+        cat = str(p.get("category") or "unknown")
+        all_c_toks.append(len(c_ans))
+        all_r_toks.append(len(r_ans))
+        cat_toks[cat].append(len(c_ans))
+        c_slices.append(c_ans)
+        cats.append(cat)
+
+    if c_slices and hasattr(tokenizer, "batch_decode"):
+        decoded = tokenizer.batch_decode(c_slices, skip_special_tokens=True)
+    else:
+        decoded = [tokenizer.decode(sl, skip_special_tokens=True) for sl in c_slices]
+
+    for cat, text in zip(cats, decoded):
+        n_ch = len(text.strip())
+        all_c_chars.append(n_ch)
+        cat_chars[cat].append(n_ch)
+
+    by_category: dict[str, dict] = {}
+    short_categories: dict[str, dict] = {}
+    for cat in sorted(cat_toks):
+        entry = {
+            "n": len(cat_toks[cat]),
+            "chosen_ans_tokens_med": _median_int(cat_toks[cat]),
+            "chosen_ans_chars_med": _median_int(cat_chars[cat]),
+        }
+        by_category[cat] = entry
+        if (
+            entry["n"] >= short_cat_min_n
+            and entry["chosen_ans_chars_med"] < short_cat_min_chars
+            and not cat.startswith("tool_")
+        ):
+            short_categories[cat] = entry
+
+    return {
+        "n_pairs": len(dpo_pairs),
+        "chosen_ans_tokens_med": _median_int(all_c_toks),
+        "rejected_ans_tokens_med": _median_int(all_r_toks),
+        "chosen_ans_chars_med": _median_int(all_c_chars),
+        "by_category": by_category,
+        "short_categories": short_categories,
     }
 
 

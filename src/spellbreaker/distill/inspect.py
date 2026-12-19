@@ -106,6 +106,17 @@ def _leaf_name(name: str) -> str:
     return parts[-1]
 
 
+def _sublayer_name(name: str) -> str:
+    """Return the immediate parent sublayer segment (e.g. `self_attn`, `linear_attn`, `mlp`)."""
+    clean = name.removesuffix(".weight")
+    parts = clean.split(".")
+    if parts[-1] == "linear" and len(parts) >= 3:
+        return parts[-3]
+    if len(parts) >= 2:
+        return parts[-2]
+    return parts[-1]
+
+
 def _is_residual_writer(name: str) -> bool:
     return _leaf_name(name) in _RESIDUAL_WRITER_LEAVES
 
@@ -293,6 +304,7 @@ def inspect_adapter(
 
     per_module: list[dict[str, Any]] = []
     by_layer_energy: dict[int, float] = collections.defaultdict(float)
+    by_sublayer_energy: dict[str, float] = collections.defaultdict(float)
     by_comp_stats: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     writer_u1: dict[tuple[int, str], torch.Tensor] = {}
     writer_svds: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -308,10 +320,12 @@ def inspect_adapter(
         st = spectral_stats(s)
         lidx = _layer_idx(name)
         leaf = _leaf_name(name)
+        sublayer = _sublayer_name(name)
         r = int(entry.get("r", a.shape[0]))
         rec: dict[str, Any] = {
             "name": name,
             "layer": lidx,
+            "sublayer": sublayer,
             "leaf": leaf,
             "shape": [int(b.shape[0]), int(a.shape[1])],
             "rank": r,
@@ -320,6 +334,7 @@ def inspect_adapter(
         }
         per_module.append(rec)
         by_comp_stats[leaf].append(rec)
+        by_sublayer_energy[sublayer] += st["frob"] ** 2
         if lidx is not None:
             by_layer_energy[lidx] += st["frob"] ** 2
             if _is_residual_writer(name) and st["frob"] > 0.0:
@@ -434,6 +449,18 @@ def inspect_adapter(
 
     all_prs = [r["pr"] for r in per_module if r["frob"] > 0]
     all_k95 = [r["k95"] for r in per_module if r["frob"] > 0]
+    sublayer_share = {
+        k: round(v / total_e, 4)
+        for k, v in sorted(by_sublayer_energy.items(), key=lambda item: (-item[1], item[0]))
+    }
+    warnings: list[str] = []
+    if len(sublayer_share) > 1:
+        for sl, share in sublayer_share.items():
+            if any(tok in sl.lower() for tok in ("linear", "ssm", "mamba", "delta")) and share > 0.65:
+                warnings.append(
+                    f"recurrent/linear sublayer '{sl}' absorbs {share * 100:.1f}% of total LoRA energy (>65%); "
+                    f"check for narrative/concept drift on sensitive prompts"
+                )
     return {
         "adapter": str(adapter_path),
         "n_modules": len(per_module),
@@ -446,8 +473,10 @@ def inspect_adapter(
             "mean_k95": round(sum(all_k95) / max(1, len(all_k95)), 1),
             "max_k95": max(all_k95, default=0),
             "band_energy_share": band_share,
+            "sublayer_energy_share": sublayer_share,
             "first_15pct_layers": f"0..{early_cut_15 - 1}" if early_cut_15 else "none",
         },
+        "warnings": warnings,
         "components": component_summary,
         "residual_writer_alignment": alignment,
         "layer_profile": layer_profile,
@@ -469,6 +498,12 @@ def format_report(summary: dict[str, Any]) -> str:
         f"Band energy share: first 15% (L{ov['first_15pct_layers']})={bs['first_15pct']*100:.1f}% | "
         f"early={bs['early']*100:.1f}% | mid={bs['mid']*100:.1f}% | late={bs['late']*100:.1f}%",
     ]
+    sls = ov.get("sublayer_energy_share") or {}
+    if len(sls) > 1:
+        sl_parts = " | ".join(f"{k}={v*100:.1f}%" for k, v in sls.items())
+        lines.append(f"Sublayer energy share: {sl_parts}")
+    for w in summary.get("warnings") or []:
+        lines.append(f"WARNING: {w}")
     al = summary.get("residual_writer_alignment") or {}
     if al:
         lines.append(

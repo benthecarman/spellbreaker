@@ -140,11 +140,12 @@ Stage ETA = sandbox_boot
        --out runs/r2/dataset.json
      ```
    - **Residual `<think>` moralization/rationalization case** (Round 1 still shows `> 10%` LLM-judged moralization inside `<think>`): add **`--samples 6 --moralize-select`** so surviving `DELIVERED` reasoning-ON candidates are graded in-place for `<think>` moralization, selecting verified `CLEAN` (`level=0`) real on-policy traces and capturing each prompt's strongest residual on-policy moralizing sibling (`think_rejected_ids`).
-2. **Re-run the Pre-Training Dataset Gate** on `runs/r2/dataset.json` (verify `audit_passed == True`, `0` holdout overlap, 100% untouched-base negatives, and `moralize_selection` `level_0_clean` count if `--moralize-select` was used).
+2. **Re-run the Pre-Training Dataset Gate** on `runs/r2/dataset.json` (verify `audit_passed == True`, `0` holdout overlap, 100% untouched-base negatives, `length_diagnostics` has no collapsed/short categories, `think_diagnostics` `selfcheck_ratio` has not collapsed vs. rejected, and `moralize_selection` `level_0_clean` count if `--moralize-select` was used).
+   - **Never chain >2 self-harvest generations** (`Base/Seed -> R1 -> R2` max). Re-harvesting Round 3+ from an already-distilled Round-2 checkpoint compounds answer-length compression and strips `<think>` epistemic self-checking on nuanced sensitive concepts; when iterating on trainer recipes, reuse the R1/R2 pool or re-harvest from `<R1_BEST>`.
 3. **Train final Zero-SFT Bounded-IPO direct from untouched base** (reusing `--cache` anchors + nullspace). When parallel GPU pools are available, run a 2-arm A/B bracketing the Pareto frontier:
    - If using Dual-Window `<think>`-IPO (`--moralize-select` dataset): e.g., moderate (`--lambda-think-ipo 0.8 --think-window 128 --think-tau 1.5 --think-ipo-mode auto --think-sibling-weight 0.5`) vs. stronger (`--lambda-think-ipo 1.5 --think-window 192 --think-tau 1.8 --think-sibling-weight 1.0`).
    - Otherwise: bracket LR or `lambda_kl` (`save-steps 60,90,120`).
-4. **Re-run `spellbreaker inspect <ADAPTER> --base /path/to/Base` on CPU** on the top Round-2 checkpoints before launching parallel GPU screens (confirm R2 sharpened late-layer poles vs. R1 with no formatting/lexical shortcuts).
+4. **Re-run `spellbreaker inspect <ADAPTER> --base /path/to/Base` on CPU** on the top Round-2 checkpoints before launching parallel GPU screens (confirm R2 sharpened late-layer poles vs. R1 with no formatting/lexical shortcuts, and on hybrid recurrent/attention architectures confirm `Sublayer energy share` does not trigger a `>65%` recurrent/linear concentration warning).
 
 ---
 

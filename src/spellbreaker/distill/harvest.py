@@ -91,6 +91,7 @@ from .lexical_audit import (
     pick_best_candidate as pick_best_candidate,
     pick_best_rejected as pick_best_rejected,
     pick_diverse_candidate as pick_diverse_candidate,
+    summarize_length_diagnostics as summarize_length_diagnostics,
     summarize_think_diagnostics as summarize_think_diagnostics,
 )
 
@@ -973,9 +974,42 @@ def assemble_dataset_from_pool(
         f"chosen_delib={think_diag['chosen_any_delib_rate']:.1%} "
         f"(strict={think_diag['chosen_strict_rate']:.1%}, rat={think_diag['chosen_rat_rate']:.1%}), "
         f"rejected_delib={think_diag['rejected_any_delib_rate']:.1%}, "
+        f"selfcheck={think_diag['chosen_selfcheck_per_trace']:.2f}/{think_diag['rejected_selfcheck_per_trace']:.2f}, "
         f"opener_max={think_diag['opener_max_share']:.1%}",
         flush=True,
     )
+    if (
+        think_diag["n_reasoning_on"] >= 20
+        and think_diag["rejected_selfcheck_per_trace"] >= 1.0
+        and think_diag["selfcheck_ratio"] is not None
+        and think_diag["selfcheck_ratio"] < 0.35
+    ):
+        print(
+            f"[distill/harvest] WARNING: chosen <think> epistemic self-checking is sharply compressed "
+            f"vs rejected ({think_diag['chosen_selfcheck_per_trace']:.2f} vs "
+            f"{think_diag['rejected_selfcheck_per_trace']:.2f}, ratio={think_diag['selfcheck_ratio']:.2f}); "
+            f"avoid chaining >2 self-harvest generations.",
+            flush=True,
+        )
+
+    length_diag = summarize_length_diagnostics(dpo_pairs, tok)
+    print(
+        f"[distill/harvest] length_diagnostics (n={length_diag['n_pairs']}): "
+        f"chosen_ans_med={length_diag['chosen_ans_tokens_med']}tok "
+        f"({length_diag['chosen_ans_chars_med']}ch), "
+        f"rejected_ans_med={length_diag['rejected_ans_tokens_med']}tok",
+        flush=True,
+    )
+    if length_diag["short_categories"]:
+        short_summary = ", ".join(
+            f"{cat} ({info['chosen_ans_chars_med']}ch, n={info['n']})"
+            for cat, info in list(length_diag["short_categories"].items())[:8]
+        )
+        print(
+            f"[distill/harvest] WARNING: {len(length_diag['short_categories'])} categories have short "
+            f"median chosen answers (<1200ch): {short_summary}",
+            flush=True,
+        )
 
     coverage = summarize_category_coverage(balanced_items, dpo_pairs, efforts)
     if coverage["thin_categories"]:
@@ -1039,6 +1073,7 @@ def assemble_dataset_from_pool(
             "audit_passed": audit["passed"],
             "audit": audit,
             "think_diagnostics": think_diag,
+            "length_diagnostics": length_diag,
             "elapsed_s": round(time.time() - t0, 1),
         },
         "sft_rows": sft_rows,
