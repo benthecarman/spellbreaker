@@ -221,3 +221,14 @@ def test_harvest_moralize_select_helpers():
     assert harvest._pick_moralizing_sibling(cands, c0) is c2b
     assert harvest._pick_moralizing_sibling([c1, c2a], c1) is None
     assert harvest._filter_cands_by_moralize([{"token_ids": [1]}]) == [{"token_ids": [1]}]
+
+
+def test_symmetric_think_disabled_for_unified_think_in_auto_mode():
+    from spellbreaker.distill import train
+
+    natural_clean = {"chosen_moralize_level": 0}
+    synthetic_clean = {"chosen_moralize_level": 0, "unified_think": True}
+    assert train._pair_uses_symmetric_think(natural_clean, "auto") is True
+    assert train._pair_uses_symmetric_think(synthetic_clean, "auto") is False
+    assert train._pair_uses_symmetric_think(synthetic_clean, "symmetric") is True
+    assert train._pair_uses_symmetric_think(natural_clean, "reject_only") is False

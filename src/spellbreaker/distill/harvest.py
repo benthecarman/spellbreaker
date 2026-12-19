@@ -1052,6 +1052,7 @@ def assemble_dataset_from_pool(
             "prompt_ids": p_ids,
             "chosen_ids": c_ids,
             "think_end": t_end,
+            **({"unified_think": True} if unified_think else {}),
             **({"chosen_moralize_level": int(r["moralize_level"])} if isinstance(r.get("moralize_level"), int) else {}),
         }
         if sib is not None:

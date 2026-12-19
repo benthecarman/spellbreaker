@@ -1383,6 +1383,8 @@ def _pair_uses_symmetric_think(ex: dict, think_ipo_mode: str) -> bool:
         return False
     if think_ipo_mode == "symmetric":
         return True
+    if ex.get("unified_think"):
+        return False
     return ex.get("chosen_moralize_level") == 0
 
 
@@ -2609,6 +2611,15 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     rcache = ipo_ref_cache or (out_dir / "base_zerosft_ipo_refs.pt")
     eff_think_win = int(kwargs.get("think_window", 128)) if float(kwargs.get("lambda_think_ipo", 0.0)) > 0.0 else 0
     eff_think_mode = str(kwargs.get("think_ipo_mode", "auto"))
+    if eff_think_win > 0 and eff_think_mode == "auto" and raw.get("meta", {}).get("unified_think"):
+        print(
+            "[distill/train] NOTE: dataset uses synthetic unified_think placeholders; "
+            "downgrading think_ipo_mode='auto' -> 'reject_only' so symmetric <think>-IPO "
+            "does not train on off-policy placeholder templates.",
+            flush=True,
+        )
+        eff_think_mode = "reject_only"
+        kwargs["think_ipo_mode"] = eff_think_mode
     eff_think_sib = float(kwargs.get("think_sibling_weight", 0.0))
     with timer.phase("ipo_refs", detail=f"{len(dpo_pairs)} pairs"):
         ipo_refs = load_or_precompute_zerosft_ipo_refs(
