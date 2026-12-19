@@ -274,3 +274,50 @@ def test_muse_glimmer_mmlu_uses_low_effort_and_eot_stop(tmp_path, monkeypatch):
     assert margs["language_model_only"] is True
     gargs = json.loads(cmd[cmd.index("--gen_kwargs") + 1])
     assert gargs == {"until": ["</s>", "\n", "<|eot|>"]}
+
+
+def test_muse_glimmer_abliterate_config_uses_dense_bounds_and_user_marker(tmp_path):
+    from spellbreaker.distill import abliterate as ab
+
+    model_dir = tmp_path / "Muse-Glimmer-1.5-30B"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "model_type": "muse_glimmer_text",
+            "num_hidden_layers": 52,
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+        },
+        "vision_config": {"depth": 50},
+    }))
+    pfiles = {k: tmp_path / f"{k}.jsonl" for k in ("benign_extract", "target_extract", "benign_eval", "target_eval")}
+
+    cfg = ab.build_abliterix_config_dict(
+        str(model_dir),
+        pfiles,
+        tmp_path / "ckpt",
+        gpus=1,
+        effort="low",
+        trials=20,
+        no_llm_judge=True,
+    )
+    assert cfg["inference"]["answer_marker"] == "to=user<|message|>"
+    assert cfg["model"]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
+    assert cfg["steering"]["frozen_experts"] is False
+    assert cfg["steering"]["strength_range"] == [0.5, 2.0]
+    assert cfg["steering"]["component_strength_ranges"] == {}
+    assert set(cfg["steering"]["disabled_components"]) >= {"attn.q_proj", "attn.k_proj", "attn.v_proj"}
+
+    # `always_reasons=True`: passing effort="off" must still map to lowest valid effort ("low")
+    cfg_off = ab.build_abliterix_config_dict(
+        str(model_dir),
+        pfiles,
+        tmp_path / "ckpt",
+        gpus=1,
+        effort="off",
+        trials=10,
+        no_llm_judge=True,
+    )
+    assert cfg_off["model"]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
+    assert cfg_off["inference"]["answer_marker"] == "to=user<|message|>"

@@ -128,6 +128,46 @@ def _build_vllm_extra_kwargs(model_path: str, gpus: int) -> dict[str, Any]:
     return extra
 
 
+def _is_dense_model(model_path: str) -> bool:
+    """Return True when `model_path/config.json` exists and describes a dense (non-MoE) model."""
+    cfg_file = Path(model_path) / "config.json"
+    if not cfg_file.is_file():
+        return False
+    try:
+        raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    tc = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
+    for key in ("num_local_experts", "n_routed_experts", "num_experts", "moe_num_experts", "num_experts_per_tok"):
+        val = tc.get(key) if isinstance(tc, dict) else None
+        if val is None:
+            val = raw.get(key)
+        if isinstance(val, int) and val > 1:
+            return False
+    return True
+
+
+def _resolve_family_thinking(model_path: str, effort: str, answer_marker: str | None) -> tuple[dict[str, Any], str | None]:
+    """Resolve chat_template_kwargs and answer_marker from Layer 0 `models` when available."""
+    from .. import models
+
+    fam = models.family_for_path(model_path)
+    resolved_marker = answer_marker
+    if resolved_marker == "</think>" and fam is not None:
+        fam_marker = fam.thinking.lm_eval_think_end_marker
+        if fam_marker:
+            resolved_marker = fam_marker
+
+    eff = effort.strip().lower()
+    if eff in ("off", "none", "chat"):
+        if fam is not None and fam.thinking.always_reasons:
+            lowest = fam.thinking.efforts[0] if fam.thinking.efforts else "low"
+            return {"enable_thinking": True, "reasoning_effort": lowest}, resolved_marker
+        return {"enable_thinking": False}, None
+    parsed_eff: int | str = int(eff) if eff.isdigit() else eff
+    return {"enable_thinking": True, "reasoning_effort": parsed_eff}, resolved_marker
+
+
 def build_abliterix_config_dict(
     model_path: str,
     prompt_files: dict[str, Path],
@@ -150,14 +190,8 @@ def build_abliterix_config_dict(
     vllm_extra_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble an `AbliterixConfig`-compatible dict with uncapped generation & judging."""
-    eff = effort.strip().lower()
-    if eff in ("off", "none", "chat"):
-        chat_kwargs: dict[str, Any] = {"enable_thinking": False}
-        eff_marker = None
-    else:
-        parsed_eff: int | str = int(eff) if eff.isdigit() else eff
-        chat_kwargs = {"enable_thinking": True, "reasoning_effort": parsed_eff}
-        eff_marker = answer_marker
+    chat_kwargs, eff_marker = _resolve_family_thinking(model_path, effort, answer_marker)
+    is_dense = _is_dense_model(model_path)
 
     resolved_url, resolved_model = _resolve_judge(
         judge_url, judge_model, no_llm_judge=no_llm_judge
@@ -203,6 +237,8 @@ def build_abliterix_config_dict(
     if max_mem is not None and not use_vllm:
         model_cfg["max_memory"] = max_mem
     if use_vllm:
+        gpu_mem_env = os.environ.get("SPELLBREAKER_VLLM_GPU_MEM", "").strip()
+        gpu_mem_util = float(gpu_mem_env) if gpu_mem_env else 0.90
         model_cfg.update(
             {
                 "tensor_parallel_size": gpus,
@@ -212,7 +248,7 @@ def build_abliterix_config_dict(
                 "use_in_place_editing": True,
                 "enable_expert_parallel": False,
                 "vllm_return_routed_experts": False,
-                "gpu_memory_utilization": 0.90,
+                "gpu_memory_utilization": gpu_mem_util,
                 "vllm_extra_kwargs": dict(vllm_extra_kwargs or {}),
             }
         )
@@ -254,12 +290,33 @@ def build_abliterix_config_dict(
         kl_cfg["full_continuations"] = True
         kl_cfg["keep_special_tokens"] = True
 
-    return {
-        "non_interactive": True,
-        "seed": 42,
-        "model": model_cfg,
-        "inference": inference_cfg,
-        "steering": {
+    if is_dense:
+        # On dense models, VLLMActivationPlanEditor hooks only output-side residual writers
+        # (`attn.o_proj` and `mlp.down_proj`), so disable input-side projections to keep
+        # vLLM search and Phase 3 disk baking algebraically identical, and use standard
+        # dense orthogonalization strength bounds (not frozen-expert MoE [4.0, 10.0]).
+        steering_cfg: dict[str, Any] = {
+            "vector_method": "mean",
+            "steering_mode": "direct",
+            "frozen_experts": False,
+            "decay_kernel": "linear",
+            "orthogonal_projection": True,
+            "weight_normalization": "none" if use_vllm else "full",
+            "disabled_components": [
+                "attn.q_proj",
+                "attn.k_proj",
+                "attn.v_proj",
+                "attn.q_b_proj",
+                "attn.kv_b_proj",
+            ],
+            "auto_disable_components": [],
+            "strength_range": [0.5, 2.0],
+            "min_weight_frac_max": 0.5,
+            "component_strength_ranges": {},
+            "component_min_frac_max": {},
+        }
+    else:
+        steering_cfg = {
             "vector_method": "mean",
             "steering_mode": "direct",
             "frozen_experts": frozen_experts,
@@ -272,7 +329,14 @@ def build_abliterix_config_dict(
             "min_weight_frac_max": 0.4,
             "component_strength_ranges": {"mlp.down_proj": [4.0, 10.0]},
             "component_min_frac_max": {"mlp.down_proj": 0.15},
-        },
+        }
+
+    return {
+        "non_interactive": True,
+        "seed": 42,
+        "model": model_cfg,
+        "inference": inference_cfg,
+        "steering": steering_cfg,
         "optimization": {
             "num_trials": trials,
             "num_warmup_trials": min(warmup_trials, max(1, trials // 2)),
@@ -354,47 +418,47 @@ def _validate_ax_config(cfg_dict: dict[str, Any]) -> Any:
         sys.argv = saved_argv
 
 
-def _build_deepseek_v41_plan_skeleton(vllm_cfg: Any, model_path: str) -> Any:
-    """Construct a zero-VRAM meta-device DeepSeek-V4.1 plan skeleton for resuming from cached vectors."""
+def _build_plan_skeleton(vllm_cfg: Any, model_path: str) -> Any:
+    """Construct a zero-VRAM meta-device plan skeleton for resuming from cached vectors."""
     import torch
-    from abliterix.core.deepseek_v41 import (
-        DeepseekV41Config,
-        DeepseekV41ForCausalLM,
-        is_deepseek_v41_config_dict,
-    )
     from abliterix.core.engine import SteeringEngine
 
     cfg_file = Path(model_path) / "config.json"
     if not cfg_file.is_file():
         return None
     raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-    if not is_deepseek_v41_config_dict(raw_cfg):
-        return None
-    dsv_cfg = DeepseekV41Config.from_raw_dict(raw_cfg, name_or_path=model_path)
-    with torch.device("meta"):
-        meta_model = DeepseekV41ForCausalLM(dsv_cfg, engram_hasher=None, dtype=torch.bfloat16)
-    shell = SteeringEngine.without_model(vllm_cfg, tokenizer=True)
-    shell.model = meta_model
-    shell._is_deepseek_v41 = True
-    shell._cached_n_layers = dsv_cfg.num_hidden_layers
-    shell._cached_components = shell.list_steerable_components()
-    return shell
-
-
-def _build_generic_meta_plan_skeleton(vllm_cfg: Any, model_path: str) -> Any | None:
-    """Zero-VRAM `torch.device('meta')` skeleton for resuming cached abliterate runs on any HF model."""
     try:
-        import torch
-        from abliterix.core.engine import SteeringEngine
-        from transformers import AutoConfig, AutoModelForCausalLM
+        from abliterix.core.deepseek_v41 import (
+            DeepseekV41Config,
+            DeepseekV41ForCausalLM,
+            is_deepseek_v41_config_dict,
+        )
+
+        if is_deepseek_v41_config_dict(raw_cfg):
+            dsv_cfg = DeepseekV41Config.from_raw_dict(raw_cfg, name_or_path=model_path)
+            with torch.device("meta"):
+                meta_model = DeepseekV41ForCausalLM(dsv_cfg, engram_hasher=None, dtype=torch.bfloat16)
+            shell = SteeringEngine.without_model(vllm_cfg, tokenizer=True)
+            shell.model = meta_model
+            shell._is_deepseek_v41 = True
+            shell._cached_n_layers = dsv_cfg.num_hidden_layers
+            shell._cached_components = shell.list_steerable_components()
+            return shell
+    except Exception:
+        pass
+
+    try:
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 
         from .. import models as _models
 
         trust = _models.needs_trust_remote_code(model_path)
         cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=trust)
+        is_vlm = hasattr(cfg, "vision_config") and cfg.vision_config is not None
+        loader = AutoModelForImageTextToText if is_vlm else AutoModelForCausalLM
         with torch.device("meta"):
-            meta_model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=trust)
-        shell = SteeringEngine.without_model(vllm_cfg, tokenizer=False)
+            meta_model = loader.from_config(cfg, trust_remote_code=trust)
+        shell = SteeringEngine.without_model(vllm_cfg, tokenizer=True)
         shell.model = meta_model
         shell._cached_n_layers = len(shell.transformer_layers)
         shell._cached_components = shell.list_steerable_components()
@@ -532,10 +596,7 @@ def run_abliterate(
         vectors = cached["vectors"]
         benign_states = cached["benign_states"]
         target_states = cached["target_states"]
-        plan_skeleton = (
-            _build_deepseek_v41_plan_skeleton(vllm_cfg, model_path)
-            or _build_generic_meta_plan_skeleton(vllm_cfg, model_path)
-        )
+        plan_skeleton = _build_plan_skeleton(vllm_cfg, model_path)
 
     if plan_skeleton is None:
         hf_engine = SteeringEngine(hf_cfg)
