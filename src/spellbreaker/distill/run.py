@@ -455,10 +455,29 @@ def cmd_decouple(args: argparse.Namespace) -> None:
 
 
 def cmd_abliterate(args: argparse.Namespace) -> None:
-    """Build a disposable abliterated Round-1 harvest seed via the bundled abliterix submodule."""
+    """Build a disposable abliterated Round-1 harvest seed via abliterix or native projection."""
     from . import abliterate as ab_mod
 
     work = Path(args.work) if args.work else Path(args.out).with_suffix(".work")
+    if getattr(args, "backend", "abliterix") == "native":
+        lo_s, hi_s = (s.strip() for s in str(args.layer_frac).split(",", 1))
+        ab_mod.run_native_abliterate(
+            args.model,
+            Path(args.out),
+            work,
+            effort=args.effort,
+            n_extract=args.n_extract,
+            strength=float(args.strength),
+            layer_frac=(float(lo_s), float(hi_s)),
+            direction_mode=str(args.direction_mode),
+            subspace_rank=int(args.subspace_rank),
+            biproject=not bool(args.no_biproject),
+            norm_preserve=bool(args.norm_preserve),
+            link_untouched=not args.copy_untouched,
+            bake_source=args.bake_source,
+            overwrite=args.overwrite,
+        )
+        return
     ab_mod.run_abliterate(
         args.model,
         Path(args.out),
@@ -876,6 +895,15 @@ def add_agent_parsers(commands) -> None:
     ab.add_argument("--max-kl", type=float, default=1.5, help="max KL divergence when choosing best seed trial")
     ab.add_argument("--copy-untouched", action="store_true", help="copy untouched shards instead of hardlinking")
     ab.add_argument("--bake-source", help="optional decoupled checkpoint directory with identical weights for faster Phase 3 baking")
+    ab.add_argument("--backend", choices=("abliterix", "native"), default="abliterix",
+                    help="abliteration engine: 'abliterix' (Optuna search) or 'native' (biprojected residual orthogonalization)")
+    ab.add_argument("--strength", type=float, default=1.0, help="native backend orthogonalization strength (default 1.0)")
+    ab.add_argument("--layer-frac", default="0.20,0.90", help="native backend layer fraction range 'lo,hi' (default 0.20,0.90)")
+    ab.add_argument("--direction-mode", choices=("peak", "per_layer"), default="peak",
+                    help="native backend direction selection (default peak)")
+    ab.add_argument("--subspace-rank", type=int, default=1, help="native backend orthogonal subspace rank (default 1)")
+    ab.add_argument("--no-biproject", action="store_true", help="native backend: skip harmless-mean biprojection")
+    ab.add_argument("--norm-preserve", action="store_true", help="native backend: preserve column norms after projection")
     ab.add_argument("--overwrite", action="store_true", help="overwrite existing output and Optuna checkpoint")
     ab.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml (overrides SPELLBREAKER_CONFIG)")
 

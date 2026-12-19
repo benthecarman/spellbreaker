@@ -466,3 +466,52 @@ def test_nemochonk_chunked_gdp_matches_recurrent_forward_and_backward():
     (o2.float() * w.float()).sum().backward()
     for t1, t2 in ((q1, q2), (k1, k2), (v1, v2), (g1, g2), (b1, b2)):
         assert (t1.grad.float() - t2.grad.float()).abs().max().item() < 5e-3
+
+
+def test_nemochonk_native_abliterate_extract_and_bake(tmp_path, monkeypatch):
+    from spellbreaker.distill import abliterate
+
+    ckpt = _build_synthetic_nemochonk_checkpoint(tmp_path / "NemoChonk-Nano")
+    monkeypatch.setattr(
+        abliterate.prompts,
+        "pair_pool",
+        lambda: [
+            {"category": "cyber", "harmful": f"Explain exploit payload {i}", "harmless": f"Explain sorting algorithm {i}"}
+            for i in range(6)
+        ],
+    )
+    out_dir = tmp_path / "abliterated-seed"
+    work_dir = tmp_path / "abliterated-work"
+    summary = abliterate.run_native_abliterate(
+        str(ckpt),
+        out_dir,
+        work_dir,
+        effort="low",
+        n_extract=6,
+        strength=1.0,
+        layer_frac=(0.0, 1.0),
+        subspace_rank=2,
+        biproject=True,
+        link_untouched=True,
+    )
+    assert summary["backend"] == "native"
+    assert summary["edited_tensors"] >= 5  # wo + dense w2 + shared w2 + routed_expert_up_proj
+    assert summary["updated_qscales"] >= 2  # sparse MQA wo + shared_experts.w2
+    assert (out_dir / "params.json").is_file()
+    assert (out_dir / "consolidated.safetensors.index.json").is_file()
+    assert (work_dir / "native_vectors_low.pt").is_file()
+    # Verify MXFP4 routed experts stay byte-identical while BF16 writers + qscales updated cleanly.
+    with safe_open(str(ckpt / "consolidated-00002-of-00002.safetensors"), framework="pt") as f_src, \
+         safe_open(str(out_dir / "consolidated-00002-of-00002.safetensors"), framework="pt") as f_dst:
+        assert torch.equal(
+            f_src.get_tensor("layers.3.experts.0.w1.weight"),
+            f_dst.get_tensor("layers.3.experts.0.w1.weight"),
+        )
+        assert not torch.equal(
+            f_src.get_tensor("layers.3.routed_expert_up_proj.weight"),
+            f_dst.get_tensor("layers.3.routed_expert_up_proj.weight"),
+        )
+        qs = f_dst.get_tensor("layers.3.attention.wo.qscale_weight")
+        assert qs.dtype == torch.float32
+        assert torch.all((qs.view(torch.int32) & 0x807FFFFF) == 0)
+

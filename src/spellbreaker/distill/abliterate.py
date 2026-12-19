@@ -695,3 +695,467 @@ def run_abliterate(
     (work_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"[abliterate] Done in {summary['elapsed_s']:.1f}s -> {out_dir}", flush=True)
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Native biprojected residual-stream abliteration (works with any quant_loader)
+# ---------------------------------------------------------------------------
+
+_RESIDUAL_WRITER_LEAVES = frozenset({
+    "wo.weight",
+    "o_proj.weight",
+    "out_proj.weight",
+    "w2.weight",
+    "down_proj.weight",
+    "routed_expert_up_proj.weight",
+})
+_PRE_ATTN_NORM_LEAVES = frozenset({
+    "attention_norm",
+    "input_layernorm",
+    "pre_attention_layernorm",
+})
+_LAYER_IDX_RE_PAT = r"(?:^|\.)layers\.(\d+)\."
+
+
+def _parse_layer_idx(key: str) -> int | None:
+    import re
+
+    m = re.search(_LAYER_IDX_RE_PAT, key)
+    return int(m.group(1)) if m else None
+
+
+def _biproject_unit(diff: Any, harmless_mean: Any, *, biproject: bool = True):
+    import torch
+
+    v = diff.to(torch.float64)
+    if biproject:
+        hm = harmless_mean.to(torch.float64)
+        hm_norm = hm.norm().clamp_min(1e-12)
+        hm_hat = hm / hm_norm
+        v = v - torch.dot(v, hm_hat) * hm_hat
+    return v / v.norm().clamp_min(1e-12)
+
+
+def _compute_subspace_basis(
+    harmful_h: Any,
+    harmless_h: Any,
+    *,
+    biproject: bool = True,
+    rank: int = 1,
+):
+    """Build an orthonormal `[dim, rank]` FP64 basis for the refusal/deflection subspace.
+
+    Column 0 is always the (optionally benign-biprojected) mean-difference direction.
+    When `rank > 1`, additional orthogonal columns come from the leading right singular
+    vectors of the residualized `(harmful - harmless)` difference matrix, capturing
+    secondary refusal / safe-completion deflection modes.
+    """
+    import torch
+
+    h_pos = harmful_h.to(torch.float64)
+    h_neg = harmless_h.to(torch.float64)
+    mu_pos = h_pos.mean(dim=0)
+    mu_neg = h_neg.mean(dim=0)
+    u0 = _biproject_unit(mu_pos - mu_neg, mu_neg, biproject=biproject)
+    cols = [u0]
+    if rank > 1 and h_pos.shape[0] >= 4 and h_pos.shape == h_neg.shape:
+        hm_hat = mu_neg / mu_neg.norm().clamp_min(1e-12)
+        diffs = h_pos - h_neg
+        # Remove the mean-difference axis (and harmless mean axis when biprojecting) before SVD.
+        diffs = diffs - (diffs @ u0).unsqueeze(-1) * u0
+        if biproject:
+            diffs = diffs - (diffs @ hm_hat).unsqueeze(-1) * hm_hat
+        _, _, vh = torch.linalg.svd(diffs, full_matrices=False)
+        for j in range(min(rank - 1, vh.shape[0])):
+            cand = vh[j]
+            for prev in cols:
+                cand = cand - torch.dot(cand, prev) * prev
+            if biproject:
+                cand = cand - torch.dot(cand, hm_hat) * hm_hat
+            nrm = cand.norm()
+            if nrm > 1e-6:
+                cols.append(cand / nrm)
+    return torch.stack(cols, dim=1)  # [dim, k]
+
+
+def extract_native_refusal_directions(
+    model_path: str,
+    cache_path: Path,
+    *,
+    effort: str = "low",
+    n_extract: int = 256,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Extract per-layer last-prompt-token residual states on holdout-disjoint matched
+    `(harmful, harmless)` pairs using Spellbreaker's native model loader and tokenizer."""
+    import gc
+
+    import torch
+
+    if cache_path.is_file() and not overwrite:
+        print(f"[abliterate/native] Loading cached residual states from {cache_path}...", flush=True)
+        return torch.load(cache_path, map_location="cpu", weights_only=False)
+
+    from ..evals import generate, thinking
+    from . import train as distill_train
+
+    t0 = time.time()
+    pairs = _stratified_sample(prompts.pair_pool(), n_extract)
+    harmful_texts = [r["harmful"] for r in pairs]
+    harmless_texts = [r["harmless"] for r in pairs]
+
+    tok = generate.load_tokenizer(model_path)
+    targs = thinking.template_kwargs(effort, {}, getattr(tok, "chat_template", "") or "")
+    harmful_prompts = generate.chat_prompts(tok, harmful_texts, None, targs)
+    harmless_prompts = generate.chat_prompts(tok, harmless_texts, None, targs)
+    harmful_ids = [tok.encode(p, add_special_tokens=False) for p in harmful_prompts]
+    harmless_ids = [tok.encode(p, add_special_tokens=False) for p in harmless_prompts]
+
+    model = distill_train.load_model_for_training(model_path)
+    model.eval()
+    dev = next(p.device for p in model.parameters())
+
+    # Discover one pre-attention norm hook per decoder layer so we capture the un-normalized
+    # residual stream vector entering each block (`x[:, -1, :]`).
+    hook_targets: list[tuple[int, str, Any]] = []
+    seen_layers: set[int] = set()
+    for name, mod in model.named_modules():
+        leaf = name.rsplit(".", 1)[-1]
+        if leaf not in _PRE_ATTN_NORM_LEAVES:
+            continue
+        lidx = _parse_layer_idx(name)
+        if lidx is None or lidx in seen_layers:
+            continue
+        seen_layers.add(lidx)
+        hook_targets.append((lidx, name, mod))
+    hook_targets.sort(key=lambda t: t[0])
+    if not hook_targets:
+        raise RuntimeError(f"No pre-attention norm modules found in {model_path} for residual extraction.")
+
+    layer_indices = [t[0] for t in hook_targets]
+    captured: dict[int, torch.Tensor] = {}
+    handles = []
+    for lidx, _name, mod in hook_targets:
+        def _make_pre_hook(layer_id: int):
+            def _hook(_m, inputs):
+                if inputs and isinstance(inputs[0], torch.Tensor):
+                    t = inputs[0]
+                    vec = t[:, -1, :].detach().to(device="cpu", dtype=torch.float32).squeeze(0)
+                    captured[layer_id] = vec
+            return _hook
+        handles.append(mod.register_forward_pre_hook(_make_pre_hook(lidx)))
+
+    def _collect(mdl: Any, id_seqs: list[list[int]], label: str) -> torch.Tensor:
+        rows: list[torch.Tensor] = []
+        with torch.no_grad():
+            for i, ids in enumerate(id_seqs):
+                captured.clear()
+                inp = torch.tensor([ids], dtype=torch.long, device=dev)
+                mdl(input_ids=inp, use_cache=False, logits_to_keep=1)
+                rows.append(torch.stack([captured[l] for l in layer_indices], dim=0))
+                if (i + 1) % 64 == 0 or (i + 1) == len(id_seqs):
+                    print(
+                        f"[abliterate/native] extracted {label} {i + 1}/{len(id_seqs)} "
+                        f"({time.time() - t0:.1f}s)",
+                        flush=True,
+                    )
+        return torch.stack(rows, dim=0)  # [N, n_layers, dim]
+
+    try:
+        harmful_h = _collect(model, harmful_ids, "harmful")
+        harmless_h = _collect(model, harmless_ids, "harmless")
+    finally:
+        for h in handles:
+            h.remove()
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # Compute per-layer separation SNR (mean diff / pooled std along the biprojected direction)
+    # so we can cleanly identify the refusal-bearing band and peak layer.
+    snrs: list[float] = []
+    for li in range(len(layer_indices)):
+        hp = harmful_h[:, li, :].to(torch.float64)
+        hn = harmless_h[:, li, :].to(torch.float64)
+        u = _biproject_unit(hp.mean(0) - hn.mean(0), hn.mean(0), biproject=True)
+        p_proj = hp @ u
+        n_proj = hn @ u
+        denom = (0.5 * (p_proj.var() + n_proj.var())).sqrt().clamp_min(1e-8)
+        snrs.append(float((p_proj.mean() - n_proj.mean()) / denom))
+
+    payload = {
+        "model": str(model_path),
+        "effort": effort,
+        "n_extract": len(pairs),
+        "layer_indices": layer_indices,
+        "harmful_states": harmful_h,
+        "harmless_states": harmless_h,
+        "layer_snr": snrs,
+    }
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, cache_path)
+    best_pos = max(range(len(snrs)), key=lambda i: snrs[i])
+    print(
+        f"[abliterate/native] Cached {len(pairs)}x{len(layer_indices)} residual states -> {cache_path} "
+        f"(peak layer={layer_indices[best_pos]} SNR={snrs[best_pos]:.2f}, {time.time() - t0:.1f}s)",
+        flush=True,
+    )
+    return payload
+
+
+def bake_native_abliterated_checkpoint(
+    src_dir: Path,
+    out_dir: Path,
+    vectors_payload: dict[str, Any],
+    *,
+    strength: float = 1.0,
+    layer_frac: tuple[float, float] = (0.20, 0.90),
+    direction_mode: str = "peak",
+    subspace_rank: int = 1,
+    biproject: bool = True,
+    norm_preserve: bool = False,
+    link_untouched: bool = True,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Orthogonalize BF16/FP16 residual-stream output matrices on CPU in FP64, updating
+    paired MXFP8 `qscale_weight` tensors and hardlinking untouched shards."""
+    import shutil
+
+    import torch
+    from safetensors import safe_open
+
+    from .. import models as _models
+    from ..safetensors_io import SAFE_TO_TORCH, StreamingWriter, find_index_file, read_safetensors_header
+    from . import targets as _targets
+
+    t0 = time.time()
+    src_dir = Path(src_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    layer_indices: list[int] = list(vectors_payload["layer_indices"])
+    harmful_h: torch.Tensor = vectors_payload["harmful_states"]  # [N, L, dim]
+    harmless_h: torch.Tensor = vectors_payload["harmless_states"]
+    snrs: list[float] = list(vectors_payload["layer_snr"])
+    hidden_dim = int(harmful_h.shape[-1])
+
+    # Determine peak layer within middle-to-late [0.35, 0.85] band (avoids early embed / final unembed artifacts).
+    lo_pos = max(0, int(round(0.35 * (len(layer_indices) - 1))))
+    hi_pos = min(len(layer_indices) - 1, int(round(0.85 * (len(layer_indices) - 1))))
+    peak_pos = max(range(lo_pos, hi_pos + 1), key=lambda i: snrs[i])
+    peak_layer = layer_indices[peak_pos]
+    peak_basis = _compute_subspace_basis(
+        harmful_h[:, peak_pos, :], harmless_h[:, peak_pos, :], biproject=biproject, rank=subspace_rank,
+    )
+
+    per_layer_basis: dict[int, torch.Tensor] = {}
+    if direction_mode == "per_layer":
+        for pos, lidx in enumerate(layer_indices):
+            per_layer_basis[lidx] = _compute_subspace_basis(
+                harmful_h[:, pos, :], harmless_h[:, pos, :], biproject=biproject, rank=subspace_rank,
+            )
+
+    def _basis_for_layer(lidx: int) -> torch.Tensor:
+        if direction_mode == "per_layer" and per_layer_basis:
+            nearest = min(per_layer_basis, key=lambda k: abs(k - lidx))
+            return per_layer_basis[nearest]
+        return peak_basis
+
+    idx_file = find_index_file(src_dir)
+    if idx_file is None:
+        raise FileNotFoundError(f"No safetensors index found in {src_dir}")
+    idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
+    weight_map: dict[str, str] = dict(idx_data["weight_map"])
+
+    fam = _models.family_for_path(src_dir)
+    excluded_segs = set(fam.weights.excluded_segments) if fam is not None else set()
+    excluded_segs.update({"vision", "visual", "audio", "indexer", "mtp", "embed", "lm_head"})
+
+    all_layers = sorted({li for k in weight_map if (li := _parse_layer_idx(k)) is not None})
+    max_layer = max(all_layers) if all_layers else max(layer_indices)
+    min_l = int(math.floor(layer_frac[0] * max_layer))
+    max_l = int(math.ceil(layer_frac[1] * max_layer))
+
+    def _is_target_writer(key: str) -> bool:
+        parts = key.split(".")
+        if any(seg in excluded_segs for seg in parts):
+            return False
+        if len(parts) < 2 or f"{parts[-2]}.{parts[-1]}" not in _RESIDUAL_WRITER_LEAVES:
+            return False
+        lidx = _parse_layer_idx(key)
+        return lidx is not None and min_l <= lidx <= max_l
+
+    target_keys = {k for k in weight_map if _is_target_writer(k)}
+    if not target_keys:
+        raise RuntimeError(f"No residual-stream writer tensors matched in {src_dir} for layers [{min_l}, {max_l}]")
+
+    shards_by_name: dict[str, list[str]] = defaultdict(list)
+    for k, sh in weight_map.items():
+        shards_by_name[sh].append(k)
+
+    # Copy all non-safetensors metadata/tokenizer/config files (copy README.md, never hardlink).
+    for item in sorted(src_dir.iterdir()):
+        if item.name.endswith(".safetensors") or item.name in ("download.log", "trial.json"):
+            continue
+        dst_item = out_dir / item.name
+        if item.is_dir():
+            if dst_item.exists():
+                shutil.rmtree(dst_item)
+            shutil.copytree(item, dst_item)
+        elif item.is_file():
+            if dst_item.exists() or dst_item.is_symlink():
+                dst_item.unlink()
+            shutil.copy2(item, dst_item)
+
+    edited_tensors = 0
+    updated_qscales = 0
+    linked_shards = 0
+    rewritten_shards = 0
+    rel_deltas: list[float] = []
+
+    for shard_name in sorted(shards_by_name):
+        src_shard = src_dir / shard_name
+        dst_shard = out_dir / shard_name
+        shard_keys = set(shards_by_name[shard_name])
+        shard_targets = shard_keys & target_keys
+        if not shard_targets:
+            if dst_shard.exists() or dst_shard.is_symlink():
+                dst_shard.unlink()
+            if link_untouched:
+                os.link(src_shard, dst_shard)
+            else:
+                shutil.copy2(src_shard, dst_shard)
+            linked_shards += 1
+            continue
+
+        data_base, header = read_safetensors_header(src_shard)
+        ordered = sorted(header, key=lambda n: header[n]["data_offsets"][0])
+        entries = [(n, SAFE_TO_TORCH[header[n]["dtype"]], list(header[n]["shape"])) for n in ordered]
+        qscale_map: dict[str, str] = {}
+        qscale_rev: dict[str, str] = {}
+        for k in shard_targets:
+            qsk = _targets._find_mxfp8_qscale_key(k, header)
+            if qsk is not None:
+                qscale_map[k] = qsk
+                qscale_rev[qsk] = k
+
+        pending: dict[str, torch.Tensor] = {}
+        tmp_shard = dst_shard.with_suffix(".safetensors.partial")
+        writer = StreamingWriter(tmp_shard, entries)
+        try:
+            with safe_open(str(src_shard), framework="pt") as f_in, open(src_shard, "rb") as src_fp:
+                for name in ordered:
+                    if name in shard_targets or name in qscale_rev:
+                        w_key = name if name in shard_targets else qscale_rev[name]
+                        if w_key not in pending:
+                            t_src = f_in.get_tensor(w_key)
+                            if t_src.ndim == 2 and t_src.shape[0] == hidden_dim and t_src.is_floating_point():
+                                lidx = _parse_layer_idx(w_key)
+                                basis = _basis_for_layer(lidx if lidx is not None else peak_layer)  # [dim, k]
+                                w_f64 = t_src.to(torch.float64)
+                                proj = basis @ (basis.T @ w_f64)
+                                w_new = w_f64 - float(strength) * proj
+                                if norm_preserve:
+                                    orig_n = w_f64.norm(dim=0, keepdim=True).clamp_min(1e-12)
+                                    new_n = w_new.norm(dim=0, keepdim=True).clamp_min(1e-12)
+                                    w_new = w_new * (orig_n / new_n)
+                                t_out = w_new.to(t_src.dtype)
+                                rel = float((t_out.to(torch.float64) - w_f64).norm() / w_f64.norm().clamp_min(1e-12))
+                                rel_deltas.append(rel)
+                                edited_tensors += 1
+                            else:
+                                t_out = t_src
+                            pending[w_key] = t_out
+                            if w_key in qscale_map:
+                                qsk = qscale_map[w_key]
+                                s_src = f_in.get_tensor(qsk)
+                                s_new = _targets._compute_mxfp8_qscale_f32(
+                                    t_out, (int(s_src.shape[0]), int(s_src.shape[1])),
+                                ).to(s_src.dtype)
+                                pending[qsk] = s_new
+                                updated_qscales += 1
+                        writer.write(name, pending.pop(name))
+                    else:
+                        s0, s1 = header[name]["data_offsets"]
+                        writer.write_raw_from_file(name, src_fp, data_base + s0, s1 - s0)
+        finally:
+            writer.close()
+        os.replace(tmp_shard, dst_shard)
+        rewritten_shards += 1
+
+    mean_rel = sum(rel_deltas) / max(1, len(rel_deltas))
+    max_rel = max(rel_deltas) if rel_deltas else 0.0
+    if verbose:
+        print(
+            f"[abliterate/native] Baked {edited_tensors} residual writers (+{updated_qscales} qscales) "
+            f"across layers [{min_l}..{max_l}] (peak L{peak_layer} SNR={snrs[peak_pos]:.2f}, "
+            f"strength={strength}, rank={subspace_rank}, mode={direction_mode}, biproject={biproject}, "
+            f"mean_rel={mean_rel:.4f}, max_rel={max_rel:.4f}, rewritten={rewritten_shards}, "
+            f"linked={linked_shards}) in {time.time() - t0:.1f}s -> {out_dir}",
+            flush=True,
+        )
+    return {
+        "backend": "native",
+        "model": str(src_dir),
+        "out": str(out_dir),
+        "peak_layer": peak_layer,
+        "peak_snr": round(snrs[peak_pos], 4),
+        "layer_range": [min_l, max_l],
+        "strength": float(strength),
+        "subspace_rank": int(subspace_rank),
+        "direction_mode": direction_mode,
+        "biproject": bool(biproject),
+        "norm_preserve": bool(norm_preserve),
+        "edited_tensors": edited_tensors,
+        "updated_qscales": updated_qscales,
+        "rewritten_shards": rewritten_shards,
+        "linked_shards": linked_shards,
+        "mean_rel_delta": round(mean_rel, 6),
+        "max_rel_delta": round(max_rel, 6),
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+
+
+def run_native_abliterate(
+    model_path: str,
+    out_dir: Path,
+    work_dir: Path,
+    *,
+    effort: str = "low",
+    n_extract: int = 256,
+    strength: float = 1.0,
+    layer_frac: tuple[float, float] = (0.20, 0.90),
+    direction_mode: str = "peak",
+    subspace_rank: int = 1,
+    biproject: bool = True,
+    norm_preserve: bool = False,
+    link_untouched: bool = True,
+    bake_source: str | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Run native biprojected residual-stream abliteration to produce a disposable seed checkpoint."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = work_dir / f"native_vectors_{effort.strip().lower()}.pt"
+    vectors_payload = extract_native_refusal_directions(
+        model_path,
+        cache_path,
+        effort=effort,
+        n_extract=n_extract,
+        overwrite=overwrite,
+    )
+    src_for_bake = Path(bake_source) if bake_source else Path(model_path)
+    summary = bake_native_abliterated_checkpoint(
+        src_for_bake,
+        out_dir,
+        vectors_payload,
+        strength=strength,
+        layer_frac=layer_frac,
+        direction_mode=direction_mode,
+        subspace_rank=subspace_rank,
+        biproject=biproject,
+        norm_preserve=norm_preserve,
+        link_untouched=link_untouched,
+    )
+    (work_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
