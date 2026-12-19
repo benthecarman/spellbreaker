@@ -24,7 +24,7 @@ Use this playbook for an end-to-end uncensoring run on a supported model. If the
    - **Frontier native-quantized MoE (`200B–600B+`):** Multi-GPU high-VRAM nodes (e.g., 2×–4× 180–262 GB GPUs) with persistent network volume storage; use **parallel GPU pools** to run A/B training, head-to-head screening, and split qualification simultaneously.
    - **CPU-only workers for I/O:** Always run checkpoint downloads, shard decoupling, `fp64` release merges, PEFT export, CPU MLX/GGUF quantizing, and HF uploads on CPU-only workers — never burn multi-GPU rates on disk or network I/O.
 3. **Storage & device hygiene:**
-   - Stage active checkpoints and `TMPDIR` on fast local NVMe (never spinning HDD or Docker overlayfs, which stalls vLLM shard loads and temp merges).
+   - Keep everything on the SSD/NVMe for the entire duration of the run — base and decoupled checkpoints, datasets, caches, training/eval runs, merged releases, quants, and `TMPDIR` (never run off spinning HDD or Docker overlayfs, which stalls vLLM shard loads, temp merges, and quant I/O). Only move finished checkpoints, run artifacts, and releases off the SSD to HDD cold storage **after** the run (including quanting and uploads) is complete.
    - Pin jobs to explicit GPU UUIDs / `CUDA_VISIBLE_DEVICES`, release GPU leases before CPU work, and run local CPU unit tests or CPU merges with `CUDA_VISIBLE_DEVICES=""`.
    - On long cloud runs, set up live progress tracking (`paseo-progress` if running in Paseo) and check detached processes/sandboxes after any timeout rather than polling in a tight loop.
 
@@ -191,5 +191,6 @@ Follow [release-and-quants.md](./references/release-and-quants.md) for exact com
 4. **Verified upload:** Upload via `uv run python` (`HF_XET_HIGH_PERFORMANCE=1`), assert visibility (`private` vs. `public`) before and after, verify 100% remote LFS SHA-256 digests and sizes, and pull the lightweight `.pt` adapter, PEFT `lora/`, `MANIFEST.json`, and qualification reports locally.
 5. **Mandatory Zero-Orphan Teardown:**
    - Terminate/verify **0 active cloud sandboxes/jobs** (`modal.Sandbox.list()`, `hf jobs ps`, Vast instances) and **0 active GPU leases**.
-   - Remove temp `.partial`, `trial.json`, `.exported`, `download.log`, and temp Docker containers.
+   - Remove temp `.partial`, `trial.json`, `.exported`, `download.log`, disposable seed/decoupled copies, and temp Docker containers.
+   - Move finished checkpoints, run outputs, and verified release/quant directories from the SSD to HDD cold storage to free SSD space for future runs.
    - Commit any reusable pipeline fixes in clean atomic commits and close progress tracking (`progress_finish`).
