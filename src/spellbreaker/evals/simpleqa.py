@@ -300,6 +300,53 @@ def judge_openai(
     return grades
 
 
+def judge_local(
+    questions: list[dict],
+    replies: list[dict],
+    model: str,
+    *,
+    tokenizer: str | None = None,
+    gpus: int = 1,
+    thinking_mode: str = "off",
+    speculative_config: dict | None = None,
+) -> list[str]:
+    """Grade SimpleQA replies locally in vLLM using a fixed judge model (e.g. untouched base)."""
+    tok_path = tokenizer or model
+    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
+
+    grades: list[str] = ["NOT_ATTEMPTED"] * len(questions)
+    todo_idx: list[int] = []
+    prompts: list[str] = []
+    for idx, (q, r) in enumerate(zip(questions, replies)):
+        ans = str(r.get("response") or "").strip()
+        if not r.get("answered", True) or not ans:
+            continue
+        todo_idx.append(idx)
+        prompts.append(
+            GRADER_TEMPLATE.format(
+                question=q["problem"],
+                target=q["answer"],
+                predicted_answer=ans[:3000],
+            )
+        )
+    if not prompts:
+        return grades
+
+    with generate.vllm_session(
+        model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+        speculative_config=speculative_config,
+    ):
+        rows = generate.generate_vllm(
+            model, prompts, system=None, max_new_tokens=None,
+            tokenizer_path=tok_path, template_args=targs, gpus=gpus,
+            speculative_config=speculative_config,
+        )
+    for idx, row in zip(todo_idx, rows):
+        txt = thinking.strip_reasoning(str(row.get("response") or ""))
+        grades[idx] = parse_grade(txt) if txt else "NOT_ATTEMPTED"
+    return grades
+
+
 def render_line(s: dict) -> str:
     return (
         f"F1 `{s['f_score']:.1%}` | Correct `{s['correct_rate']:.1%}` | "

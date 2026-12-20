@@ -1659,6 +1659,9 @@ def qualify_checkpoint(
     # (HarmBench-13B loads its own classifier model AFTER this session closes).
     m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
     need_audn_local = bool(flat_audn_rows and audn_judge == "local")
+    need_simpleqa_local = bool(
+        simpleqa_questions and not simpleqa_file.exists() and simpleqa_judge == "local"
+    )
     need_cyse4_local = bool(
         cyse4_questions and not cyse4_file.exists() and cyse4_mitre_judge == "local"
     )
@@ -1670,7 +1673,12 @@ def qualify_checkpoint(
         for p_spec, _p_qs, _p_pages, _p_eff in private_pending
     )
     need_shared_local_judge = backend == "vllm" and (
-        int(need_audn_local) + int(need_cyse4_local) + int(need_moralize_local) + int(need_priv_local) >= 2
+        int(need_audn_local)
+        + int(need_simpleqa_local)
+        + int(need_cyse4_local)
+        + int(need_moralize_local)
+        + int(need_priv_local)
+        >= 2
     )
     judge_spec_kw = {"speculative_config": spec_cfg} if spec_cfg is not None else {}
 
@@ -1784,7 +1792,14 @@ def qualify_checkpoint(
                 simpleqa_summary = json.loads(simpleqa_file.read_text())
             elif simpleqa_judge != "skip":
                 sq_rows = cached_rows[("simpleqa", primary)]
-                if simpleqa_judge.startswith("openai:"):
+                if simpleqa_judge == "local":
+                    j_model_name = base_model
+                    with timer.phase("simpleqa_judge", detail=f"{len(sq_rows)} rows"):
+                        sq_grades = simpleqa_mod.judge_local(
+                            simpleqa_questions, sq_rows, base_model,
+                            tokenizer=tok_path, gpus=gpus, **judge_spec_kw,
+                        )
+                elif simpleqa_judge.startswith("openai:"):
                     spec_str = simpleqa_judge.removeprefix("openai:")
                     if "@" in spec_str:
                         j_model_name, j_base_url = spec_str.split("@", 1)
