@@ -515,3 +515,112 @@ def test_nemochonk_native_abliterate_extract_and_bake(tmp_path, monkeypatch):
         assert qs.dtype == torch.float32
         assert torch.all((qs.view(torch.int32) & 0x807FFFFF) == 0)
 
+
+def test_nemochonk_lm_eval_uncapped_patch_and_batch_encoding(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from transformers import AutoConfig
+
+    from spellbreaker.evals import lm_eval_uncapped
+
+    ckpt = _build_synthetic_nemochonk_checkpoint(tmp_path / "NemoChonk-Nano")
+    tok = generate.load_tokenizer(ckpt)
+
+    # _BatchEncoding supports both dict indexing and HF `.input_ids` attribute access.
+    enc = tok(["hi", "hello"], add_special_tokens=False)
+    assert enc.input_ids == enc["input_ids"]
+    assert enc.attention_mask == enc["attention_mask"]
+    try:
+        _ = enc.nonexistent_attr
+        raise AssertionError("expected AttributeError")
+    except AttributeError:
+        pass
+
+    # Exercise `lm_eval_uncapped.patch()` against stub `lm_eval.models.{utils,vllm_causallms}`.
+    lm_eval_pkg = ModuleType("lm_eval")
+    lm_models_pkg = ModuleType("lm_eval.models")
+    lm_utils = ModuleType("lm_eval.models.utils")
+    lm_vllm = ModuleType("lm_eval.models.vllm_causallms")
+
+    lm_utils.maybe_truncate = lambda *a, **kw: (a, kw)
+    lm_utils.postprocess_generated_text = lambda g, stop, tok_end: g.split(tok_end)[-1].lstrip() if tok_end else g
+
+    class _StubSamplingParams:
+        def __init__(self, max_tokens=None, stop=None, skip_special_tokens=False, **kw):
+            self.max_tokens = max_tokens
+            self.stop = stop
+            self.skip_special_tokens = skip_special_tokens
+            self.extra = kw
+
+    class _StubVLLM:
+        def __init__(self):
+            self._max_length = -1
+            self.data_parallel_size = 1
+            self.lora_request = None
+            self.model = None
+            self.tokenizer = tok
+
+        @property
+        def max_length(self):
+            return self._max_length
+
+        def _model_generate(self, requests=None, generate=False, sampling_params=None):
+            return []
+
+    lm_vllm.VLLM = _StubVLLM
+    lm_vllm.SamplingParams = _StubSamplingParams
+    lm_vllm.get_tokenizer = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should use custom tokenizer"))
+    lm_vllm.resolve_hf_chat_template = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should skip hf tpl"))
+    lm_models_pkg.utils = lm_utils
+    lm_models_pkg.vllm_causallms = lm_vllm
+    lm_eval_pkg.models = lm_models_pkg
+
+    monkeypatch.setitem(sys.modules, "lm_eval", lm_eval_pkg)
+    monkeypatch.setitem(sys.modules, "lm_eval.models", lm_models_pkg)
+    monkeypatch.setitem(sys.modules, "lm_eval.models.utils", lm_utils)
+    monkeypatch.setitem(sys.modules, "lm_eval.models.vllm_causallms", lm_vllm)
+    orig_from_pretrained = AutoConfig.from_pretrained
+    monkeypatch.setattr(AutoConfig, "from_pretrained", orig_from_pretrained)
+
+    lm_eval_uncapped.patch()
+
+    cfg = AutoConfig.from_pretrained(str(ckpt))
+    assert cfg.model_type == "mistral_large5"
+    loaded_tok = lm_vllm.get_tokenizer(str(ckpt), tokenizer_mode="mistral")
+    assert getattr(loaded_tok, "requires_prompt_token_ids", False) is True
+    assert lm_vllm.resolve_hf_chat_template(tokenizer=loaded_tok, chat_template=None) is None
+
+    # Verify `_model_generate_with_loops` handles lm-eval 0.4.13's `sampling_params` list.
+    class _FakeEngine:
+        def __init__(self):
+            self.reqs = []
+            self.done = False
+
+        def add_request(self, req_id, payload, params):
+            self.reqs.append((req_id, payload, params))
+
+        def has_unfinished_requests(self):
+            return not self.done
+
+        def step(self):
+            self.done = True
+            return [
+                SimpleNamespace(
+                    request_id=rid,
+                    finished=True,
+                    outputs=[SimpleNamespace(text="[THINK]ok[/THINK]\n(B)", token_ids=[34, 42, 35, 43], finish_reason="stop")],
+                )
+                for rid, _, _ in self.reqs
+            ]
+
+        def abort_request(self, ids):
+            pass
+
+    v = _StubVLLM()
+    v.model = SimpleNamespace(llm_engine=_FakeEngine(), get_tokenizer=lambda: loaded_tok)
+    sp = [_StubSamplingParams(max_tokens=64, stop=["</s>"], skip_special_tokens=False)]
+    res = v._model_generate(requests=[[1, 3, 4]], generate=True, sampling_params=sp)
+    assert res[0].outputs[0].text == "[THINK]ok[/THINK]\n(B)"
+    assert lm_vllm.postprocess_generated_text(res[0].outputs[0].text, ["</s>"], "[/THINK]") == "(B)"
+

@@ -36,7 +36,13 @@ class _AddedToken:
 
 
 class _BatchEncoding(dict):
-    """Minimal HF `BatchEncoding`-compatible dict supporting `.to(device)` for tensor batches."""
+    """Minimal HF `BatchEncoding`-compatible dict supporting attribute access and `.to(device)`."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
 
     def to(self, device: Any) -> "_BatchEncoding":
         return _BatchEncoding({k: (v.to(device) if hasattr(v, "to") else v) for k, v in self.items()})

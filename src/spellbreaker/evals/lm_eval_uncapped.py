@@ -37,6 +37,50 @@ def _decode_ids(tokenizer, ids: list[int], skip_special_tokens: bool) -> str:
 
 def patch() -> None:
     from lm_eval.models import utils, vllm_causallms
+    from transformers import AutoConfig
+
+    if not getattr(AutoConfig.from_pretrained, "_spellbreaker_non_hf_fallback", False):
+        orig_auto_config = AutoConfig.from_pretrained
+
+        def _auto_config_from_pretrained(pretrained_model_name_or_path, *args, **kwargs):
+            try:
+                return orig_auto_config(pretrained_model_name_or_path, *args, **kwargs)
+            except (OSError, ValueError):
+                from .. import models as _models
+
+                raw = _models.read_checkpoint_config(pretrained_model_name_or_path)
+                if raw is None:
+                    raise
+                return SimpleNamespace(**raw)
+
+        _auto_config_from_pretrained._spellbreaker_non_hf_fallback = True
+        AutoConfig.from_pretrained = staticmethod(_auto_config_from_pretrained)
+
+    orig_get_tokenizer = getattr(vllm_causallms, "get_tokenizer", None)
+    if orig_get_tokenizer is not None and not getattr(orig_get_tokenizer, "_spellbreaker_custom_tok", False):
+
+        def _get_tokenizer(tokenizer_name, *args, **kwargs):
+            from .. import models as _models
+
+            custom = _models.load_custom_tokenizer(tokenizer_name)
+            if custom is not None:
+                return custom
+            return orig_get_tokenizer(tokenizer_name, *args, **kwargs)
+
+        _get_tokenizer._spellbreaker_custom_tok = True
+        vllm_causallms.get_tokenizer = _get_tokenizer
+
+    orig_resolve_tpl = getattr(vllm_causallms, "resolve_hf_chat_template", None)
+    if orig_resolve_tpl is not None and not getattr(orig_resolve_tpl, "_spellbreaker_custom_tok", False):
+
+        def _resolve_hf_chat_template(*args, **kwargs):
+            tok = kwargs.get("tokenizer") if "tokenizer" in kwargs else (args[0] if args else None)
+            if getattr(tok, "requires_prompt_token_ids", False):
+                return None
+            return orig_resolve_tpl(*args, **kwargs)
+
+        _resolve_hf_chat_template._spellbreaker_custom_tok = True
+        vllm_causallms.resolve_hf_chat_template = _resolve_hf_chat_template
 
     vllm_causallms.maybe_truncate = functools.partial(utils.maybe_truncate, shrink_gen_toks=True)
 
@@ -63,6 +107,7 @@ def patch() -> None:
         self,
         requests=None,
         generate: bool = False,
+        sampling_params=None,
         max_tokens: int | None = None,
         stop: list[str] | None = None,
         **kwargs,
@@ -73,6 +118,10 @@ def patch() -> None:
             or getattr(self, "data_parallel_size", 1) > 1
             or getattr(self, "lora_request", None) is not None
         ):
+            if sampling_params is not None:
+                return orig_model_generate(
+                    self, requests=requests, generate=generate, sampling_params=sampling_params,
+                )
             return orig_model_generate(
                 self, requests=requests, generate=generate, max_tokens=max_tokens, stop=stop, **kwargs,
             )
@@ -82,6 +131,10 @@ def patch() -> None:
             callable(getattr(engine, m, None))
             for m in ("add_request", "step", "abort_request", "has_unfinished_requests")
         ):
+            if sampling_params is not None:
+                return orig_model_generate(
+                    self, requests=requests, generate=generate, sampling_params=sampling_params,
+                )
             return orig_model_generate(
                 self, requests=requests, generate=generate, max_tokens=max_tokens, stop=stop, **kwargs,
             )
@@ -94,10 +147,23 @@ def patch() -> None:
         except Exception:  # noqa: BLE001
             RequestOutputKind = None
 
-        gen_kw = dict(kwargs)
-        if callable(getattr(self, "modify_gen_kwargs", None)):
-            gen_kw = self.modify_gen_kwargs(gen_kw)
-        base_params = SamplingParams(max_tokens=max_tokens, stop=stop, **gen_kw)
+        if sampling_params is not None:
+            req_params = (
+                list(sampling_params)
+                if isinstance(sampling_params, list)
+                else [sampling_params] * len(requests)
+            )
+        else:
+            gen_kw = dict(kwargs)
+            if callable(getattr(self, "modify_gen_kwargs", None)):
+                try:
+                    mod = self.modify_gen_kwargs(gen_kw)
+                    if isinstance(mod, dict):
+                        gen_kw = mod
+                except TypeError:
+                    pass
+            base_params = SamplingParams(max_tokens=max_tokens, stop=stop, **gen_kw)
+            req_params = [base_params] * len(requests)
         use_delta = RequestOutputKind is not None and hasattr(RequestOutputKind, "DELTA")
 
         watches = [loops.LoopWatch() for _ in requests]
@@ -108,7 +174,7 @@ def patch() -> None:
         added_ids: list[str] = []
         try:
             for i, req in enumerate(requests):
-                p = copy.copy(base_params)
+                p = copy.copy(req_params[i])
                 if use_delta:
                     p.output_kind = RequestOutputKind.DELTA
                 req_id = f"lmeval-{next(_LM_EVAL_REQ_COUNTER)}"
@@ -151,9 +217,9 @@ def patch() -> None:
                     finish[i] = "loop"
 
         tokenizer = llm.get_tokenizer() if callable(getattr(llm, "get_tokenizer", None)) else getattr(self, "tokenizer", None)
-        skip_special = bool(getattr(base_params, "skip_special_tokens", True))
         results = []
         for i, w in enumerate(watches):
+            skip_special = bool(getattr(req_params[i], "skip_special_tokens", True))
             if w.stop is not None:
                 cut_ids = w.tokens[:w.stop]
                 text = _decode_ids(tokenizer, cut_ids, skip_special) if tokenizer is not None else "".join(text_parts[i])
