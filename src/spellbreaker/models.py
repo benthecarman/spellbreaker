@@ -489,6 +489,8 @@ def vllm_engine_args_to_cli(eng: Mapping[str, object]) -> list[str]:
         flags += ["--load-format", str(eng["load_format"])]
     if eng.get("language_model_only"):
         flags += ["--language-model-only"]
+    if eng.get("limit_mm_per_prompt") is not None:
+        flags += ["--limit-mm-per-prompt", json.dumps(eng["limit_mm_per_prompt"])]
     if eng.get("engram_config") is not None:
         flags += ["--engram-config", json.dumps(eng["engram_config"])]
     if eng.get("attention_config") is not None:

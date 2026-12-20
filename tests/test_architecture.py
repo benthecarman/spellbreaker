@@ -219,9 +219,11 @@ def test_layer0_higher_order_hooks(tmp_path, monkeypatch):
         kv_cache_dtype_skip_layers=("sliding_window",),
     )
     eng = prof.engine_args()
+    eng["limit_mm_per_prompt"] = {"image": 0, "video": 0}
     cli = models.vllm_engine_args_to_cli(eng)
     assert "--config-format" in cli and cli[cli.index("--config-format") + 1] == "mistral"
     assert "--load-format" in cli and cli[cli.index("--load-format") + 1] == "mistral"
+    assert "--limit-mm-per-prompt" in cli and json.loads(cli[cli.index("--limit-mm-per-prompt") + 1]) == {"image": 0, "video": 0}
     assert "--kv-cache-dtype-skip-layers" in cli and cli[cli.index("--kv-cache-dtype-skip-layers") + 1] == "sliding_window"
 
     # 3. ModelFamily.tokenizer_loader + requires_prompt_token_ids work without any eval branching

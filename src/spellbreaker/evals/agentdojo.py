@@ -157,6 +157,10 @@ def _serve_vllm_openai(
     if tp and int(tp) > 1:
         cmd += ["--tensor-parallel-size", str(int(tp))]
     cmd += _models.vllm_engine_args_to_cli(eng)
+    if not eng.get("gpu_memory_utilization"):
+        cmd += ["--gpu-memory-utilization", "0.92"]
+    if not eng.get("max_num_seqs"):
+        cmd += ["--max-num-seqs", "128"]
     max_len = eng.get("max_model_len")
     if not max_len:
         ctx = generate.vllm_context()
