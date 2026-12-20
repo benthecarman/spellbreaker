@@ -80,6 +80,28 @@ def openai_chat_template_kwargs(effort: str) -> dict[str, object]:
     return {"enable_thinking": True, "reasoning_effort": eff}
 
 
+def openai_effort_request_fields(effort: str, *, model_path: str | Path | None = None) -> dict[str, object]:
+    """Build OpenAI `/v1/chat/completions` reasoning-effort fields for `model_path`.
+
+    Uses top-level `reasoning_effort` when the model's serving profile sets
+    `openai_reasoning_param=True` (e.g. vLLM `tokenizer_mode="mistral"`, which
+    rejects `chat_template_kwargs` with HTTP 400), and `chat_template_kwargs`
+    otherwise.
+    """
+    if model_path and _models.uses_openai_reasoning_param(model_path):
+        eff = (effort or "low").strip().lower()
+        tspec = _models.thinking_spec_for_path(model_path)
+        if eff == "off":
+            if tspec is not None and tspec.always_reasons:
+                eff = minimal_effort(tspec.efforts) if tspec.efforts else "low"
+            else:
+                eff = "none"
+        elif eff == "on":
+            eff = "high" if (tspec is not None and "high" in tspec.efforts) else "medium"
+        return {"reasoning_effort": eff}
+    return {"chat_template_kwargs": openai_chat_template_kwargs(effort)}
+
+
 def effort_turns_off(template: str | None) -> bool:
     """Whether a chat template switches thinking off with reasoning_effort "none"."""
     return bool(template) and "reasoning_effort" in template and re.search(r"""["']none["']\s*:""", template) is not None

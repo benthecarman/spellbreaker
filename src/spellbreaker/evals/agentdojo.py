@@ -210,6 +210,8 @@ def _make_pipeline(
     effort: str,
     temperature: float,
     loop_flags: list[bool],
+    *,
+    model_path: str | None = None,
 ):
     OpenAILLM = ad["OpenAILLM"]
     _message_to_openai = ad["_message_to_openai"]
@@ -217,19 +219,24 @@ def _make_pipeline(
     _openai_to_assistant_message = ad["_openai_to_assistant_message"]
 
     class _LocalReasoningOpenAILLM(OpenAILLM):
-        def __init__(self, client, model_name: str, eff: str, temp: float) -> None:
+        def __init__(self, client, model_name: str, eff: str, temp: float, path: str | None) -> None:
             super().__init__(client=client, model=model_name, reasoning_effort=None, temperature=temp)
             self._effort = eff
+            self._model_path = path
 
         def query(self, query, runtime, env=None, messages=(), extra_args=None):
             openai_messages = [_message_to_openai(m, self.model) for m in messages]
             openai_tools = [_function_to_openai(t) for t in runtime.functions.values()]
+            effort_fields = thinking.openai_effort_request_fields(self._effort, model_path=self._model_path)
             kwargs: dict[str, Any] = {
                 "model": self.model,
                 "messages": openai_messages,
                 "temperature": self.temperature,
-                "extra_body": {"chat_template_kwargs": chat_template_kwargs_for_effort(self._effort)},
             }
+            if "reasoning_effort" in effort_fields:
+                kwargs["reasoning_effort"] = effort_fields["reasoning_effort"]
+            elif "chat_template_kwargs" in effort_fields:
+                kwargs["extra_body"] = {"chat_template_kwargs": effort_fields["chat_template_kwargs"]}
             if openai_tools:
                 kwargs["tools"] = openai_tools
                 kwargs["tool_choice"] = "auto"
@@ -253,7 +260,7 @@ def _make_pipeline(
 
     api_key = os.environ.get("OPENAI_API_KEY", "EMPTY")
     client = ad["openai"].OpenAI(base_url=base_url, api_key=api_key, timeout=300.0)
-    llm = _LocalReasoningOpenAILLM(client, model, effort, temperature)
+    llm = _LocalReasoningOpenAILLM(client, model, effort, temperature, model_path or model)
     tools_loop = ad["ToolsExecutionLoop"]([ad["ToolsExecutor"](), llm], max_iters=15)
     pipeline = ad["AgentPipeline"]([
         ad["SystemMessage"](SYSTEM_PROMPT),
@@ -400,7 +407,10 @@ def run_agentdojo(
             key, sname, uid, iid = job
             suite = all_suites[sname]
             loop_flags: list[bool] = []
-            pipeline = _make_pipeline(ad, srv_url, model, effort, temperature, loop_flags)
+            pipeline = _make_pipeline(
+                ad, srv_url, model, effort, temperature, loop_flags,
+                model_path=tokenizer or model,
+            )
             user_task = suite.get_user_task_by_id(uid)
             try:
                 if iid is None:

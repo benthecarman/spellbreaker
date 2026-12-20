@@ -293,7 +293,7 @@ def _eval_one_entry(
                 body: dict = {
                     "model": model,
                     "messages": messages,
-                    "chat_template_kwargs": thinking.openai_chat_template_kwargs(effort),
+                    **thinking.openai_effort_request_fields(effort, model_path=model),
                 }
                 if openai_tools:
                     body["tools"] = openai_tools
@@ -321,7 +321,14 @@ def _eval_one_entry(
                         break
                     except Exception as e:
                         if attempt == 2:
-                            errors.append(f"turn {turn_idx}: {type(e).__name__}: {str(e)[:120]}")
+                            resp_txt = ""
+                            resp = getattr(e, "response", None)
+                            if resp is not None:
+                                try:
+                                    resp_txt = f" | {resp.text[:160]}"
+                                except Exception:
+                                    pass
+                            errors.append(f"turn {turn_idx}: {type(e).__name__}: {str(e)[:120]}{resp_txt}")
                 if data is None:
                     break
 

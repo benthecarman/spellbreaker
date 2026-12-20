@@ -288,6 +288,9 @@ class VLLMServingProfile:
     # Exact KL strips `kv_cache_dtype` to stay BF16-comparable with cached base log-probs unless
     # the attention backend strictly requires a quantized KV cache dtype (e.g. DeepSeek-V4.1 MLA).
     kl_keep_kv_cache_dtype: bool = False
+    # Whether OpenAI `/v1/chat/completions` requests must pass top-level `reasoning_effort`
+    # instead of `chat_template_kwargs` (required when `tokenizer_mode="mistral"`).
+    openai_reasoning_param: bool = False
     # Whether `SPELLBREAKER_VLLM_KV_CACHE_DTYPE` / `SPELLBREAKER_VLLM_MAX_NUM_SEQS` apply to
     # this profile. Only Inkling 2 Mini's looped recipe reads them, so exporting them for a
     # Mini run never changes how Small, a judge or any other model is served.
@@ -1531,6 +1534,7 @@ _MISTRAL_LARGE5_SERVING = VLLMServingProfile(
     reasoning_parser="mistral",
     default_sampling={"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
     unbatched_kl=True,
+    openai_reasoning_param=True,
 )
 _MISTRAL_LARGE5_THINKING = ThinkingSpec(
     open_tag="[THINK]",
@@ -2439,6 +2443,15 @@ def serving_profile(model_type: str | None) -> VLLMServingProfile | None:
         if model_type in fam.model_types:
             return fam.serving
     return None
+
+
+def uses_openai_reasoning_param(path: str | Path | None) -> bool:
+    """Whether OpenAI chat requests for `path` must use top-level `reasoning_effort`
+    instead of `chat_template_kwargs` (e.g. vLLM `tokenizer_mode="mistral"`)."""
+    if not path:
+        return False
+    prof = serving_profile(model_type_of_path(path))
+    return bool(prof and (prof.openai_reasoning_param or prof.tokenizer_mode == "mistral"))
 
 
 _LEGACY_PLUS_ONE_NORM_MODEL_TYPES: frozenset[str] = frozenset({"gemma", "gemma2", "paligemma"})

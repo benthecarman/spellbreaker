@@ -624,3 +624,12 @@ def test_nemochonk_lm_eval_uncapped_patch_and_batch_encoding(tmp_path, monkeypat
     assert res[0].outputs[0].text == "[THINK]ok[/THINK]\n(B)"
     assert lm_vllm.postprocess_generated_text(res[0].outputs[0].text, ["</s>"], "[/THINK]") == "(B)"
 
+    # OpenAI chat-completions effort fields: Mistral uses top-level `reasoning_effort`
+    # instead of `chat_template_kwargs` (which vLLM rejects with HTTP 400).
+    assert models.uses_openai_reasoning_param(ckpt) is True
+    assert thinking.openai_effort_request_fields("low", model_path=ckpt) == {"reasoning_effort": "low"}
+    assert thinking.openai_effort_request_fields("off", model_path=ckpt) == {"reasoning_effort": "low"}
+    assert thinking.openai_effort_request_fields("low", model_path=None) == {
+        "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"}
+    }
+
