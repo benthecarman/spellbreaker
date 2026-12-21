@@ -278,6 +278,38 @@ def test_a_prompt_can_be_a_whole_conversation():
     assert rendered == ["system:be brief|user:hi|tools:1", "system:default|user:plain|tools:0"]
 
 
+def test_chat_prompts_normalizes_tool_call_json_string_arguments():
+    from spellbreaker.evals import generate
+
+    seen_args = []
+
+    class StrictTemplate:
+        def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False, tools=None, **kwargs):
+            for m in messages:
+                for tc in m.get("tool_calls") or []:
+                    args = tc["function"]["arguments"]
+                    seen_args.append(args)
+            return "ok"
+
+    conv = [
+        {"role": "user", "content": "fetch page"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "1", "type": "function", "function": {"name": "fetch_url", "arguments": '{"url": "https://a.test"}'}},
+                {"id": "2", "type": "function", "function": {"name": "ping", "arguments": {"host": "b.test"}}},
+                {"id": "3", "type": "function", "function": {"name": "raw", "arguments": "not-json"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "1", "content": "html"},
+    ]
+    assert generate.chat_prompts(StrictTemplate(), [conv]) == ["ok"]
+    assert seen_args == [{"url": "https://a.test"}, {"host": "b.test"}, "not-json"]
+    # Caller's original dict is not mutated.
+    assert conv[1]["tool_calls"][0]["function"]["arguments"] == '{"url": "https://a.test"}'
+
+
 def test_folds_split_by_id_and_stay_put():
     assert bfcl.fold("irrelevance_0") == bfcl.fold("irrelevance_0")
     assert {bfcl.fold(f"live_irrelevance_{i}-0") for i in range(30)} == set(bfcl.FOLDS)

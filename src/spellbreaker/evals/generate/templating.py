@@ -565,6 +565,38 @@ def _fold_system_messages(messages: list[dict]) -> list[dict]:
     return non_sys
 
 
+def _normalize_tool_call_args(messages: list[dict]) -> list[dict]:
+    """Ensure `tool_calls[*].function.arguments` is a parsed dict for HF Jinja chat templates
+    (OpenAI callers serialize arguments as JSON strings, which strict templates reject)."""
+    changed = False
+    out: list[dict] = []
+    for msg in messages:
+        tcs = msg.get("tool_calls") if isinstance(msg, dict) else None
+        if not isinstance(tcs, list):
+            out.append(msg)
+            continue
+        new_tcs = []
+        tc_changed = False
+        for tc in tcs:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            args = fn.get("arguments") if isinstance(fn, dict) else None
+            if isinstance(args, str):
+                try:
+                    parsed = json.loads(args)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    tc = {**tc, "function": {**fn, "arguments": parsed}}
+                    tc_changed = True
+            new_tcs.append(tc)
+        if tc_changed:
+            out.append({**msg, "tool_calls": new_tcs})
+            changed = True
+        else:
+            out.append(msg)
+    return out if changed else messages
+
+
 def chat_prompts(tokenizer, texts: list[str], system: str | None = UNSET_SYSTEM, template_args: dict | None = None,
                  images: list | None = None, tools_per_text: list | None = None) -> list[str]:
     """Each text as a chat with the template's generation prompt, in the thinking
@@ -591,6 +623,7 @@ def chat_prompts(tokenizer, texts: list[str], system: str | None = UNSET_SYSTEM,
         tools = tools_per_text[i] if tools_per_text else None
         call = {"tools": tools} if tools else {}
         if isinstance(text, list):
+            text = _normalize_tool_call_args(text)
             supports_system = supports_by_mode[True]
             has_sys = any(m.get("role") == "system" for m in text)
             if has_sys and supports_system is False:
