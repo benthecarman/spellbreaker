@@ -28,8 +28,8 @@ Additional commands:
   spellbreaker compare BASE_RUN EDITED_RUN [--judge systemone]
       two runs on the same prompt set side by side (evals/compare.py).
 
-  spellbreaker quantize CHECKPOINT [--gguf TYPE ...] [--nvfp4] [--exl3 BITS ...]
-      build and qualify GGUF, NVFP4, or EXL3 quants of any checkpoint.
+  spellbreaker quantize CHECKPOINT [--gguf TYPE ...] [--nvfp4] [--exl3 BITS ...] [--mlx SPEC ...]
+      build and qualify GGUF, NVFP4, EXL3, or MLX quants of any checkpoint.
 
   spellbreaker drafting MODEL [MODEL ...] --draft JSON [--draft JSON ...] --name NAME
       speculative decoding acceptance and speed (evals/drafting.py).
@@ -147,6 +147,11 @@ def add_quant_options(p: argparse.ArgumentParser) -> None:
                         "harmful prompts")
     p.add_argument("--exl3-recipe", metavar="OPTIONS",
                    help="exllamav3 convert options added to the defaults, e.g. \"-hq 1 -hb 8\"")
+    p.add_argument("--mlx", action="append", default=[], metavar="SPEC",
+                   help="make an MLX export with mlx-vlm (e.g. 4bit, 6bit, 8bit, bf16; repeatable), "
+                        "preserving native tokenizer files (tiktoken.model) and upstream processor_config.json")
+    p.add_argument("--mlx-group-size", type=int, default=64,
+                   help="MLX quantization group size (default 64)")
     p.add_argument("--protect-edited", action="store_true",
                    help="keep edited weights at high precision in every quant: Q8_0 in a "
                         "GGUF, 8 bits in EXL3, unquantized in NVFP4 (a layer's routed experts together). "
@@ -230,8 +235,8 @@ def final_table(final: dict, options: dict) -> list[str]:
 def quantize(args: argparse.Namespace) -> None:
     from .quant import llamacpp
 
-    if not args.gguf and not args.nvfp4 and not args.exl3:
-        raise SystemExit("give at least one format, e.g. --gguf Q4_K_M, --nvfp4 or --exl3 4")
+    if not args.gguf and not args.nvfp4 and not args.exl3 and not args.mlx:
+        raise SystemExit("give at least one format, e.g. --gguf Q4_K_M, --nvfp4, --exl3 4, or --mlx 4bit")
     check_quant_tools(args)
     name = args.name or Path(args.checkpoint.rstrip("/")).name + "-quants"
     runs_dir = Path(args.runs) if args.runs else (config.path_setting("runs_dir") or Path("runs"))
@@ -268,11 +273,17 @@ def quantize(args: argparse.Namespace) -> None:
     if args.nvfp4:
         final["NVFP4" + tag] = qualify_nvfp4(source, run / f"nvfp4{tag}", run, "NVFP4" + tag, name, args.nvfp4_recipe,
                                              options, protected(args, source, args.base))
+    mlx_built: dict[str, Path] = {}
+    if args.mlx:
+        from .quant import mlx as mlx_quant
+
+        mlx_built = mlx_quant.build(source, run / "mlx", stem, args.mlx, group_size=args.mlx_group_size)
     lines = [f"# {name}", "", f"Quants of {args.checkpoint}, qualified on the held-out final set"
              + (f" ({args.limit} prompts)" if args.limit else "") + "."
              + (" GGUFs ran in llama-server and have no KL." if args.gguf else "")
              + (" EXL3 ran in TabbyAPI and has no KL." if args.exl3 else "")
-             + (" NVFP4 ran in vLLM and has no KL." if args.nvfp4 else ""),
+             + (" NVFP4 ran in vLLM and has no KL." if args.nvfp4 else "")
+             + (f" Built & validated MLX exports: {', '.join(mlx_built)}." if mlx_built else ""),
              "", *final_table(final, options)]
     (run / "report.md").write_text("\n".join(lines) + "\n")
     write_json(run / "summary.json", {"checkpoint": args.checkpoint, "final": final})

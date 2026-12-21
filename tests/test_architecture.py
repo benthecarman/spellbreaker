@@ -19,7 +19,7 @@ from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "spellbreaker"
 
-FOUNDATION = {"config", "models", "safetensors_io", "filters"}
+FOUNDATION = {"checkpoint_hygiene", "config", "models", "safetensors_io", "filters"}
 ALL_TOP = FOUNDATION | {"evals", "distill", "quant", "remote", "audit", "cli"}
 
 
@@ -59,6 +59,7 @@ def _internal_imports(py_file: Path) -> list[tuple[int, str]]:
 def test_strict_layer_dag():
     """Foundation -> evals -> (distill | quant) -> (remote | audit | cli) has no reverse edges."""
     forbidden: dict[str, set[str]] = {
+        "checkpoint_hygiene": ALL_TOP - {"checkpoint_hygiene"},
         "config": ALL_TOP - {"config"},
         "models": ALL_TOP - {"models"},
         "safetensors_io": ALL_TOP - {"safetensors_io"},

@@ -21,6 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ..checkpoint_hygiene import validate_checkpoint_assets
 from . import targets
 
 
@@ -142,10 +143,15 @@ def upload_release_verified(
     squash: bool = False,
     token: str | None = None,
     api=None,
+    validate: bool = True,
 ) -> dict:
-    """Upload `release_dir` to Hugging Face with exact LFS SHA-256 diffing, strict visibility
-    checks before/after upload, and 100% post-upload SHA-256 parity verification."""
+    """Upload `release_dir` to Hugging Face with pre-publish asset/config validation,
+    exact LFS SHA-256 diffing, strict visibility checks before/after upload, and 100%
+    post-upload SHA-256 parity verification."""
     t0 = time.time()
+    release_dir = Path(release_dir)
+    if validate:
+        validate_checkpoint_assets(release_dir, strict=True)
     if api is None:
         from huggingface_hub import HfApi
 

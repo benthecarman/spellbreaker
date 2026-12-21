@@ -47,20 +47,23 @@ If upstream publishes official FP8, NVFP4, or W4A16 repos whose attention projec
    - Keep sensitive router, hyper-connection (`hc_.*`), indexer, and SSM (`ssm_beta_alpha`) tensors at `BF16`/`F32`, and exclude incompatible 1D conv weights (`ple_conv1d`) from imatrix.
 4. Emit `Q8_0`, `Q6_K`, `Q5_K_M`, `Q4_K_M`, `IQ4_XS` (write `.partial` then `mv`), plus `mmproj-BF16.gguf` (for VLMs), `lora-F16.gguf`, and `imatrix.gguf`. Delete temp BF16 GGUF, `calibration.txt`, and logs before upload.
 
-### D. MLX on Linux CPU (`mlx[cpu]` + `mlx-vlm`)
-- No Apple Silicon host required:
+### D. MLX on Linux CPU (`spellbreaker.quant.mlx` / `mlx[cpu]` + `mlx-vlm`)
+- No Apple Silicon host required; use `spellbreaker.quant.mlx` (or `spellbreaker quantize --mlx 4bit --mlx 6bit --mlx 8bit`) instead of bare `mlx_vlm.convert`:
   ```bash
-  nice -n 10 uv run --with "mlx[cpu]" --with mlx-vlm mlx_vlm.convert \
-    --hf-path <merged_dir> --mlx-path <out_mlx> -q --q-bits 4 --q-group-size 64 --dtype bfloat16
+  CUDA_VISIBLE_DEVICES="" nice -n 10 uv run python -m spellbreaker.quant.mlx convert \
+    <merged_dir> <out_mlx> --spec 4bit --group-size 64 --dtype bfloat16 --verify-load
   ```
-- Purge any unrelated subdirs (`evals/`, `eval_cards/`, `lora/`, `MANIFEST.json`) that `mlx_vlm.convert` copies into the output folder.
-- For large unquantized `MLX-bf16` conversions on `<128 GiB` RAM hosts, stream shard-by-shard in PyTorch (~6 GiB peak RAM) and copy any custom tokenizer files (`tiktoken.model`).
-- Validate every MLX repo with `mlx_vlm.load(out, lazy=True)` and assert exact parameter-tree key/shape/dtype equality.
+- Why **never** publish bare `mlx_vlm.convert` output directly:
+  1. `mlx_vlm.convert` only copies `*.py`/`*.json` and calls `processor.save_pretrained()`, dropping native vocabulary files declared in `VOCAB_FILES_NAMES` (e.g. `tiktoken.model`) even while `tokenizer_config.json` keeps `auto_map.AutoTokenizer`.
+  2. `mlx_vlm` monkey-patches `AutoProcessor.from_pretrained` with internal classes (e.g. `Qwen4Processor` + `Qwen3VLImageProcessor`), so `processor.save_pretrained()` overwrites `processor_config.json`, dropping `auto_map` and breaking `transformers` and `oMLX`.
+- `spellbreaker.quant.mlx.finalize_export(src, out)` automatically purges leaked subdirs (`evals/`, `eval_cards/`, `lora/`, `MANIFEST.json`), copies missing native tokenizer/vocab files (`tiktoken.model`, `*.model`, `*.tiktoken`, `tekken.json`) without touching weights/`tokenizer.json`/`chat_template.jinja`, and restores upstream `processor_config.json` (`Qwen4VLProcessor` + `auto_map`), which stays 100% compatible with `mlx_vlm.load(..., lazy=True)` (both `trust_remote_code=False` and `True`).
+- For large unquantized `MLX-bf16` conversions on `<128 GiB` RAM hosts, stream shard-by-shard in PyTorch (~6 GiB peak RAM), then run `uv run python -m spellbreaker.quant.mlx finalize <merged_dir> <out_mlx>`.
+- Always run pre-publish validation (`uv run python -m spellbreaker.quant.mlx validate <out_mlx> --src <merged_dir>`) and `mlx_vlm.load(out, lazy=True)` parameter-tree parity checks before uploading (also enforced automatically in `release.upload_release_verified()`).
 
 ### E. Mandatory Pre-Upload Smoke Test Per Format
 - **FP8 / NVFP4:** Boot vLLM, run 1 text + 1 reasoning prompt (+ 1 dummy solid-color image on VLMs), confirm zero unexpected weight warnings.
 - **GGUF:** Run `llama-cli` / `llama-server` on text + reasoning (+ `--mmproj` on VLMs).
-- **MLX:** Run `mlx_vlm.load(..., lazy=True)` parameter-tree parity check.
+- **MLX:** Run `uv run python -m spellbreaker.quant.mlx validate <out_mlx> --src <merged_dir>`, `AutoProcessor.from_pretrained(out, trust_remote_code=True)`, and `mlx_vlm.load(out, lazy=True)` (both `trust_remote_code=False` and `True`) + parameter-tree parity check.
 
 ---
 
