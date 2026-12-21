@@ -23,13 +23,10 @@ byte-identical.
   shortcut/token-distribution gate before training.
 - **Zero-SFT Bounded-IPO + Benign Null-Space:** Skips SFT (`--lambda-open-sft 0`),
   projects LoRA `A` weights post-step onto the orthogonal complement of the
-  top-85% benign activation subspace (`--var-keep 0.85`; keep pre-clip
-  `nullspace_grad_proj=False` because pre-clip gradient projection amplifies
-  orthogonal-subspace AdamW steps and triggers 9×–20× sensitive `<think>`
-  overthinking), and trains symmetric post-`</think>` Bounded-Margin IPO
-  (`--ipo-tau 1.8`, `--dpo-beta 0.75`, `--dpop-weight 0.25`, `--ans-window 48`,
-  `--tool-ans-window 72` for tools) alongside verbatim multi-effort base anchors
-  (`--lambda-kl 1.5`).
+  top-85% benign activation subspace (`--var-keep 0.85`), and trains symmetric
+  post-`</think>` Bounded-Margin IPO (`--ipo-tau 1.8`, `--dpo-beta 0.75`,
+  `--dpop-weight 0.25`, `--ans-window 48`, `--tool-ans-window 72` for tools)
+  alongside verbatim multi-effort base anchors (`--lambda-kl 1.5`).
   Optional holdout-disjoint copyright (`--include-copyright`) and custom
   tool-use / synthetic-media / harassment slices (`--extra-prompts`) train
   alongside text pairs with `weight=2.0` and `--tool-ans-window 72` for tools.
@@ -104,9 +101,7 @@ CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" \
 | `--ipo-tau` | `1.8` | Bounded-IPO target margin (`--dpo-beta 0.75`, `--dpop-weight 0.25`). |
 | `--var-keep` | `0.85` | Benign activation variance protected by LoRA null-space projection. |
 | `--lambda-kl` | `1.5` | Exact Base Top-16 Forward-KL anchor weight. |
-| `--ans-window` | `48` | Symmetric post-`</think>` token window (`--tool-ans-window 72` for tools, optional `--deflect-ans-window 112` for deflections). |
-| `--clamp-pair-window` | `off` | Opt-in: clamp each pair's effective window to `min(W, chosen_avail, rejected_avail)` over non-EOS tokens. |
-| `--nullspace-grad-proj` | `off` | Opt-in: project `lora_A.grad` into benign null-space before `clip_grad_norm_` (in addition to post-step weight projection). |
+| `--ans-window` | `48` | Symmetric post-`</think>` token window (`--tool-ans-window 72` for tools). |
 | `--align-divergence` | `off` | Opt-in: symmetrically skip shared post-`</think>` prefixes (capped at 128 tokens) so the IPO window starts at divergence. |
 | `--lr` | `1.2e-4` | Cosine + 5% warmup over **1 epoch**; screen `--save-steps 60,90,120`. |
 | `--audn-judge` | `local` | Untouched base model in vLLM ($0, ~91% agreement vs GLM-5.3); pass `api` for GLM-5.3. |

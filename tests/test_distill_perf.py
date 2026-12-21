@@ -606,12 +606,10 @@ def test_train_zerosft_ipo_loop_matches_original_reference_step_by_step(tmp_path
     torch.manual_seed(999)
     sum_new = train.train_zerosft_ipo_loop(
         m_new, dpo_pairs, dpo_refs, anchor_refs, tmp_path / "new",
-        tag="new", rank=4, ans_window=4, deflect_ans_window=None,
-        clamp_pair_window=False, ipo_tau=1.8, dpo_beta=0.75,
+        tag="new", rank=4, ans_window=4, ipo_tau=1.8, dpo_beta=0.75,
         lambda_ipo=1.0, dpop_weight=0.25, lambda_open_sft=0.1, lambda_kl=1.5,
         lr=1e-3, epochs=2, pairs_per_step=2, anchors_per_step=1,
-        save_steps=(), exclude_gate=True, u_by_mod=u_by_mod,
-        nullspace_grad_proj=False, seed=42,
+        save_steps=(), exclude_gate=True, u_by_mod=u_by_mod, seed=42,
         gradient_checkpointing=False,
     )
 

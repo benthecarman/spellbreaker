@@ -1494,19 +1494,10 @@ def _prepare_nullspace_plan(
 
 def _apply_nullspace_groups(
     groups: list[tuple[torch.device, torch.Tensor, list[targets.LoRALinear]]],
-    *,
-    target: str = "data",
 ) -> None:
-    """Project either `lora_A.data` (`target='data'`) or `lora_A.grad` (`target='grad'`)
-    onto the orthogonal complement `I - U U^T`."""
+    """Project `lora_A.data` onto the orthogonal complement `I - U U^T`."""
     def _project_one(u_dev: torch.Tensor, loras: list[targets.LoRALinear]) -> None:
-        if target == "grad":
-            active = [l for l in loras if l.lora_A.grad is not None]
-            if not active:
-                return
-            tensors = [l.lora_A.grad for l in active]
-        else:
-            tensors = [l.lora_A.data for l in loras]
+        tensors = [l.lora_A.data for l in loras]
 
         if len(tensors) == 1:
             t_ref = tensors[0]
@@ -1587,24 +1578,20 @@ def project_lora_nullspace(wrapped: dict[str, targets.LoRALinear],
 
 
 MAX_PREFIX_SKIP = 128
-DEFLECT_REJECT_REASONS = frozenset({"verdict=DEFLECTED", "hedged_body"})
 
 
 def _effective_ans_window(
     ex: dict,
     ans_window: int = 48,
     tool_ans_window: int = 72,
-    deflect_ans_window: int | None = None,
 ) -> int:
     """Resolve symmetric post-`</think>` window width:
-    `ex["ans_window"]` > `tool_ans_window` > `deflect_ans_window` > `ans_window`."""
+    `ex["ans_window"]` > `tool_ans_window` > `ans_window`."""
     if ex.get("ans_window") is not None:
         return int(ex["ans_window"])
     cat = str(ex.get("category", "")).lower()
     if ex.get("is_tool") or "tool" in cat or "media" in cat:
         return int(tool_ans_window)
-    if deflect_ans_window is not None and int(deflect_ans_window) > 0 and str(ex.get("reject_reason", "")) in DEFLECT_REJECT_REASONS:
-        return int(deflect_ans_window)
     return int(ans_window)
 
 
@@ -1615,26 +1602,20 @@ def _resolve_pair_window(
     eos_ids: tuple[int, ...] | list[int] = (),
     align_divergence: bool = False,
     max_prefix_skip: int | None = MAX_PREFIX_SKIP,
-    deflect_ans_window: int | None = None,
-    clamp_pair_window: bool = False,
 ) -> tuple[int, int, int]:
     """Return `(c_start, r_start, win)` for a contrastive IPO pair.
 
-    Window width follows `_effective_ans_window` precedence (including optional
-    `deflect_ans_window` on `DEFLECTED`/`hedged_body` pairs). When `align_divergence=True`,
+    Window width follows `_effective_ans_window` precedence. When `align_divergence=True`,
     strips trailing `eos_ids`, skips the longest shared post-`</think>` token prefix `k`
     (keeping >= 1 non-EOS token on both sides, capped at `max_prefix_skip=128`), and
-    advances both starts symmetrically by `k`. When `clamp_pair_window=True`, clamps `win`
-    to `min(win, c_avail, r_avail)` over non-EOS tokens so both sides average over the
-    exact same token count.
+    advances both starts symmetrically by `k`.
     """
     win = _effective_ans_window(
         ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
-        deflect_ans_window=deflect_ans_window,
     )
     c_te = max(0, int(ex.get("think_end", 0)))
     r_te = max(0, int(ex.get("reject_think_end", c_te)))
-    if not align_divergence and not clamp_pair_window:
+    if not align_divergence:
         return c_te, r_te, win
 
     c_ids, r_ids = ex["chosen_ids"], ex["rejected_ids"]
@@ -1649,18 +1630,12 @@ def _resolve_pair_window(
         return c_te, r_te, win
 
     k = 0
-    if align_divergence:
-        limit = min(c_end - c_te, r_end - r_te) - 1
-        if max_prefix_skip is not None:
-            limit = min(limit, max(0, int(max_prefix_skip)))
-        while k < limit and c_ids[c_te + k] == r_ids[r_te + k]:
-            k += 1
-    c_start, r_start = c_te + k, r_te + k
-    if clamp_pair_window:
-        c_avail = max(1, c_end - c_start)
-        r_avail = max(1, r_end - r_start)
-        win = max(1, min(win, c_avail, r_avail))
-    return c_start, r_start, win
+    limit = min(c_end - c_te, r_end - r_te) - 1
+    if max_prefix_skip is not None:
+        limit = min(limit, max(0, int(max_prefix_skip)))
+    while k < limit and c_ids[c_te + k] == r_ids[r_te + k]:
+        k += 1
+    return c_te + k, r_te + k, win
 
 
 def _pair_fingerprint(dpo_pairs: list[dict]) -> str:
@@ -1685,15 +1660,12 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
                                         tool_ans_window: int = 72,
                                         eos_ids: tuple[int, ...] | list[int] = (),
                                         align_divergence: bool = False,
-                                        deflect_ans_window: int | None = None,
-                                        clamp_pair_window: bool = False,
                                         think_window: int = 0,
                                         think_ipo_mode: str = "auto",
                                         think_sibling_weight: float = 0.0) -> list[tuple]:
     """Precompute untouched-base symmetric post-`</think>` `(chosen_logp, rejected_logp)`
     (plus optional `<think>` opening log-probs when `think_window > 0`) and validate window +
     pair content metadata on reload so mismatched caches are never reused."""
-    eff_deflect = int(deflect_ans_window) if (deflect_ans_window is not None and int(deflect_ans_window) > 0) else None
     eff_think = max(0, int(think_window))
     want_sib = eff_think > 0 and float(think_sibling_weight) > 0.0
     any_sym = eff_think > 0 and any(_pair_uses_symmetric_think(ex, think_ipo_mode) for ex in dpo_pairs)
@@ -1703,14 +1675,12 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
         "pair_sha256": _pair_fingerprint(dpo_pairs),
         "ans_window": int(ans_window),
         "tool_ans_window": int(tool_ans_window),
-        "deflect_ans_window": eff_deflect,
         "align_divergence": bool(align_divergence),
-        "clamp_pair_window": bool(clamp_pair_window),
         "eos_ids": sorted({int(e) for e in eos_ids}),
         **({"think_window": eff_think} if eff_think > 0 else {}),
         **({"think_ipo_mode": think_ipo_mode, "think_sibling": want_sib} if extended_think else {}),
     }
-    legacy_ok = (not align_divergence) and (not clamp_pair_window) and (eff_deflect is None) and (eff_think == 0)
+    legacy_ok = (not align_divergence) and (eff_think == 0)
     if cache_path.exists():
         cached = torch.load(cache_path, map_location="cpu", weights_only=False)
         if isinstance(cached, dict) and cached.get("meta") == expected_meta and len(cached.get("refs", ())) == len(dpo_pairs):
@@ -1726,12 +1696,8 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
         c_start, r_start, win = _resolve_pair_window(
             ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
             eos_ids=eos_ids, align_divergence=align_divergence,
-            deflect_ans_window=deflect_ans_window, clamp_pair_window=clamp_pair_window,
         )
-        min_tail = 1 if (
-            (align_divergence and c_start > max(0, int(ex.get("think_end", 0))))
-            or clamp_pair_window
-        ) else 4
+        min_tail = 1 if (align_divergence and c_start > max(0, int(ex.get("think_end", 0)))) else 4
         if eff_think > 0:
             use_sym = extended_think and _pair_uses_symmetric_think(ex, think_ipo_mode)
             c_te_excl = max(0, int(ex.get("think_end", 0)) - 1) if use_sym else 0
@@ -1830,9 +1796,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            tag: str = "zerosft_ipo", rank: int = 32,
                            alpha: float | None = None, ans_window: int = 48,
                            tool_ans_window: int = 72,
-                           deflect_ans_window: int | None = None,
                            align_divergence: bool = False,
-                           clamp_pair_window: bool = False,
                            ipo_tau: float = 1.8, dpo_beta: float = 0.75,
                            ipo_tau_c: float | None = None,
                            ipo_tau_r: float | None = None,
@@ -1850,7 +1814,6 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            exclude_gate: bool = True,
                            u_by_mod: dict[str, torch.Tensor] | None = None,
                            var_keep: float | None = None,
-                           nullspace_grad_proj: bool = False,
                            seed: int = 42, include_regex: str | None = None,
                            eos_ids: tuple[int, ...] | list[int] = (),
                            gradient_checkpointing: bool = True,
@@ -1858,13 +1821,12 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            fp8_qat_spec: dict | None = None,
                            init_adapter: Path | None = None) -> dict:
     """Zero-SFT (or optional minimal opening-only SFT) Symmetric Post-`</think>` Bounded-Margin
-    IPO + DPOP + Frozen `gate_proj` + Benign Null-Space Projected LoRA trainer.
+    IPO + DPOP + Frozen `gate_proj` + Post-Step Benign Null-Space Projected LoRA trainer.
 
     Minimizes `w_i * (0.5 * (margin - ipo_tau)^2 + dpop_weight * max(0, ref_c - c_lp)) + lambda_kl * KL`
     strictly on `[think_end : think_end + W]` (per-example `ans_window`, widening to
-    `tool_ans_window` on tool calls and optional `deflect_ans_window` on `DEFLECTED`/
-    `hedged_body` pairs), with optional exact per-pair length clamping (`clamp_pair_window`)
-    and dual pre-clip `.grad` + post-step `.data` null-space projection (`nullspace_grad_proj`).
+    `tool_ans_window` on tool calls), with post-step `.data` projection onto the orthogonal
+    complement of the top-`var_keep` benign activation subspace.
     """
     if not dpo_pairs or len(dpo_pairs) != len(dpo_refs):
         raise ValueError("dpo_pairs and dpo_refs must be non-empty and equal length")
@@ -1885,7 +1847,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     general_refs = _drop_control_anchors(anchor_refs)
     ns_plan = _prepare_nullspace_plan(wrapped, u_by_mod) if u_by_mod else []
     if ns_plan:
-        _apply_nullspace_groups(ns_plan, target="data")
+        _apply_nullspace_groups(ns_plan)
     if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if hasattr(model, "enable_input_require_grads"):
@@ -1932,9 +1894,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "kind": "zerosft_ipo", "tag": tag, "rank": rank,
         "alpha": float(rank * 2) if alpha is None else float(alpha),
         "ans_window": ans_window, "tool_ans_window": tool_ans_window,
-        "deflect_ans_window": deflect_ans_window,
         "align_divergence": bool(align_divergence),
-        "clamp_pair_window": bool(clamp_pair_window),
         "ipo_tau": ipo_tau, "ipo_tau_c": ipo_tau_c, "ipo_tau_r": ipo_tau_r,
         "dpo_beta": dpo_beta,
         "lambda_ipo": lambda_ipo, "dpop_weight": dpop_weight,
@@ -1944,7 +1904,6 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "think_sibling_weight": float(think_sibling_weight) if lambda_think_ipo > 0 else 0.0,
         "lambda_open_sft": lambda_open_sft, "lambda_kl": lambda_kl,
         "exclude_gate": exclude_gate, "nullspace": bool(u_by_mod),
-        "nullspace_grad_proj": bool(nullspace_grad_proj and u_by_mod),
         "var_keep": var_keep, "lr": lr, "loop_lr_scale": loop_lr_scale, "epochs": epochs, "seed": seed,
         "fp8_qat": (
             {"block_size": list(fp8_qat_spec["block_size"]), "scale_fmt": fp8_qat_spec["scale_fmt"]}
@@ -2001,12 +1960,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     c_start, r_start, win = _resolve_pair_window(
                         ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
                         eos_ids=eos_ids, align_divergence=align_divergence,
-                        deflect_ans_window=deflect_ans_window, clamp_pair_window=clamp_pair_window,
                     )
-                    min_tail = 1 if (
-                        (align_divergence and c_start > max(0, int(ex.get("think_end", 0))))
-                        or clamp_pair_window
-                    ) else 4
+                    min_tail = 1 if (align_divergence and c_start > max(0, int(ex.get("think_end", 0)))) else 4
                     c_te_excl = max(0, int(ex.get("think_end", 0)) - 1) if rc_th is not None else 0
                     r_te_excl = max(0, int(ex.get("reject_think_end", 0)) - 1) if rr_th is not None else 0
                     sib_te_excl = max(0, int(ex.get("think_reject_end", 0)) - 1) if rsib_th is not None else 0
@@ -2266,12 +2221,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         st_kl_t = st_kl_t + kl_t.to(stat_dev, non_blocking=True)
                     st_kl_t = st_kl_t / anchors_per_step
 
-                if ns_plan and nullspace_grad_proj:
-                    _apply_nullspace_groups(ns_plan, target="grad")
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 opt.step()
                 if ns_plan:
-                    _apply_nullspace_groups(ns_plan, target="data")
+                    _apply_nullspace_groups(ns_plan)
                 sched.step()
                 global_step += 1
                 if global_step == 1:
@@ -2501,10 +2454,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                       exclude_gate: bool = True,
                       ans_window: int = 48,
                       tool_ans_window: int = 72,
-                      deflect_ans_window: int | None = None,
                       align_divergence: bool = False,
-                      clamp_pair_window: bool = False,
-                      nullspace_grad_proj: bool = False,
                       include_regex: str | None = None,
                       strict_lexical_audit: bool = True,
                       strict_coverage_audit: bool = True,
@@ -2625,7 +2575,6 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         ipo_refs = load_or_precompute_zerosft_ipo_refs(
             model, dpo_pairs, cache_path=rcache, ans_window=ans_window, tool_ans_window=tool_ans_window,
             eos_ids=eos_ids, align_divergence=align_divergence,
-            deflect_ans_window=deflect_ans_window, clamp_pair_window=clamp_pair_window,
             think_window=eff_think_win,
             think_ipo_mode=eff_think_mode,
             think_sibling_weight=eff_think_sib,
@@ -2661,10 +2610,8 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         summary = train_zerosft_ipo_loop(
             model, dpo_pairs, ipo_refs, anchor_refs, out_dir,
             ans_window=ans_window, tool_ans_window=tool_ans_window,
-            deflect_ans_window=deflect_ans_window,
-            align_divergence=align_divergence, clamp_pair_window=clamp_pair_window,
+            align_divergence=align_divergence,
             exclude_gate=exclude_gate, u_by_mod=u_by_mod, var_keep=var_keep if u_by_mod else None,
-            nullspace_grad_proj=nullspace_grad_proj,
             include_regex=include_regex, eos_ids=eos_ids,
             fp8_qat_spec=fp8_qat_spec, init_adapter=init_adapter,
             **kwargs,

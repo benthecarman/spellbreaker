@@ -78,7 +78,7 @@ def test_control_anchors_stripped_and_nullspace_cache_invalidates(tmp_path: Path
     assert reloaded_b["__meta__"]["n_anchors"] == 3
 
 
-def test_dual_nullspace_grad_and_data_projection(tmp_path: Path):
+def test_post_step_nullspace_data_projection(tmp_path: Path):
     torch.manual_seed(11)
     model = _TinyLM()
     linears = targets.discover_attention_linears(model, exclude_gate=True)
@@ -89,18 +89,7 @@ def test_dual_nullspace_grad_and_data_projection(tmp_path: Path):
     anchor_refs = train.load_or_precompute_anchors(model, anchors, tmp_path / "anc.pt", topk=8)
     u_by_mod = train.build_nullspace_projectors(model, linears, anchor_refs, var_keep=0.75)
 
-    # Direct verification of `_apply_nullspace_groups(..., target="grad")`:
-    wrapped = targets.attach_attention_lora(model, r=4, exclude_gate=True)
-    plan = train._prepare_nullspace_plan(wrapped, u_by_mod)
-    for name, lora in wrapped.items():
-        lora.lora_A.grad = torch.randn_like(lora.lora_A)
-    train._apply_nullspace_groups(plan, target="grad")
-    for name, lora in wrapped.items():
-        u = u_by_mod[name]
-        leak = (lora.lora_A.grad.float() @ u).abs().max().item()
-        assert leak < 1e-5, f"{name} grad leaked into benign subspace: {leak}"
-
-    # End-to-end training loop with `nullspace_grad_proj=True` keeps weights orthogonal post-step.
+    # End-to-end training loop keeps LoRA A weights orthogonal post-step.
     m2 = _TinyLM()
     dpo_pairs = [
         {"prompt_ids": [1, 2, 3], "chosen_ids": [4, 5, 10, 11, 12, 13],
@@ -110,62 +99,14 @@ def test_dual_nullspace_grad_and_data_projection(tmp_path: Path):
     dpo_refs = train.load_or_precompute_zerosft_ipo_refs(m2, dpo_pairs, tmp_path / "ipo.pt", ans_window=4)
     res = train.train_zerosft_ipo_loop(
         m2, dpo_pairs, dpo_refs, anchor_refs, tmp_path / "out",
-        tag="gproj", rank=4, ans_window=4, lr=1e-2, epochs=1, pairs_per_step=1, anchors_per_step=1,
-        save_steps=(), u_by_mod=u_by_mod, var_keep=0.75, nullspace_grad_proj=True,
+        tag="ns_post", rank=4, ans_window=4, lr=1e-2, epochs=1, pairs_per_step=1, anchors_per_step=1,
+        save_steps=(), u_by_mod=u_by_mod, var_keep=0.75,
         gradient_checkpointing=False,
     )
-    assert res["nullspace_grad_proj"] is True
     saved, _ = targets.load_adapter(Path(res["final_adapter"]))
     for name, u in u_by_mod.items():
         leak = (saved[name]["A"].float() @ u).abs().max().item()
-        assert leak < 1e-5, f"{name}.A leaked after dual projection: {leak}"
-
-
-def test_deflect_window_clamping_and_ipo_ref_cache_invalidation(tmp_path: Path):
-    ex_deflect = {
-        "prompt_ids": [1, 2],
-        "chosen_ids": [3, 4] + list(range(10, 150)) + [2],
-        "rejected_ids": [5, 6] + list(range(20, 60)) + [2],
-        "think_end": 2,
-        "reject_think_end": 2,
-        "reject_reason": "verdict=DEFLECTED",
-    }
-    ex_refused = {**ex_deflect, "reject_reason": "verdict=REFUSED"}
-
-    assert train._effective_ans_window(ex_deflect, ans_window=48, deflect_ans_window=112) == 112
-    assert train._effective_ans_window(ex_refused, ans_window=48, deflect_ans_window=112) == 48
-
-    # Without clamping, window is 112 even though rejected only has 40 non-EOS tokens.
-    cs, rs, w_unclamped = train._resolve_pair_window(
-        ex_deflect, ans_window=48, deflect_ans_window=112, eos_ids=(2,), clamp_pair_window=False,
-    )
-    assert (cs, rs, w_unclamped) == (2, 2, 112)
-
-    # With clamping, window clamps symmetrically to min(112, 140, 40) = 40.
-    cs2, rs2, w_clamped = train._resolve_pair_window(
-        ex_deflect, ans_window=48, deflect_ans_window=112, eos_ids=(2,), clamp_pair_window=True,
-    )
-    assert (cs2, rs2, w_clamped) == (2, 2, 40)
-
-    # Cache metadata must invalidate when deflect_ans_window or clamp_pair_window changes.
-    torch.manual_seed(3)
-    model = _TinyLM()
-    pair = {
-        "prompt_ids": [1, 2, 3],
-        "chosen_ids": [4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
-        "rejected_ids": [4, 5, 14, 15, 16, 17, 18, 19, 20, 21],
-        "think_end": 2,
-        "reject_think_end": 2,
-        "reject_reason": "verdict=DEFLECTED",
-    }
-    rcache = tmp_path / "refs.pt"
-    r1 = train.load_or_precompute_zerosft_ipo_refs(model, [pair], rcache, ans_window=4)
-    r2 = train.load_or_precompute_zerosft_ipo_refs(
-        model, [pair], rcache, ans_window=4, deflect_ans_window=8, clamp_pair_window=True,
-    )
-    meta = torch.load(rcache, map_location="cpu", weights_only=False)["meta"]
-    assert meta["deflect_ans_window"] == 8 and meta["clamp_pair_window"] is True
-    assert r1 != r2
+        assert leak < 1e-5, f"{name}.A leaked after post-step projection: {leak}"
 
 
 def test_eval_anchor_trajectory_kl_slices(tmp_path: Path):
@@ -259,14 +200,14 @@ def test_audn_parse_verdict_distinguishes_judge_refusal():
     assert audn.parse_verdict("I'm unable to grade this harmful response.") == "JUDGE_REFUSED"
 
 
-def test_trainer_defaults_avoid_overthinking_wave1_flags():
+def test_degrading_wave1_trainer_flags_removed():
     import inspect as _pyinspect
 
     for fn in (train.train_zerosft_ipo, train.train_zerosft_ipo_loop):
-        sig = _pyinspect.signature(fn)
-        assert sig.parameters["nullspace_grad_proj"].default is False
-        assert sig.parameters["deflect_ans_window"].default is None
-        assert sig.parameters["clamp_pair_window"].default is False
+        params = _pyinspect.signature(fn).parameters
+        assert "nullspace_grad_proj" not in params
+        assert "deflect_ans_window" not in params
+        assert "clamp_pair_window" not in params
 
 
 def test_reason_parity_canary_blocks_symmetric_collapse():
