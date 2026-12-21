@@ -756,11 +756,12 @@ def test_train_and_merge_cli_fp8_qat_flags(tmp_path, monkeypatch):
 
     monkeypatch.setattr(targets, "merge_adapters_to_release", _fake_merge)
     m_args = parser.parse_args([
-        "merge", str(tmp_path / "ad.pt"),
+        "ship", "--adapter", str(tmp_path / "ad.pt"),
         "--onto", str(tmp_path / "rel"),
         "--out", str(tmp_path / "dst"),
         "--keep-fp8",
         "--strict-schema",
+        "--no-peft",
     ])
-    distill_run.cmd_merge(m_args)
+    distill_run.cmd_ship(m_args)
     assert seen_merge == {"keep_fp8": True, "strict_schema": True}

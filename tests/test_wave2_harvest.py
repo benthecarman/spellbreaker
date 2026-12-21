@@ -113,11 +113,9 @@ def test_harvest_pool_and_refresh_cli_flags_parse():
     distill_run.add_agent_parsers(sub)
     h = p.parse_args([
         "harvest", "org/model", "--out", "ds.json",
-        "--refresh-anchors-only", "old.json",
         "--save-raw-pool", "raw.pt",
         "--from-raw-pool", "raw.pt",
     ])
-    assert h.refresh_anchors_only == "old.json"
     assert h.save_raw_pool == "raw.pt"
     assert h.from_raw_pool == "raw.pt"
 

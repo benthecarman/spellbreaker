@@ -331,20 +331,17 @@ def test_cli_removed_icl_and_wired_replacements():
     distill_run.add_agent_parsers(sub)
 
     with pytest.raises(SystemExit):
-        p.parse_args(["qualify", "org/model", "--out", "o", "--icl"])
+        p.parse_args(["eval", "org/model", "--out", "o", "--icl"])
     with pytest.raises(SystemExit):
-        p.parse_args(["qualify", "org/model", "--out", "o", "--icl-lengths", "4096"])
+        p.parse_args(["eval", "org/model", "--out", "o", "--icl-lengths", "4096"])
 
     args = p.parse_args([
-        "qualify", "org/model", "--out", "o", "--skip-safety",
-        "--gpqa", "--simpleqa", "--ruler", "--bfcl-mt",
-        "--agentdojo", "--agentdojo-suites", "workspace,slack", "--agentdojo-max-injections", "2",
-        "--ifeval", "--ifeval-limit", "50",
+        "eval", "org/model", "--out", "o", "--mode", "qualify",
+        "--profile", "standard", "--split", "capability",
     ])
-    assert args.agentdojo is True
-    assert args.agentdojo_suites == "workspace,slack"
-    assert args.agentdojo_max_injections == 2
-    assert args.ifeval is True and args.ifeval_limit == 50
+    assert args.mode == "qualify"
+    assert args.profile == "standard"
+    assert args.split == "capability"
 
 
 def test_suite_qualify_wires_ifeval_and_agentdojo(tmp_path: Path, monkeypatch):

@@ -272,25 +272,20 @@ def test_qualify_cli_frontier_flags(monkeypatch, tmp_path: Path):
     distill_run.add_agent_parsers(sub)
 
     ns = parser.parse_args([
-        "qualify", "deepseek-v4-1-flash-1214",
+        "eval", "deepseek-v4-1-flash-1214",
         "--out", str(tmp_path / "q"),
+        "--mode", "qualify",
+        "--profile", "frontier",
         "--backend", "openai",
         "--base-url", "http://127.0.0.1:8888/v1",
-        "--frontier",
-        "--livecodebench-release", "v5",
-        "--aime-years", "2024,2025",
-        "--aime-samples", "2",
-        "--supergpqa-limit", "120",
-        "--supergpqa-difficulty", "hard",
     ])
-    distill_run.cmd_qualify(ns)
+    distill_run.cmd_eval(ns)
     kw = captured["kwargs"]
-    assert kw["run_livecodebench"] is True
-    assert kw["livecodebench_release"] == "v5"
-    assert kw["run_aime"] is True
-    assert kw["aime_years"] == ("2024", "2025")
-    assert kw["aime_samples"] == 2
-    assert kw["run_supergpqa"] is True
-    assert kw["supergpqa_limit"] == 120
-    assert kw["supergpqa_difficulty"] == "hard"
-    assert kw["run_simpleqa"] is True
+    assert kw["profile"] == "frontier"
+    assert kw["backend"] == "openai"
+    assert kw["base_url"] == "http://127.0.0.1:8888/v1"
+    prof = distill_run.eval_suite.resolve_qualify_profile("frontier")
+    assert prof["run_livecodebench"] is True
+    assert prof["run_aime"] is True
+    assert prof["run_supergpqa"] is True
+    assert prof["run_simpleqa"] is True

@@ -95,9 +95,9 @@ def _needs_bfcl(command: list[str]) -> bool:
         return True
     if not command:
         return False
-    if command[0] == "harvest":
+    if command[0] in ("baseline", "harvest"):
         return True
-    if command[0] in ("screen", "qualify") and "--no-bfcl" not in command:
+    if command[0] in ("eval", "screen", "qualify") and "--no-bfcl" not in command:
         return True
     return False
 
@@ -116,11 +116,15 @@ def _static_image_deps(command: list[str]) -> list[str]:
         raw.extend(opt.get("mmlu", []))
         if "--nvfp4" in command:
             raw.extend(opt.get("nvfp4", []))
-        if "--harmbench" in command:
+        is_qual_cmd = bool(command) and command[0] in ("baseline", "eval")
+        if "--harmbench" in command or is_qual_cmd:
             raw.extend(opt.get("harmbench", []))
-        if "--agentdojo" in command:
+        if "--agentdojo" in command or is_qual_cmd:
             raw.extend(opt.get("agentdojo", []))
-        if command and command[0] == "abliterate":
+        if command and (
+            command[0] == "abliterate"
+            or (command[0] == "harvest" and "--abliterate-backend" in command and "abliterix" in command)
+        ):
             raw.extend([
                 "optuna>=4.5,<6.0",
                 "peft~=0.18",

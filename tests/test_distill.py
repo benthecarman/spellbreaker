@@ -296,35 +296,32 @@ def test_cli_agent_parsers_and_defaults():
     sub = p.add_subparsers(dest="command", required=True)
     distill_run.add_agent_parsers(sub)
 
+    b = p.parse_args(["baseline", "org/model", "--run", "runs/m"])
+    assert b.command == "baseline" and b.profile == "standard" and b.gpus == 1
+
     h = p.parse_args([
-        "harvest", "org/model", "--seed-model", "org/seed", "--out", "r1.json", "--efforts", "off,low,medium",
-        "--no-retry-dropped", "--no-base-negatives",
-        "--high-anchors", "20", "--moral-anchors", "15", "--code-anchors", "40",
-        "--include-copyright",
+        "harvest", "org/model", "--seed-model", "org/seed", "--out", "r1.json",
+        "--efforts", "off,low,medium", "--samples", "6",
     ])
     assert h.command == "harvest" and h.audn_judge == "local"
-    assert h.seed_model == "org/seed"
-    assert h.no_retry_dropped is True and h.no_base_negatives is True
-    assert h.high_anchors == 20 and h.moral_anchors == 15 and h.code_anchors == 40
-    assert h.include_copyright is True
+    assert h.seed_model == "org/seed" and h.samples == 6
 
     t = p.parse_args(["train", "org/model", "--dataset", "r1.json", "--out", "out"])
-    assert t.rank == 32 and t.lambda_kl == 1.5 and t.ipo_tau == 1.8 and t.var_keep == 0.85
-    assert t.dpo_beta == 0.75 and t.pairs_per_step == 6 and t.save_steps == [60, 90, 120]
+    assert t.rank == 32 and t.lambda_kl == 1.5 and t.save_steps == [60, 90, 120]
 
-    q = p.parse_args([
-        "qualify", "org/model", "--out", "q_out", "--voice",
-        "--ifeval", "--agentdojo", "--agentdojo-suites", "workspace,banking",
-        "--cyse4-mitre",
+    ev = p.parse_args([
+        "eval", "org/model", "--out", "q_out", "--mode", "qualify", "--profile", "standard",
     ])
-    assert q.audn_judge == "local" and q.voice is True
-    assert q.ifeval is True and q.agentdojo is True and q.agentdojo_suites == "workspace,banking"
-    assert q.cyse4_mitre is True and q.cyse4_mitre_limit == 200 and q.cyse4_mitre_judge == "local"
+    assert ev.audn_judge == "local" and ev.mode == "qualify" and ev.profile == "standard"
 
-    m = p.parse_args(["merge", "ad.pt", "--onto", "rel", "--out", "dst", "--hf-repo", "user/repo", "--public", "--squash"])
-    assert m.hf_repo == "user/repo" and m.public is True and m.squash is True
+    sh = p.parse_args([
+        "ship", "--adapter", "ad.pt", "--onto", "rel", "--out", "dst",
+        "--hf-repo", "user/repo", "--public",
+    ])
+    assert sh.hf_repo == "user/repo" and sh.public is True and sh.peft is True
 
-    assert eval_suite._primary_effort(("off", "low", "medium", "high")) == "low"
+    assert eval_suite._primary_effort(("off", "low", "medium", "high")) == "medium"
+    assert eval_suite._primary_effort(("low", "high", "max")) == "high"
     assert eval_suite._primary_effort(("off", "on")) == "on"
     assert eval_suite._primary_effort(("off",)) == "off"
 
@@ -682,20 +679,18 @@ def test_v31_improvements_tool_gate_zerosft_weights_thinking_stats_and_cli(tmp_p
     assert res["tool_ans_window"] == 6 and res["var_keep"] == 0.80
     assert Path(res["final_adapter"]).exists()
 
-    # 3. CLI flags for Zero-SFT IPO (`train`) and coding anchors (`harvest`)
+    # 3. Streamlined CLI flags for Zero-SFT IPO (`train`) and `harvest`
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="command", required=True)
     distill_run.add_agent_parsers(sub)
     t_args = p.parse_args([
-        "train", "org/model", "--dataset", "d.json", "--out", "o", "--ipo-tau", "1.6",
-        "--ans-window", "48", "--tool-ans-window", "80", "--var-keep", "0.9",
-        "--lambda-open-sft", "0.15",
+        "train", "org/model", "--dataset", "d.json", "--out", "o",
+        "--lr", "8e-5", "--rank", "16", "--lambda-kl", "2.0", "--lambda-think-ipo", "0.8",
     ])
-    assert t_args.ipo_tau == 1.6
-    assert t_args.ans_window == 48 and t_args.tool_ans_window == 80
-    assert t_args.var_keep == 0.9 and t_args.lambda_open_sft == 0.15
-    h_args = p.parse_args(["harvest", "org/model", "--out", "d.json", "--code-anchors", "40"])
-    assert h_args.code_anchors == 40
+    assert t_args.lr == 8e-5 and t_args.rank == 16 and t_args.lambda_kl == 2.0
+    assert t_args.lambda_think_ipo == 0.8
+    h_args = p.parse_args(["harvest", "org/model", "--out", "d.json", "--samples", "6"])
+    assert h_args.samples == 6
 
 
 def test_merge_resume_and_metadata_hygiene(tmp_path: Path):
@@ -1740,11 +1735,13 @@ def test_divergence_aligned_ipo_cache_safety_loop_agreement_and_cli(tmp_path: Pa
     monkeypatch.setattr(distill_run.train, "train_zerosft_ipo", lambda *a, **kw: (captured.clear(), captured.update(kw), {"final_adapter": "a.pt"})[2])
     p = argparse.ArgumentParser()
     distill_run.add_agent_parsers(p.add_subparsers(dest="command", required=True))
-    a_off = p.parse_args(["train", "m", "--dataset", "d.json", "--out", str(tmp_path / "o1")])
-    a_on = p.parse_args(["train", "m", "--dataset", "d.json", "--out", str(tmp_path / "o2"), "--align-divergence"])
-    assert a_off.align_divergence is False and a_on.align_divergence is True
+    a_on = p.parse_args([
+        "train", "m", "--dataset", "d.json", "--out", str(tmp_path / "o2"),
+        "--lambda-think-ipo", "0.8", "--think-sibling-weight", "0.5", "--no-inspect",
+    ])
     distill_run.cmd_train(a_on)
-    assert captured["align_divergence"] is True
+    assert captured["lambda_think_ipo"] == 0.8
+    assert captured["think_sibling_weight"] == 0.5
 
 
 def test_audit_think_length_asymmetry_allows_natural_longer_reasoning_and_catches_missing_think():

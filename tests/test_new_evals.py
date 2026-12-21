@@ -207,18 +207,15 @@ def test_qualify_cli_parses_new_capability_flags(tmp_path: Path):
     sub = ap.add_subparsers(dest="cmd", required=True)
     distill_run.add_agent_parsers(sub)
     args = ap.parse_args([
-        "qualify", "/tmp/model", "--out", str(tmp_path),
-        "--simpleqa", "--simpleqa-limit", "500", "--simpleqa-judge", "skip",
-        "--ruler", "--ruler-lengths", "32768,65536,124000", "--ruler-samples", "5",
-        "--bfcl-mt", "--bfcl-mt-limit", "50", "--skip-safety",
+        "eval", "/tmp/model", "--out", str(tmp_path),
+        "--mode", "qualify", "--profile", "standard", "--split", "capability",
     ])
-    assert args.simpleqa is True
-    assert args.simpleqa_limit == 500
-    assert args.ruler is True
-    assert args.ruler_lengths == [32768, 65536, 124000]
-    assert args.ruler_samples == 5
-    assert args.bfcl_mt is True
-    assert args.bfcl_mt_limit == 50
+    assert args.profile == "standard" and args.split == "capability"
+    prof = distill_run.eval_suite.resolve_qualify_profile("standard")
+    assert prof["run_simpleqa"] is True
+    assert prof["voice_split"] == "full"
+    assert prof["run_ruler"] is True
+    assert prof["run_bfcl_mt"] is True
 
 
 def test_bfcl_mt_check_multi_turn_empty_turn_prior_results():

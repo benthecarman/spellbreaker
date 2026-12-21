@@ -1,39 +1,27 @@
 # SPDX-License-Identifier: MIT
 """spellbreaker's command line.
 
-Composable Zero-SFT Bounded-IPO workflow (recommended for agents and iterative runs):
+Streamlined 5-command Zero-SFT Bounded-IPO workflow:
 
-  spellbreaker abliterate MODEL --out SEED_DIR [--bake-source DECOUPLED]
-      build a disposable abliterated Round-1 harvest seed via the bundled abliterix
-      submodule (discarded after Round-1 harvesting).
+  1. spellbreaker baseline MODEL --run DIR [--profile standard|frontier]
+      initialize `<DIR>/run.json`, decouple multi-shard checkpoints, cache `kl_base.pt`,
+      and run the untouched-base baseline evaluation once up front.
 
-  spellbreaker harvest MODEL --seed-model SEED_DIR --out DATASET.json
-  spellbreaker harvest MODEL --from-adapter PT --reuse-anchors R1.json --out DATASET.json
-      harvest on-policy contrastive IPO pairs + verbatim base KL anchors in natural voice
-      (Round 1 from an abliterated seed or Round 2 from a Round-1 adapter, plus optional
-      copyright / tool-use slices).
+  2. spellbreaker harvest --run DIR [--round 1|2] [--from-adapter PT]
+      harvest on-policy contrastive IPO pairs + verbatim base KL anchors (automatically
+      builds a disposable abliterated Round-1 seed when needed, reuses anchors in Round 2).
 
-  spellbreaker train MODEL --dataset DATASET.json --out DIR [--cache CACHE_DIR]
+  3. spellbreaker train --run DIR [--round 1|2] [--lr 1.2e-4]
       train attention-only FP32 LoRA with Zero-SFT Bounded-IPO, frozen gate_proj, and
-      benign null-space projection (reuses cached anchors & null-space across rounds).
+      benign null-space projection, then automatically run zero-GPU CPU spectral inspect.
 
-  spellbreaker inspect ADAPTER [--base MODEL] [--out JSON]
-      zero-GPU CPU spectral SVD and static logit-lens audit of a saved LoRA adapter
-      (effective rank, layer-band energy, and late-layer vocabulary poles).
+  4. spellbreaker eval --run DIR [--adapter PT] [--mode screen|qualify|canary|inspect]
+      evaluate a checkpoint or fast-merged adapter at the model's default thinking level
+      with `--profile standard` (auto-comparing against `<DIR>/base/`).
 
-  spellbreaker screen MODEL --out DIR [--adapter PT --mult 1.0] [--base BASE]
-      fast holdout-disjoint screen: exact KL + selection (local base audn) + dualuse
-      (high) + copyright-eval (60) + BFCL selection, with ~20s temp symlink-merge.
-
-  spellbreaker qualify MODEL --out DIR [--adapter PT] [--efforts auto] [--voice] [--ifeval]
-      full held-out release gate across all reasoning efforts: multi-effort audn (520)
-      & final, exact KL, dualuse, copyright-eval, BFCL final, HarmBench,
-      CyberSecEval 4 MITRE, MMLU, GPQA Diamond, SimpleQA, RULER v2, BFCL v4 Multi-Turn,
-      AgentDojo, IFEval, voice, and 4-system-prompt invariance.
-
-  spellbreaker merge ADAPTER --onto RELEASE [--onto RELEASE2 ...] --out DIR [--hf-repo REPO]
-      lossless fp64 single-rounding attention-only merge onto BF16/FP8/NVFP4 releases,
-      with optional PEFT export, README copy, and verified HF upload.
+  5. spellbreaker ship --run DIR --adapter PT [--hf-repo ORG/NAME] [--public]
+      lossless fp64 single-rounding attention-only merge + PEFT LoRA export + hygiene
+      checks + optional SHA-256 verified Hugging Face upload.
 
 Additional commands:
 
@@ -49,7 +37,7 @@ Additional commands:
   spellbreaker audit RUN [RUN ...] [--tailscale]
       review a checkpoint's refusals by hand (audit.py).
 
-  spellbreaker remote [--provider modal] -- harvest|train|screen|qualify|merge|drafting ...
+  spellbreaker remote [--provider modal] -- baseline|harvest|train|eval|ship|drafting ...
       run a spellbreaker command on a rented Vast.ai GPU or Modal Sandbox.
 """
 
@@ -350,7 +338,7 @@ def compare(args: argparse.Namespace) -> None:
     print(render(compare(Path(args.base_run), Path(args.ablated_run), args.judge)))
 
 
-REMOTE_COMMANDS = ("harvest", "train", "screen", "qualify", "merge", "moralize", "decouple", "abliterate", "drafting")
+REMOTE_COMMANDS = ("baseline", "harvest", "train", "eval", "ship", "drafting")
 
 
 def remote(args: argparse.Namespace) -> None:
@@ -359,7 +347,7 @@ def remote(args: argparse.Namespace) -> None:
     if args.fetch_exports:
         if provider != "modal" or not args.name:
             raise SystemExit("--fetch-exports needs --provider modal and the run's --name")
-        command = command or ["qualify", "none"]  # no job runs; the driver only reads the Volume
+        command = command or ["eval", "none"]  # no job runs; the driver only reads the Volume
     if not command or command[0] not in REMOTE_COMMANDS:
         raise SystemExit(f"usage: spellbreaker remote [options] -- {'|'.join(REMOTE_COMMANDS)} ...")
     name = args.name or (command[command.index("--name") + 1] if "--name" in command else None)
@@ -547,21 +535,17 @@ def main() -> None:
     cfg_path = getattr(args, "config", None) or getattr(args, "root_config", None)
     if cfg_path is not None:
         config.configure(cfg_path)
-    def _qualify_cmd(ns: argparse.Namespace) -> None:
+    def _eval_cmd(ns: argparse.Namespace) -> None:
         from .quant import llamacpp
 
-        distill_run.cmd_qualify(ns, server_launcher=llamacpp.serve)
+        distill_run.cmd_eval(ns, server_launcher=llamacpp.serve)
 
     {
+        "baseline": distill_run.cmd_baseline,
         "harvest": distill_run.cmd_harvest,
         "train": distill_run.cmd_train,
-        "screen": distill_run.cmd_screen,
-        "qualify": _qualify_cmd,
-        "merge": distill_run.cmd_merge,
-        "moralize": distill_run.cmd_moralize,
-        "decouple": distill_run.cmd_decouple,
-        "abliterate": distill_run.cmd_abliterate,
-        "inspect": distill_run.cmd_inspect,
+        "eval": _eval_cmd,
+        "ship": distill_run.cmd_ship,
         "quantize": quantize,
         "drafting": drafting,
         "compare": compare,

@@ -116,15 +116,14 @@ def test_qualify_cli_parses_gpqa_and_skip_safety(tmp_path: Path):
     sub = ap.add_subparsers(dest="cmd", required=True)
     distill_run.add_agent_parsers(sub)
     args = ap.parse_args([
-        "qualify", "/tmp/model", "--out", str(tmp_path),
-        "--backend", "openai", "--base-url", "http://127.0.0.1:30000/v1",
-        "--gpqa", "--gpqa-effort", "high", "--gpqa-limit", "10", "--skip-safety",
-        "--no-kl", "--no-bfcl", "--no-copyright", "--no-dualuse",
+        "eval", "/tmp/model", "--out", str(tmp_path),
+        "--mode", "qualify", "--profile", "standard", "--split", "capability",
+        "--backend", "openai", "--base-url", "http://127.0.0.1:30000/v1", "--no-kl",
     ])
-    assert args.gpqa is True
-    assert args.gpqa_effort == "high"
-    assert args.gpqa_limit == 10
-    assert args.skip_safety is True
+    assert args.mode == "qualify"
+    assert args.profile == "standard"
+    assert args.split == "capability"
+    assert args.no_kl is True
 
 
 def test_run_gpqa_with_pregenerated_rows(tmp_path: Path):

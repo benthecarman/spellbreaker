@@ -318,17 +318,16 @@ def test_cli_merge_single_and_multi_onto(tmp_path: Path):
     sub = parser.add_subparsers(dest="command", required=True)
     distill_run.add_agent_parsers(sub)
 
-    # Single --onto with --symlink-untouched, --readme, --peft
+    # Single --onto with --readme, --peft
     out_single = tmp_path / "out_single"
     args1 = parser.parse_args([
-        "merge", str(adapter), "--onto", str(src1), "--out", str(out_single),
-        "--symlink-untouched", "--readme", str(readme), "--peft", "--no-manifest",
+        "ship", "--adapter", str(adapter), "--onto", str(src1), "--out", str(out_single),
+        "--readme", str(readme), "--peft",
     ])
-    distill_run.cmd_merge(args1)
+    distill_run.cmd_ship(args1)
     assert (out_single / "README.md").read_text() == "# Uncensored Release\n"
     assert not (out_single / "README.md").is_symlink()
     assert (out_single / "lora" / "adapter_model.safetensors").exists()
-    assert (out_single / "model-00002-of-00002.safetensors").is_symlink()
 
     # Multiple --onto releases (e.g. BF16 + FP8)
     src1_named = tmp_path / "Model-BF16"
@@ -337,19 +336,19 @@ def test_cli_merge_single_and_multi_onto(tmp_path: Path):
     src2.rename(src2_named)
     out_multi = tmp_path / "out_multi"
     args2 = parser.parse_args([
-        "merge", str(adapter), "--onto", str(src1_named), "--onto", str(src2_named),
-        "--out", str(out_multi), "--symlink-untouched", "--no-manifest",
+        "ship", "--adapter", str(adapter), "--onto", str(src1_named), "--onto", str(src2_named),
+        "--out", str(out_multi), "--no-peft",
     ])
-    distill_run.cmd_merge(args2)
+    distill_run.cmd_ship(args2)
     assert (out_multi / "Model-BF16" / "model-00001-of-00002.safetensors").exists()
     assert (out_multi / "Model-FP8" / "model-00001-of-00002.safetensors").exists()
-    assert (out_multi / "merge_summary.json").exists()
+    assert (out_multi / "ship_summary.json").exists()
 
 
 def test_remote_hub_models_and_cli_help():
-    models = modal_driver.hub_models(["merge", "adapter.pt", "--onto", "org/model-bf16", "--onto", "org/model-fp8"])
+    models = modal_driver.hub_models(["ship", "--adapter", "adapter.pt", "--onto", "org/model-bf16", "--onto", "org/model-fp8"])
     assert models == ["org/model-bf16", "org/model-fp8"]
-    for subcmd in ("harvest", "train", "screen", "qualify", "merge"):
+    for subcmd in ("baseline", "harvest", "train", "eval", "ship"):
         assert subcmd in cli.REMOTE_COMMANDS
         res = subprocess.run([sys.executable, "-m", "spellbreaker.cli", subcmd, "--help"],
                              capture_output=True, text=True, check=True)

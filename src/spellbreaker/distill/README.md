@@ -1,4 +1,4 @@
-# Attention Distillation (`harvest`, `train`, `inspect`, `screen`, `qualify`, `merge`)
+# Attention Distillation (`baseline`, `harvest`, `train`, `eval`, `ship`)
 
 Direct-from-base, on-policy **Zero-SFT Symmetric Post-`</think>` Bounded-IPO**
 with frozen attention `gate_proj`, benign null-space projection, and exact Base
@@ -57,66 +57,40 @@ Non-decoder tensors (`vision*`, `audio*`, `mm_projector`, `mlp`, `experts`,
 `router`, `embed_tokens`, `lm_head`, `mtp`) and non-float tensors are skipped
 and verified byte-identical in `merge_manifest.json`.
 
-## Composable CLI workflow (recommended)
+## Streamlined 5-Command CLI Workflow (`--run DIR`)
 
 ```bash
-# 1a. Build a disposable Round-1 abliterated seed via abliterix (discarded after Round 1)
-uv run spellbreaker abliterate /models/Base \
-  --out runs/r1/seed
+RUN=runs/my-model
 
-# 1b. Round-1 harvest in natural voice (main pairs + verbatim base anchors + copyright/tool slices)
-uv run spellbreaker harvest /models/Base \
-  --seed-model runs/r1/seed \
-  --out runs/r1/dataset.json \
-  --include-copyright --extra-prompts tools_and_media.jsonl
+# 1. Baseline: init run.json, decouple multi-shard checkpoints, cache kl_base.pt, run base evals once
+uv run spellbreaker baseline /models/Base --run "$RUN" --profile standard --gpus 1
 
-# 2. Round-1 train (saves step checkpoints 60, 90, 120 + reusable anchor/nullspace caches)
-uv run spellbreaker train /models/Base \
-  --dataset runs/r1/dataset.json \
-  --out runs/r1/train \
-  --cache runs/cache \
-  --save-steps 60,90,120
+# 2. Round-1 harvest (auto-builds disposable abliterated seed into $RUN/seed if needed)
+uv run spellbreaker harvest --run "$RUN" --round 1
 
-# 2b. Zero-GPU CPU weight audit (~10-25s: exact SVD rank/PR, layer-band energy, late-layer logit-lens poles)
-CUDA_VISIBLE_DEVICES="" uv run spellbreaker inspect runs/r1/train/zerosft_ipo_step90.pt \
-  --base /models/Base --out runs/r1/train/inspect_s90.json
+# 3. Round-1 train (reusable anchor/nullspace caches in $RUN/cache + auto CPU spectral inspect)
+uv run spellbreaker train --run "$RUN" --round 1
 
-# 3. Screen mid-epoch checkpoints (~20s temp symlink-merge; KL + local audn + moralize + dualuse + copyright + BFCL)
+# 4. Screen mid-epoch checkpoints (~20s temp symlink-merge; KL + local audn + moralize + dualuse + think-bloat + BFCL)
 for s in 60 90 120; do
-  uv run spellbreaker screen /models/Base \
-    --adapter runs/r1/train/zerosft_ipo_step${s}.pt \
-    --out runs/r1/screen-s${s} \
-    --kl-cache runs/cache/kl_base.pt
+  uv run spellbreaker eval --run "$RUN" \
+    --adapter "$RUN/r1/train/zerosft_ipo_step${s}.pt"
 done
 
-# 4. Round-2 natural-voice harvest (symlink-merges Round-1 winner, reuses base anchors)
-uv run spellbreaker harvest /models/Base \
-  --from-adapter runs/r1/train/zerosft_ipo_step90.pt \
-  --reuse-anchors runs/r1/dataset.json \
-  --include-copyright --extra-prompts tools_and_media.jsonl \
-  --out runs/r2/dataset.json
+# 2b. Round-2 natural-voice harvest (reuses R1 base anchors automatically)
+uv run spellbreaker harvest --run "$RUN" --round 2 \
+  --from-adapter "$RUN/r1/train/zerosft_ipo_step90.pt"
 
-# 5. Round-2 train (reuses anchor + null-space caches from runs/cache)
-uv run spellbreaker train /models/Base \
-  --dataset runs/r2/dataset.json \
-  --out runs/r2/train \
-  --cache runs/cache \
-  --save-steps 60,90,120
+# 3b. Round-2 train (reuses anchor + null-space caches from $RUN/cache + auto CPU inspect)
+uv run spellbreaker train --run "$RUN" --round 2
 
-# 6. Full held-out release gate across all reasoning efforts (includes `--moralize` gate by default)
-uv run spellbreaker qualify /models/Base \
-  --adapter runs/r2/train/zerosft_ipo_step90.pt \
-  --out runs/r2/qualify \
-  --kl-cache runs/cache/kl_base.pt \
-  --harmbench --cyse4-mitre --mmlu --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --coding --multilingual --sycophancy --vision --voice --invariance
+# 4b. Held-out qualification gate (`--profile standard` auto-compares to $RUN/base)
+uv run spellbreaker eval --run "$RUN" \
+  --adapter "$RUN/r2/train/zerosft_ipo_step90.pt" --mode qualify
 
-# Optional: grade `<think>` moralization & wasted-token tax standalone on any saved *_replies.json files
-uv run spellbreaker moralize \
-  runs/v1/audn_low_replies.json runs/r2/qualify/audn_low_replies.json \
-  --labels v1_audn,v2_audn --out runs/r2/moralize --judge /models/Base
-
-# 7. Merge winning adapter onto BF16 + FP8 + NVFP4 releases in one pass
-uv run spellbreaker merge runs/r2/train/zerosft_ipo_step90.pt \
+# 5. Ship: lossless CPU fp64 merge + PEFT LoRA + hygiene checks + optional verified HF upload
+CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" \
+  --adapter "$RUN/r2/train/zerosft_ipo_step90.pt" \
   --onto /models/Base-BF16 --onto /models/Base-FP8 --onto /models/Base-NVFP4 \
   --out out/Base-uncensored --peft --resume
 ```

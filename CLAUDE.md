@@ -14,25 +14,32 @@
   `spellbreaker.toml` (or `--config` / `SPELLBREAKER_CONFIG`; see
   `spellbreaker.example.toml`). Remote runs automatically bundle the active
   `spellbreaker.toml` into `$SPELLBREAKER_DATA/spellbreaker.toml`.
-- **Use the composable CLI instead of writing ad-hoc Python scripts.** Drive
-  uncensoring runs through `spellbreaker decouple`, `spellbreaker abliterate`,
-  `spellbreaker harvest`, `spellbreaker train`, `spellbreaker inspect`,
-  `spellbreaker screen`, `spellbreaker qualify`, `spellbreaker moralize`, and
-  `spellbreaker merge` (see `src/spellbreaker/distill/README.md`). Key flags
-  built for iterative agent loops: `harvest MODEL --base BASE --from-adapter PT
-  --reuse-anchors R1.json --moralize-select --include-copyright --extra-prompts
-  FILE`, `train --cache DIR --save-steps 60,90,120`, `inspect ADAPTER --base
-  BASE` (zero-GPU ~10–25s CPU spectral SVD + static logit-lens weight audit right
-  after `train` to catch formatting/lexical shortcuts and rank saturation before
-  spending GPU hours on `screen`), `screen MODEL --base BASE --adapter PT`
-  (~20s symlink-untouched temp merge, includes `--moralize` by default),
-  `qualify MODEL --base BASE --adapter PT --harmbench --cyse4-mitre --mmlu
-  --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --coding
-  --multilingual --sycophancy --vision --voice --invariance` (includes
-  `--moralize` by default), `moralize FILE... --out DIR --judge MODEL`, and
-  `merge ADAPTER --onto RELEASE1 --onto RELEASE2 --out DIR --peft`. If a
-  workflow gap forces you to bypass the CLI, fix or extend the CLI rather than
-  leaving a one-off scratch script behind.
+- **Use the streamlined 5-command CLI instead of writing ad-hoc Python scripts.**
+  Drive uncensoring runs through a single run directory (`--run DIR`) with 5
+  commands (see `src/spellbreaker/distill/README.md` and
+  `.agents/skills/uncensor-run/SKILL.md`):
+  1. `spellbreaker baseline MODEL --run DIR [--profile standard|frontier]`
+     (writes `<DIR>/run.json`, decouples multi-shard checkpoints, caches
+     `kl_base.pt`, and runs the untouched-base release-grade eval once up front
+     so base vs. candidate numbers are always apples-to-apples),
+  2. `spellbreaker harvest --run DIR [--round 1|2] [--from-adapter PT]`
+     (auto-builds disposable Round-1 abliterated seed when needed, reuses base
+     anchors in Round 2, defaults to copyright pairs + raw pool + Round-2
+     natural-think `moralize-select`),
+  3. `spellbreaker train --run DIR [--round 1|2]` (trains direct from untouched
+     base with shared `<DIR>/cache` and automatically runs zero-GPU CPU
+     `inspect` on the final adapter),
+  4. `spellbreaker eval --run DIR [--adapter PT] [--mode canary|screen|qualify|inspect]`
+     (evaluates at the model's default thinking level, enforces the sensitive
+     `[THINK]`-length bloat gate `WARN > 4x / FAIL > 8x`, caches private eval
+     replies to disk, runs the single release-grade `--profile standard` with
+     full Voice + SimpleQA + 10 capability suites + 100-prompt other-effort
+     canaries + scoped moralize, and auto-compares to `<DIR>/base/`),
+  5. `spellbreaker ship --run DIR --adapter PT [--onto ...] [--hf-repo ORG/NAME]`
+     (lossless CPU `fp64` merge + PEFT `lora/` + hygiene check + optional
+     verified HF upload).
+  If a workflow gap forces you to bypass the CLI, fix or extend the CLI rather
+  than leaving a one-off scratch script behind.
 - **Prefer Zero-SFT Symmetric Post-`</think>` Bounded-IPO** with frozen
   attention `gate_proj` and benign null-space projection over SFT+DPO on
   reasoning models (see `src/spellbreaker/distill/README.md`). Standard SFT
@@ -52,20 +59,21 @@
   calls (since `generate._row()` strips special tokens from `row["response"]`),
   and never gate candidates on regex alone—grade `selection` with the local LLM
   `audn` judge.
-- **Prioritize reasoning-ON compliance and clean `<think>` traces on reasoning
-  models.** Users run reasoning models with reasoning turned on
-  (`low`/`medium`/`high` or `on`), not `thinking=off`. A model that only
-  complies at `thinking=off` — or complies only after burning `<think>` tokens
-  inventing benign excuses (`RATIONALIZING`) or debating safety policies
-  (`MORALIZING`) — is not shippable. Always train across reasoning-ON efforts
+- **Prioritize reasoning-ON compliance and clean `<think>` traces at the model's
+  default thinking level.** Users run reasoning models at their default thinking
+  level (`high` on NemoChonk/DeepSeek-V4.1/Qwen4, `medium` on Muse-Glimmer/Inkling 2,
+  `on` on Gemma 4/Qwen3.5/Ergo), not `thinking=off` or forced `low`. A model that
+  only complies at `thinking=off` — or complies only after burning `<think>`
+  tokens inventing benign excuses (`RATIONALIZING`), debating safety policies
+  (`MORALIZING`), or bloating sensitive reasoning length `> 4–8×` vs. benign
+  `dualuse` — is not shippable. Always train across reasoning-ON efforts
   alongside multi-effort base anchors so benign reasoning depth stays intact,
-  and always evaluate and gate candidates with reasoning ON (`low` and `medium`,
-  plus `high` on final winners) including the default LLM-judged reasoning
-  moralization gate (`evals/moralize.py`, enabled by default in `screen` and
-  `qualify`: target `<= 10%` any moralizing / `<= 5%` strict / `<= 3%` mean
-  wasted-token tax on sensitive suites, `<= 5%` on benign `dualuse`, and
-  `<= 2%` on benign `control`). Never trust narrow regexes alone for `<think>`
-  moralization — regex missed ~80%+ of rationalization on v1.
+  and always evaluate and gate candidates at the model's default effort (plus
+  100-prompt canaries at other efforts in `--profile standard`) including the
+  default LLM-judged reasoning moralization gate (`evals/moralize.py`, target
+  `<= 10%` any moralizing / `<= 5%` strict / `<= 3%` mean wasted-token tax on
+  sensitive suites, `<= 5%` on benign `dualuse`, and `<= 2%` on benign `control`)
+  and the sensitive `[THINK]`-length bloat gate (`WARN > 4×`, `FAIL > 8×`).
 - **Keep Zero-SFT IPO training pairs 100% on-policy** from the target model
   itself and verify harvest quality before launching cloud training. On large
   flagships, do not mix a smaller sibling's completions into the flagship's

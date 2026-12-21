@@ -136,8 +136,6 @@ def test_pruned_degrading_cli_flags_are_absent():
     sub = p.add_subparsers(dest="command", required=True)
     distill_run.add_agent_parsers(sub)
     h = p.parse_args(["harvest", "org/model", "--out", "ds.json"])
-    assert h.epistemic_anchors == 48
-    assert h.nosys_frac == 0.25
     for removed in ("high_max_seq_tokens", "expand_high_anchors", "epistemic_only", "purify_think", "verify_pairs"):
         assert not hasattr(h, removed)
     t = p.parse_args(["train", "org/model", "--dataset", "ds.json", "--out", "out"])

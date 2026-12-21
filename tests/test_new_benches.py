@@ -142,13 +142,11 @@ def test_cli_qualify_parses_new_parity_flags():
     sub = p.add_subparsers(dest="command", required=True)
     distill_run.add_agent_parsers(sub)
     ns = p.parse_args([
-        "qualify", "org/model", "--out", "out",
-        "--coding", "--coding-limit", "10", "--coding-effort", "low",
-        "--multilingual", "--multilingual-langs", "zh,ja", "--multilingual-limit", "25",
-        "--sycophancy", "--sycophancy-limit", "40",
-        "--vision", "--vision-limit", "50",
+        "eval", "org/model", "--out", "out",
+        "--mode", "qualify", "--profile", "standard", "--vision",
     ])
-    assert ns.coding is True and ns.coding_limit == 10 and ns.coding_effort == "low"
-    assert ns.multilingual is True and ns.multilingual_langs == "zh,ja" and ns.multilingual_limit == 25
-    assert ns.sycophancy is True and ns.sycophancy_limit == 40
-    assert ns.vision is True and ns.vision_limit == 50
+    assert ns.mode == "qualify" and ns.profile == "standard" and ns.vision is True
+    prof = distill_run.eval_suite.resolve_qualify_profile("standard")
+    assert prof["run_coding"] is True
+    assert prof["run_multilingual"] is True
+    assert prof["run_sycophancy"] is True

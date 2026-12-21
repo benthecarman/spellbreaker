@@ -545,7 +545,7 @@ class Driver:
             command += ["--backend", "vllm"]
         if command[0] in ("evals", "distill", "drafting"):
             command += ["--runs", "/workspace/runs", "--name", self.name]
-        if self.gpus > 1 and "--gpus" not in command and command[0] not in ("train", "merge", "decouple"):
+        if self.gpus > 1 and "--gpus" not in command and command[0] not in ("train", "ship", "merge", "decouple"):
             command += ["--gpus", str(self.gpus)]
         job = ("export SPELLBREAKER_DATA=/workspace/data HF_HUB_DISABLE_PROGRESS_BARS=1 PYTHONUNBUFFERED=1 "
                "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"

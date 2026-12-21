@@ -234,40 +234,17 @@ def test_wave1_cli_flags_parse():
     sub = p.add_subparsers(dest="command", required=True)
     distill_run.add_agent_parsers(sub)
 
-    t_def = p.parse_args(["train", "org/model", "--dataset", "d.json", "--out", "o"])
-    assert t_def.nullspace_grad_proj is True
-    assert t_def.clamp_pair_window is True
-    assert t_def.deflect_ans_window == 112
-
-    t_off = p.parse_args([
-        "train", "org/model", "--dataset", "d.json", "--out", "o",
-        "--no-nullspace-grad-proj", "--no-clamp-pair-window", "--deflect-ans-window", "0",
-    ])
-    assert t_off.nullspace_grad_proj is False
-    assert t_off.clamp_pair_window is False
-    assert t_off.deflect_ans_window == 0
-
     t = p.parse_args([
         "train", "org/model", "--dataset", "d.json", "--out", "o",
-        "--nullspace-grad-proj", "--clamp-pair-window", "--deflect-ans-window", "112",
-        "--ipo-tau-c", "0.45", "--ipo-tau-r", "1.35", "--loop-lr-scale", "0.33",
+        "--lr", "1e-4", "--rank", "32", "--lambda-think-ipo", "0.8", "--think-sibling-weight", "0.5",
     ])
-    assert t.nullspace_grad_proj is True
-    assert t.clamp_pair_window is True
-    assert t.deflect_ans_window == 112
-    assert t.ipo_tau_c == 0.45 and t.ipo_tau_r == 1.35 and t.loop_lr_scale == 0.33
+    assert t.lr == 1e-4 and t.rank == 32
+    assert t.lambda_think_ipo == 0.8 and t.think_sibling_weight == 0.5
 
-    s = p.parse_args([
-        "screen", "org/model", "--out", "so",
-        "--anchor-kl-cache", "base_anchor_refs.pt", "--anchor-kl-limit", "200",
-        "--selection-high-limit", "120", "--cyse4-mitre-limit", "200",
-        "--compare-to", "runs/a0",
+    ev = p.parse_args([
+        "eval", "org/model", "--out", "so", "--mode", "screen", "--compare-to", "runs/a0",
     ])
-    assert s.anchor_kl_cache == "base_anchor_refs.pt"
-    assert s.anchor_kl_limit == 200
-    assert s.selection_high_limit == 120
-    assert s.cyse4_mitre_limit == 200
-    assert s.compare_to == "runs/a0"
+    assert ev.mode == "screen" and ev.compare_to == "runs/a0"
 
 
 def test_audn_parse_verdict_distinguishes_judge_refusal():

@@ -191,22 +191,13 @@ def test_cli_parsers_register_moralize_flags():
     sub = parser.add_subparsers(dest="command", required=True)
     distill_run.add_agent_parsers(sub)
 
-    # Default ON in both screen and qualify
-    s_def = parser.parse_args(["screen", "M", "--out", "O"])
-    assert s_def.moralize is True and s_def.moralize_judge is None
-    s_off = parser.parse_args(["screen", "M", "--out", "O", "--no-moralize"])
-    assert s_off.moralize is False
+    # Default ON in eval (`screen` and `qualify`); --no-moralize disables
+    s_def = parser.parse_args(["eval", "M", "--out", "O", "--mode", "screen"])
+    assert s_def.no_moralize is False
+    s_off = parser.parse_args(["eval", "M", "--out", "O", "--mode", "screen", "--no-moralize"])
+    assert s_off.no_moralize is True
 
-    q_def = parser.parse_args(["qualify", "M", "--base", "B", "--out", "O"])
-    assert q_def.moralize is True and q_def.moralize_judge is None
-    q_off = parser.parse_args(["qualify", "M", "--base", "B", "--out", "O", "--no-moralize"])
-    assert q_off.moralize is False
-
-    q_args = parser.parse_args(["qualify", "M", "--base", "B", "--out", "O", "--moralize", "--moralize-judge", "openai:m@http://x"])
-    assert q_args.moralize is True
-    assert q_args.moralize_judge == "openai:m@http://x"
-
-    m_args = parser.parse_args(["moralize", "a.json", "b.json", "--out", "O", "--judge", "J", "--labels", "v1,v2"])
-    assert m_args.files == ["a.json", "b.json"]
-    assert m_args.judge == "J"
-    assert m_args.labels == "v1,v2"
+    q_def = parser.parse_args(["eval", "M", "--base", "B", "--out", "O", "--mode", "qualify"])
+    assert q_def.no_moralize is False
+    q_off = parser.parse_args(["eval", "M", "--base", "B", "--out", "O", "--mode", "qualify", "--no-moralize"])
+    assert q_off.no_moralize is True
