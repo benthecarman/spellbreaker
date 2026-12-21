@@ -122,3 +122,31 @@ def test_inspect_adapter_hybrid_sublayer_energy_warning(tmp_path):
     report = inspect_mod.format_report(res)
     assert "Sublayer energy share:" in report
     assert "WARNING:" in report
+
+
+def test_inspect_adapter_overstep_outer_skew_and_rank_collapse_warnings(tmp_path):
+    d, r = 16, 4
+    # 12-layer adapter with heavy rank-1 early+late o_proj and tiny mid layers + high max_rel_delta
+    b_r1 = torch.zeros(d, r)
+    b_r1[0, 0] = 3.0
+    a_r1 = torch.zeros(r, d)
+    a_r1[0, 0] = 1.0
+    state: dict = {"__meta__": {"kind": "zerosft_ipo", "rank": r, "max_rel_delta": 0.052}}
+    for lidx in range(12):
+        scale = 2.0 if (lidx < 4 or lidx >= 8) else 0.05
+        state[f"model.layers.{lidx}.self_attn.o_proj"] = {
+            "A": a_r1.clone(), "B": b_r1.clone(), "r": r, "scale": scale,
+        }
+    ad_path = tmp_path / "overstep.pt"
+    torch.save(state, ad_path)
+
+    res = inspect_mod.inspect_adapter(ad_path)
+    joined = "\n".join(res["warnings"])
+    assert "max_rel_delta=0.0520" in joined
+    assert "outer-layer energy skew" in joined
+    assert "rank collapse" in joined
+
+    # Scaling down to mult=0.4 clears the max_rel_delta and high-frob rank-collapse warnings.
+    res_scaled = inspect_mod.inspect_adapter(ad_path, mult=0.4)
+    joined_scaled = "\n".join(res_scaled["warnings"])
+    assert "max_rel_delta" not in joined_scaled

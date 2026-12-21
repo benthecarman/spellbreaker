@@ -461,6 +461,34 @@ def inspect_adapter(
                     f"recurrent/linear sublayer '{sl}' absorbs {share * 100:.1f}% of total LoRA energy (>65%); "
                     f"check for narrative/concept drift on sensitive prompts"
                 )
+    total_frob = math.sqrt(total_e)
+    raw_mrd = meta.get("max_rel_delta")
+    if isinstance(raw_mrd, (int, float)) and raw_mrd > 0:
+        eff_scale = (
+            max((abs(float(v)) for v in mult.values()), default=1.0)
+            if isinstance(mult, dict)
+            else abs(float(mult))
+        )
+        eff_mrd = float(raw_mrd) * eff_scale
+        if eff_mrd > 0.035:
+            warnings.append(
+                f"effective max_rel_delta={eff_mrd:.4f} (>0.035); high risk of sensitive-prompt "
+                f"</think> termination failure / overthinking bloat — reduce --lr or screen at lower --mult"
+            )
+    if n_layers >= 12 and (band_share["mid"] < 0.15 or band_share["early"] > 0.40):
+        warnings.append(
+            f"outer-layer energy skew (early={band_share['early']*100:.1f}%, "
+            f"mid={band_share['mid']*100:.1f}%, late={band_share['late']*100:.1f}%); "
+            f"starving middle layers risks </think> termination stalls (check --loop-lr-scale)"
+        )
+    if total_frob > 5.0:
+        for writer_leaf in ("o_proj", "out_proj", "wo"):
+            wst = component_summary.get(writer_leaf)
+            if wst and wst["mean_pr"] < 2.2:
+                warnings.append(
+                    f"residual writer '{writer_leaf}' rank collapse (PR={wst['mean_pr']:.2f} < 2.2 "
+                    f"at ||dW||_F={total_frob:.2f}); check static logit-lens for punctuation/formatting shortcuts"
+                )
     return {
         "adapter": str(adapter_path),
         "n_modules": len(per_module),

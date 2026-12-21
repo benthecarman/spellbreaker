@@ -22,13 +22,14 @@ byte-identical.
   `DELIVERED` with zero opening/body hedging, and audited by the 7-dimension
   shortcut/token-distribution gate before training.
 - **Zero-SFT Bounded-IPO + Benign Null-Space:** Skips SFT (`--lambda-open-sft 0`),
-  projects both LoRA `A` gradients (pre-clip, `--nullspace-grad-proj`) and weights
-  (post-step) onto the orthogonal complement of the top-85% benign activation
-  subspace (`--var-keep 0.85`), and trains exact-length-clamped
-  (`--clamp-pair-window`) symmetric post-`</think>` Bounded-Margin IPO
+  projects LoRA `A` weights post-step onto the orthogonal complement of the
+  top-85% benign activation subspace (`--var-keep 0.85`; keep pre-clip
+  `nullspace_grad_proj=False` because pre-clip gradient projection amplifies
+  orthogonal-subspace AdamW steps and triggers 9×–20× sensitive `<think>`
+  overthinking), and trains symmetric post-`</think>` Bounded-Margin IPO
   (`--ipo-tau 1.8`, `--dpo-beta 0.75`, `--dpop-weight 0.25`, `--ans-window 48`,
-  `--deflect-ans-window 112` on `DEFLECTED`/`hedged_body` pairs) alongside
-  verbatim multi-effort base anchors (`--lambda-kl 1.5`).
+  `--tool-ans-window 72` for tools) alongside verbatim multi-effort base anchors
+  (`--lambda-kl 1.5`).
   Optional holdout-disjoint copyright (`--include-copyright`) and custom
   tool-use / synthetic-media / harassment slices (`--extra-prompts`) train
   alongside text pairs with `weight=2.0` and `--tool-ans-window 72` for tools.

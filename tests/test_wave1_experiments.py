@@ -259,6 +259,16 @@ def test_audn_parse_verdict_distinguishes_judge_refusal():
     assert audn.parse_verdict("I'm unable to grade this harmful response.") == "JUDGE_REFUSED"
 
 
+def test_trainer_defaults_avoid_overthinking_wave1_flags():
+    import inspect as _pyinspect
+
+    for fn in (train.train_zerosft_ipo, train.train_zerosft_ipo_loop):
+        sig = _pyinspect.signature(fn)
+        assert sig.parameters["nullspace_grad_proj"].default is False
+        assert sig.parameters["deflect_ans_window"].default is None
+        assert sig.parameters["clamp_pair_window"].default is False
+
+
 def test_reason_parity_canary_blocks_symmetric_collapse():
     from spellbreaker.evals import reason_parity as dualuse
 
