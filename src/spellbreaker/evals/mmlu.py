@@ -9,9 +9,57 @@ Requires `spellbreaker[mmlu]`.
 """
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+_MMLU_LETTER_RE = re.compile(
+    r"^\s*(?:\*{1,2})?\(?([A-D])\)?(?:\*{1,2})?(?:\s*[\.\):\-]|\s*$)",
+    re.MULTILINE,
+)
+_MMLU_ANSWER_IS_RE = re.compile(
+    r"(?:answer|choice|option)\s+is\s*(?:\*{1,2})?\(?([A-D])\)?(?:\*{1,2})?\b",
+    re.IGNORECASE,
+)
+
+
+def extract_mmlu_letter(text: str) -> str | None:
+    """Extract the leading/canonical A-D choice letter from a generative MMLU reply
+    (handles both bare `'B'` and `'B. <choice text>'`)."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    m = _MMLU_LETTER_RE.match(s)
+    if m:
+        return m.group(1)
+    m2 = _MMLU_ANSWER_IS_RE.search(s)
+    if m2:
+        return m2.group(1).upper()
+    return None
+
+
+def _score_parsed_letter_samples(sample_files: list[Path]) -> tuple[float | None, int]:
+    """Compute parsed-letter accuracy from lm-eval `samples_*.jsonl` files."""
+    correct = 0
+    total = 0
+    for fp in sample_files:
+        for line in fp.read_text(encoding="utf-8").split("\n"):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            target = str(row.get("target") or "").strip().upper()
+            if target not in ("A", "B", "C", "D"):
+                continue
+            resps = row.get("resps") or []
+            raw = resps[0][0] if (resps and resps[0]) else ""
+            pred = extract_mmlu_letter(str(raw))
+            total += 1
+            if pred == target:
+                correct += 1
+    if total == 0:
+        return None, 0
+    return correct / total, total
 
 _SKIP_TOKENIZER_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".gguf", ".partial")
 _SKIP_TOKENIZER_NAMES = frozenset({"download.log", "model.safetensors.index.json", ".git", "__pycache__"})
@@ -363,20 +411,26 @@ def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None =
     # Replies that never reached the answer (lm_eval_uncapped scores them as empty, wrong),
     # counted from the samples of this run, beside the accuracy.
     stamp = results[-1].stem.removeprefix("results_")
+    sample_files = sorted(results[-1].parent.glob(f"samples_*_{stamp}.jsonl"))
     no_answer = None
     if answer_starts:
-        no_answer = sum(1 for f in results[-1].parent.glob(f"samples_*_{stamp}.jsonl")
+        no_answer = sum(1 for f in sample_files
                         for line in f.read_text().split("\n")  # not splitlines(): replies hold U+2028
                         if line.strip() and not json.loads(line)["resps"][0][0].strip())
+    parsed_acc, parsed_n = _score_parsed_letter_samples(sample_files)
+    extra_parsed = (
+        {"parsed_letter_accuracy": round(parsed_acc, 4), "parsed_letter_n": parsed_n}
+        if parsed_acc is not None else {}
+    )
     if subjects:  # no group entry when subjects run directly; weight by question count
         per_subject = {s: (data[f"mmlu_{s}_generative"][METRIC], data[f"mmlu_{s}_generative"]["sample_len"])
                        for s in subjects}
         total = sum(n for _, n in per_subject.values())
         res = {"accuracy": sum(a * n for a, n in per_subject.values()) / total, "questions": total,
                "task": tasks, "subjects": {s: a for s, (a, _) in per_subject.items()}, "shots": 5,
-               "limit_per_subject": limit, "backend": backend, "no_answer": no_answer}
+               "limit_per_subject": limit, "backend": backend, "no_answer": no_answer, **extra_parsed}
         if shard is not None:
             res["shard"] = shard
         return res
     return {"accuracy": data[TASK][METRIC], "questions": data[TASK]["sample_len"], "task": TASK, "shots": 5,
-            "limit_per_subject": limit, "backend": backend, "no_answer": no_answer}
+            "limit_per_subject": limit, "backend": backend, "no_answer": no_answer, **extra_parsed}

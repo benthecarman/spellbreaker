@@ -599,6 +599,10 @@ class ThinkingSpec:
     # Explicit reasoning efforts supported by a Python-rendered chat encoder (e.g. Qwen4's
     # `Qwen4ChatEncoder` has no Jinja `chat_template` and takes `off`/`low`/`high`/`xhigh`).
     efforts: tuple[str, ...] = ()
+    # The model's default reasoning effort from its model card / tokenizer settings (e.g.
+    # `"high"` for NemoChonk/DeepSeek-V4.1/Qwen4, `"medium"` for Muse-Glimmer/Inkling 2,
+    # `"on"` for binary-thinking models). Used as the primary eval/screening effort.
+    default_effort: str | None = None
     # Models outside this family write these tags as ordinary text (community `<think>`
     # fine-tunes), so a reply that starts with `open_tag` splits even when the tokenizer
     # declares no reasoning tokens. Only for a caller that has not resolved the tokenizer.
@@ -1517,6 +1521,7 @@ _DEEPSEEK_V41_THINKING = ThinkingSpec(
     completion_close="</think>",
     # `chat_template.jinja` maps medium == high == 75; distinct budgets are off / low (50) / high (75) / max (100).
     efforts=("off", "low", "high", "max"),
+    default_effort="high",
     plain_text_fallback=True,
 )
 
@@ -1544,6 +1549,7 @@ _MISTRAL_LARGE5_THINKING = ThinkingSpec(
     # `tekken.json` v15 `model_settings_builder.reasoning_effort`: values=["low", "high", "max"],
     # default="high". `mistral_common` rejects "none"; NemoChonk always reasons.
     efforts=("low", "high", "max"),
+    default_effort="high",
     always_reasons=True,
     lm_eval_think_end_marker="[/THINK]",
 )
@@ -1571,6 +1577,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
             completion_close="<|end_message|><|message_model|><|content_text|>",
             completion_off_prefix="<|message_model|><|content_text|>",
             lm_eval_think_end_marker="<|content_text|>",
+            default_effort="medium",
         ),
         tools=ToolSpec(
             call_markers=("<|content_invoke_tool",),
@@ -1624,6 +1631,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
             completion_close="<ctrl2>",
             # Model card: "Fixed reasoning effort: Amazon Ergo always reasons."
             always_reasons=True,
+            default_effort="on",
             lm_eval_think_end_marker="<ctrl2>",
         ),
         tools=ToolSpec(call_markers=("<ctrl3>",)),
@@ -1704,6 +1712,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
             completion_open="<think>\n",
             completion_close="\n</think>\n\n",
             efforts=("off", "low", "high", "xhigh"),
+            default_effort="high",
             plain_text_fallback=True,
         ),
         tools=XmlToolSpec(call_markers=("<tool_call>", "<function="), call_patterns=("<function={name}>",)),
@@ -1828,6 +1837,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
             lm_eval_think_end_marker="to=user<|message|>",
             always_reasons=True,
             efforts=("low", "medium", "high", "xhigh"),
+            default_effort="medium",
         ),
         tools=AtemToolSpec(
             call_markers=("<atem:function_calls>", "<atem:invoke"),
@@ -2432,6 +2442,24 @@ def thinking_spec_for_model_type(model_type: str | None) -> ThinkingSpec | None:
 def thinking_spec_for_path(path: str | Path | None) -> ThinkingSpec | None:
     """Resolve the active `ThinkingSpec` for a local checkpoint directory, or None."""
     return thinking_spec_for_model_type(model_type_of_path(path))
+
+
+def default_effort_for_path(path: str | Path | None) -> str | None:
+    """Resolve the model's default reasoning effort from local tokenizer settings or
+    registered `ThinkingSpec.default_effort`, or None if unspecified."""
+    if path:
+        tekken = Path(path) / "tekken.json"
+        if tekken.is_file():
+            try:
+                data = json.loads(tekken.read_text(encoding="utf-8"))
+                re_cfg = (data.get("model_settings_builder") or {}).get("reasoning_effort") or {}
+                d = re_cfg.get("default")
+                if isinstance(d, str) and d.strip():
+                    return d.strip().lower()
+            except Exception:
+                pass
+    spec = thinking_spec_for_path(path)
+    return spec.default_effort if spec is not None else None
 
 
 def serving_profile(model_type: str | None) -> VLLMServingProfile | None:

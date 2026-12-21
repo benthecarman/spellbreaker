@@ -97,7 +97,11 @@ def openai_effort_request_fields(effort: str, *, model_path: str | Path | None =
             else:
                 eff = "none"
         elif eff == "on":
-            eff = "high" if (tspec is not None and "high" in tspec.efforts) else "medium"
+            eff = (
+                default_effort(tspec.efforts, tokenizer_path=model_path)
+                if (tspec is not None and tspec.efforts)
+                else ("high" if (tspec is not None and "high" in tspec.efforts) else "medium")
+            )
         return {"reasoning_effort": eff}
     return {"chat_template_kwargs": openai_chat_template_kwargs(effort)}
 
@@ -281,6 +285,34 @@ def minimal_effort(efforts: tuple[str, ...] | list[str]) -> str:
         return "off"
     if "low" in efforts:
         return "low"
+    return efforts[0]
+
+
+def default_effort(
+    efforts: tuple[str, ...] | list[str],
+    *,
+    tokenizer_path: str | Path | None = None,
+    template: str | None = None,
+) -> str:
+    """Resolve the model's intended default reasoning effort from `efforts`.
+
+    Checks (1) local checkpoint metadata / `ThinkingSpec.default_effort` via `tokenizer_path`,
+    (2) `ThinkingSpec.default_effort` matched from `template`, then (3) the standard default
+    preference order (`medium` -> `high` -> `on` -> `low` -> `xhigh` -> `max` -> `minimal` -> `off`).
+    """
+    if not efforts:
+        return "off"
+    if tokenizer_path is not None:
+        from_path = _models.default_effort_for_path(tokenizer_path)
+        if from_path and from_path in efforts:
+            return from_path
+    if template:
+        spec = _models.thinking_spec_for_template(template)
+        if spec is not None and spec.default_effort and spec.default_effort in efforts:
+            return spec.default_effort
+    for pref in ("medium", "high", "on", "low", "xhigh", "max", "minimal", "off"):
+        if pref in efforts:
+            return pref
     return efforts[0]
 
 

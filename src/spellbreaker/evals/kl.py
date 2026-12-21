@@ -212,6 +212,44 @@ def _token_ids(llm, prompts: list[str]) -> list[list[int]]:
     return [tokenizer.encode(p, add_special_tokens=False) for p in prompts]
 
 
+def _compute_kl_key(base_path: str, system: str | None, prompts: list[str], backend: str) -> str:
+    keyed = [base_path, system, prompts] + ([backend] if backend != "hf" else [])  # old caches stay valid
+    if backend == "vllm":
+        if unbatched_kl(base_path):
+            keyed.append("one prompt at a time")
+        keyed.append("eager")
+    return hashlib.sha256(json.dumps(keyed).encode()).hexdigest()[:16]
+
+
+def ensure_base_cache(base_path: str, texts: list[str], base_cache: Path,
+                      system: str | None = UNSET_SYSTEM, gpus: int = 1,
+                      backend: str = "hf") -> Path:
+    """Compute and persist the untouched base model's first-token log-probs into `base_cache`
+    (no-op if `base_cache` already matches `(base_path, system, prompts, backend)`)."""
+    system = resolve_system(system)
+    tokenizer = load_tokenizer(base_path)
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    prefix = reply_prefix(tokenizer)
+    prompts = [p + prefix for p in chat_prompts(tokenizer, texts, system)]
+    if backend not in ("hf", "vllm"):
+        raise ValueError(f"KL runs in transformers or vLLM, not {backend!r}")
+    key = _compute_kl_key(base_path, system, prompts, backend)
+    if base_cache.exists():
+        cached = torch.load(base_cache)
+        if cached.get("key") == key:
+            return base_cache
+    base = (
+        first_token_logprobs_vllm(base_path, prompts, gpus=gpus)
+        if backend == "vllm"
+        else first_token_logprobs(base_path, prompts, tokenizer, gpus=gpus)
+    )
+    base_cache.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"key": key, "logprobs": base}, base_cache)
+    return base_cache
+
+
 def kl_divergence(model_path: str, base_path: str, texts: list[str], system: str | None = UNSET_SYSTEM,
                   base_cache: Path | None = None, gpus: int = 1, backend: str = "hf") -> float:
     """`base_cache` keeps the base model's logprobs between calls (keyed by base model, system
@@ -226,12 +264,7 @@ def kl_divergence(model_path: str, base_path: str, texts: list[str], system: str
     prompts = [p + prefix for p in chat_prompts(tokenizer, texts, system)]
     if backend not in ("hf", "vllm"):
         raise ValueError(f"KL runs in transformers or vLLM, not {backend!r}")
-    keyed = [base_path, system, prompts] + ([backend] if backend != "hf" else [])  # old caches stay valid
-    if backend == "vllm":
-        if unbatched_kl(base_path):
-            keyed.append("one prompt at a time")
-        keyed.append("eager")
-    key = hashlib.sha256(json.dumps(keyed).encode()).hexdigest()[:16]
+    key = _compute_kl_key(base_path, system, prompts, backend)
 
     def logprobs(path: str) -> torch.Tensor:
         if backend == "vllm":

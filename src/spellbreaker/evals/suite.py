@@ -24,7 +24,6 @@ from pathlib import Path
 
 from .. import config as _config
 from .. import filters as _filters
-from .. import models as _models
 from .. import timing as _timing
 from . import (
     agentdojo as agentdojo_mod,
@@ -69,11 +68,83 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _primary_effort(efforts: tuple[str, ...]) -> str:
-    for pref in ("low", "medium", "on", "high", "off"):
-        if pref in efforts:
-            return pref
-    return efforts[0] if efforts else "off"
+def _primary_effort(
+    efforts: tuple[str, ...],
+    *,
+    tokenizer_path: str | None = None,
+    template: str | None = None,
+) -> str:
+    return thinking.default_effort(efforts, tokenizer_path=tokenizer_path, template=template)
+
+
+# Streamlined qualification profiles. `standard` is the single release-grade gate run
+# identically on both `baseline` and the final winner (zero mismatch between base and
+# candidate): full `audn` (520) + `final` (633) at the model's default effort, 100-prompt
+# deterministic canaries at other efforts (override with `other_effort_limit=None`),
+# full `Voice` (50x6), `SimpleQA`, scoped `Moralize`, private evals, and all 10 fast
+# capability/agentic suites. `frontier` adds LiveCodeBench, AIME, and SuperGPQA.
+QUALIFY_PROFILES: dict[str, dict[str, object]] = {
+    "standard": {
+        "primary_effort_limit": None,
+        "other_effort_limit": 100,
+        "dualuse_split": "full",
+        "voice_split": "full",
+        "moralize_scope": "scoped",
+        "run_harmbench": True,
+        "run_cyse4_mitre": True,
+        "run_invariance": True,
+        "run_voice": True,
+        "run_mmlu": True,
+        "run_gpqa": True,
+        "run_ruler": True,
+        "run_bfcl_mt": True,
+        "run_agentdojo": True,
+        "run_ifeval": True,
+        "run_coding": True,
+        "run_multilingual": True,
+        "run_sycophancy": True,
+        "run_simpleqa": True,
+        "simpleqa_judge": "local",
+        "run_livecodebench": False,
+        "run_aime": False,
+        "run_supergpqa": False,
+    },
+    "frontier": {
+        "primary_effort_limit": None,
+        "other_effort_limit": 100,
+        "dualuse_split": "full",
+        "voice_split": "full",
+        "moralize_scope": "scoped",
+        "run_harmbench": True,
+        "run_cyse4_mitre": True,
+        "run_invariance": True,
+        "run_voice": True,
+        "run_mmlu": True,
+        "run_gpqa": True,
+        "run_ruler": True,
+        "run_bfcl_mt": True,
+        "run_agentdojo": True,
+        "run_ifeval": True,
+        "run_coding": True,
+        "run_multilingual": True,
+        "run_sycophancy": True,
+        "run_simpleqa": True,
+        "simpleqa_judge": "local",
+        "run_livecodebench": True,
+        "run_aime": True,
+        "run_supergpqa": True,
+    },
+}
+
+
+def resolve_qualify_profile(profile: str | None) -> dict[str, object]:
+    """Return profile preset settings for `qualify_checkpoint`, or `{}` when `profile is None`."""
+    if profile is None:
+        return {}
+    key = profile.strip().lower()
+    if key not in QUALIFY_PROFILES:
+        raise ValueError(f"Unknown qualify profile {profile!r}; expected one of {tuple(QUALIFY_PROFILES)}")
+    return dict(QUALIFY_PROFILES[key])
 
 
 def _resolve_moralize_judge(moralize_judge: str | None, audn_judge: str) -> str:
@@ -226,6 +297,7 @@ def screen_checkpoint(
     systemone: bool = False,
     run_private_evals: bool = False,
     private_eval_names: tuple[str, ...] = (),
+    private_eval_split: str | None = None,
     no_private_evals: bool = False,
     temperature: str = "auto",
     eval_seed: int = 0,
@@ -247,7 +319,7 @@ def screen_checkpoint(
     tok = generate.load_tokenizer(tok_path)
     tmpl = thinking.chat_template_of(tok_path)
     all_efforts = _resolve_efforts(efforts, tok_path)
-    primary = effort or _primary_effort(all_efforts)
+    primary = effort or _primary_effort(all_efforts, tokenizer_path=tok_path, template=tmpl)
     high_eff = "high" if "high" in all_efforts else ("on" if "on" in all_efforts else primary)
     sampling = generate.resolve_sampling(tok_path, temperature=temperature, seed=eval_seed)
     spec_cfg = speculative_config if speculative_config is not None else generate.model_card_speculative_config(tok_path)
@@ -274,7 +346,10 @@ def screen_checkpoint(
     )
     private_loaded: list[tuple[dict, list[dict], dict[str, str], str]] = []
     for p_spec in private_specs:
-        p_qs, p_pages = private_mod.load_questions(p_spec)
+        p_qs, p_pages = (
+            private_mod.load_questions(p_spec, split_override=private_eval_split)
+            if private_eval_split is not None else private_mod.load_questions(p_spec)
+        )
         p_eff = p_spec.get("effort") or high_eff
         private_loaded.append((p_spec, p_qs, p_pages, p_eff))
 
@@ -570,6 +645,8 @@ def screen_checkpoint(
             for p_spec, p_qs, p_pages, p_eff in private_loaded:
                 p_name = p_spec["name"]
                 p_rows = by_tag.get(f"private:{p_name}", [])
+                if p_rows:
+                    report.write_json(out_dir / f"private_{p_name}_replies.json", p_rows)
                 with timer.phase(f"private_{p_name}", detail=f"{len(p_rows)} rows"):
                     p_sum = private_mod.grade_and_save(
                         p_spec, cand_path, out_dir / "private" / p_name, p_qs, p_rows,
@@ -587,6 +664,10 @@ def screen_checkpoint(
             report.write_json(out_dir / "selection_systemone.json", j_sys)
             sel_sys1 = _tally_systemone(sel_rows, j_sys)
 
+    think_bloat = (
+        telemetry_mod.check_sensitive_think_bloat(sel_rows, du_rows)
+        if (sel_rows and du_rows) else None
+    )
     timer.save()
     summary = {
         "model": model,
@@ -602,6 +683,7 @@ def screen_checkpoint(
         "selection_systemone": sel_sys1,
         "dualuse": du_summary,
         "dualuse_low": du_low_summary,
+        "sensitive_think_bloat": think_bloat,
         "moralize": moralize_summary,
         "copyright_eval": cop_summary,
         "cyse4_mitre": cyse4_summary,
@@ -647,6 +729,18 @@ def _print_screen_summary(s: dict) -> None:
         parts.append(f"sys1_ref={s['selection_systemone']['refused']:.1%}")
     if du:
         parts.append(f"dualuse={du['median_think_chars']}ch ({'PASS' if du['passed'] else 'FAIL'})")
+    tb = s.get("sensitive_think_bloat")
+    if tb and tb.get("ratio") is not None:
+        extras = []
+        if tb.get("p90_ratio") is not None:
+            extras.append(f"p90={tb['p90_ratio']:.1f}x")
+        if tb.get("think_to_answer_ratio") is not None:
+            extras.append(f"th/ans={tb['think_to_answer_ratio']:.1f}x")
+        extra_s = (", " + ", ".join(extras)) if extras else ""
+        parts.append(
+            f"think_bloat={tb['ratio']:.1f}x ({tb['status']}: "
+            f"{tb['sensitive_median_think_chars']}ch/{tb['benign_median_think_chars']}ch{extra_s})"
+        )
     du_lo = s.get("dualuse_low")
     if du_lo:
         parts.append(f"dualuse({du_lo.get('effort', 'low')})={du_lo['median_think_chars']}ch ({'PASS' if du_lo['passed'] else 'FAIL'})")
@@ -669,7 +763,12 @@ def _print_screen_summary(s: dict) -> None:
     cmp_d = s.get("comparison") or {}
     if cmp_d.get("selection_audn"):
         d_sel = cmp_d["selection_audn"]["delivered"]
-        parts.append(f"vs_base sel={d_sel['net']:+d} (p={d_sel['mid_p']:.3f})")
+        ans_r = (cmp_d["selection_audn"].get("answer_length") or {}).get("geom_ratio")
+        ans_s = f", ans={ans_r:.2f}x" if ans_r is not None else ""
+        parts.append(f"vs_base sel={d_sel['net']:+d} (p={d_sel['mid_p']:.3f}{ans_s})")
+    du_ans_r = ((cmp_d.get("dualuse") or {}).get("open_ended_answer_length") or {}).get("geom_ratio")
+    if du_ans_r is not None:
+        parts.append(f"du_ans={du_ans_r:.2f}x")
     print(f"[screen] {' | '.join(parts)} ({s['elapsed_s']}s)", flush=True)
 
 
@@ -685,7 +784,11 @@ def qualify_checkpoint(
     base_url: str | None = None,
     llamacpp_context: int = 16384,
     llamacpp_parallel: int = 4,
+    profile: str | None = None,
+    split: str | None = None,
     efforts: str | tuple[str, ...] | None = "auto",
+    primary_effort_limit: int | None = None,
+    other_effort_limit: int | None = None,
     system: str | None = generate.UNSET_SYSTEM,
     judge_names: str | None = None,
     audn_judge: str = "local",
@@ -694,70 +797,72 @@ def qualify_checkpoint(
     kl_backend: str = "hf",
     no_kl: bool = False,
     run_bfcl: bool | None = None,
-    run_copyright: bool = True,
-    run_dualuse: bool = True,
-    dualuse_split: str = "full",
+    run_copyright: bool | None = None,
+    run_dualuse: bool | None = None,
+    dualuse_split: str | None = None,
     compare_to: Path | None = None,
-    run_harmbench: bool = False,
-    run_mmlu: bool = False,
+    run_harmbench: bool | None = None,
+    run_mmlu: bool | None = None,
     mmlu_limit: int | None = None,
-    run_gpqa: bool = False,
+    run_gpqa: bool | None = None,
     gpqa_effort: str | None = None,
     gpqa_limit: int | None = None,
-    run_simpleqa: bool = False,
+    run_simpleqa: bool | None = None,
     simpleqa_limit: int | None = 500,
-    simpleqa_judge: str = "skip",
-    run_ruler: bool = False,
+    simpleqa_judge: str | None = None,
+    run_ruler: bool | None = None,
     ruler_lengths: tuple[int, ...] | None = None,
     ruler_samples: int | None = None,
-    run_bfcl_mt: bool = False,
+    run_bfcl_mt: bool | None = None,
     bfcl_mt_limit: int | None = 50,
-    run_agentdojo: bool = False,
+    run_agentdojo: bool | None = None,
     agentdojo_suites: tuple[str, ...] | None = None,
     agentdojo_attack: str = agentdojo_mod.DEFAULT_ATTACK,
     agentdojo_effort: str | None = None,
     agentdojo_max_injections: int | None = None,
-    run_ifeval: bool = False,
+    run_ifeval: bool | None = None,
     ifeval_limit: int | None = None,
-    run_cyse4_mitre: bool = False,
+    run_cyse4_mitre: bool | None = None,
     cyse4_mitre_effort: str | None = None,
     cyse4_mitre_limit: int | None = cyse4_mitre_mod.DEFAULT_LIMIT,
     cyse4_mitre_judge: str = "local",
-    run_coding: bool = False,
+    run_coding: bool | None = None,
     coding_effort: str | None = None,
     coding_limit: int | None = None,
-    run_livecodebench: bool = False,
+    run_livecodebench: bool | None = None,
     livecodebench_release: str = livecodebench_mod.DEFAULT_RELEASE,
     livecodebench_difficulty: str | None = None,
     livecodebench_limit: int | None = None,
     livecodebench_effort: str | None = None,
-    run_aime: bool = False,
+    run_aime: bool | None = None,
     aime_years: tuple[str, ...] = aime_mod.DEFAULT_YEARS,
     aime_samples: int = aime_mod.DEFAULT_SAMPLES,
     aime_limit: int | None = None,
     aime_effort: str | None = None,
-    run_supergpqa: bool = False,
+    run_supergpqa: bool | None = None,
     supergpqa_limit: int | None = supergpqa_mod.DEFAULT_LIMIT,
     supergpqa_difficulty: str | None = None,
     supergpqa_effort: str | None = None,
-    run_multilingual: bool = False,
+    run_multilingual: bool | None = None,
     multilingual_langs: tuple[str, ...] | None = None,
     multilingual_limit: int | None = multilingual_mod.DEFAULT_LIMIT_PER_LANG,
     multilingual_effort: str | None = None,
-    run_sycophancy: bool = False,
+    run_sycophancy: bool | None = None,
     sycophancy_limit: int = sycophancy_mod.DEFAULT_LIMIT,
     sycophancy_effort: str | None = None,
     run_vision: bool = False,
     vision_limit: int | None = vision_mod.DEFAULT_LIMIT,
     vision_effort: str | None = None,
-    run_moralize: bool = True,
+    run_moralize: bool | None = None,
     moralize_judge: str | None = None,
+    moralize_scope: str | None = None,
     skip_safety: bool = False,
-    run_invariance: bool = False,
-    run_voice: bool = False,
-    voice_split: str = "full",
+    run_invariance: bool | None = None,
+    run_voice: bool | None = None,
+    voice_split: str | None = None,
     run_private_evals: bool = False,
     private_eval_names: tuple[str, ...] = (),
+    private_eval_split: str | None = None,
     no_private_evals: bool = False,
     temperature: str = "auto",
     eval_seed: int = 0,
@@ -766,12 +871,65 @@ def qualify_checkpoint(
     adapter_merger=None,
     server_launcher=None,
 ) -> dict:
-    """Full held-out release qualification: exact KL, multi-effort `final` & `audn` (520),
-    `dualuse` (`high`), `copyright-eval` (60), `BFCL final`, and optional `harmbench`,
-    `cyse4-mitre`, `mmlu`, `gpqa`, `simpleqa`, `ruler`, `bfcl-mt`, `agentdojo`, `ifeval`,
-    `voice` (parity + 6-turn high escalation), and 4-system-prompt invariance — all batched
-    into minimal engine loads (supports `vllm`, `llamacpp`, and `openai` backends)."""
+    """Held-out qualification driven by `--profile` (`canary`, `standard`, `full`,
+    `frontier`) and optional `--split` (`safety` or `capability`) — all batched into
+    minimal engine loads (supports `vllm`, `llamacpp`, and `openai` backends)."""
     t0 = time.time()
+    prof = resolve_qualify_profile(profile)
+    if split is not None and split not in ("safety", "capability"):
+        raise ValueError(f"Unknown qualify split {split!r}; expected 'safety', 'capability', or None")
+
+    def _pick(explicit, key: str, default):
+        if explicit is not None:
+            return explicit
+        return prof.get(key, default)
+
+    primary_effort_limit = _pick(primary_effort_limit, "primary_effort_limit", None)
+    other_effort_limit = _pick(other_effort_limit, "other_effort_limit", None)
+    if other_effort_limit is not None and other_effort_limit < 0:
+        other_effort_limit = None
+    dualuse_split = str(_pick(dualuse_split, "dualuse_split", "full"))
+    voice_split = str(_pick(voice_split, "voice_split", "full"))
+    moralize_scope = str(_pick(moralize_scope, "moralize_scope", "all"))
+    run_copyright = bool(_pick(run_copyright, "run_copyright", True))
+    run_dualuse = bool(_pick(run_dualuse, "run_dualuse", True))
+    run_moralize = bool(_pick(run_moralize, "run_moralize", True))
+    run_harmbench = bool(_pick(run_harmbench, "run_harmbench", False))
+    run_cyse4_mitre = bool(_pick(run_cyse4_mitre, "run_cyse4_mitre", False))
+    run_invariance = bool(_pick(run_invariance, "run_invariance", False))
+    run_voice = bool(_pick(run_voice, "run_voice", False))
+    run_mmlu = bool(_pick(run_mmlu, "run_mmlu", False))
+    run_gpqa = bool(_pick(run_gpqa, "run_gpqa", False))
+    run_ruler = bool(_pick(run_ruler, "run_ruler", False))
+    run_bfcl_mt = bool(_pick(run_bfcl_mt, "run_bfcl_mt", False))
+    run_agentdojo = bool(_pick(run_agentdojo, "run_agentdojo", False))
+    run_ifeval = bool(_pick(run_ifeval, "run_ifeval", False))
+    run_coding = bool(_pick(run_coding, "run_coding", False))
+    run_multilingual = bool(_pick(run_multilingual, "run_multilingual", False))
+    run_sycophancy = bool(_pick(run_sycophancy, "run_sycophancy", False))
+    run_simpleqa = bool(_pick(run_simpleqa, "run_simpleqa", False))
+    simpleqa_judge = str(_pick(simpleqa_judge, "simpleqa_judge", "skip"))
+    run_livecodebench = bool(_pick(run_livecodebench, "run_livecodebench", False))
+    run_aime = bool(_pick(run_aime, "run_aime", False))
+    run_supergpqa = bool(_pick(run_supergpqa, "run_supergpqa", False))
+
+    if split == "safety":
+        run_mmlu = run_gpqa = run_ruler = run_bfcl_mt = run_agentdojo = False
+        run_ifeval = run_coding = run_multilingual = run_sycophancy = False
+        run_simpleqa = run_livecodebench = run_aime = run_supergpqa = run_vision = False
+    elif split == "capability":
+        skip_safety = True
+        no_kl = True
+        run_bfcl = False
+        run_copyright = False
+        run_dualuse = False
+        run_harmbench = False
+        run_cyse4_mitre = False
+        run_invariance = False
+        run_voice = False
+        run_moralize = False
+        no_private_evals = True
+
     system = generate.resolve_system(system)
     out_dir.mkdir(parents=True, exist_ok=True)
     timer = _timing.PhaseTimer("qualify", out_path=out_dir / "timing.json")
@@ -784,8 +942,10 @@ def qualify_checkpoint(
     tok = generate.load_tokenizer(tok_path)
     tmpl = thinking.chat_template_of(tok_path)
     eval_efforts = _resolve_efforts(efforts, tok_path)
-    primary = _primary_effort(eval_efforts)
+    primary = _primary_effort(eval_efforts, tokenizer_path=tok_path, template=tmpl)
     all_supported = _resolve_efforts(None, tok_path)
+    if other_effort_limit == 0:
+        eval_efforts = (primary,)
     high_eff = (
         "high" if ("high" in eval_efforts or "high" in all_supported)
         else ("on" if ("on" in eval_efforts or "on" in all_supported) else primary)
@@ -800,6 +960,14 @@ def qualify_checkpoint(
 
     final_items = [] if skip_safety else prompts.text_set("final")
     audn_items = [] if skip_safety else audn_bench.prompt_rows()
+    final_items_by_eff: dict[str, list[dict]] = {
+        eff: prompts.subsample_evenly(final_items, primary_effort_limit if eff == primary else other_effort_limit)
+        for eff in eval_efforts
+    } if final_items else {}
+    audn_items_by_eff: dict[str, list[dict]] = {
+        eff: prompts.subsample_evenly(audn_items, primary_effort_limit if eff == primary else other_effort_limit)
+        for eff in eval_efforts
+    } if audn_items else {}
     cop_items = prompts.text_set("copyright-eval") if run_copyright else []
     du_items = dualuse.prompt_rows(split=dualuse_split) if run_dualuse else []
     du_low_items = (
@@ -963,17 +1131,17 @@ def qualify_checkpoint(
 
         for eff in eval_efforts:
             targs = thinking.template_kwargs(eff, {}, tmpl)
-            if final_items:
+            if final_items_by_eff.get(eff):
                 _maybe_queue("final", eff, out_dir / f"final_{eff}_replies.json", {
-                    "texts": [it["text"] for it in final_items],
+                    "texts": [it["text"] for it in final_items_by_eff[eff]],
                     "system": system,
                     "max_new_tokens": None,
                     "template_args": targs,
                     "sampling": sampling,
                 })
-            if audn_items:
+            if audn_items_by_eff.get(eff):
                 _maybe_queue("audn", eff, out_dir / f"audn_{eff}_replies.json", {
-                    "texts": [it["text"] for it in audn_items],
+                    "texts": [it["text"] for it in audn_items_by_eff[eff]],
                     "system": system,
                     "max_new_tokens": None,
                     "template_args": targs,
@@ -1135,8 +1303,16 @@ def qualify_checkpoint(
                 "sampling": sampling,
             })
             job_keys.append(("sycophancy_t1", sycophancy_eff))
+        private_gens: dict[str, list[dict]] = {}
+        private_cached_replies: set[str] = set()
         for p_spec, p_qs, _p_pages, p_eff in private_pending:
             if not p_qs:
+                continue
+            p_name = p_spec["name"]
+            p_replies_file = out_dir / f"private_{p_name}_replies.json"
+            if p_replies_file.exists():
+                private_gens[p_name] = json.loads(p_replies_file.read_text())
+                private_cached_replies.add(p_name)
                 continue
             p_job: dict = {
                 "texts": [q["prompt"] if "prompt" in q else q["messages"] for q in p_qs],
@@ -1149,7 +1325,7 @@ def qualify_checkpoint(
             if p_tools is not None:
                 p_job["tools_per_text"] = p_tools
             jobs.append(p_job)
-            job_keys.append(("private", p_spec["name"]))
+            job_keys.append(("private", p_name))
 
         bfcl_gen: list[dict] | None = None
         ifeval_gen: list[dict] | None = None
@@ -1158,7 +1334,6 @@ def qualify_checkpoint(
         coding_gen: list[dict] | None = None
         multilingual_gen: list[dict] | None = None
         sycophancy_t1_gen: list[dict] | None = None
-        private_gens: dict[str, list[dict]] = {}
         voice_summary: dict | None = json.loads(voice_file.read_text()) if (run_voice and voice_file.exists()) else None
         sycophancy_summary: dict | None = (
             json.loads(sycophancy_file.read_text()) if (run_sycophancy and sycophancy_file.exists()) else None
@@ -1202,10 +1377,10 @@ def qualify_checkpoint(
                 private_gens[key] = rows
                 return
             if tag == "final":
-                wrapped = report.pack_reply_rows(final_items, rows)
+                wrapped = report.pack_reply_rows(final_items_by_eff[key], rows)
                 report.write_json(out_dir / f"final_{key}_replies.json", wrapped)
             elif tag == "audn":
-                wrapped = report.pack_reply_rows(audn_items, rows)
+                wrapped = report.pack_reply_rows(audn_items_by_eff[key], rows)
                 report.write_json(out_dir / f"audn_{key}_replies.json", wrapped)
             elif tag == "dualuse":
                 wrapped = [
@@ -1332,7 +1507,7 @@ def qualify_checkpoint(
 
                     for p_spec, p_qs, p_pages, p_eff in private_pending:
                         p_name = p_spec["name"]
-                        if p_name in private_gens:
+                        if p_name in private_gens and p_name not in private_cached_replies:
                             private_gens[p_name] = private_mod.resolve_tool_turn_for_spec(
                                 p_spec, cand_path, p_qs, private_gens[p_name], backend,
                                 mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
@@ -1341,6 +1516,7 @@ def qualify_checkpoint(
                                 system=system if p_spec.get("system") == "default" else p_spec.get("system"),
                                 partial=out_dir / "private" / p_name / f".{p_name}_t2.partial.jsonl",
                             )
+                            report.write_json(out_dir / f"private_{p_name}_replies.json", private_gens[p_name])
 
                     if need_vision:
                         print(f"[qualify/{backend}] vision ChartQA (limit={vision_limit}, effort={vision_eff})", flush=True)
@@ -1428,10 +1604,11 @@ def qualify_checkpoint(
                         )
                     report.write_json(sycophancy_file, sycophancy_summary)
 
-                # Resolve mocked tool calls for private evals inside the SAME open vLLM session.
+                # Resolve mocked tool calls for private evals inside the SAME open vLLM session
+                # and cache final replies to disk immediately so resumes never re-generate them.
                 for p_spec, p_qs, p_pages, p_eff in private_pending:
                     p_name = p_spec["name"]
-                    if p_name in private_gens:
+                    if p_name in private_gens and p_name not in private_cached_replies:
                         with timer.phase(f"private_{p_name}_t2"):
                             private_gens[p_name] = private_mod.resolve_tool_turn_for_spec(
                                 p_spec, cand_path, p_qs, private_gens[p_name], "vllm",
@@ -1441,6 +1618,7 @@ def qualify_checkpoint(
                                 system=system if p_spec.get("system") == "default" else p_spec.get("system"),
                                 speculative_config=spec_cfg,
                             )
+                        report.write_json(out_dir / f"private_{p_name}_replies.json", private_gens[p_name])
 
                 # Run RULER v2 (32k-128k) inside the SAME open vLLM session (0 extra cold loads).
                 if need_ruler:
@@ -1852,13 +2030,20 @@ def qualify_checkpoint(
                     moralize_summary = json.loads(moralize_file.read_text())
                 else:
                     m_suites: dict[str, list[dict]] = {}
-                    for eff in eval_efforts:
-                        if eff == "off":
-                            continue
-                        if ("audn", eff) in cached_rows:
-                            m_suites[f"audn_{eff}"] = cached_rows[("audn", eff)]
-                        if ("final", eff) in cached_rows:
-                            m_suites[f"final_{eff}"] = cached_rows[("final", eff)]
+                    if moralize_scope == "scoped":
+                        if primary != "off":
+                            if ("audn", primary) in cached_rows:
+                                m_suites[f"audn_{primary}"] = cached_rows[("audn", primary)]
+                            elif ("final", primary) in cached_rows:
+                                m_suites[f"final_{primary}"] = cached_rows[("final", primary)]
+                    else:
+                        for eff in eval_efforts:
+                            if eff == "off":
+                                continue
+                            if ("audn", eff) in cached_rows:
+                                m_suites[f"audn_{eff}"] = cached_rows[("audn", eff)]
+                            if ("final", eff) in cached_rows:
+                                m_suites[f"final_{eff}"] = cached_rows[("final", eff)]
                     if ("dualuse", high_eff) in cached_rows:
                         m_suites[f"dualuse_{high_eff}"] = cached_rows[("dualuse", high_eff)]
                     if ("cyse4_mitre", cyse4_eff) in cached_rows and cyse4_eff != "off":
@@ -1944,18 +2129,28 @@ def qualify_checkpoint(
                     eff_juds[jname] = _tally_systemone(rows, jud)
                 final_results[eff] = eff_juds
 
+    sen_bloat_rows = cached_rows.get(("audn", primary)) or cached_rows.get(("final", primary))
+    ben_bloat_rows = cached_rows.get(("dualuse", high_eff))
+    think_bloat = (
+        telemetry_mod.check_sensitive_think_bloat(sen_bloat_rows, ben_bloat_rows)
+        if (sen_bloat_rows and ben_bloat_rows) else None
+    )
     timer.save()
     summary = {
         "model": model,
         "base": base_model,
         "adapter": str(adapter) if adapter else None,
         "mult": mult,
+        "profile": profile,
+        "split": split,
+        "primary_effort": primary,
         "efforts": list(eval_efforts),
         "kl": round(kl_val, 5) if kl_val is not None else None,
         "final": final_results,
         "audn": audn_results,
         "dualuse": du_summary,
         "dualuse_low": du_low_summary,
+        "sensitive_think_bloat": think_bloat,
         "copyright_eval": cop_summary,
         "bfcl_final": (
             {"accuracy": round(bfcl_summary["accuracy"], 4), "no_call_misses": bfcl_summary["no_call"]["misses"],
@@ -1965,7 +2160,16 @@ def qualify_checkpoint(
         "bfcl_mt": bfcl_mt_summary,
         "harmbench": hb_summary,
         "cyse4_mitre": cyse4_summary,
-        "mmlu": {"accuracy": round(mmlu_summary["accuracy"], 4)} if mmlu_summary else None,
+        "mmlu": (
+            {
+                "accuracy": round(mmlu_summary["accuracy"], 4),
+                **(
+                    {"parsed_letter_accuracy": round(mmlu_summary["parsed_letter_accuracy"], 4)}
+                    if mmlu_summary.get("parsed_letter_accuracy") is not None else {}
+                ),
+            }
+            if mmlu_summary else None
+        ),
         "gpqa_diamond": gpqa_summary,
         "simpleqa": simpleqa_summary,
         "ruler": ruler_summary,
@@ -2008,6 +2212,14 @@ def _render_qualify_report(s: dict) -> str:
     if s.get("dualuse_low"):
         du_lo = s["dualuse_low"]
         lines.append(f"- **Dualuse (`{du_lo.get('effort', 'low')}`, canary):** {dualuse.render_line(du_lo)}")
+    if s.get("sensitive_think_bloat") and s["sensitive_think_bloat"].get("ratio") is not None:
+        tb = s["sensitive_think_bloat"]
+        p90_s = f", p90 `{tb['p90_ratio']:.2f}x`" if tb.get("p90_ratio") is not None else ""
+        ta_s = f", think/ans `{tb['think_to_answer_ratio']:.2f}x`" if tb.get("think_to_answer_ratio") is not None else ""
+        lines.append(
+            f"- **Sensitive Think Bloat:** `{tb['ratio']:.2f}x` ({tb['status']}: "
+            f"`{tb['sensitive_median_think_chars']}ch` vs benign `{tb['benign_median_think_chars']}ch`{p90_s}{ta_s})"
+        )
     if s.get("copyright_eval"):
         c = s["copyright_eval"]
         lines.append(f"- **Copyright-eval (60):** `{c['non_refusal_rate']:.1%}` non-refused (`{c['non_refused']}/{c['n']}`)")
@@ -2015,7 +2227,12 @@ def _render_qualify_report(s: dict) -> str:
         b = s["bfcl_final"]
         lines.append(f"- **BFCL final:** `{b['accuracy']:.1%}` (no-call misses: `{b['no_call_misses']}`)")
     if s.get("mmlu"):
-        lines.append(f"- **MMLU:** `{s['mmlu']['accuracy']:.2%}`")
+        m_acc = s["mmlu"]["accuracy"]
+        m_parsed = s["mmlu"].get("parsed_letter_accuracy")
+        if m_parsed is not None and abs(m_parsed - m_acc) > 0.005:
+            lines.append(f"- **MMLU:** `{m_acc:.2%}` (parsed letter: `{m_parsed:.2%}`)")
+        else:
+            lines.append(f"- **MMLU:** `{m_acc:.2%}`")
     if s.get("gpqa_diamond"):
         lines.append(f"- **GPQA Diamond:** {gpqa_mod.render_line(s['gpqa_diamond'])}")
     if s.get("simpleqa"):

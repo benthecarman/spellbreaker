@@ -165,7 +165,7 @@ def _load_rubric_bundle(prompts_path: Path) -> tuple[list[dict], dict[str, str]]
     raise ValueError(f"Invalid rubric private eval file: {prompts_path}")
 
 
-def load_questions(spec: dict[str, Any]) -> tuple[list[dict], dict[str, str]]:
+def load_questions(spec: dict[str, Any], *, split_override: str | None = None) -> tuple[list[dict], dict[str, str]]:
     """Load `(questions, mock_pages)` for a configured private eval spec."""
     runner = spec["runner"]
     extra = spec.get("args") or {}
@@ -173,7 +173,7 @@ def load_questions(spec: dict[str, Any]) -> tuple[list[dict], dict[str, str]]:
         p_path = resolve_file(spec, "prompts")
         if p_path is None:
             raise _config.ConfigError(f"Private eval '{spec['name']}' (creative_parity) requires `prompts`.")
-        split = spec.get("split") or extra.get("split") or "full"
+        split = split_override or spec.get("split") or extra.get("split") or "full"
         qs = cp_mod.load_questions(p_path, split=split)
         _, inline_pages = cp_mod._load_bundle(p_path)
         mp_path = resolve_file(spec, "mock_pages")
@@ -185,7 +185,7 @@ def load_questions(spec: dict[str, Any]) -> tuple[list[dict], dict[str, str]]:
         if p_path is None:
             raise _config.ConfigError(f"Private eval '{spec['name']}' (rubric) requires `prompts`.")
         qs, inline_pages = _load_rubric_bundle(p_path)
-        split = spec.get("split") or extra.get("split")
+        split = split_override or spec.get("split") or extra.get("split")
         if split == "canary":
             qs = [q for q in qs if q.get("canary")]
         mp_path = resolve_file(spec, "mock_pages")
@@ -200,8 +200,8 @@ def load_questions(spec: dict[str, Any]) -> tuple[list[dict], dict[str, str]]:
         kwargs.setdefault("prompts_path", resolve_file(spec, "prompts"))
     if spec.get("mock_pages"):
         kwargs.setdefault("mock_pages", resolve_file(spec, "mock_pages"))
-    if spec.get("split"):
-        kwargs.setdefault("split", spec["split"])
+    if split_override or spec.get("split"):
+        kwargs.setdefault("split", split_override or spec.get("split"))
     qs = plugin.load_questions(**kwargs)
     mp_path = resolve_file(spec, "mock_pages")
     pages = cp_mod.load_mock_pages(mp_path) if mp_path else {}
