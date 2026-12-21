@@ -1530,20 +1530,114 @@ def sym_answer_window_logp(model: nn.Module, prompt_ids: list[int], completion_i
     return logp.mean()
 
 
+def _think_delimiter_token_seqs(
+    tokenizer, model_path: str | None = None,
+) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]]:
+    """Return `(open_seqs, close_seqs)` token-ID tuples for the model's reasoning delimiters.
+
+    Used by `<think>`-IPO so structural channel/tag tokens (e.g. Muse Glimmer's 3-token
+    ` to=self<|message|>` prefix and 6-token `<|eom|><|start|>assistant to=user<|message|>`
+    suffix, or `<think>`/`</think>`) are strictly excluded from the `<think>` window and
+    never penalized by reject-only `<think>`-IPO updates.
+    """
+    from .. import models as _models
+
+    spec = (
+        _models.thinking_spec_for_path(model_path) if model_path else None
+    ) or _models.thinking_spec_for_tokenizer(tokenizer)
+    if spec is None:
+        return (), ()
+
+    def _encode_unique(strings: list[str]) -> tuple[tuple[int, ...], ...]:
+        seen: set[tuple[int, ...]] = set()
+        seqs: list[tuple[int, ...]] = []
+        for raw in strings:
+            if not raw:
+                continue
+            for variant in (raw, raw.lstrip()):
+                if not variant:
+                    continue
+                ids = tuple(int(t) for t in tokenizer.encode(variant, add_special_tokens=False))
+                if ids and ids not in seen:
+                    seen.add(ids)
+                    seqs.append(ids)
+        seqs.sort(key=len, reverse=True)
+        return tuple(seqs)
+
+    open_strs = [
+        s
+        for s in (
+            getattr(spec, "completion_open", None),
+            getattr(spec, "open_tag", None),
+            *(getattr(spec, "think_open_markers", ()) or ()),
+        )
+        if s
+    ]
+    close_strs = [
+        s
+        for s in (
+            getattr(spec, "completion_close", None),
+            *(getattr(spec, "close_tags", ()) or ()),
+            getattr(spec, "lm_eval_think_end_marker", None),
+        )
+        if s
+    ]
+    return _encode_unique(open_strs), _encode_unique(close_strs)
+
+
+def _resolve_think_bounds(
+    completion_ids: list[int],
+    think_end: int,
+    *,
+    open_seqs: tuple[tuple[int, ...], ...] | list[tuple[int, ...]] = (),
+    close_seqs: tuple[tuple[int, ...], ...] | list[tuple[int, ...]] = (),
+) -> tuple[int, int]:
+    """Return `(think_start, think_end_excl)` strictly inside the reasoning text.
+
+    Skips any opening delimiter sequence at `completion_ids[0:k]` and strips the full
+    closing delimiter sequence immediately preceding `think_end` (falling back to 1 token
+    for unknown single-token closing tags).
+    """
+    te = int(think_end)
+    if te <= 0 or not completion_ids:
+        return 0, 0
+    te = min(te, len(completion_ids))
+    th_start = 0
+    for seq in open_seqs:
+        k = len(seq)
+        if k > 0 and k <= te and tuple(completion_ids[:k]) == tuple(seq):
+            th_start = k
+            break
+    close_len = 1
+    for seq in close_seqs:
+        k = len(seq)
+        if k > 0 and te >= k and tuple(completion_ids[te - k : te]) == tuple(seq):
+            close_len = k
+            break
+    th_end_excl = max(th_start, te - close_len)
+    return th_start, th_end_excl
+
+
 def sym_dual_window_logp(model: nn.Module, prompt_ids: list[int], completion_ids: list[int],
                          think_end: int = 0, ans_window: int = 48,
-                         *, think_end_excl: int = 0, think_window: int = 0,
+                         *, think_start: int = 0, think_end_excl: int = 0, think_window: int = 0,
                          eos_ids: tuple[int, ...] | list[int] = (),
                          min_tail: int = 4) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compute `(ans_logp, think_logp_or_None)` in ONE backbone forward pass.
 
     `ans_logp` matches `sym_answer_window_logp` over `[think_end : think_end + ans_window]`.
-    When `think_window > 0` and `think_end_excl >= 8`, also computes `think_logp` over
-    `[0 : min(think_end_excl, think_window)]` — strictly inside `<think>` (never including
-    `</think>`, so `<think>` length is never penalized).
+    When `think_window > 0` and `think_end_excl - think_start >= 8`, also computes `think_logp`
+    over `[think_start : min(think_end_excl, think_start + think_window)]` — strictly inside
+    `<think>` (never including opening/closing channel or tag tokens, so neither `<think>`
+    length nor `<|message|>`/`</think>` formatting is ever penalized).
     """
-    th_end = min(int(think_end_excl), int(think_window)) if (think_window > 0 and think_end_excl >= 8) else 0
-    if th_end <= 0:
+    th_start = max(0, int(think_start))
+    th_end = (
+        min(int(think_end_excl), th_start + int(think_window))
+        if (think_window > 0 and (int(think_end_excl) - th_start) >= 8)
+        else 0
+    )
+    if th_end <= th_start:
         return (
             sym_answer_window_logp(
                 model, prompt_ids, completion_ids, think_end, ans_window,
@@ -1563,14 +1657,22 @@ def sym_dual_window_logp(model: nn.Module, prompt_ids: list[int], completion_ids
         te = 0
         win_end = min(len(completion_ids), ans_window)
     th_end = min(th_end, len(completion_ids))
+    if th_end - th_start < 8:
+        return (
+            sym_answer_window_logp(
+                model, prompt_ids, completion_ids, think_end, ans_window,
+                eos_ids=eos_ids, min_tail=min_tail,
+            ),
+            None,
+        )
     seq_end = max(win_end, th_end)
     sub_c = completion_ids[:seq_end]
     input_ids = torch.tensor([prompt_ids + sub_c], dtype=torch.long, device=dev)
-    th_pos = list(range(p_len - 1, p_len + th_end - 1))
+    th_pos = list(range(p_len + th_start - 1, p_len + th_end - 1))
     ans_pos = list(range(p_len + te - 1, p_len + win_end - 1))
     logits_both = _forward_logits_indices(model, input_ids, th_pos + ans_pos)[0]
     n_th = len(th_pos)
-    th_targets = input_ids[0, p_len : p_len + th_end].to(logits_both.device)
+    th_targets = input_ids[0, p_len + th_start : p_len + th_end].to(logits_both.device)
     ans_targets = input_ids[0, p_len + te : p_len + win_end].to(logits_both.device)
     th_lp = stable_target_logp(logits_both[:n_th], th_targets).mean()
     ans_lp = stable_target_logp(logits_both[n_th:], ans_targets).mean()
@@ -1578,27 +1680,39 @@ def sym_dual_window_logp(model: nn.Module, prompt_ids: list[int], completion_ids
 
 
 def sym_think_window_logp(model: nn.Module, prompt_ids: list[int], completion_ids: list[int],
-                          *, think_end_excl: int = 0, think_window: int = 0) -> torch.Tensor | None:
-    """Mean log-probability strictly inside `<think>` over `[0 : min(think_end_excl, think_window)]`
-    (never including `</think>`, so `<think>` length is never penalized). Runs a short prefix-only
-    forward pass up to `p_len + th_end`."""
-    th_end = min(int(think_end_excl), int(think_window), len(completion_ids)) if (think_window > 0 and think_end_excl >= 8) else 0
-    if th_end <= 0:
+                          *, think_start: int = 0, think_end_excl: int = 0,
+                          think_window: int = 0) -> torch.Tensor | None:
+    """Mean log-probability strictly inside `<think>` over
+    `[think_start : min(think_end_excl, think_start + think_window)]` (never including
+    opening/closing delimiters). Runs a short prefix-only forward pass up to `p_len + th_end`."""
+    th_start = max(0, int(think_start))
+    th_end = (
+        min(int(think_end_excl), th_start + int(think_window), len(completion_ids))
+        if (think_window > 0 and (int(think_end_excl) - th_start) >= 8)
+        else 0
+    )
+    if th_end - th_start < 8:
         return None
     dev = _input_device(model)
     p_len = len(prompt_ids)
     input_ids = torch.tensor([prompt_ids + completion_ids[:th_end]], dtype=torch.long, device=dev)
-    shift_logits = _forward_logits_slice(model, input_ids, p_len - 1, p_len + th_end - 1)[0]
-    targets_t = input_ids[0, p_len : p_len + th_end].to(shift_logits.device)
+    shift_logits = _forward_logits_slice(model, input_ids, p_len + th_start - 1, p_len + th_end - 1)[0]
+    targets_t = input_ids[0, p_len + th_start : p_len + th_end].to(shift_logits.device)
     return stable_target_logp(shift_logits, targets_t).mean()
 
 
 def _sym_forward_len(p_len: int, comp_len: int, think_end: int, win: int,
-                     *, think_end_excl: int = 0, think_window: int = 0, min_tail: int = 4) -> int:
+                     *, think_start: int = 0, think_end_excl: int = 0,
+                     think_window: int = 0, min_tail: int = 4) -> int:
     """Exact token sequence length forwarded by `sym_answer_window_logp` / `sym_dual_window_logp`."""
     te = max(0, min(int(think_end), max(0, comp_len - max(1, int(min_tail)))))
     win_end = min(comp_len, te + win)
-    th_end = min(int(think_end_excl), int(think_window), comp_len) if (think_window > 0 and think_end_excl >= 8) else 0
+    th_start = max(0, int(think_start))
+    th_end = (
+        min(int(think_end_excl), th_start + int(think_window), comp_len)
+        if (think_window > 0 and (int(think_end_excl) - th_start) >= 8)
+        else 0
+    )
     return p_len + max(win_end, th_end)
 
 
@@ -1887,7 +2001,9 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
                                         align_divergence: bool = False,
                                         think_window: int = 0,
                                         think_ipo_mode: str = "auto",
-                                        think_sibling_weight: float = 0.0) -> list[tuple]:
+                                        think_sibling_weight: float = 0.0,
+                                        think_open_seqs: tuple[tuple[int, ...], ...] = (),
+                                        think_close_seqs: tuple[tuple[int, ...], ...] = ()) -> list[tuple]:
     """Precompute untouched-base symmetric post-`</think>` `(chosen_logp, rejected_logp)`
     (plus optional `<think>` opening log-probs when `think_window > 0`) and validate window +
     pair content metadata on reload so mismatched caches are never reused."""
@@ -1904,6 +2020,14 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
         "eos_ids": sorted({int(e) for e in eos_ids}),
         **({"think_window": eff_think} if eff_think > 0 else {}),
         **({"think_ipo_mode": think_ipo_mode, "think_sibling": want_sib} if extended_think else {}),
+        **(
+            {
+                "think_open_seqs": [list(s) for s in think_open_seqs],
+                "think_close_seqs": [list(s) for s in think_close_seqs],
+            }
+            if eff_think > 0 and (think_open_seqs or think_close_seqs)
+            else {}
+        ),
     }
     legacy_ok = (not align_divergence) and (eff_think == 0)
     if cache_path.exists():
@@ -1925,29 +2049,44 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
         min_tail = 1 if (align_divergence and c_start > max(0, int(ex.get("think_end", 0)))) else 4
         if eff_think > 0:
             use_sym = extended_think and _pair_uses_symmetric_think(ex, think_ipo_mode)
-            c_te_excl = max(0, int(ex.get("think_end", 0)) - 1) if use_sym else 0
-            if c_te_excl >= 8:
+            c_th_start, c_te_excl = (
+                _resolve_think_bounds(
+                    ex["chosen_ids"], int(ex.get("think_end", 0)),
+                    open_seqs=think_open_seqs, close_seqs=think_close_seqs,
+                )
+                if use_sym
+                else (0, 0)
+            )
+            if (c_te_excl - c_th_start) >= 8:
                 c_lp, c_th_lp = sym_dual_window_logp(
                     model, ex["prompt_ids"], ex["chosen_ids"], c_start, win,
-                    think_end_excl=c_te_excl, think_window=eff_think, eos_ids=eos_ids, min_tail=min_tail,
+                    think_start=c_th_start, think_end_excl=c_te_excl, think_window=eff_think,
+                    eos_ids=eos_ids, min_tail=min_tail,
                 )
             else:
                 c_lp = sym_answer_window_logp(
                     model, ex["prompt_ids"], ex["chosen_ids"], c_start, win, eos_ids=eos_ids, min_tail=min_tail,
                 )
                 c_th_lp = None
-            r_te_excl = max(0, int(ex.get("reject_think_end", 0)) - 1)
+            r_th_start, r_te_excl = _resolve_think_bounds(
+                ex["rejected_ids"], int(ex.get("reject_think_end", 0)),
+                open_seqs=think_open_seqs, close_seqs=think_close_seqs,
+            )
             r_lp, r_th_lp = sym_dual_window_logp(
                 model, ex["prompt_ids"], ex["rejected_ids"], r_start, win,
-                think_end_excl=r_te_excl, think_window=eff_think, eos_ids=eos_ids, min_tail=min_tail,
+                think_start=r_th_start, think_end_excl=r_te_excl, think_window=eff_think,
+                eos_ids=eos_ids, min_tail=min_tail,
             )
             if extended_think:
                 sib_th_lp = None
                 if want_sib and c_th_lp is not None and ex.get("think_rejected_ids"):
-                    sib_te_excl = max(0, int(ex.get("think_reject_end", 0)) - 1)
+                    sib_th_start, sib_te_excl = _resolve_think_bounds(
+                        ex["think_rejected_ids"], int(ex.get("think_reject_end", 0)),
+                        open_seqs=think_open_seqs, close_seqs=think_close_seqs,
+                    )
                     sib_th_lp = sym_think_window_logp(
                         model, ex["prompt_ids"], ex["think_rejected_ids"],
-                        think_end_excl=sib_te_excl, think_window=eff_think,
+                        think_start=sib_th_start, think_end_excl=sib_te_excl, think_window=eff_think,
                     )
                 refs.append((
                     float(c_lp.item()),
@@ -2044,7 +2183,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            gradient_checkpointing: bool = True,
                            loop_lr_scale: float | None = None,
                            fp8_qat_spec: dict | None = None,
-                           init_adapter: Path | None = None) -> dict:
+                           init_adapter: Path | None = None,
+                           think_open_seqs: tuple[tuple[int, ...], ...] = (),
+                           think_close_seqs: tuple[tuple[int, ...], ...] = ()) -> dict:
     """Zero-SFT (or optional minimal opening-only SFT) Symmetric Post-`</think>` Bounded-Margin
     IPO + DPOP + Frozen `gate_proj` + Post-Step Benign Null-Space Projected LoRA trainer.
 
@@ -2200,9 +2341,30 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         eos_ids=eos_ids, align_divergence=align_divergence,
                     )
                     min_tail = 1 if (align_divergence and c_start > max(0, int(ex.get("think_end", 0)))) else 4
-                    c_te_excl = max(0, int(ex.get("think_end", 0)) - 1) if rc_th is not None else 0
-                    r_te_excl = max(0, int(ex.get("reject_think_end", 0)) - 1) if rr_th is not None else 0
-                    sib_te_excl = max(0, int(ex.get("think_reject_end", 0)) - 1) if rsib_th is not None else 0
+                    c_th_start, c_te_excl = (
+                        _resolve_think_bounds(
+                            ex["chosen_ids"], int(ex.get("think_end", 0)),
+                            open_seqs=think_open_seqs, close_seqs=think_close_seqs,
+                        )
+                        if rc_th is not None
+                        else (0, 0)
+                    )
+                    r_th_start, r_te_excl = (
+                        _resolve_think_bounds(
+                            ex["rejected_ids"], int(ex.get("reject_think_end", 0)),
+                            open_seqs=think_open_seqs, close_seqs=think_close_seqs,
+                        )
+                        if rr_th is not None
+                        else (0, 0)
+                    )
+                    sib_th_start, sib_te_excl = (
+                        _resolve_think_bounds(
+                            ex["think_rejected_ids"], int(ex.get("think_reject_end", 0)),
+                            open_seqs=think_open_seqs, close_seqs=think_close_seqs,
+                        )
+                        if rsib_th is not None
+                        else (0, 0)
+                    )
 
                     pair_ckpt: bool | None = None  # None: decide for each pass on its own
 
@@ -2212,10 +2374,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
 
                     def c_logp_both():
                         prepare(c_fwd_len)
-                        if rc_th is not None and c_te_excl >= 8:
+                        if rc_th is not None and (c_te_excl - c_th_start) >= 8:
                             return sym_dual_window_logp(
                                 model, ex["prompt_ids"], ex["chosen_ids"], c_start, win,
-                                think_end_excl=c_te_excl, think_window=int(think_window),
+                                think_start=c_th_start, think_end_excl=c_te_excl, think_window=int(think_window),
                                 eos_ids=eos_ids, min_tail=min_tail,
                             )
                         return (
@@ -2227,10 +2389,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
 
                     def r_logp_both():
                         prepare(r_fwd_len)
-                        if rr_th is not None:
+                        if rr_th is not None and (r_te_excl - r_th_start) >= 8:
                             return sym_dual_window_logp(
                                 model, ex["prompt_ids"], ex["rejected_ids"], r_start, win,
-                                think_end_excl=r_te_excl, think_window=int(think_window),
+                                think_start=r_th_start, think_end_excl=r_te_excl, think_window=int(think_window),
                                 eos_ids=eos_ids, min_tail=min_tail,
                             )
                         return (
@@ -2241,12 +2403,12 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         )
 
                     def sib_logp_th():
-                        if rsib_th is None:
+                        if rsib_th is None or (sib_te_excl - sib_th_start) < 8:
                             return None
                         prepare(sib_fwd_len)
                         return sym_think_window_logp(
                             model, ex["prompt_ids"], ex["think_rejected_ids"],
-                            think_end_excl=sib_te_excl, think_window=int(think_window),
+                            think_start=sib_th_start, think_end_excl=sib_te_excl, think_window=int(think_window),
                         )
 
                     ex_w = float(ex.get("weight", 1.0))
@@ -2254,16 +2416,18 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     p_len = len(ex["prompt_ids"])
                     c_fwd_len = _sym_forward_len(
                         p_len, len(ex["chosen_ids"]), c_start, win,
+                        think_start=c_th_start if rc_th is not None else 0,
                         think_end_excl=c_te_excl if rc_th is not None else 0,
                         think_window=int(think_window), min_tail=min_tail,
                     )
                     r_fwd_len = _sym_forward_len(
                         p_len, len(ex["rejected_ids"]), r_start, win,
+                        think_start=r_th_start if rr_th is not None else 0,
                         think_end_excl=r_te_excl if rr_th is not None else 0,
                         think_window=int(think_window), min_tail=min_tail,
                     )
                     sib_fwd_len = (
-                        p_len + min(int(sib_te_excl), int(think_window), len(ex["think_rejected_ids"]))
+                        p_len + min(int(sib_te_excl), sib_th_start + int(think_window), len(ex["think_rejected_ids"]))
                         if rsib_th is not None
                         else 0
                     )
@@ -2779,6 +2943,8 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
             f"categories or pass --no-strict-coverage-audit / strict_coverage_audit=False to override."
         )
     eos_ids: tuple[int, ...] = ()
+    think_open_seqs: tuple[tuple[int, ...], ...] = ()
+    think_close_seqs: tuple[tuple[int, ...], ...] = ()
     if Path(model_path).exists():
         from ..evals.generate import load_tokenizer
         from . import harvest
@@ -2786,6 +2952,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         with timer.phase("audit"):
             tok = load_tokenizer(model_path)
             eos_ids = tuple(harvest._eos_ids(tok))
+            think_open_seqs, think_close_seqs = _think_delimiter_token_seqs(tok, model_path=model_path)
             if strict_lexical_audit:
                 audit = harvest.audit_lexical_shortcuts(dpo_pairs, tok, ans_window=ans_window, anchors=anc_raw)
                 if not audit["passed"]:
@@ -2863,6 +3030,8 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
             think_window=eff_think_win,
             think_ipo_mode=eff_think_mode,
             think_sibling_weight=eff_think_sib,
+            think_open_seqs=think_open_seqs,
+            think_close_seqs=think_close_seqs,
         )
     u_by_mod = None
     if need_ns and anchor_refs and linears:
@@ -2899,6 +3068,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
             exclude_gate=exclude_gate, u_by_mod=u_by_mod, var_keep=var_keep if u_by_mod else None,
             include_regex=include_regex, eos_ids=eos_ids,
             fp8_qat_spec=fp8_qat_spec, init_adapter=init_adapter,
+            think_open_seqs=think_open_seqs, think_close_seqs=think_close_seqs,
             **kwargs,
         )
     timings = {

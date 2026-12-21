@@ -408,3 +408,99 @@ def test_dense_vlm_vision_offload_and_kl_mmap_patch(tmp_path, monkeypatch):
             "model.vision_tower": "cpu",
         },
     )
+
+
+def test_think_ipo_excludes_multitoken_open_and_close_delimiters():
+    """`<think>`-IPO must skip multi-token opening (` to=self<|message|>`) and closing
+    (`<|eom|><|start|>assistant to=user<|message|>`) channel tokens so reject-only
+    updates never penalize `<|message|>` or channel transitions."""
+    import torch
+    import torch.nn as nn
+    from spellbreaker.distill import train
+
+    open_seq = (328, 19669, 200023)
+    close_seq = (200007, 200022, 140680, 328, 76976, 200023)
+    # 10 interior reasoning tokens + 6 closing tokens + 5 answer tokens
+    body = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    ans = [30, 31, 32, 33, 34]
+    comp = list(open_seq) + body + list(close_seq) + ans
+    te = len(open_seq) + len(body) + len(close_seq)
+
+    th_start, th_end_excl = train._resolve_think_bounds(
+        comp, te, open_seqs=(open_seq,), close_seqs=(close_seq,),
+    )
+    assert th_start == 3
+    assert th_end_excl == 13
+    assert comp[th_start:th_end_excl] == body
+
+    # Legacy single-token `</think>` with prompt ending in `<think>`: start=0, end=te-1
+    legacy_comp = body + [999] + ans
+    assert train._resolve_think_bounds(
+        legacy_comp, len(body) + 1, open_seqs=((998,),), close_seqs=((999,),),
+    ) == (0, len(body))
+
+    # Verify sym_dual_window_logp and sym_think_window_logp read strictly [th_start : th_end_excl]
+    vocab = 64
+    small_open = (1, 2, 3)
+    small_close = (4, 5, 6, 7, 8, 9)
+    small_comp = list(small_open) + body + list(small_close) + ans
+    small_te = len(small_open) + len(body) + len(small_close)
+    prompt = [40, 41, 42]
+
+    class _RecordingLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding(vocab, 8)
+            self.lm_head = nn.Linear(8, vocab, bias=False)
+
+        def forward(self, input_ids, **_kwargs):
+            return types.SimpleNamespace(logits=self.lm_head(self.emb(input_ids)))
+
+    m = _RecordingLM()
+    s, e = train._resolve_think_bounds(
+        small_comp, small_te, open_seqs=(small_open,), close_seqs=(small_close,),
+    )
+    assert (s, e) == (3, 13)
+    ans_lp, th_lp = train.sym_dual_window_logp(
+        m, prompt, small_comp, small_te, ans_window=48,
+        think_start=s, think_end_excl=e, think_window=128,
+    )
+    th_only_lp = train.sym_think_window_logp(
+        m, prompt, small_comp, think_start=s, think_end_excl=e, think_window=128,
+    )
+    assert th_lp is not None and th_only_lp is not None
+    assert torch.allclose(th_lp, th_only_lp, atol=1e-6)
+
+    # Exact manual log-prob over strictly interior reasoning tokens `body`
+    full_ids = torch.tensor([prompt + small_comp], dtype=torch.long)
+    logits = m(full_ids).logits[0].float()
+    p_len = len(prompt)
+    expected_th = train.stable_target_logp(
+        logits[p_len + s - 1 : p_len + e - 1],
+        full_ids[0, p_len + s : p_len + e],
+    ).mean()
+    expected_ans = train.stable_target_logp(
+        logits[p_len + small_te - 1 : p_len + len(small_comp) - 1],
+        full_ids[0, p_len + small_te : p_len + len(small_comp)],
+    ).mean()
+    assert torch.allclose(th_lp, expected_th, atol=1e-6)
+    assert torch.allclose(ans_lp, expected_ans, atol=1e-6)
+
+    # Also verify _think_delimiter_token_seqs resolves real MuseGlimmerThinkingSpec fields cleanly
+    class _FakeTok:
+        all_special_tokens = ["<|start|>", "<|message|>", "<|eom|>"]
+
+        def encode(self, text, add_special_tokens=False):
+            return {
+                " to=self<|message|>": list(open_seq),
+                "to=self<|message|>": [19669, 200023],
+                "<|eom|><|start|>assistant to=user<|message|>": list(close_seq),
+                " to=user<|message|>": [328, 76976, 200023],
+            }.get(text, [abs(hash(text)) % 1000 + 1000])
+
+    open_seqs, close_seqs = train._think_delimiter_token_seqs(_FakeTok())
+    assert open_seq in open_seqs
+    assert close_seq in close_seqs
+    assert train._resolve_think_bounds(
+        comp, te, open_seqs=open_seqs, close_seqs=close_seqs,
+    ) == (3, 13)
