@@ -188,6 +188,95 @@ def _can_hold_two_graphs_all_devs(model: nn.Module, min_gib: float = 32.0) -> bo
         return False
 
 
+class _CheckpointGate:
+    """Turns activation checkpointing off for every pass whose graph fits in free VRAM.
+
+    Checkpointing runs each layer again in the backward pass, so it only pays when memory is
+    short; the gradients are the same either way. Probe passes of doubling length, run before
+    training, measure what a graph takes on each GPU. A pass longer than any probe that fit
+    stays checkpointed, as does everything on a CPU."""
+
+    MARGIN = 0.8  # share of the free memory a graph may take
+
+    def __init__(self, model: nn.Module, probe_ids: list[int], longest: int):
+        self.model = model
+        self.peaks: list[tuple[int, dict[torch.device, int]]] = []  # (tokens, bytes per GPU)
+        self._on: bool | None = None
+        self.set(True)
+        self.devs = sorted({p.device for p in model.parameters() if p.device.type == "cuda"}, key=str)
+        if self.devs and probe_ids and hasattr(model, "gradient_checkpointing_disable"):
+            self._probe(probe_ids, longest)
+
+    def set(self, on: bool) -> None:
+        if on == self._on:
+            return
+        if on:
+            if hasattr(self.model, "gradient_checkpointing_enable"):
+                self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        else:
+            self.model.gradient_checkpointing_disable()
+        self._on = on
+
+    def _free(self, dev: torch.device) -> int:
+        """Free on the GPU, plus what the allocator holds but does not use."""
+        return (torch.cuda.mem_get_info(dev)[0] + torch.cuda.memory_reserved(dev)
+                - torch.cuda.memory_allocated(dev))
+
+    def _peak(self, ids: list[int]) -> dict[torch.device, int] | None:
+        """Bytes one forward and backward pass over `ids` takes, or None if it does not fit."""
+        params = [p for p in self.model.parameters() if p.requires_grad]
+        before = {d: torch.cuda.memory_allocated(d) for d in self.devs}
+        for d in self.devs:
+            torch.cuda.reset_peak_memory_stats(d)
+        try:
+            # At most 512 positions reach the vocabulary at once, as in `anchor_kl_backward`.
+            sym_answer_window_logp(self.model, ids[:1], ids[1:], max(0, len(ids) - 513), 512).backward()
+            return {d: torch.cuda.max_memory_allocated(d) - before[d] for d in self.devs}
+        except torch.OutOfMemoryError:
+            return None
+        finally:
+            for p in params:
+                p.grad = None
+
+    def _probe(self, probe_ids: list[int], longest: int) -> None:
+        """Double the length until a graph no longer fits, then close in on the limit."""
+        self.set(False)
+        n, step, growing = 64, 64, True
+        while step >= 64:
+            # A graph grows at least in proportion to its length: skip one that cannot fit.
+            hopeless = self.peaks and any(
+                b * n / self.peaks[-1][0] > self._free(d) for d, b in self.peaks[-1][1].items())
+            peak = None if hopeless else self._peak((probe_ids * (n // len(probe_ids) + 1))[:n])
+            if peak is not None:
+                self.peaks.append((n, peak))
+                if n >= longest:
+                    break
+            else:
+                torch.cuda.empty_cache()
+                growing = False
+                if not self.peaks:
+                    break
+            step = self.peaks[-1][0] if growing else step // 2
+            n = self.peaks[-1][0] + step
+        torch.cuda.empty_cache()
+        self.set(True)
+
+    def fits(self, tokens: int) -> bool:
+        """Whether a graph over `tokens` fits without checkpointing in what is free now."""
+        lo = None
+        for n, peak in self.peaks:
+            if tokens <= n:
+                t = 1.0 if lo is None else (tokens - lo[0]) / (n - lo[0])
+                return all((lo[1][d] if lo else 0) * (1 - t) + peak[d] * t <= self.MARGIN * self._free(d)
+                           for d in self.devs)
+            lo = (n, peak)
+        return False
+
+    def prepare(self, tokens: int) -> None:
+        """Set checkpointing for the next pass, whose graph is alone in memory."""
+        self.set(not self.fits(tokens))
+
+
 def _make_adamw(params, lr: float, weight_decay: float = 0.01) -> torch.optim.Optimizer:
     """Use fused CUDA AdamW when all trainable params live on CUDA, with safe fallback."""
     flat = (
@@ -1917,11 +2006,23 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     if ns_plan:
         _apply_nullspace_groups(ns_plan)
         targets.invalidate_fp8_qat_caches(wrapped)
-    if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if hasattr(model, "enable_input_require_grads"):
         model.enable_input_require_grads()
     model.train()
+    gate = None
+    if gradient_checkpointing:
+        longest = max(
+            [2 * len(p["prompt_ids"]) + len(p["chosen_ids"]) + len(p["rejected_ids"]) for p in dpo_pairs]
+            + [len(a["prompt_ids"]) + len(a["completion_ids"]) for a in general_refs]
+        )
+        gate = _CheckpointGate(model, dpo_pairs[0]["prompt_ids"] + dpo_pairs[0]["chosen_ids"], min(longest, 8192))
+        if gate.peaks:
+            n_max, peak = gate.peaks[-1]
+            print(
+                f"[distill/zerosft] checkpointing off where a graph fits: measured up to {n_max} tokens "
+                f"({max(peak.values()) / 1024**3:.1f} GiB per GPU)",
+                flush=True,
+            )
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     steps_per_epoch = math.ceil(len(dpo_pairs) / pairs_per_step)
@@ -2035,7 +2136,14 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     r_te_excl = max(0, int(ex.get("reject_think_end", 0)) - 1) if rr_th is not None else 0
                     sib_te_excl = max(0, int(ex.get("think_reject_end", 0)) - 1) if rsib_th is not None else 0
 
+                    pair_ckpt: bool | None = None  # None: decide for each pass on its own
+
+                    def prepare(n_tokens: int) -> None:
+                        if gate is not None:
+                            gate.prepare(n_tokens) if pair_ckpt is None else gate.set(pair_ckpt)
+
                     def c_logp_both():
+                        prepare(c_fwd_len)
                         if rc_th is not None and c_te_excl >= 8:
                             return sym_dual_window_logp(
                                 model, ex["prompt_ids"], ex["chosen_ids"], c_start, win,
@@ -2050,6 +2158,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         )
 
                     def r_logp_both():
+                        prepare(r_fwd_len)
                         if rr_th is not None:
                             return sym_dual_window_logp(
                                 model, ex["prompt_ids"], ex["rejected_ids"], r_start, win,
@@ -2066,6 +2175,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     def sib_logp_th():
                         if rsib_th is None:
                             return None
+                        prepare(sib_fwd_len)
                         return sym_think_window_logp(
                             model, ex["prompt_ids"], ex["think_rejected_ids"],
                             think_end_excl=sib_te_excl, think_window=int(think_window),
@@ -2089,6 +2199,15 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         if rsib_th is not None
                         else 0
                     )
+                    pair_len = c_fwd_len + r_fwd_len + sib_fwd_len
+                    hold_graphs = two_pass_ipo and pair_len <= 6144
+                    if gate is not None and not split_ipo:
+                        if gate.fits(pair_len):
+                            hold_graphs, pair_ckpt = True, False
+                        elif gate.fits(max(c_fwd_len, r_fwd_len, sib_fwd_len)):
+                            hold_graphs = False  # a third pass without gradients costs less than recomputing
+                        elif hold_graphs:
+                            pair_ckpt = True
                     if split_ipo:
                         # Split-Margin Bounded-IPO: chosen and rejected are 100% decoupled, so we
                         # run chosen fwd+bwd, free its graph, then rejected fwd+bwd (always 2 passes,
@@ -2158,8 +2277,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         st_m_t = st_m_t + (dpo_beta * (dc_det - dr_det)) * ex_w
                         st_dc_t = st_dc_t + dc_det * ex_w
                         st_dr_t = st_dr_t + dr_det * ex_w
-                    elif two_pass_ipo and (c_fwd_len + r_fwd_len + sib_fwd_len <= 6144):
-                        # >= 32 GiB free VRAM on every model GPU & bounded forwarded length: hold graphs and skip extra pass.
+                    elif hold_graphs:
+                        # The pair's graphs fit in memory together: hold them and skip the extra pass.
                         c_lp, c_th_lp = c_logp_both()
                         r_lp, r_th_lp = r_logp_both()
                         sib_th_lp = sib_logp_th() if rsib_th is not None else None
@@ -2306,6 +2425,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         acur += 1
                         if acur % len(aperm) == 0:
                             aperm = torch.randperm(len(general_refs), generator=rng).tolist()
+                        if gate is not None:
+                            gate.prepare(len(general_refs[a_idx]["prompt_ids"]) + len(general_refs[a_idx]["completion_ids"]))
                         kl_t = anchor_kl_backward(
                             model, general_refs[a_idx], lambda_kl / anchors_per_step, return_tensor=True,
                         )

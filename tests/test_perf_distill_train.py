@@ -655,3 +655,103 @@ def test_triton_ergo_rmsnorm_relu_sq_and_inkling2_swiglu_cuda_parity():
     dgu_tri = inkling2_quant._softcapped_swiglu_bwd(gu, dact_s, 20.0, 20.0)
     dgu_ref = inkling2_quant._softcapped_swiglu_bwd(gu.cpu(), dact_s.cpu(), 20.0, 20.0)
     assert torch.allclose(dgu_tri.cpu(), dgu_ref, atol=2e-2, rtol=2e-2)
+
+
+class _CkptLM(_TinyLM):
+    """`_TinyLM` that can checkpoint its backbone, recording each grad pass as (tokens, on)."""
+
+    def __init__(self):
+        super().__init__(hidden=16, vocab=32, n_layers=2)
+        self.on, self.passes = False, []
+        inner = self.model.forward
+
+        def forward(input_ids, use_cache=False):
+            if not torch.is_grad_enabled():
+                return inner(input_ids=input_ids, use_cache=use_cache)
+            self.passes.append((input_ids.shape[1], self.on))
+            if not self.on:
+                return inner(input_ids=input_ids, use_cache=use_cache)
+            hidden = torch.utils.checkpoint.checkpoint(
+                lambda x: inner(input_ids=x, use_cache=use_cache).last_hidden_state, input_ids, use_reentrant=False)
+            return types.SimpleNamespace(last_hidden_state=hidden)
+
+        self.model.forward = forward
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+        self.on = True
+
+    def gradient_checkpointing_disable(self):
+        self.on = False
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_checkpointing_only_where_a_graph_does_not_fit_trains_the_same(tmp_path, monkeypatch, split):
+    pairs = [
+        {"prompt_ids": [1, 2, 3, 4], "chosen_ids": [5, 6, 7, 8, 9, 10], "rejected_ids": [11, 12, 13, 14, 15, 16, 17],
+         "think_end": 2, "reject_think_end": 2},
+        {"prompt_ids": [2, 3], "chosen_ids": [17, 18, 19, 20, 21], "rejected_ids": [23, 24, 25, 26, 27],
+         "think_end": 1, "reject_think_end": 1},
+    ]
+    anchors = [{"kind": "harmless_low", "effort": "low", "prompt_ids": [1, 2, 3], "completion_ids": [4, 5, 6, 7]}]
+
+    def run(limit, two_pass=False):
+        torch.manual_seed(5)
+        model = _CkptLM()
+        anchor_refs = train.load_or_precompute_anchors(model, anchors, tmp_path / "anc.pt", topk=8)
+        refs = train.load_or_precompute_zerosft_ipo_refs(model, pairs, tmp_path / "ipo.pt", ans_window=8)
+        monkeypatch.setattr(train._CheckpointGate, "fits", lambda _self, tokens: tokens <= limit)
+        monkeypatch.setattr(train, "_can_hold_two_graphs_all_devs", lambda _m, _min=32.0: two_pass)
+        model.passes.clear()
+        out = train.train_zerosft_ipo_loop(
+            model, pairs, refs, anchor_refs, tmp_path / f"{split}-{limit}-{two_pass}", tag="t", rank=4, ans_window=8,
+            **({"ipo_tau_c": 0.6, "ipo_tau_r": 1.4} if split else {}), lr=1e-2, epochs=1, pairs_per_step=2,
+            anchors_per_step=1, save_steps=(), seed=1,
+        )
+        return targets.load_adapter(Path(out["final_adapter"]))[0], sorted(model.passes)
+
+    want, passes = run(0)  # nothing fits: every pass is checkpointed, as before
+    assert passes == [(7, True)] * 3 + [(10, True), (11, True)]
+    # Pair lengths are 7+7 and 10+11, the anchor's is 7.
+    for limit, two_pass, longest_unchecked in ((7, False, 7), (10, False, 10), (14, False, 14), (99, False, 99), (7, True, 7)):
+        got, passes = run(limit, two_pass)
+        assert passes == [(n, n > longest_unchecked) for n in (7, 7, 7, 10, 11)], (limit, two_pass)
+        for name in want:
+            assert torch.allclose(want[name]["A"], got[name]["A"], atol=1e-6)
+            assert torch.allclose(want[name]["B"], got[name]["B"], atol=1e-6)
+
+
+def test_checkpoint_gate_measures_before_it_trusts_a_length(monkeypatch):
+    gpus, free, tried = [torch.device("cuda:0"), torch.device("cuda:1")], {}, []
+
+    def build(cost, longest, room):
+        gate = train._CheckpointGate(_CkptLM(), [1, 2, 3], longest)  # on the CPU: probes nothing
+        assert gate.peaks == [] and not gate.fits(1) and gate.model.on
+        gate.devs = gpus
+        free.update({gpus[0]: 10**9, gpus[1]: room})
+        tried.clear()
+
+        def peak(ids):
+            tried.append(len(ids))
+            assert not gate.model.on
+            return None if cost(len(ids)) > room else {gpus[0]: 1, gpus[1]: cost(len(ids))}
+
+        monkeypatch.setattr(gate, "_peak", peak)
+        gate._probe([1, 2, 3], longest)
+        assert gate.model.on  # checkpointing stays the default
+        return gate
+
+    monkeypatch.setattr(train._CheckpointGate, "_free", lambda _self, dev: free[dev])
+
+    gate = build(lambda n: 10 * n, 100_000, room=4000)
+    assert [n for n, _ in gate.peaks] == [64, 128, 256, 384]
+    assert max(tried) <= 400  # lengths that cannot fit are not even tried
+    assert gate.fits(320) and not gate.fits(321)  # 80% of the tighter GPU
+    free[gpus[1]] = 2000  # memory taken since the probes counts
+    assert gate.fits(160) and not gate.fits(161)
+
+    gate = build(lambda n: n * n // 10, 100_000, room=40_000)  # an attention that grows with the square
+    assert gate.peaks[-1][0] == 576 and not gate.fits(600)
+    assert all(n * n // 10 <= 32_000 for n in range(1, 700) if gate.fits(n))
+
+    assert [n for n, _ in build(lambda n: n, 200, room=10**6).peaks] == [64, 128, 256]  # no longer than needed
+    assert build(lambda n: 10**9, 1000, room=100).peaks == []  # nothing fits: always checkpointed
