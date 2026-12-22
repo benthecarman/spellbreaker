@@ -9,8 +9,7 @@ checkpoint via `abliterate_fp4_to_disk(..., link_untouched_shards=True)` in a
 single process (loading the base model only once).
 
 The resulting checkpoint is a disposable `--seed-model` for Round-1 `harvest`,
-discarded before Round-2 harvesting and Zero-SFT IPO training direct from the
-untouched base model.
+discarded before Round-2 harvesting and direct-from-base training.
 """
 
 from __future__ import annotations

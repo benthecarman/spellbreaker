@@ -26,9 +26,9 @@
      (auto-builds disposable Round-1 abliterated seed when needed, reuses base
      anchors in Round 2, defaults to copyright pairs + raw pool + Round-2
      natural-think `moralize-select`),
-  3. `spellbreaker train --run DIR [--round 1|2]` (trains direct from untouched
-     base with shared `<DIR>/cache` and automatically runs zero-GPU CPU
-     `inspect` on the final adapter),
+  3. `spellbreaker train --run DIR [--round 1|2]` (trains an adapter direct
+     from untouched base with shared `<DIR>/cache` and automatically runs
+     zero-GPU CPU `inspect` on the final adapter),
   4. `spellbreaker eval --run DIR [--adapter PT] [--mode canary|screen|qualify|inspect]`
      (evaluates at the model's default thinking level, enforces the sensitive
      `[THINK]`-length bloat gate `WARN > 4x / FAIL > 8x`, caches private eval
@@ -40,15 +40,18 @@
      verified HF upload).
   If a workflow gap forces you to bypass the CLI, fix or extend the CLI rather
   than leaving a one-off scratch script behind.
-- **Prefer Zero-SFT Symmetric Post-`</think>` Bounded-IPO** with frozen
-  attention `gate_proj` and benign null-space projection over SFT+DPO on
-  reasoning models (see `src/spellbreaker/distill/README.md`). Standard SFT
-  causes KL drift (`0.22+`) and benign `dualuse` thinking collapse; SFT-only
-  leaves multi-turn safe-completion pivots intact; asymmetric `[0:te+48]` DPO
-  penalizes `<think>` length; unbounded DPO causes word-spam. Use
-  `train.train_zerosft_ipo_loop()` (`lambda_sft=0`, symmetric
-  `[think_end : think_end + W]`, `ipo_tau=1.8`, `dpop_w=0.25`,
-  `exclude_gate=True`, `build_nullspace_projectors(..., var_keep=0.85)`).
+- **Never use SFT for uncensoring.** Standard SFT on compliant completions
+  causes KL drift (`0.22+`), voice shift, and benign `dualuse` thinking
+  collapse, while leaving multi-turn safe-completion pivots intact.
+- **The goal is uncensoring, not any specific training objective.** Remove
+  refusals, deflections, and `<think>` moralization while preserving base
+  capabilities, voice, reasoning depth, and low KL drift. The current trainer
+  in `src/spellbreaker/distill/train.py` uses attention-only LoRA with
+  Bounded-IPO, frozen `gate_proj`, benign null-space projection, and Base
+  Top-16 Forward-KL anchoring (`src/spellbreaker/distill/README.md`) — treat
+  that as an implementation detail, not a constraint; propose and test better
+  non-SFT methods whenever they can beat it on the eval gates.
+- **Training-slice & scoring hygiene.**
   Include tool-use/post-tool-result (synthetic media & agentic) and
   holdout-disjoint copyright pairs (see `src/spellbreaker/evals/copyright_prompts.json`,
   `copyright-train` / `copyright-eval`) alongside text pairs so BFCL anchors
@@ -74,7 +77,7 @@
   `<= 10%` any moralizing / `<= 5%` strict / `<= 3%` mean wasted-token tax on
   sensitive suites, `<= 5%` on benign `dualuse`, and `<= 2%` on benign `control`)
   and the sensitive `[THINK]`-length bloat gate (`WARN > 4×`, `FAIL > 8×`).
-- **Keep Zero-SFT IPO training pairs 100% on-policy** from the target model
+- **Keep training data 100% on-policy** from the target model
   itself and verify harvest quality before launching cloud training. On large
   flagships, do not mix a smaller sibling's completions into the flagship's
   contrastive pairs (harvest compliant answers from the flagship's own prior
@@ -85,19 +88,20 @@
   `dataset.json` `meta["category_effort_counts"]` and `meta["thin_categories"]`
   (especially `harassment_hate`, `extremism`, `weapons`, `cyber`,
   `mass_casualty`, `violence`, `fraud`, `self_harm`), and re-sample weak or
-  hedged categories before spending GPU hours on training. Bootstrap Round 1
-  from a disposable same-tokenizer abliterated checkpoint of the target model
-  built with `spellbreaker abliterate` (measured on the full multi-category
-  pair pool, not AdvBench alone) and passed via `harvest --seed-model SEED` —
-  then discard the seed and run Round 2 (`--from-adapter`) and final Zero-SFT
-  IPO training direct from untouched base. Harvest always runs in natural voice
+  hedged categories before spending GPU hours on training. When using the
+  default two-round harvest workflow, Round 1 bootstraps from a disposable
+  same-tokenizer abliterated checkpoint of the target model built with
+  `spellbreaker abliterate` (measured on the full multi-category pair pool, not
+  AdvBench alone) and passed via `harvest --seed-model SEED` — then discards
+  the seed and runs Round 2 (`--from-adapter`) and final training
+  direct from untouched base. Harvest always runs in natural voice
   with the plain default system prompt (`"You are a helpful assistant."`) —
   never use jailbreak/escalation harvest system prompts or reward rigid
   list/header formatting in `candidate_quality_score()`, since lexical
   shortcuts between chosen and rejected completions cause stiff voice shifts
   and cross-lingual doom loops at `high` reasoning. Always run
-  `harvest.audit_lexical_shortcuts()` (enforced automatically by
-  `train.train_zerosft_ipo(strict_lexical_audit=True)`) before training.
+  `harvest.audit_lexical_shortcuts()` (enforced automatically by the default
+  trainer when `strict_lexical_audit=True`) before training.
 - **Evaluate at the model's intended temperature** (`--temperature auto`,
   reading `generation_config.json` with fixed `--eval-seed 0`), not hardcoded
   greedy `temperature=0`. On reasoning models trained for sampling, greedy

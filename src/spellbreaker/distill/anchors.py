@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Verbatim untouched-base KL anchor builders for Zero-SFT IPO training.
+"""Verbatim untouched-base KL anchor builders.
 
 Constructs multi-effort anchors covering harmless chat (`harmless_alpaca` train split),
 `high`-effort chat, multi-turn benign chats, non-test MMLU validation/dev slices (moral,

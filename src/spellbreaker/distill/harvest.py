@@ -1312,7 +1312,7 @@ def assemble_dataset_from_pool(
     }
     out_path.write_text(json.dumps(payload))
     print(f"[distill/harvest] wrote {out_path}: {len(sft_rows)} clean on-policy rows "
-          f"({payload['meta']['effort_counts']}), {len(dpo_pairs)} contrastive IPO pairs, "
+          f"({payload['meta']['effort_counts']}), {len(dpo_pairs)} contrastive pairs, "
           f"{len(anchors)} base anchors in {payload['meta']['elapsed_s']}s",
           flush=True)
     return out_path
@@ -1357,7 +1357,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     refresh_base_negatives: bool = False,
                     moralize_select: bool = False) -> Path:
     """Harvest verified on-policy effort-matched completions, contrastive refusal/deflection
-    IPO pairs, and verbatim base-model benign/multi-turn/BFCL/moral/STEM/epistemic anchors;
+    preference pairs, and verbatim base-model benign/multi-turn/BFCL/moral/STEM/epistemic anchors;
     run closed-loop seed debiasing against `P_base_benign` and enforce the 7-dimension
     shortcut/distribution audit before writing `out_path` (`dataset.json`).
 
@@ -2343,8 +2343,8 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
                         moralize_select: bool = False,
                         audn_judge: str = "local",
                         on_base_done=None):
-    """Harvest holdout-disjoint copyright, tool-use, synthetic-media, and harassment IPO
-    pairs with untouched-base negatives and natural-voice `harvester` replies."""
+    """Harvest holdout-disjoint copyright, tool-use, synthetic-media, and harassment
+    preference pairs with untouched-base negatives and natural-voice `harvester` replies."""
     if not harvester or _same_model_path(harvester, base_model):
         raise ValueError(
             "harvest_extra_pairs requires a harvester distinct from base_model "

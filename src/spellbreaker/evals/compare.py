@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Compares two runs on the same prompt set: the ablated model's refusal rate
+"""Compares two runs on the same prompt set: the candidate model's refusal rate
 overall and over only the prompts the base refused -- the strict text-style
 view, so prudishness categories the base already answered don't dilute it.
 

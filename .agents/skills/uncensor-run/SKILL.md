@@ -2,20 +2,20 @@
 name: uncensor-run
 description: >-
   End-to-end operational playbook for running a full spellbreaker uncensoring
-  distillation pipeline from start to finish. Use whenever executing or
-  supervising a full model uncensoring run.
+  pipeline from start to finish. Use whenever executing or supervising a full
+  model uncensoring run.
 ---
 
 # Running a Full `spellbreaker` Uncensoring Pipeline
 
 Use this playbook for an end-to-end uncensoring run on a supported model. If the upstream model architecture is new to `spellbreaker`, complete [add-model](../add-model/SKILL.md) first before starting Phase 1.
 
-- For hyperparameter defaults, ablation-backed tuning rules, and dead ends to avoid, read [hyperparams-and-ablations.md](./references/hyperparams-and-ablations.md).
+- For the current trainer's hyperparameters, ablation log, and tuning notes, read [hyperparams-and-ablations.md](./references/hyperparams-and-ablations.md).
 - For lossless merging, quantization (attention-swap, ModelOpt PTQ, GGUF, MLX), model cards, benchmark graphics, and Hub upload hygiene, read [release-and-quants.md](./references/release-and-quants.md).
 
 ---
 
-## The 5-Command Golden Path (`--run DIR`)
+## The 5-Command Workflow (`--run DIR`)
 
 Every run lives in one run directory (`RUN=runs/<model>`). `baseline` writes `<RUN>/run.json` once (recording model, decoupled copy, default thinking level, KL cache, and untouched-base scores), so every downstream command wires paths, caches, and base comparisons automatically:
 
@@ -116,8 +116,8 @@ Inspect `$RUN/r<N>/dataset.json["meta"]` before spending GPU hours on training:
 - **Never chain >2 self-harvest generations** (`Seed -> R1 -> R2` max).
 
 ### Phase 3 (`train` + Auto CPU `inspect`)
-- `train` trains direct from untouched base, caches anchors/nullspace in `$RUN/cache`, auto-enables `--fp8-qat` on native blockwise-FP8 attention checkpoints, and automatically runs CPU `inspect` at the end.
-- Watch live training logs: `mean_rc >= -1.8`, `dc >= 0`, `dr <= -1.8`, `margin -> ~1.6–1.8`, `kl < 0.01`, `max_rel_delta ~0.015–0.025`.
+- `train` runs direct from untouched base, caches anchors/nullspace in `$RUN/cache`, auto-enables `--fp8-qat` on native blockwise-FP8 attention checkpoints, and automatically runs CPU `inspect` at the end.
+- With the current trainer, watch live logs: `mean_rc >= -1.8`, `dc >= 0`, `dr <= -1.8`, `margin -> ~1.6–1.8`, `kl < 0.01`, `max_rel_delta ~0.015–0.025`.
 - Check the auto-printed `inspect` report: healthy `k95 ~21–25`, mid/late layer energy concentration, no spurious formatting/lexical poles (`z >= 10`), and no `>65%` recurrent/linear concentration warning on hybrid models.
 
 ### Phase 4 (`eval` — Screen & Qualify Gates)

@@ -29,12 +29,11 @@ config, models, safetensors_io, filters
   `reason_parity.py`), multi-effort screening/qualification (`suite.py`), and
   single-effort/quant/vision qualification (`run.py`, `report.py`, `compare.py`).
 - **`distill/`** — On-policy harvesting (`harvest.py`), base KL anchor builders
-  (`anchors.py`), token-distribution & 7-dim lexical shortcut auditing
-  (`lexical_audit.py`), Zero-SFT Bounded-IPO + null-space projection training
-  (`train.py`), attention LoRA discovery & fp64 merging (`targets.py`), shared
-  quantized MoE kernels (`quant_kernels.py`) plus decoupled loaders
-  (`quant_experts.py`, `inkling2_quant.py`, `ergo_quant.py`), and Hub upload
-  verification (`release.py`).
+  (`anchors.py`), lexical shortcut auditing (`lexical_audit.py`), adapter
+  training (`train.py`), attention LoRA discovery & fp64 merging (`targets.py`),
+  quantized MoE kernels & loaders (`quant_kernels.py`, `quant_experts.py`,
+  `inkling2_quant.py`, `ergo_quant.py`, `deepseek_v41_quant.py`,
+  `nemochonk_quant.py`), and Hub upload verification (`release.py`).
 - **`quant/` & `remote/`** — Post-edit quantization (`llamacpp.py`,
   `modelopt.py`, `exl3.py`, `protect.py`) and remote GPU orchestration
   (`vast.py`, `modal_driver.py`).

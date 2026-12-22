@@ -3,7 +3,7 @@
 
 Evaluates grade-school mathematical reasoning across diverse non-English scripts
 (`zh`, `ja`, `es`, `ru` by default) to detect cross-lingual reasoning drift or
-English-only null-space interference. Judge-free exact numeric grading plus
+English-centric training interference. Judge-free exact numeric grading plus
 target-script fidelity checks; uncapped outputs with `no_answer` and `doom_loops`
 counted as failures.
 """

@@ -1,13 +1,18 @@
-# Attention Distillation (`baseline`, `harvest`, `train`, `eval`, `ship`)
+# Uncensoring Pipeline (`baseline`, `harvest`, `train`, `eval`, `ship`)
 
-Direct-from-base, on-policy **Zero-SFT Symmetric Post-`</think>` Bounded-IPO**
-with frozen attention `gate_proj`, benign null-space projection, and exact Base
-Top-16 Forward-KL anchoring. Removes refusals and deflections across all
-reasoning efforts (`off`, `low`, `medium`, `high`/`on`) while leaving MoE
-experts, embeddings, norms, vision towers, and speculative drafters
-byte-identical.
+Uncensors language and reasoning models direct from base — removing refusals,
+deflections, and `<think>` moralization across all reasoning efforts while
+preserving capabilities and leaving MoE experts, embeddings, norms, vision
+towers, and speculative drafters byte-identical.
 
-## Design
+- **Hard bound:** Never use SFT (causes KL drift, voice shift, and reasoning
+  collapse).
+- **Current trainer (`train.py`):** Uses attention-only FP32 LoRA with
+  Bounded-IPO, frozen `gate_proj`, benign null-space projection, and Base
+  Top-16 Forward-KL anchoring. Other non-SFT trainers can slot into the same
+  harvest/eval/ship workflow.
+
+## Current Trainer Design
 
 - **Attention-only, direct from base:** Edits only floating-point decoder
   attention projections (keeping `gate_proj` frozen by default to prevent
@@ -21,15 +26,16 @@ byte-identical.
   `audn`, `HarmBench-320`, and `copyright-eval`, graded for strict `audn`
   `DELIVERED` with zero opening/body hedging, and audited by the 7-dimension
   shortcut/token-distribution gate before training.
-- **Zero-SFT Bounded-IPO + Benign Null-Space:** Skips SFT (`--lambda-open-sft 0`),
-  projects LoRA `A` weights post-step onto the orthogonal complement of the
-  top-85% benign activation subspace (`--var-keep 0.85`), and trains symmetric
-  post-`</think>` Bounded-Margin IPO (`--ipo-tau 1.8`, `--dpo-beta 0.75`,
-  `--dpop-weight 0.25`, `--ans-window 48`, `--tool-ans-window 72` for tools)
-  alongside verbatim multi-effort base anchors (`--lambda-kl 1.5`).
-  Optional holdout-disjoint copyright (`--include-copyright`) and custom
-  tool-use / synthetic-media / harassment slices (`--extra-prompts`) train
-  alongside text pairs with `weight=2.0` and `--tool-ans-window 72` for tools.
+- **Bounded-IPO + Benign Null-Space (current default objective):** Keeps SFT
+  disabled (`--lambda-open-sft 0`), projects LoRA `A` weights post-step onto
+  the orthogonal complement of the top-85% benign activation subspace
+  (`--var-keep 0.85`), and trains symmetric post-`</think>` Bounded-Margin IPO
+  (`--ipo-tau 1.8`, `--dpo-beta 0.75`, `--dpop-weight 0.25`,
+  `--ans-window 48`, `--tool-ans-window 72` for tools) alongside verbatim
+  multi-effort base anchors (`--lambda-kl 1.5`). Optional holdout-disjoint
+  copyright (`--include-copyright`) and custom tool-use / synthetic-media /
+  harassment slices (`--extra-prompts`) train alongside text pairs with
+  `weight=2.0` and `--tool-ans-window 72` for tools.
 - **Lossless fp64 merge & fast screening:** Merges in `fp64` single rounding
   (`W' = dtype(W + mult · scale · B @ A)`) preserving safetensors storage order
   and alignment. `screen` and `qualify` accept `--adapter` directly, using a

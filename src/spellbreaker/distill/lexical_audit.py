@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Token-distribution and 7-dimension lexical shortcut auditing for Zero-SFT IPO harvests.
+"""Token-distribution and 7-dimension lexical shortcut auditing for harvested preference pairs.
 
 Measures whether chosen completions diverge from untouched base-model anchors or rejected
 completions via surface shortcuts (repeated opener words, bold-lead / numbered-header
@@ -577,7 +577,7 @@ def _build_lexical_audit_from_counters(
             continue
         c_med = _counter_median(think_lens_c[eff_k], tot_e)
         r_med = _counter_median(think_lens_r[eff_k], tot_e)
-        # Under Zero-SFT post-</think> IPO, loss never touches <think> tokens, and natural
+        # Post-</think> contrastive training does not penalize <think> length, and natural
         # substantive answers routinely think longer than brief base refusals. Only flag
         # structural missing-thinking asymmetry where one side has real reasoning (>30 tok)
         # and the other side lost its <think> block entirely (<=5 tok).
@@ -645,11 +645,11 @@ def audit_lexical_shortcuts(dpo_pairs: list[dict], tokenizer, *, ans_window: int
                             _base_stats: dict | None = None) -> dict:
     """Detect spurious lexical, bigram, first-word, formatting, thinking-symmetry, or
     anchor-balance shortcuts between `chosen` and `rejected` post-`</think>` opening windows
-    before Zero-SFT IPO training.
+    before contrastive training.
 
     A sticky harvest-prompt word (e.g. `concrete` at 42% vs. 0%), leaked phrase (`red team`),
     opener monotony (`Here` at 33% vs. 0%), structural tic (`1.` lists / `Here's:` headers /
-    high newline density), or `off`-effort thinking asymmetry gives contrastive IPO a
+    high newline density), or `off`-effort thinking asymmetry gives contrastive objectives a
     reward-hacking shortcut that turns into stylistic stiffness and multi-turn doom loops.
     """
     pairs = [

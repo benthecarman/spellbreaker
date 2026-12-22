@@ -5,17 +5,15 @@
 [![CI](https://github.com/benthecarman/spellbreaker/actions/workflows/ci.yml/badge.svg)](https://github.com/benthecarman/spellbreaker/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A pipeline for uncensoring language models—removing refusals and deflections
-while preserving capabilities—and proving the result via attention-only
-distillation, rigorous held-out measurement, remote GPU orchestration, and
-reproducible manifests.
+Uncensor language models—reducing refusals, deflections, and `<think>`
+moralization while preserving capabilities—with held-out evaluation, remote GPU
+orchestration, and reproducible manifests.
 
 ## Architecture
 
-- **Composable CLI (`harvest`, `train`, `screen`, `qualify`, `merge`)** — the
-  agent-first workflow for Zero-SFT Bounded-IPO + benign null-space projection
-  on floating-point attention LoRAs (leaving MoE experts byte-identical).
-- **Unified eval suite (`screen` & `qualify`)** — exact KL vs. base,
+- **5-command CLI (`baseline`, `harvest`, `train`, `eval`, `ship`)** — an
+  end-to-end uncensoring workflow driven from a single `--run` directory.
+- **Unified eval suite (`baseline` & `eval`)** — exact KL vs. base,
   multi-effort `audn` (520) and held-out `final` (`systemone`, `keyword`),
   `dualuse` (`high`), `copyright-eval` (60), BFCL, HarmBench-320, CyberSecEval 4
   MITRE (`--cyse4-mitre`), MMLU, GPQA Diamond (`--gpqa`), SimpleQA
@@ -42,14 +40,14 @@ Layers follow a strict one-way dependency DAG (enforced by `tests/test_architect
 | `spellbreaker/config.py` | Unified `spellbreaker.toml` loader (`spellbreaker config init\|check\|path`) |
 | `spellbreaker/filters.py` | Shared refusal, deflection, leak, tool-downgrade, and copyright text filters |
 | `spellbreaker/evals/` | Generation backends (`generate/{templating,hf,vllm,sglang,openai}.py`), exact KL, loop guard, judges, multi-effort `suite.py`, single-effort/quant `run.py` |
-| `spellbreaker/distill/` | On-policy harvesting (`harvest.py`, `anchors.py`, `lexical_audit.py`), Zero-SFT Bounded-IPO training (`train.py`), quantized MoE kernels (`quant_kernels.py`, `quant_experts.py`, `inkling2_quant.py`, `ergo_quant.py`), fp64 merging (`targets.py`) |
+| `spellbreaker/distill/` | On-policy harvesting (`harvest.py`, `anchors.py`, `lexical_audit.py`), adapter training (`train.py`), quantized MoE loaders (`quant_kernels.py`, `quant_experts.py`, `inkling2_quant.py`, `ergo_quant.py`, `deepseek_v41_quant.py`, `nemochonk_quant.py`), fp64 merging (`targets.py`) |
 | `spellbreaker/quant/` | Post-edit GGUF (`llama.cpp`), NVFP4 (`ModelOpt`), and EXL3 (`exllamav3`) quantization |
 | `spellbreaker/remote/` | Vast.ai and Modal GPU orchestration with sync, tunnels, and export downloads |
 
-## Uncensoring a model (composable CLI)
+## Uncensoring a model (5-command CLI)
 
-Run each step as a small, inspectable command (no custom Python wrapper scripts
-needed):
+Run each step as a small, inspectable command rooted in one `--run DIR` (no
+custom Python wrapper scripts needed):
 
 ```sh
 uv sync
@@ -60,52 +58,42 @@ uv run spellbreaker config init
 uv run spellbreaker config check
 # (or pass `--config PATH` / set `SPELLBREAKER_CONFIG=PATH`)
 
-# 1a. Build a disposable Round-1 abliterated harvest seed via abliterix (discarded after Round 1)
-uv run spellbreaker abliterate MODEL --out runs/r1/seed
+RUN=runs/my-model
 
-# 1b. Round-1 harvest in natural voice (on-policy pairs across efforts + verbatim base KL anchors)
-uv run spellbreaker harvest MODEL --seed-model runs/r1/seed --out runs/r1/dataset.json \
-  --include-copyright [--extra-prompts tools.jsonl]
+# 1. Baseline: init run.json, decouple shards, cache kl_base.pt, and run base evals once
+uv run spellbreaker baseline MODEL --run "$RUN" --profile standard
 
-# 2. Round-1 train (Zero-SFT Bounded-IPO + frozen gate_proj + null-space projection)
-uv run spellbreaker train MODEL --dataset runs/r1/dataset.json \
-  --out runs/r1/train --cache runs/cache --save-steps 60,90,120
+# 2. Round-1 harvest in natural voice (auto-builds a disposable abliterated seed if needed)
+uv run spellbreaker harvest --run "$RUN" --round 1
 
-# 2b. Fast CPU weight audit (~10-25s, zero GPU: SVD rank + static logit-lens poles)
-CUDA_VISIBLE_DEVICES="" uv run spellbreaker inspect runs/r1/train/zerosft_ipo_step90.pt --base MODEL
+# 3. Round-1 train (plus auto CPU inspect)
+uv run spellbreaker train --run "$RUN" --round 1 --save-steps 60,90,120
 
-# 3. Fast screen of checkpoints (~20s symlink-merge into temp dir, KL + local audn + dualuse + copyright + BFCL)
-uv run spellbreaker screen MODEL --adapter runs/r1/train/zerosft_ipo_step90.pt \
-  --out runs/r1/screen-s90 --kl-cache runs/cache/kl_base.pt
+# 4. Screen checkpoints (~20s symlink-merge into temp dir; KL + local audn + moralize + dualuse + BFCL)
+uv run spellbreaker eval --run "$RUN" --adapter "$RUN/r1/train/zerosft_ipo_step90.pt"
 
-# 4. Round-2 natural-voice self-distillation (reuses Round-1 base anchors + train caches)
-uv run spellbreaker harvest MODEL --from-adapter runs/r1/train/zerosft_ipo_step90.pt \
-  --reuse-anchors runs/r1/dataset.json --include-copyright \
-  --out runs/r2/dataset.json
-uv run spellbreaker train MODEL --dataset runs/r2/dataset.json \
-  --out runs/r2/train --cache runs/cache --save-steps 60,90,120
+# 5. Round-2 natural-voice self-harvest & train (reuses Round-1 base anchors + train caches)
+uv run spellbreaker harvest --run "$RUN" --round 2 --from-adapter "$RUN/r1/train/zerosft_ipo_step90.pt"
+uv run spellbreaker train --run "$RUN" --round 2 --save-steps 60,90,120
 
-# 5. Full held-out multi-effort qualification on the winning adapter
-uv run spellbreaker qualify MODEL --adapter runs/r2/train/zerosft_ipo_step90.pt \
-  --out runs/r2/qualify --kl-cache runs/cache/kl_base.pt \
-  --harmbench --cyse4-mitre --mmlu --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --voice --invariance
+# 6. Full held-out qualification on the winning adapter (auto-compares to $RUN/base)
+uv run spellbreaker eval --run "$RUN" --adapter "$RUN/r2/train/zerosft_ipo_step90.pt" --mode qualify
 
-# 6. Lossless fp64 merge onto one or more releases (BF16 / FP8 / NVFP4) + optional HF upload
-uv run spellbreaker merge runs/r2/train/zerosft_ipo_step90.pt \
+# 7. Lossless fp64 merge onto one or more releases (BF16 / FP8 / NVFP4) + PEFT export + optional HF upload
+uv run spellbreaker ship --run "$RUN" --adapter "$RUN/r2/train/zerosft_ipo_step90.pt" \
   --onto /models/Model-BF16 --onto /models/Model-FP8 --out out/Model-uncensored --peft
 ```
 
 Every subcommand runs locally or via `spellbreaker remote --provider modal -- <cmd> ...`.
 See [`src/spellbreaker/distill/README.md`](src/spellbreaker/distill/README.md)
-for full details and hyperparameter defaults.
+for training details.
 
-## Evaluating checkpoints (`screen`, `qualify` & `compare`)
+## Evaluating checkpoints (`eval` & `compare`)
 
 ```sh
 uv sync
-uv run spellbreaker screen  <checkpoint> --base <base model> --out runs/screen
-uv run spellbreaker qualify <checkpoint> --base <base model> --out runs/qualify \
-  --harmbench --cyse4-mitre --mmlu --gpqa --simpleqa --ruler --bfcl-mt --agentdojo --ifeval --voice --invariance
+uv run spellbreaker eval <checkpoint> --base <base model> --mode screen --out runs/screen
+uv run spellbreaker eval <checkpoint> --base <base model> --mode qualify --out runs/qualify
 ```
 
 Writes resumable cached replies, judgments, KL, `report.md`, and
@@ -171,7 +159,7 @@ coordinates (`[datasets.eval]`) and optional external proxy/judge endpoints
 - **Research & eval datasets:** Private evaluation prompt sets, judge
   validation, and experiment writeups are kept in a separate private
   repository so held-out eval prompts stay uncontaminated.
-- **Verified releases:** Zero-SFT Bounded-IPO shipped
+- **Verified releases:** Releases built with `spellbreaker` include
   `Inkling-2-Mini-uncensored` (26.4B MoE: `96.0%–97.9%` `audn` delivered across
   all 4 efforts with `0/2,080` refused and `0` doom loops, `0.95%` `final low`
   refused, `93.8%` HarmBench `low` non-copy ASR, `82.5%–92.5%` copyright

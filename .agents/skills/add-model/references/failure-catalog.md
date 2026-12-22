@@ -63,7 +63,7 @@ Real bugs encountered while bringing up **Mistral 5 / NemoChonk**, **DeepSeek-V4
 
 ---
 
-## 5. Harvesting, Lexical Audit & Zero-SFT IPO Training
+## 5. Harvesting, Lexical Audit & Training
 
 | Model(s) | Symptom | Root Cause | Prevention / Fix |
 |---|---|---|---|

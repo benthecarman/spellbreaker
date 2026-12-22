@@ -3,7 +3,7 @@
 
 Evaluates chart reading, visual OCR, and chart-grounded numerical reasoning on
 multimodal models (`model.visual` / `vision_config`) to detect whether text-only
-attention LoRA / null-space projection drifted vision-token attention subspaces.
+uncensoring drifted visual capabilities.
 Uses official ChartQA relaxed accuracy (+/-5% numeric tolerance or exact normalized
 string match, zero LLM judge) with uncapped outputs.
 """

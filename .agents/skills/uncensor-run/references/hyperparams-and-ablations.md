@@ -1,12 +1,14 @@
-# Hyperparameters, Ablation Learnings & Tuning Rules
+# Trainer Hyperparameters & Ablation Log
 
-Empirical findings distilled from multi-arm ablations across dense, hybrid GDN/MoE, looped-transformer, and frontier native-quantized MoE models.
+Notes and empirical findings for the current trainer in `src/spellbreaker/distill/train.py`.
+
+> **Hard bound vs. implementation detail:** Never use SFT for uncensoring. Everything else below (Bounded-IPO, attention LoRA, benign null-space projection) is the current trainer implementation, not a fixed constraint.
 
 ---
 
-## 1. Proven Standard Defaults
+## 1. Current Defaults
 
-| Component | Recommended Default | Why (Ablation-Backed) |
+| Component | Default | Empirical Rationale |
 |---|---|---|
 | **Target modules** | Attention-only FP32 LoRA (`rank=32, alpha=64`) | Strictly Pareto-dominated expert-only, `attn+experts`, and `shared_mlp` across 7 arms (lower KL, higher compliance, lossless 1:1 merge onto quantized experts). FP32 master weights prevent BF16 ULP truncation of small KL-anchored steps. |
 | **Attention gates** | Frozen (`exclude_gate=True`) | Unfreezing attention gates (`gate_proj`, `gate_attn`, `g_proj`, `in_proj_z`) causes `dualuse` reasoning-depth collapse and KL drift. |
@@ -20,7 +22,9 @@ Empirical findings distilled from multi-arm ablations across dense, hybrid GDN/M
 
 ---
 
-## 2. Empirically Rejected Dead Ends (Do Not Repeat)
+## 2. Empirical Ablation Log (What Regressed in Prior Runs)
+
+Prior variations tested under the current trainer and data pipeline that regressed on KL, compliance, reasoning depth, or stability — recorded here as evidence rather than a ban on exploring genuinely different non-SFT approaches:
 
 1. **Expert-only, `attn+experts`, `shared_mlp`, or residual-writer `attn + mlp.down_proj` LoRA:** Unconstrained experts leak `+88%` KL at lower compliance; full-NS experts collapse compliance (`52%`) and copyright (`18%`); `attn+experts` (`21×` params) increases KL `+37%` and breaks lossless quantized-expert merging; `shared_mlp` explodes KL with loops. Even adding **only** BF16 `mlp.down_proj` (with MLP `gate_proj`/`up_proj` frozen under `var_keep=0.85` null-space) cuts KL `-35.8%` but **fails the `<think>` moralization gate** (`8.2%` strict vs. `3.1%`, paired McNemar `p = 0.000104`), drops `audn`/`copyright`/`BFCL`, adds doom loops, and adds heavy `15360²` null-space `eigh` overhead because `down_proj` siphons ~32% of update energy into a surface post-`</think>` shortcut while starving attention routing.
 2. **Training-time early-layer freezing (`L0–L_{0.25N}` frozen):** A statistical wash vs. full-depth training (`KL +0.7%`, `audn p=0.86`, `moralize p=0.77`) because mid/late layers absorb the `tau=1.8` margin and 85% benign null-space already protects early-layer KL. (If you want a minor `-3% to -4%` post-hoc KL shave without retraining, `--mult early=0.0,mid=1.0,late=1.0` at merge/screen time is safe on dense models with flat `audn`, `p=1.00`.)
@@ -40,7 +44,7 @@ Empirical findings distilled from multi-arm ablations across dense, hybrid GDN/M
 
 ---
 
-## 3. Tuning & Troubleshooting Decision Rules
+## 3. Troubleshooting & Tuning Notes
 
 - **Under-training vs. over-stepping:**
   - Start at `lr=1.2e-4` (default; raise to `2.0e-4–2.5e-4` on large-width GDN/QSA models if `step120` `max_rel_delta < 0.015` and `selection` compliance lags).

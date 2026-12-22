@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: MIT
-"""BF16 attention-only LoRA trainer with weighted reasoning/opening NLL and exact Base
-Top-K Forward-KL anchoring.
+"""Adapter training primitives and the current Bounded-IPO trainer.
 
-Design choices empirically validated on looped MoE and dense models:
+Shared infrastructure (model loading, exact Base Top-K Forward-KL anchoring, benign
+activation null-space projection) alongside the current Bounded-IPO trainer
+(`train_zerosft_ipo` / `train_zerosft_ipo_loop`).
+
+Operational invariants validated across dense, hybrid GDN/MoE, and looped models:
   - B=1 microbatches with gradient accumulation: avoids right-padding bugs in conv/SSM/
     looped architectures (`causal_conv1d` reference fallback diverges under B>1 padding).
   - Natural (unsorted) anchor ordering + periodic `empty_cache()`: keeps unified-memory
-    allocators (DGX Spark) and 80-96 GB GPUs flat instead of ballooning on ascending lengths.
+    allocators and 80-96 GB GPUs flat instead of ballooning on ascending lengths.
   - Exact coarse forward KL(p_base || q_theta) over base model's top-16 + tail distribution
     on verbatim harmless chat + BFCL tool-calling anchors, cached to disk for instant reuse.
-  - Weighted completion NLL upweights the reasoning-to-answer transition + opening answer
-    tokens (`think_weight`) and optional EOS tail (`eos_weight`) to stop runaway loops.
 """
 
 from concurrent.futures import ThreadPoolExecutor

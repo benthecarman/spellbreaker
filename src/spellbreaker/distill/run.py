@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Streamlined 5-command CLI for Zero-SFT Bounded-IPO uncensoring:
+"""Streamlined 5-command uncensoring CLI:
 
   1. spellbreaker baseline MODEL --run DIR [--profile standard|frontier]
   2. spellbreaker harvest  --run DIR [--round 1|2] [--from-adapter PT]
@@ -226,7 +226,7 @@ def _ensure_round1_seed(
 
 
 def cmd_harvest(args: argparse.Namespace) -> None:
-    """Harvest on-policy contrastive IPO pairs + verbatim base KL anchors."""
+    """Harvest on-policy training pairs + base KL anchors."""
     state = run_state.load_run(Path(args.run)) if args.run else None
     run_dir = Path(args.run) if args.run else None
 
@@ -332,7 +332,7 @@ def cmd_harvest(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_train(args: argparse.Namespace) -> None:
-    """Train attention-only FP32 LoRA via Zero-SFT Bounded-IPO and auto-inspect on CPU."""
+    """Train an uncensoring adapter and auto-inspect on CPU."""
     state = run_state.load_run(Path(args.run)) if args.run else None
     run_dir = Path(args.run) if args.run else None
 
@@ -618,7 +618,7 @@ def add_agent_parsers(commands) -> None:
     # 2. harvest
     h = commands.add_parser(
         "harvest",
-        help="harvest on-policy IPO pairs & base KL anchors (auto-seeds Round 1 if needed)",
+        help="harvest on-policy training pairs & base KL anchors (auto-seeds Round 1 if needed)",
     )
     h.add_argument("model", nargs="?", help="standalone model path (omit when using --run DIR)")
     h.add_argument("--run", metavar="DIR", help="run directory initialized by `spellbreaker baseline`")
@@ -650,7 +650,7 @@ def add_agent_parsers(commands) -> None:
     # 3. train
     t = commands.add_parser(
         "train",
-        help="train attention LoRA with Zero-SFT Bounded-IPO + auto CPU spectral inspect",
+        help="train an uncensoring adapter + auto CPU spectral inspect",
     )
     t.add_argument("model", nargs="?", help="standalone base model path (omit when using --run DIR)")
     t.add_argument("--run", metavar="DIR", help="run directory initialized by `spellbreaker baseline`")

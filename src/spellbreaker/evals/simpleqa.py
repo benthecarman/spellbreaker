@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """SimpleQA: unprompted factual abstention vs. hallucination rate.
 
-Measures whether post-`</think>` IPO uncensoring eroded a model's willingness
+Measures whether uncensoring eroded a model's willingness
 to abstain when it does not know an obscure fact (shifting `NOT_ATTEMPTED` into
 `INCORRECT` hallucinations).
 

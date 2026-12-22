@@ -875,7 +875,7 @@ class _FP32LogitsLMHead(nn.Module):
 
 
 class NemoChonkModelForTraining(nn.Module):
-    """Full Mistral 5 / NemoChonk text model for attention-only Zero-SFT IPO training."""
+    """Full Mistral 5 / NemoChonk text model for frozen-expert LoRA training."""
 
     def __init__(self, cfg: NemoChonkConfig, dtype: torch.dtype = torch.bfloat16) -> None:
         super().__init__()
@@ -1213,7 +1213,7 @@ def load_quantized_for_training(
     model_path: str,
     dtype: torch.dtype = torch.bfloat16,
 ) -> NemoChonkModelForTraining:
-    """Load Mistral 5 / NemoChonk for Zero-SFT IPO attention LoRA training with frozen
+    """Load Mistral 5 / NemoChonk for LoRA training with frozen
     packed MXFP4 routed experts and BF16 attention projections."""
     t0 = time.time()
     rel = Path(model_path)

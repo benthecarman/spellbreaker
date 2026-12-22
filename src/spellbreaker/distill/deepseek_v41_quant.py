@@ -1281,7 +1281,7 @@ class DeepseekV41Block(nn.Module):
 
 
 class DeepseekV41ModelForTraining(nn.Module):
-    """Standalone DeepSeek-V4.1-Flash causal LM for Zero-SFT IPO attention LoRA training."""
+    """Standalone DeepSeek-V4.1-Flash causal LM for frozen-expert LoRA training."""
 
     def __init__(
         self,
@@ -1443,7 +1443,7 @@ def load_quantized_for_training(
     *,
     tokenizer=None,
 ) -> DeepseekV41ModelForTraining:
-    """Load DeepSeek-V4.1-Flash for Zero-SFT IPO attention LoRA training with frozen MXFP4
+    """Load DeepSeek-V4.1-Flash for LoRA training with frozen MXFP4
     routed experts, BF16 attention/shared-experts, and HBM-sharded (or zero-copy mmap) Engram."""
     t0 = time.time()
     rel = Path(model_path)

@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: MIT
 """spellbreaker's command line.
 
-Streamlined 5-command Zero-SFT Bounded-IPO workflow:
+Streamlined 5-command uncensoring workflow:
 
   1. spellbreaker baseline MODEL --run DIR [--profile standard|frontier]
       initialize `<DIR>/run.json`, decouple multi-shard checkpoints, cache `kl_base.pt`,
       and run the untouched-base baseline evaluation once up front.
 
   2. spellbreaker harvest --run DIR [--round 1|2] [--from-adapter PT]
-      harvest on-policy contrastive IPO pairs + verbatim base KL anchors (automatically
-      builds a disposable abliterated Round-1 seed when needed, reuses anchors in Round 2).
+      harvest on-policy training pairs + base KL anchors (automatically builds a
+      disposable abliterated Round-1 seed when needed, reuses anchors in Round 2).
 
   3. spellbreaker train --run DIR [--round 1|2] [--lr 1.2e-4]
-      train attention-only FP32 LoRA with Zero-SFT Bounded-IPO, frozen gate_proj, and
-      benign null-space projection, then automatically run zero-GPU CPU spectral inspect.
+      train an uncensoring adapter direct from base, then automatically run zero-GPU
+      CPU spectral inspect.
 
   4. spellbreaker eval --run DIR [--adapter PT] [--mode screen|qualify|canary|inspect]
       evaluate a checkpoint or fast-merged adapter at the model's default thinking level
       with `--profile standard` (auto-comparing against `<DIR>/base/`).
 
   5. spellbreaker ship --run DIR --adapter PT [--hf-repo ORG/NAME] [--public]
-      lossless fp64 single-rounding attention-only merge + PEFT LoRA export + hygiene
-      checks + optional SHA-256 verified Hugging Face upload.
+      lossless fp64 merge + PEFT LoRA export + hygiene checks + optional SHA-256
+      verified Hugging Face upload.
 
 Additional commands:
 

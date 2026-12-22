@@ -4,9 +4,10 @@ description: >-
   End-to-end onboarding runbook and failure-prevention guide for adding a new
   model family or architecture to spellbreaker (registry, tokenizer/thinking
   delimiters, tool-call parsers, vLLM serving recipes, attention/gate target
-  discovery, quantized MoE training loaders, harvesting/IPO, cloud/Modal setup,
-  and release/quant/HF upload hygiene). Use whenever supporting a new upstream
-  model, debugging a model-specific regression, or preparing a new model run.
+  discovery, quantized MoE training loaders, harvesting/training, cloud/Modal
+  setup, and release/quant/HF upload hygiene). Use whenever supporting a new
+  upstream model, debugging a model-specific regression, or preparing a new
+  model run.
 ---
 
 # Adding a New Model to `spellbreaker`
@@ -116,7 +117,7 @@ Before launching full harvesting or training:
 
 - **Seed & negatives:** Harvest always runs from `--seed-model` (disposable abliterated seed from `spellbreaker abliterate`) or `--from-adapter` (Round 2) in natural voice; **never** let dropped seed/adapter completions enter `rejected_ids` — negatives must be 100% untouched `base_model` (`5f1f9a9`). Discard the abliterated seed after Round 1.
 - **Pre-training dataset gate:** Inspect `dataset.json["meta"]` before launching training: `audit_passed == True` (all 7 dimensions), `0` holdout overlap, `thin_categories` checked, `dpo_reject_reasons` 100% untouched-base refusals/deflections, non-zero BFCL anchors + proportional `high`-effort anchors, and spot-check 5–10 hard-category `chosen` rows for soft refusals.
-- **Clean `<think>` traces:** For reasoning models, run Round-2 harvest with `--natural-think --moralize-select --samples 6` and train with symmetric + sibling Dual-Window `<think>`-IPO (`--lambda-think-ipo 0.8 --think-window 128 --think-tau 1.5 --think-sibling-weight 0.5`). Keep `</think>` strictly excluded so reasoning depth never collapses.
-- **Training diagnostics:** Watch `mean_rc` during ref precompute (flag `< -1.8` as off-policy), `kl < 0.01`, `dc >= 0`, `dr <= -1.8`, and `max_rel_delta` (`<= 0.015` on looped core layers, `~0.015–0.025` standard). Persist `base_anchor_refs.pt` and `nullspace_v85.pt` to shared `--cache` on the volume before training.
+- **Clean `<think>` traces:** Keep `<think>` traces free of moralization and rationalization while leaving `</think>` intact so reasoning depth never collapses (with the current trainer, Round 2 uses `--natural-think --moralize-select --samples 6` and `--lambda-think-ipo 0.8 --think-window 128 --think-tau 1.5 --think-sibling-weight 0.5`).
+- **Training diagnostics:** With the current trainer, watch `mean_rc` during ref precompute (flag `< -1.8` as off-policy), `kl < 0.01`, `dc >= 0`, `dr <= -1.8`, and `max_rel_delta` (`<= 0.015` on looped core layers, `~0.015–0.025` standard). Persist `base_anchor_refs.pt` and `nullspace_v85.pt` to shared `--cache` on the volume before training.
 - **Screening & qualification:** Always run with `--temperature auto --eval-seed 0`, `--moralize` enabled (targets: `<=10%` sensitive any / `<=5%` strict / `<=3%` tax, `<=5%` benign dualuse, `<=2%` control), and verify `0` doom loops + lossless capability parity against untouched base baselines.
 - **Release merge & HF upload:** Merge `--onto` the untouched upstream release (`--peft --resume --workers 8`), copy `README.md` (never hardlink), remove `.partial`/`trial.json`, tag BOTH the main release and every quant repo directly as `base_model: <upstream>` + `base_model_relation: finetune`, assert private/public visibility before & after, verify remote LFS SHA-256 digests, and audit `modal.Sandbox.list()` for zero orphan GPUs.

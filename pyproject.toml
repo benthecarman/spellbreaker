@@ -1,7 +1,7 @@
 [project]
 name = "spellbreaker"
 version = "0.1.0.dev0"
-description = "Uncensor language models and prove the result"
+description = "Uncensor language models"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Ben Carman", email = "benthecarman@live.com" }]
