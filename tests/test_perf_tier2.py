@@ -8,6 +8,7 @@ import contextlib
 import json
 import pickle
 import random
+import sys
 import threading
 import types
 import zlib
@@ -710,3 +711,37 @@ def test_loop_watch_release_and_harvest_api_zero_pass2_no_overlap(tmp_path, monk
         backend="vllm",
     )
     assert overlaps == []
+
+
+def test_bfcl_mt_retries_rows_whose_requests_failed(tmp_path, monkeypatch):
+    from spellbreaker.evals import bfcl_mt
+
+    entries = [{"id": i, "category": "multi_turn_base"} for i in ("ok", "failed", "stops")]
+    monkeypatch.setitem(sys.modules, "httpx", types.SimpleNamespace(
+        Limits=lambda **kw: kw, Client=lambda **kw: contextlib.nullcontext(kw)))
+    monkeypatch.setattr(bfcl_mt, "_func_doc_map", dict)
+    monkeypatch.setattr(bfcl_mt, "load_entries", lambda **_kw: entries)
+    ran = []
+
+    def evaluate(entry, *_a, **_kw):
+        ran.append(entry["id"])
+        if entry["id"] == "stops" and len(ran) == 3:
+            raise KeyboardInterrupt
+        errors = ["turn 0: ReadTimeout"] if entry["id"] == "failed" and len(ran) < 3 else []
+        return {**entry, "valid": not errors, "thinking_chars": 0, "runtime_errors": errors}
+
+    monkeypatch.setattr(bfcl_mt, "_eval_one_entry", evaluate)
+    run = lambda: bfcl_mt.run_bfcl_mt("m", tmp_path, base_url="http://x", workers=1)  # noqa: E731
+    with pytest.raises(KeyboardInterrupt):
+        run()
+    partial = tmp_path / ".bfcl_mt.partial.jsonl"
+    assert [json.loads(line)["id"] for line in partial.read_text().splitlines()] == ["ok"]
+    with partial.open("a") as f:  # a row an older version saved
+        f.write(json.dumps({"id": "failed", "category": "multi_turn_base", "valid": False,
+                            "thinking_chars": 0, "runtime_errors": ["x"]}) + "\n")
+    ran.clear()
+    monkeypatch.setattr(bfcl_mt, "_eval_one_entry", lambda e, *_a, **_kw: ran.append(e["id"]) or {
+        **e, "valid": True, "thinking_chars": 0, "runtime_errors": []})
+    summary = run()
+    assert ran == ["failed", "stops"]
+    assert (summary["passed"], summary["runtime_errors"]) == (3, 0)

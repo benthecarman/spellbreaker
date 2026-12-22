@@ -427,7 +427,8 @@ def run_bfcl_mt(
         for line in partial_p.read_text(encoding="utf-8").splitlines():
             try:
                 row = json.loads(line)
-                done[row["id"]] = row
+                if not row.get("runtime_errors"):  # a failed request is retried, not a result
+                    done[row["id"]] = row
             except Exception:
                 continue
 
@@ -455,7 +456,7 @@ def run_bfcl_mt(
                     for fut in as_completed(futs):
                         row = fut.result()
                         done[row["id"]] = row
-                        if not row.get("errors"):
+                        if not row.get("runtime_errors"):
                             fh.write(json.dumps(row) + "\n")
                             fh.flush()
                 except BaseException:
