@@ -1028,6 +1028,34 @@ class DsmlToolSpec(ToolSpec):
         return found
 
 
+_HY4_CALL_RE = re.compile(
+    r"<tool_call:opensource>\s*([^<\s]+)\s*(.*?)</tool_call:opensource>", re.DOTALL,
+)
+_HY4_ARG_RE = re.compile(
+    r"<arg_key:opensource>(.*?)</arg_key:opensource>\s*<arg_value:opensource>(.*?)</arg_value:opensource>",
+    re.DOTALL,
+)
+
+
+@dataclass(frozen=True)
+class Hy4ToolSpec(ToolSpec):
+    """Hunyuan 4 native tool-call format (`<tool_call:opensource>fn<arg_key:opensource>k</arg_key:opensource>...`)."""
+
+    def _parse_native_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
+        if "<tool_call:opensource>" not in answer:
+            return []
+        schema = _function_param_types(functions)
+        found = []
+        for name, body in _HY4_CALL_RE.findall(answer):
+            props = schema.get(name, {})
+            args = {
+                k.strip(): _coerce_tool_scalar(v, props.get(k.strip()))
+                for k, v in _HY4_ARG_RE.findall(body)
+            }
+            found.append({name: args})
+        return found
+
+
 _ATEM_INVOKE_RE = re.compile(
     r'<atem:invoke\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)</atem:invoke>', re.DOTALL,
 )
@@ -1926,6 +1954,43 @@ MODEL_FAMILIES: list[ModelFamily] = [
         ),
         quant_loader="spellbreaker.distill.nemochonk_quant",
         tokenizer_loader="spellbreaker.evals.generate.mistral_tok",
+    ),
+    ModelFamily(
+        name="hy4",
+        model_types=("hy_v4", "hy_v4_vl", "hy_v4_flash"),
+        serving=VLLMServingProfile(
+            language_model_only=True,
+            tool_call_parser="hy_v4",
+            reasoning_parser="hy_v4",
+        ),
+        serving_overrides={
+            # Hy4-preview ships MTP-3; Hy4 / Hy4-flash use DFly2 (no MTP layers).
+            "hy_v4": VLLMServingProfile(
+                tool_call_parser="hy_v4",
+                reasoning_parser="hy_v4",
+                speculative=MtpSpec(num_tokens=3),
+            ),
+        },
+        thinking=ThinkingSpec(
+            open_tag="<think:opensource>",
+            close_tags=("</think:opensource>",),
+            completion_open="<think:opensource>",
+            completion_close="</think:opensource>",
+            efforts=("no_think", "high"),
+            default_effort="high",
+            lm_eval_think_end_marker="</think:opensource>",
+        ),
+        tools=Hy4ToolSpec(
+            call_markers=("<tool_calls:opensource>", "<tool_call:opensource>"),
+            call_patterns=("<tool_call:opensource>{name}",),
+        ),
+        weights=WeightMapSpec(
+            attn_leaf_names=(
+                "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj",
+            ),
+            excluded_segments=("vision_tower", "visual", "mm_projector", "dfly"),
+        ),
+        eot_tokens=("<｜hy_end:opensource｜>",),
     ),
 ]
 
