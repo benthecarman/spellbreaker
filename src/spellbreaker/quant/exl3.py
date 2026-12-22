@@ -123,7 +123,15 @@ def calibration(source: Path, out: Path, options: dict) -> Path:
                                              thinking.chat_template_of(tok_path))
     print(f"calibrating on {len(texts)} replies of {source} ({len(general)} general, {len(harmful)} harmful)",
           flush=True)
-    spec_cfg = options.get("speculative_config") if options.get("backend") == "vllm" else None
+    spec_cfg = (
+        generate.resolve_speculative_config(
+            options.get("speculative_config", generate.AUTO_SPECULATIVE),
+            str(source),
+            tok_opt,
+        )
+        if options.get("backend") == "vllm"
+        else None
+    )
     if options.get("backend") == "vllm":
         rows = generate.generate_vllm(str(source), texts, None, CAL_COLS, tok_opt, template_args,
                                       gpus=options.get("gpus", 1),

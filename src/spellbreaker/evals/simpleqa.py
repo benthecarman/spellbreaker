@@ -348,11 +348,12 @@ def judge_local(
     tokenizer: str | None = None,
     gpus: int = 1,
     thinking_mode: str = "off",
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = generate.AUTO_SPECULATIVE,
     pregenerated_judge_rows: list[dict] | None = None,
 ) -> list[str]:
     """Grade SimpleQA replies locally in vLLM using a fixed judge model (e.g. untouched base)."""
     tok_path = tokenizer or model
+    spec_cfg = generate.resolve_speculative_config(speculative_config, model, tok_path)
     job, state = local_judge_job(questions, replies, tokenizer=tok_path, thinking_mode=thinking_mode)
     if job is None:
         return state[0]
@@ -361,12 +362,12 @@ def judge_local(
     else:
         with generate.vllm_session(
             model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
-            speculative_config=speculative_config,
+            speculative_config=spec_cfg,
         ):
             rows = generate.generate_vllm(
                 model, job["texts"], system=None, max_new_tokens=None,
                 tokenizer_path=tok_path, template_args=job["template_args"], gpus=gpus,
-                speculative_config=speculative_config,
+                speculative_config=spec_cfg,
             )
     return finish_local_judge(state, rows)
 

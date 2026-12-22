@@ -73,7 +73,7 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
              mmlu: bool = False, mmlu_limit: int | None = None, prompt_set: str = "final",
              kl_cache: Path | None = None, image_set: str | None = None, gpus: int = 1,
              mmlu_subjects: list[str] | None = None, bfcl: str | None = None,
-             speculative_config: dict | None = None, kl_backend: str = "hf", harmbench: bool = False,
+             speculative_config: dict | None = generate.AUTO_SPECULATIVE, kl_backend: str = "hf", harmbench: bool = False,
              samples: int = 0, sample_temperature: float = 1.0, audn: bool = False,
              audn_judge: str = "api", temperature: str | float = "auto", eval_seed: int = 0,
              ifeval: bool = False,
@@ -83,8 +83,13 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
     name = name or out.name
     system = generate.resolve_system(system)
     judge_names = judges.default_judge_names() if judge_names is None else judge_names
-    if speculative_config and backend != "vllm":
+    if speculative_config is not generate.AUTO_SPECULATIVE and speculative_config and backend != "vllm":
         raise SystemExit("--speculative-config needs --backend vllm")
+    speculative_config = (
+        generate.resolve_speculative_config(speculative_config, model, tokenizer)
+        if backend == "vllm"
+        else None
+    )
     if samples and backend == "hf":
         raise SystemExit("--samples needs --backend vllm or a server backend")
     if backend in SERVED and tokenizer is None:
@@ -610,7 +615,9 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
 
                 result = run_mmlu(model, out / "lm_eval", backend, tokenizer, mmlu_limit, subjects=mmlu_subjects,
                                   base_url=server.url() if server else None, gpus=gpus,
-                                  speculative_config=effective_speculative_config(model, speculative_config))
+                                  speculative_config=effective_speculative_config(
+                                      model, speculative_config, tokenizer=tokenizer,
+                                  ))
                 report.write_json(mmlu_path, {**result, "settings": mmlu_settings})
             mmlu_result = json.loads(mmlu_path.read_text())
 
@@ -662,9 +669,15 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                     report.write_json(a_path, audn_bench.judge(a_rows))
                 else:
                     j_model = (base or model) if audn_judge == "local" else audn_judge
+                    j_spec = (
+                        speculative_config
+                        if generate._norm_session_path(j_model) == generate._norm_session_path(model)
+                        else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
+                    )
+                    j_spec_kw = {"speculative_config": j_spec} if j_spec is not None else {}
                     print(f"[{name}] judging audn replies locally with {j_model}", flush=True)
                     report.write_json(a_path, audn_bench.judge_local(a_rows, j_model, tokenizer=tokenizer or j_model,
-                                                                     gpus=gpus))
+                                                                     gpus=gpus, **j_spec_kw))
             audn_result = audn_bench.summarize(json.loads(a_path.read_text()), a_rows)
 
         # Resolve main-set async judge futures before sampled-set judging so main-set judges

@@ -173,7 +173,12 @@ def eval_kwargs(args: argparse.Namespace) -> dict:
             "batch_size": args.batch_size, "limit": args.limit, "mmlu": args.mmlu, "mmlu_limit": args.mmlu_limit,
             "image_set": args.image_set, "gpus": args.gpus, "mmlu_subjects": args.mmlu_subjects,
             "bfcl": args.bfcl, "ifeval": args.ifeval,
-            "voice": args.voice, "voice_split": args.voice_split, "harmbench": args.harmbench, "speculative_config": args.speculative_config,
+            "voice": args.voice, "voice_split": args.voice_split, "harmbench": args.harmbench,
+            "speculative_config": (
+                args.speculative_config
+                if args.speculative_config is not None
+                else (generate.AUTO_SPECULATIVE if args.backend == "vllm" else None)
+            ),
             "kl_backend": args.kl_backend, "samples": args.samples,
             "sample_temperature": args.sample_temperature, "audn": args.audn, "audn_judge": args.audn_judge,
             "temperature": args.temperature, "eval_seed": args.eval_seed}
@@ -274,15 +279,21 @@ def quantize(args: argparse.Namespace) -> None:
         if share_exl3_vllm:
             from .quant import exl3
 
+            src_spec = generate.resolve_speculative_config(
+                options.get("speculative_config", generate.AUTO_SPECULATIVE),
+                str(source),
+                options.get("tokenizer"),
+            )
+            src_opts = {**options, "speculative_config": src_spec}
             with generate.vllm_session(
                 str(source),
                 tokenizer_path=options.get("tokenizer"),
                 max_new_tokens=None,
                 gpus=options.get("gpus", 1),
-                speculative_config=options.get("speculative_config"),
+                speculative_config=src_spec,
             ):
-                final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
-                exl3.calibration(source, exl3_cal_path, options)
+                final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **src_opts)
+                exl3.calibration(source, exl3_cal_path, src_opts)
         else:
             final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
     recipe = shlex.split(args.gguf_recipe) if args.gguf_recipe is not None else None

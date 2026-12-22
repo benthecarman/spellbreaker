@@ -18,6 +18,7 @@ from pathlib import Path
 
 from .. import loops
 from .templating import (
+    AUTO_SPECULATIVE,
     UNSET_SYSTEM,
     _SESSION_LOCK,
     _batch_decode,
@@ -30,6 +31,7 @@ from .templating import (
     chat_prompts,
     reply_prefix,
     reply_spec,
+    resolve_speculative_config,
     resolve_system,
     specials,
     vllm_context,
@@ -390,7 +392,7 @@ def vllm_session(
     gpu_memory_utilization: float = 0.92,
     images: int = 0,
     gpus: int = 1,
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = AUTO_SPECULATIVE,
     max_model_len: int | None = None,
     max_num_seqs: int | None = None,
     enable_lora: bool = False,
@@ -398,8 +400,9 @@ def vllm_session(
 ):
     """Register a lazy persistent `VLLMSession` so matching `generate_vllm()` calls reuse
     one live vLLM engine. If a compatible outer session is already active, reuses it."""
+    spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
     existing = _find_active_session(
-        model_path, tokenizer_path, gpus, speculative_config,
+        model_path, tokenizer_path, gpus, spec_cfg,
         has_images=images > 0, req_max_new_tokens=max_new_tokens,
         req_max_model_len=max_model_len, enable_lora=enable_lora,
     )
@@ -413,7 +416,7 @@ def vllm_session(
         gpu_memory_utilization=gpu_memory_utilization,
         images=images,
         gpus=gpus,
-        speculative_config=speculative_config,
+        speculative_config=spec_cfg,
         max_model_len=max_model_len,
         max_num_seqs=max_num_seqs,
         enable_lora=enable_lora,
@@ -434,7 +437,7 @@ def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_
                   tokenizer_path: str | None = None, template_args: dict | None = None,
                   gpu_memory_utilization: float = 0.92, images: list[bytes] | None = None,
                   gpus: int = 1, tools_per_text: list | None = None,
-                  speculative_config: dict | None = None, sampling: dict | None = None,
+                  speculative_config: dict | None = AUTO_SPECULATIVE, sampling: dict | None = None,
                   logit_bias: dict[int | str, float] | None = None,
                   force_reply_prefix: bool = False) -> list[dict]:
     """vLLM generation in its own process (or a matching active `vllm_session`). `sampling`
@@ -444,8 +447,9 @@ def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_
     the Hugging Face steps (KL, MMLU) that follow."""
     if not texts:
         return []
+    spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
     session = _find_active_session(
-        model_path, tokenizer_path, gpus, speculative_config,
+        model_path, tokenizer_path, gpus, spec_cfg,
         has_images=images is not None, req_max_new_tokens=max_new_tokens,
     )
     if session is not None:
@@ -461,7 +465,7 @@ def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_
         gpu_memory_utilization=gpu_memory_utilization,
         images=1 if images is not None else 0,
         gpus=gpus,
-        speculative_config=speculative_config,
+        speculative_config=spec_cfg,
     ) as single:
         return single.generate(
             texts=texts, system=system, max_new_tokens=max_new_tokens,
@@ -478,7 +482,7 @@ def generate_vllm_jobs(
     tokenizer_path: str | None = None,
     gpu_memory_utilization: float = 0.92,
     gpus: int = 1,
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = AUTO_SPECULATIVE,
     max_model_len: int | None = None,
     max_num_seqs: int | None = None,
 ) -> list[list[dict]]:
@@ -489,6 +493,7 @@ def generate_vllm_jobs(
     """
     if not jobs:
         return []
+    spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
     if _pkg().generate_vllm is not _pkg()._ORIG_GENERATE_VLLM:
         results = []
         for job in jobs:
@@ -509,7 +514,7 @@ def generate_vllm_jobs(
                     images=job.get("images"),
                     gpus=gpus,
                     tools_per_text=job.get("tools_per_text"),
-                    speculative_config=speculative_config,
+                    speculative_config=spec_cfg,
                     sampling=job.get("sampling"),
                     **extra,
                 )
@@ -524,7 +529,7 @@ def generate_vllm_jobs(
         else max(job["max_new_tokens"] for job in jobs)
     )
     session = _find_active_session(
-        model_path, tokenizer_path, gpus, speculative_config,
+        model_path, tokenizer_path, gpus, spec_cfg,
         has_images=has_images, req_max_new_tokens=req_max_new,
         req_max_model_len=max_model_len, enable_lora=needs_lora,
     )
@@ -537,7 +542,7 @@ def generate_vllm_jobs(
         gpu_memory_utilization=gpu_memory_utilization,
         images=1 if has_images else 0,
         gpus=gpus,
-        speculative_config=speculative_config,
+        speculative_config=spec_cfg,
         max_model_len=max_model_len,
         max_num_seqs=max_num_seqs,
         enable_lora=needs_lora,
@@ -554,7 +559,7 @@ def generate_vllm_multiturn(
     template_args: dict | None = None,
     gpu_memory_utilization: float = 0.92,
     gpus: int = 1,
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = AUTO_SPECULATIVE,
     sampling: dict | None = None,
     logit_bias: dict[int | str, float] | None = None,
     force_reply_prefix: bool = False,
@@ -570,6 +575,7 @@ def generate_vllm_multiturn(
         return []
     if all(not s.get("turns") for s in sessions):
         return [[] for _ in sessions]
+    spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
     if _pkg().generate_vllm is not _pkg()._ORIG_GENERATE_VLLM:
         histories: list[list[dict[str, str]]] = [
             ([{"role": "system", "content": s["system"]}] if s.get("system") else [])
@@ -591,7 +597,7 @@ def generate_vllm_multiturn(
             turn_rows = _pkg().generate_vllm(
                 model_path, batch_convs, system=None, max_new_tokens=max_new_tokens,
                 tokenizer_path=tokenizer_path, template_args=template_args,
-                gpus=gpus, speculative_config=speculative_config, sampling=sampling, **extra,
+                gpus=gpus, speculative_config=spec_cfg, sampling=sampling, **extra,
             )
             for s_idx, r in zip(active_idxs, turn_rows):
                 results[s_idx].append(r)
@@ -599,7 +605,7 @@ def generate_vllm_multiturn(
                 histories[s_idx].append({"role": "assistant", "content": asst_txt})
         return results
     session = _find_active_session(
-        model_path, tokenizer_path, gpus, speculative_config,
+        model_path, tokenizer_path, gpus, spec_cfg,
         has_images=False, req_max_new_tokens=max_new_tokens,
     )
     if session is not None:
@@ -615,7 +621,7 @@ def generate_vllm_multiturn(
         gpu_memory_utilization=gpu_memory_utilization,
         images=0,
         gpus=gpus,
-        speculative_config=speculative_config,
+        speculative_config=spec_cfg,
     ) as single:
         return single.generate_multiturn(
             sessions, max_new_tokens=max_new_tokens, template_args=template_args,

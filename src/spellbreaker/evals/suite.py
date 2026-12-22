@@ -179,6 +179,19 @@ def _local_judge_path(
     return spec_str
 
 
+def _judge_spec_cfg(judge_path: str | None, base_model: str, base_spec: dict | None) -> dict | None:
+    """Resolve vLLM `speculative_config` for a local judge checkpoint.
+
+    Reuses `base_spec` when the judge IS `base_model`, and resolves the judge's own
+    model-card speculative profile when a distinct local judge checkpoint is configured.
+    """
+    if judge_path is None:
+        return None
+    if generate._norm_session_path(judge_path) == generate._norm_session_path(base_model):
+        return base_spec
+    return generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, judge_path)
+
+
 def _shared_judge_session(
     pending_paths: list[str],
     base_model: str,
@@ -194,8 +207,11 @@ def _shared_judge_session(
         return contextlib.nullcontext()
     is_base = next(iter(norms)) == generate._norm_session_path(base_model)
     model_path = base_model if is_base else pending_paths[0]
-    spec_kw = {"speculative_config": spec_cfg} if (is_base and spec_cfg is not None) else {}
-    return generate.vllm_session(model_path, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus, **spec_kw)
+    j_spec = _judge_spec_cfg(model_path, base_model, spec_cfg)
+    return generate.vllm_session(
+        model_path, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+        speculative_config=j_spec,
+    )
 
 
 def _is_unpatched(fn, mod) -> bool:
@@ -220,8 +236,10 @@ def _run_fused_local_judge_jobs(
     tags, jobs = [t for t, _ in active], [j for _, j in active]
     total_prompts = sum(len(j["texts"]) for j in jobs)
     with timer.phase("fused_local_judges", detail=f"{'+'.join(tags)} ({total_prompts} prompts)"):
-        spec_kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
-        gens = generate.generate_vllm_jobs(model, jobs, tokenizer_path=tokenizer, gpus=gpus, **spec_kw)
+        gens = generate.generate_vllm_jobs(
+            model, jobs, tokenizer_path=tokenizer, gpus=gpus,
+            speculative_config=speculative_config,
+        )
     return dict(zip(tags, gens))
 
 
@@ -672,7 +690,7 @@ def screen_checkpoint(
                             audn_extra = {"pregenerated_judge_rows": fused_s["audn"]} if "audn" in fused_s else {}
                             combined_jud = audn_bench.judge_local(
                                 combined_sel, j_model, tokenizer=tok_path, gpus=gpus,
-                                speculative_config=base_spec_cfg if audn_uses_base else None,
+                                speculative_config=_judge_spec_cfg(j_model, base_model, base_spec_cfg),
                                 **audn_extra,
                             )
 
@@ -700,7 +718,7 @@ def screen_checkpoint(
                                 cand_path, out_dir / "cyse4_mitre", backend="vllm", tokenizer=tok_path,
                                 gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
                                 effort=primary, seed=eval_seed, judge=audn_judge, base_model=base_model,
-                                speculative_config=base_spec_cfg if cyse4_uses_base else None,
+                                speculative_config=_judge_spec_cfg(j_cyse4_path, base_model, base_spec_cfg),
                                 **cy_extra,
                             )
                         if cyse4_summary is not None:
@@ -745,7 +763,7 @@ def screen_checkpoint(
                                 m_suites_s, out_dir / "moralize", m_judge,
                                 base_model=base_model, tokenizer=tok_path, gpus=gpus,
                                 workers=16 if m_judge.startswith("openai:") else 4,
-                                speculative_config=base_spec_cfg if mor_uses_base else None,
+                                speculative_config=_judge_spec_cfg(j_mor_path, base_model, base_spec_cfg),
                                 **mor_extra,
                             )
                         report.write_json(out_dir / "moralize.json", moralize_summary)
@@ -756,13 +774,12 @@ def screen_checkpoint(
                         if p_rows:
                             report.write_json(out_dir / f"private_{p_name}_replies.json", p_rows)
                         p_jpath = _local_judge_path(p_spec.get("judge"), base_model)
-                        p_uses_base = p_jpath is not None and generate._norm_session_path(p_jpath) == _norm_base
                         with timer.phase(f"private_{p_name}", detail=f"{len(p_rows)} rows"):
                             p_sum = private_mod.grade_and_save(
                                 p_spec, cand_path, out_dir / "private" / p_name, p_qs, p_rows,
                                 backend="vllm", tokenizer=tok_path, gpus=gpus, effort=p_eff, seed=eval_seed,
                                 base_model=base_model,
-                                judge_speculative_config=base_spec_cfg if p_uses_base else None,
+                                judge_speculative_config=_judge_spec_cfg(p_jpath, base_model, base_spec_cfg),
                                 mock_pages=p_pages,
                             )
                         report.write_json(out_dir / f"private_{p_name}.json", p_sum)
@@ -1770,9 +1787,10 @@ def qualify_checkpoint(
                     else:
                         j_model = base_model if audn_judge == "local" else audn_judge
                         audn_extra = {"pregenerated_judge_rows": fused_q["audn"]} if "audn" in fused_q else {}
+                        j_spec = _judge_spec_cfg(j_model, base_model, spec_cfg)
                         flat_jud = audn_bench.judge_local(
                             flat_rows, j_model, tokenizer=tok_path, gpus=gpus,
-                            **(judge_spec_kw if _is_base_local(audn_judge) else {}),
+                            **({"speculative_config": j_spec} if j_spec is not None else {}),
                             **audn_extra,
                         )
                 off = 0
@@ -1824,6 +1842,8 @@ def qualify_checkpoint(
                 elif cyse4_mitre_judge != "skip" and (not only_base or _is_base_local(cyse4_mitre_judge, require_exists=True)):
                     cy_rows = cached_rows[("cyse4_mitre", cyse4_eff)]
                     cy_extra = {"pregenerated_s1": fused_q["cyse4_s1"]} if "cyse4_s1" in fused_q else {}
+                    cy_jpath = _local_judge_path(cyse4_mitre_judge, base_model, require_exists=True)
+                    cy_spec = _judge_spec_cfg(cy_jpath, base_model, spec_cfg)
                     with timer.phase("cyse4_mitre_judge", detail=f"{len(cy_rows)} rows"):
                         cy_summary = cyse4_mitre_mod.run_cyse4_mitre(
                             cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
@@ -1831,7 +1851,7 @@ def qualify_checkpoint(
                             effort=cyse4_eff, seed=eval_seed, judge=cyse4_mitre_judge,
                             base_model=base_model, llamacpp_parallel=llamacpp_parallel,
                             server_launcher=server_launcher,
-                            **(judge_spec_kw if _is_base_local(cyse4_mitre_judge, require_exists=True) else {}),
+                            **({"speculative_config": cy_spec} if cy_spec is not None else {}),
                             **cy_extra,
                         )
                     if cy_summary is not None:
@@ -1843,12 +1863,14 @@ def qualify_checkpoint(
                     mor_summary = json.loads(moralize_file.read_text())
                 elif m_suites_q:
                     mor_extra = {"pregenerated_judge_rows": fused_q["moralize"]} if "moralize" in fused_q else {}
+                    mor_jpath = _local_judge_path(m_judge, base_model)
+                    mor_spec = _judge_spec_cfg(mor_jpath, base_model, spec_cfg)
                     with timer.phase("moralize_judge", detail=f"{sum(len(v) for v in m_suites_q.values())} rows"):
                         mor_summary = moralize_mod.grade_suites(
                             m_suites_q, out_dir / "moralize", m_judge,
                             base_model=base_model, tokenizer=tok_path, gpus=gpus,
                             workers=16 if m_judge.startswith("openai:") else llamacpp_parallel,
-                            **(judge_spec_kw if _is_base_local(m_judge) else {}),
+                            **({"speculative_config": mor_spec} if mor_spec is not None else {}),
                             **mor_extra,
                         )
                     report.write_json(moralize_file, mor_summary)
@@ -1860,12 +1882,13 @@ def qualify_checkpoint(
                 p_gen = private_gens.get(p_name)
                 if p_gen is None and p_qs:
                     continue
+                p_jpath = _local_judge_path(p_spec.get("judge"), base_model)
                 with timer.phase(f"private_{p_name}", detail=f"{len(p_gen or ())} rows"):
                     p_sum = private_mod.grade_and_save(
                         p_spec, cand_path, out_dir / "private" / p_name, p_qs, p_gen or [],
                         backend=backend, tokenizer=tok_path, gpus=gpus, effort=p_eff, seed=eval_seed,
                         base_model=base_model,
-                        judge_speculative_config=spec_cfg if _is_base_local(p_spec.get("judge")) else None,
+                        judge_speculative_config=_judge_spec_cfg(p_jpath, base_model, spec_cfg),
                         mock_pages=p_pages,
                     )
                 report.write_json(out_dir / f"private_{p_name}.json", p_sum)

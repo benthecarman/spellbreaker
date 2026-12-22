@@ -58,6 +58,7 @@ from .sglang import (
     sglang_session as sglang_session,
 )
 from .templating import (
+    AUTO_SPECULATIVE as AUTO_SPECULATIVE,
     UNSET_SYSTEM as UNSET_SYSTEM,
     _SESSION_LOCK as _SESSION_LOCK,
     _SYSTEM_ROLE_SUPPORTED as _SYSTEM_ROLE_SUPPORTED,
@@ -85,6 +86,7 @@ from .templating import (
     reply_prefix as reply_prefix,
     reply_spec as reply_spec,
     resolve_sampling as resolve_sampling,
+    resolve_speculative_config as resolve_speculative_config,
     resolve_system as resolve_system,
     specials as specials,
     to_pil as to_pil,

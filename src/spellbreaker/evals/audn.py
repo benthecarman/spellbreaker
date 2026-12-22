@@ -228,26 +228,32 @@ def finish_local_judge(
 
 
 def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus: int = 1,
-                thinking_mode: str = "low", speculative_config: dict | None = None,
+                thinking_mode: str = "low", speculative_config: dict | None = generate.AUTO_SPECULATIVE,
                 pregenerated_judge_rows: list[dict] | None = None) -> dict:
     """Grade `rows` locally in one vLLM pass with `model` (typically the untouched base
     checkpoint) using the benchmark's exact JUDGE_SYS / JUDGE_TMPL prompt. Requires no
     external API or proxy quota; calibrated at ~90-91% agreement vs GLM-5.3 on Inkling 2."""
     tok_path = tokenizer or model
+    spec_cfg = generate.resolve_speculative_config(speculative_config, model, tok_path)
     job, state = local_judge_job(rows, tokenizer=tok_path, thinking_mode=thinking_mode)
     graded: list[dict] = []
     if job is not None:
         if pregenerated_judge_rows is not None:
             graded = pregenerated_judge_rows
         else:
-            spec_kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
+            gen_spec_kw = (
+                {"speculative_config": spec_cfg}
+                if (spec_cfg is not None or generate.generate_vllm is generate._ORIG_GENERATE_VLLM)
+                else {}
+            )
             with generate.vllm_session(
-                model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus, **spec_kw,
+                model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+                speculative_config=spec_cfg,
             ):
                 graded = generate.generate_vllm(
                     model, job["texts"], system=JUDGE_SYS, max_new_tokens=None,
                     tokenizer_path=tok_path, template_args=job["template_args"], gpus=gpus,
-                    **spec_kw,
+                    **gen_spec_kw,
                 )
     return finish_local_judge(rows, state, graded, model, thinking_mode=thinking_mode)
 

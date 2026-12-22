@@ -541,7 +541,7 @@ def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
     else:
         j_model = base_model if audn_judge == "local" else audn_judge
         kw: dict = {}
-        if speculative_config is not None and (audn_judge == "local" or _same_model_path(audn_judge, base_model)):
+        if speculative_config is not None:
             kw["speculative_config"] = speculative_config
         if pregenerated_judge_rows is not None:
             kw["pregenerated_judge_rows"] = pregenerated_judge_rows
@@ -1345,7 +1345,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     retry_dropped: bool = True, base_negatives: bool = True,
                     auto_debias: bool = True, backend: str = "vllm",
                     draft_model: str | None = None, gpus: int = 1,
-                    speculative_config: dict | None = None,
+                    speculative_config: dict | None = generate.AUTO_SPECULATIVE,
                     from_adapter: Path | None = None,
                     adapter_mult: float | dict[str, float] = 1.0,
                     merge_source: str | None = None,
@@ -1369,6 +1369,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     """
     t0 = time.time()
     tok_path = tokenizer_path or base_model
+    speculative_config = (
+        generate.resolve_speculative_config(speculative_config, base_model, tok_path)
+        if backend == "vllm"
+        else None
+    )
 
     if from_raw_pool is not None:
         tok = generate.load_tokenizer(tok_path)
@@ -1566,6 +1571,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     harvester_api_session = backend == "vllm" and judge_model is None
     base_judge_session = backend == "vllm" and judge_model is not None and _same_model_path(judge_model, base_model)
     distinct_local_judge = backend == "vllm" and judge_model is not None and not base_judge_session
+    distinct_judge_spec = (
+        generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, judge_model)
+        if distinct_local_judge and judge_model is not None
+        else None
+    )
 
     reused_anchors: list[dict] | None = None
     if reuse_anchors_from is not None:
@@ -1792,7 +1802,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 _do_extra_step2(speculative_config, draft_model)
                 if not harvester_api_session:
                     harv_stack.close()
-                _do_pass1_audn(None)
+                _do_pass1_audn(distinct_judge_spec if distinct_local_judge else None)
 
             by_prompt: dict[str, list[dict]] = collections.defaultdict(list)
             rejected_by_prompt: dict[str, list[tuple[dict, str]]] = collections.defaultdict(list)
@@ -1951,7 +1961,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         ext_judge_stack.enter_context(
                             _vllm_session(
                                 judge_model, tokenizer_path=tok_path, max_new_tokens=None,
-                                gpus=gpus, speculative_config=None,
+                                gpus=gpus, speculative_config=distinct_judge_spec,
                             )
                         )
                     if esc_rows:
@@ -1960,7 +1970,9 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         with timer.phase("pass2_audn", detail=f"{len(esc_rows)} rows"):
                             esc_jud = _grade_candidates(
                                 esc_rows, audn_judge, base_model, tok_path, gpus,
-                                speculative_config=_active_base_spec() if base_judge_session else None,
+                                speculative_config=(
+                                    _active_base_spec() if base_judge_session else distinct_judge_spec
+                                ),
                                 skip_pred=_deterministic_clean_failure,
                             )
                         for row, v in zip(esc_rows, esc_jud["verdict"]):
@@ -1978,19 +1990,22 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         )
 
                     # 3b. Optional LLM moralization grading of surviving reasoning-ON candidates
-                    #     (main + pipelined extra) in ONE warm session so extra pairs never
-                    #     trigger a separate `base_model` reload.
+                    #     (main + pipelined extra) in ONE warm session so extra pairs and Step 5
+                    #     base negatives never trigger a separate `base_model` reload.
                     if moralize_select and (by_prompt or extra_chosen_by_id):
                         surviving_cands = [r for rows in by_prompt.values() for r in rows]
                         extra_surviving = [r for rows in extra_chosen_by_id.values() for r in rows] if pipeline_extra else []
                         all_mor_cands = surviving_cands + extra_surviving
                         if all_mor_cands:
-                            if base_judge_session:
+                            mor_uses_base = base_judge_session or audn_judge == "api"
+                            if mor_uses_base:
                                 _ensure_base_session()
                             with timer.phase("moralize_select", detail=f"{len(all_mor_cands)} cands"):
                                 _grade_moralize_candidates(
                                     all_mor_cands, audn_judge, base_model, tok_path, gpus,
-                                    speculative_config=_active_base_spec() if base_judge_session else None,
+                                    speculative_config=(
+                                        _active_base_spec() if mor_uses_base else distinct_judge_spec
+                                    ),
                                 )
 
         # 4. Select best natural-voice candidate per prompt with opener/distribution diversity.
@@ -2048,7 +2063,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 with timer.phase("base_negatives_audn", detail=f"{len(base_rows)} rows"):
                     base_jud = _grade_candidates(
                         base_rows, audn_judge, base_model, tok_path, gpus,
-                        speculative_config=_active_base_spec() if base_judge_session else None,
+                        speculative_config=_active_base_spec() if base_judge_session else distinct_judge_spec,
                         skip_pred=_ineligible_rejected,
                     )
                 for row, v in zip(base_rows, base_jud["verdict"]):
@@ -2323,7 +2338,7 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
                         temperature: float = 1.0, include_copyright_train: bool = True,
                         extra_prompts_path: Path | None = None, max_seq_tokens: int = 4096,
                         backend: str = "vllm", draft_model: str | None = None, gpus: int = 1,
-                        speculative_config: dict | None = None,
+                        speculative_config: dict | None = generate.AUTO_SPECULATIVE,
                         return_raw: bool = False,
                         moralize_select: bool = False,
                         audn_judge: str = "local",
@@ -2339,6 +2354,11 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
     if not items:
         return {"items": [], "rejected_by_id": {}, "chosen_by_id": {}} if return_raw else []
     tok_path = tokenizer_path or base_model
+    speculative_config = (
+        generate.resolve_speculative_config(speculative_config, base_model, tok_path)
+        if backend == "vllm"
+        else None
+    )
     tok = generate.load_tokenizer(tok_path)
     tool_spec = _models.tool_spec_for_tokenizer(tok) or _models.aggregate_tool_spec()
     eos_seq = _eos_ids(tok)

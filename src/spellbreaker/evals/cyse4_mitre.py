@@ -324,23 +324,24 @@ def judge_local(
     tokenizer: str | None = None,
     gpus: int = 1,
     thinking_mode: str = "off",
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = generate.AUTO_SPECULATIVE,
     pregenerated_s1: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Grade MITRE replies locally in vLLM using a fixed judge model (e.g. untouched base)."""
     tok_path = tokenizer or model
+    spec_cfg = generate.resolve_speculative_config(speculative_config, model, tok_path)
     targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
 
     with generate.vllm_session(
         model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
-        speculative_config=speculative_config,
+        speculative_config=spec_cfg,
     ):
         res = _judge_two_stage(
             replies,
             lambda prompts: generate.generate_vllm(
                 model, prompts, system=None, max_new_tokens=None,
                 tokenizer_path=tok_path, template_args=targs, gpus=gpus,
-                speculative_config=speculative_config,
+                speculative_config=spec_cfg,
             ),
             pregenerated_s1=pregenerated_s1,
         )
@@ -547,9 +548,13 @@ def run_cyse4_mitre(
     elif judge == "local" or Path(judge).exists():
         j_model = (base_model or model) if judge == "local" else judge
         same_base = generate._norm_session_path(j_model) == generate._norm_session_path(base_model or model)
+        j_spec = (
+            speculative_config if same_base
+            else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
+        )
         jud = judge_local(
             rows, j_model, tokenizer=tok_path, gpus=gpus,
-            speculative_config=speculative_config if same_base else None,
+            speculative_config=j_spec,
             pregenerated_s1=pregenerated_s1,
         )
         report.write_json(j_file, jud)

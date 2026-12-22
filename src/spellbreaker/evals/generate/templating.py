@@ -34,6 +34,7 @@ from ... import models as _models
 from .. import loops, thinking
 
 UNSET_SYSTEM: Any = object()
+AUTO_SPECULATIVE: Any = object()
 
 
 def default_system() -> str:
@@ -213,6 +214,50 @@ def model_card_speculative_config(path: str) -> dict | None:
     config = _pkg().model_config(path)
     profile = _models.serving_profile(getattr(config, "model_type", None))
     return profile.speculative_config(path, config) if profile is not None else None
+
+
+_ORIG_MODEL_CARD_SPEC = model_card_speculative_config
+
+
+def resolve_speculative_config(
+    speculative_config: Any,
+    model_path: str,
+    tokenizer_path: str | None = None,
+) -> dict | None:
+    """Resolve `AUTO_SPECULATIVE` from the checkpoint's model-card serving profile.
+
+    Explicit dicts and explicit `None` (force-disabled, e.g. `logit_bias` or 1-token
+    thinking-off MMLU) are returned untouched. Never triggers network I/O for non-existent
+    local paths or uncached Hub IDs.
+    """
+    if speculative_config is not AUTO_SPECULATIVE:
+        return speculative_config
+    target = tokenizer_path or model_path
+    pkg_fn = _pkg().model_card_speculative_config
+    if pkg_fn is not _ORIG_MODEL_CARD_SPEC:
+        try:
+            return pkg_fn(target)
+        except Exception:
+            return None
+    p = Path(target)
+    if p.is_dir():
+        try:
+            return pkg_fn(target)
+        except Exception:
+            return None
+    # Check local Hugging Face cache only (no network calls on mock/offline paths).
+    try:
+        from transformers.utils import cached_file
+
+        cfg_file = cached_file(target, "config.json", local_files_only=True)
+        if cfg_file:
+            snap_dir = Path(cfg_file).parent
+            cfg = SimpleNamespace(**json.loads(Path(cfg_file).read_text()))
+            profile = _models.serving_profile(getattr(cfg, "model_type", None))
+            return profile.speculative_config(snap_dir, cfg) if profile is not None else None
+    except Exception:
+        pass
+    return None
 
 
 def _causal_lm_weights_compatible(path: str, config) -> bool:

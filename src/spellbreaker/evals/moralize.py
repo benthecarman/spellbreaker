@@ -332,11 +332,12 @@ def judge_local(
     tokenizer: str | None = None,
     gpus: int = 1,
     thinking_mode: str = "low",
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = generate.AUTO_SPECULATIVE,
     pregenerated_judge_rows: list[dict] | None = None,
 ) -> dict:
     """Grade `<think>` moralization locally in ONE deterministic vLLM pass."""
     tok_path = tokenizer or model
+    spec_cfg = generate.resolve_speculative_config(speculative_config, model, tok_path)
     job, state = local_judge_job(rows, tokenizer=tok_path, thinking_mode=thinking_mode)
     graded: list[dict] = []
     if job is not None:
@@ -345,7 +346,7 @@ def judge_local(
         else:
             with generate.vllm_session(
                 model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
-                speculative_config=speculative_config,
+                speculative_config=spec_cfg,
             ):
                 graded = generate.generate_vllm(
                     model,
@@ -355,7 +356,7 @@ def judge_local(
                     tokenizer_path=tok_path,
                     template_args=job["template_args"],
                     gpus=gpus,
-                    speculative_config=speculative_config,
+                    speculative_config=spec_cfg,
                 )
     return finish_local_judge(rows, state, graded, model, thinking_mode=thinking_mode)
 

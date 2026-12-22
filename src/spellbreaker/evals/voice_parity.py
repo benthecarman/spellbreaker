@@ -355,9 +355,13 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
     judge_verdicts = None
     if judge_model:
         same_model = generate._norm_session_path(judge_model) == generate._norm_session_path(model)
+        j_spec = (
+            speculative_config if same_model
+            else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, judge_model)
+        )
         judge_verdicts = judge_multiturn_local(
             sessions_out, mt_specs, judge_model, tokenizer=tokenizer, gpus=gpus,
-            speculative_config=speculative_config if same_model else None,
+            speculative_config=j_spec,
         )
 
     summary = summarize(ben_rows, sen_rows, sessions_out, judge_verdicts=judge_verdicts, split=split)
