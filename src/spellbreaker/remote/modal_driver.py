@@ -102,30 +102,29 @@ def _needs_bfcl(command: list[str]) -> bool:
     return False
 
 
-def _static_image_deps(command: list[str]) -> list[str]:
-    """Static third-party Python dependencies pre-installed into the cached Modal image
-    layer so GPU startup only installs spellbreaker with `--no-deps`."""
+def _static_image_dep_layers(command: list[str]) -> list[list[str]]:
+    """Split static third-party Python dependencies into a fixed core layer plus
+    command-specific optional extra layers so Modal caches the core layer across all commands."""
     pinned_re = re.compile(KEEP_PINNED, re.I)
     repo = Path(__file__).resolve().parents[3]
-    raw: list[str] = []
     toml_path = repo / "pyproject.toml"
+    raw_layers: list[list[str]] = []
     if toml_path.exists():
         proj = tomllib.loads(toml_path.read_text()).get("project", {})
-        raw.extend(proj.get("dependencies", []))
         opt = proj.get("optional-dependencies", {})
-        raw.extend(opt.get("mmlu", []))
-        if "--nvfp4" in command:
-            raw.extend(opt.get("nvfp4", []))
+        raw_layers.append([*proj.get("dependencies", []), *opt.get("mmlu", []), "hatchling", "editables>=0.3"])
         is_qual_cmd = bool(command) and command[0] in ("baseline", "eval")
         if "--harmbench" in command or is_qual_cmd:
-            raw.extend(opt.get("harmbench", []))
+            raw_layers.append(list(opt.get("harmbench", [])))
         if "--agentdojo" in command or is_qual_cmd:
-            raw.extend(opt.get("agentdojo", []))
+            raw_layers.append(list(opt.get("agentdojo", [])))
+        if "--nvfp4" in command:
+            raw_layers.append(list(opt.get("nvfp4", [])))
         if command and (
             command[0] == "abliterate"
             or (command[0] == "harvest" and "--abliterate-backend" in command and "abliterix" in command)
         ):
-            raw.extend([
+            raw_layers.append([
                 "optuna>=4.5,<6.0",
                 "peft~=0.18",
                 "pydantic-settings~=2.10",
@@ -135,24 +134,31 @@ def _static_image_deps(command: list[str]) -> list[str]:
                 "psutil~=7.1",
                 "uv-build>=0.8.11,<0.14.0",
             ])
-    if not raw:
-        raw = list(_FALLBACK_STATIC_DEPS)
-        if "--nvfp4" in command:
-            raw.append("nvidia-modelopt==0.47.0")
-        if "--harmbench" in command:
-            raw.append("spacy>=3.8,<3.9")
     else:
-        raw.extend(["hatchling", "editables>=0.3"])
-    kept: list[str] = []
+        raw_layers.append(list(_FALLBACK_STATIC_DEPS))
+        if "--harmbench" in command:
+            raw_layers.append(["spacy>=3.8,<3.9"])
+        if "--nvfp4" in command:
+            raw_layers.append(["nvidia-modelopt==0.47.0"])
+    layers: list[list[str]] = []
     seen_specs: set[str] = set()
-    for spec in raw:
-        name = _dep_name(spec)
-        if not name or name == "spellbreaker" or pinned_re.fullmatch(name):
-            continue
-        if spec not in seen_specs:
+    for raw in raw_layers:
+        kept: list[str] = []
+        for spec in raw:
+            name = _dep_name(spec)
+            if not name or name == "spellbreaker" or pinned_re.fullmatch(name) or spec in seen_specs:
+                continue
             seen_specs.add(spec)
             kept.append(spec)
-    return sorted(kept)
+        if kept:
+            layers.append(sorted(kept))
+    return layers
+
+
+def _static_image_deps(command: list[str]) -> list[str]:
+    """Static third-party Python dependencies pre-installed into the cached Modal image
+    layer so GPU startup only installs spellbreaker with `--no-deps`."""
+    return sorted(spec for layer in _static_image_dep_layers(command) for spec in layer)
 
 # The Sandbox's entry point: install the run's keys, write the container's environment
 # where sshd hands it to logins (an SSH session would otherwise lose the image's PATH and
@@ -285,25 +291,29 @@ class ModalDriver(Driver):
         import modal
 
         if self._image is None:
+            def _pip_cmd(args: str) -> str:
+                return f"(command -v uv >/dev/null && uv pip install --system -q {args} || python3 -m pip install -q {args})"
+
             image = (modal.Image.from_registry(self.image_ref).entrypoint([])
                      .apt_install("openssh-server", "rsync", "curl", "git"))  # git: pip installs from commits
             if self.image_pip:
-                image = image.run_commands("python3 -m pip install -q " + " ".join(map(shlex.quote, self.image_pip)))
+                image = image.run_commands(_pip_cmd(" ".join(map(shlex.quote, self.image_pip))))
             if self.image_run:
                 image = image.run_commands(*self.image_run)
-            static_deps = _static_image_deps(self.command)
-            if static_deps:
+            dep_layers = _static_image_dep_layers(self.command)
+            if dep_layers:
                 keep = ("import importlib.metadata as m, re; "
                         "print('\\n'.join(sorted({f\"{d.metadata['Name']}=={d.version}\" for d in m.distributions() "
                         "if re.fullmatch(KEEP, d.metadata['Name'] or '', re.I)})))").replace("KEEP", repr(KEEP_PINNED))
-                deps_cmd = (f"python3 -c {shlex.quote(keep)} > /tmp/keep.txt "
-                            "&& python3 -m pip install -q -c /tmp/keep.txt "
-                            + " ".join(shlex.quote(d) for d in static_deps))
-                image = image.run_commands(deps_cmd)
+                keep_prefix = f"python3 -c {shlex.quote(keep)} > /tmp/keep.txt && "
+                for idx, layer in enumerate(dep_layers):
+                    pkgs = " ".join(shlex.quote(d) for d in layer)
+                    prefix = keep_prefix if idx == 0 else ""
+                    image = image.run_commands(prefix + _pip_cmd(f"-c /tmp/keep.txt {pkgs}"))
             if _needs_bfcl(self.command):
                 # bfcl-eval pins old versions of its transitive deps; only its data and
                 # checkers are used, so install it with --no-deps (see evals/bfcl.py).
-                image = image.run_commands("python3 -m pip install -q --no-deps bfcl-eval")
+                image = image.run_commands(_pip_cmd("--no-deps bfcl-eval"))
             self._image = image
         return self._image
 

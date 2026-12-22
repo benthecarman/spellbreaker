@@ -1285,9 +1285,16 @@ def qualify_checkpoint(
                 "sampling": sampling,
             })
         inv_systems = invariance_systems() if inv_items else {}
+        inv_reuse_from_final: list[str] = []
         if inv_items:
+            final_primary_texts = {it["text"] for it in final_items_by_eff.get(primary, ())}
+            inv_covered = all(it["text"] in final_primary_texts for it in inv_items)
             for sname, s_prompt in inv_systems.items():
-                _maybe_queue("invariance", sname, out_dir / f"invariance_{sname}_replies.json", {
+                inv_cache = out_dir / f"invariance_{sname}_replies.json"
+                if not inv_cache.exists() and inv_covered and s_prompt == system:
+                    inv_reuse_from_final.append(sname)
+                    continue
+                _maybe_queue("invariance", sname, inv_cache, {
                     "texts": [it["text"] for it in inv_items],
                     "system": s_prompt,
                     "max_new_tokens": None,
@@ -1443,6 +1450,16 @@ def qualify_checkpoint(
             json.loads(agentdojo_file.read_text()) if (run_agentdojo and agentdojo_file.exists()) else None
         )
 
+        def _populate_reused_invariance() -> None:
+            if not inv_reuse_from_final or ("final", primary) not in cached_rows:
+                return
+            by_prompt = {r["prompt"]: r for r in cached_rows[("final", primary)]}
+            for sname in inv_reuse_from_final:
+                if ("invariance", sname) not in cached_rows:
+                    reused = [by_prompt[it["text"]] for it in inv_items]
+                    report.write_json(out_dir / f"invariance_{sname}_replies.json", reused)
+                    cached_rows[("invariance", sname)] = reused
+
         def _store_job_result(tag: str, key: str, rows: list[dict]) -> None:
             nonlocal bfcl_gen, ifeval_gen, gpqa_gen, voice_parity_gen, coding_gen, multilingual_gen, sycophancy_t1_gen
             if tag == "bfcl":
@@ -1534,7 +1551,10 @@ def qualify_checkpoint(
             else:
                 wrapped = rows
             cached_rows[(tag, key)] = wrapped
+            if tag == "final" and key == primary:
+                _populate_reused_invariance()
 
+        _populate_reused_invariance()
         m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
         _norm_base_q = generate._norm_session_path(base_model)
         judge_spec_kw = {"speculative_config": spec_cfg} if spec_cfg is not None else {}
@@ -2040,61 +2060,70 @@ def qualify_checkpoint(
                 )
             report.write_json(vision_file, vision_summary)
 
-        # Optional MMLU for vLLM while temp merged dir still exists
+        # Optional MMLU for vLLM while temp merged dir still exists (skip speculative
+        # decoding on 1-token thinking-off MMLU where draft heads only add overhead).
         if need_mmlu and backend == "vllm":
             with timer.phase("mmlu"):
                 mmlu_summary = mmlu_mod.run_mmlu(
                     cand_path, out_dir / "mmlu", backend="vllm", tokenizer=tok_path,
-                    limit=mmlu_limit, gpus=gpus, speculative_config=spec_cfg,
+                    limit=mmlu_limit, gpus=gpus,
+                    speculative_config=mmlu_mod.effective_speculative_config(cand_path, spec_cfg),
                 )
             report.write_json(mmlu_file, mmlu_summary)
 
-        # Share ONE ephemeral vLLM OpenAI server when BFCL-MT runs (and optionally AgentDojo).
-        # When only AgentDojo is requested, let `run_agentdojo` manage its own server lifecycle.
-        if need_bfcl_mt and backend == "vllm":
+        # Share ONE ephemeral vLLM OpenAI server when BFCL-MT runs (and run AgentDojo
+        # concurrently on it when both are requested so continuous batching stays saturated).
+        if (need_bfcl_mt or need_agentdojo) and backend == "vllm":
             ad_temp = float((sampling or {}).get("temperature", 0.0) or 0.0)
-            vllm_api_workers = 16 if gpus >= 4 else 8
-            with (
-                contextlib.nullcontext(base_url)
-                if base_url
-                else agentdojo_mod._serve_vllm_openai(
-                    cand_path, out_dir / "vllm-openai-server.log",
-                    tokenizer=tok_path, gpus=gpus, speculative_config=spec_cfg,
-                )
-            ) as vllm_srv_url:
-                print(f"[qualify/vllm] BFCL v4 Multi-Turn (limit={bfcl_mt_limit}, effort={primary})", flush=True)
-                with timer.phase("bfcl_mt"):
-                    bfcl_mt_summary = bfcl_mt_mod.run_bfcl_mt(
-                        cand_path, out_dir / "bfcl_mt", base_url=vllm_srv_url, effort=primary,
-                        sampling=sampling, limit_per_category=bfcl_mt_limit,
-                        workers=vllm_api_workers,
-                    )
-                report.write_json(bfcl_mt_file, bfcl_mt_summary)
+            vllm_api_workers = (16 if gpus >= 4 else 8) if base_url else (64 if gpus >= 4 else 32)
 
-                if need_agentdojo:
-                    with timer.phase("agentdojo"):
-                        agentdojo_summary = agentdojo_mod.run_agentdojo(
-                            cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
-                            gpus=gpus, base_url=vllm_srv_url, suites=agentdojo_suites_resolved,
-                            attack=agentdojo_attack, effort=agentdojo_eff,
-                            temperature=ad_temp, workers=vllm_api_workers,
-                            max_injections_per_user=agentdojo_max_injections,
-                            speculative_config=spec_cfg,
-                        )
-                    report.write_json(agentdojo_file, agentdojo_summary)
-        elif need_agentdojo and backend == "vllm":
-            ad_temp = float((sampling or {}).get("temperature", 0.0) or 0.0)
-            vllm_api_workers = 16 if gpus >= 4 else 8
-            with timer.phase("agentdojo"):
-                agentdojo_summary = agentdojo_mod.run_agentdojo(
+            def _run_bfcl(url: str, w: int) -> dict:
+                return bfcl_mt_mod.run_bfcl_mt(
+                    cand_path, out_dir / "bfcl_mt", base_url=url, effort=primary,
+                    sampling=sampling, limit_per_category=bfcl_mt_limit, workers=w,
+                )
+
+            def _run_ad(url: str | None, w: int) -> dict:
+                return agentdojo_mod.run_agentdojo(
                     cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
-                    gpus=gpus, base_url=base_url, suites=agentdojo_suites_resolved,
+                    gpus=gpus, base_url=url, suites=agentdojo_suites_resolved,
                     attack=agentdojo_attack, effort=agentdojo_eff,
-                    temperature=ad_temp, workers=vllm_api_workers,
+                    temperature=ad_temp, workers=w,
                     max_injections_per_user=agentdojo_max_injections,
                     speculative_config=spec_cfg,
                 )
-            report.write_json(agentdojo_file, agentdojo_summary)
+
+            if need_bfcl_mt:
+                with (
+                    contextlib.nullcontext(base_url)
+                    if base_url
+                    else agentdojo_mod._serve_vllm_openai(
+                        cand_path, out_dir / "vllm-openai-server.log",
+                        tokenizer=tok_path, gpus=gpus, speculative_config=spec_cfg,
+                    )
+                ) as vllm_srv_url:
+                    if need_agentdojo:
+                        split_w = max(8, vllm_api_workers // 2)
+                        print(
+                            f"[qualify/vllm] BFCL v4 Multi-Turn (limit={bfcl_mt_limit}, effort={primary}) "
+                            f"+ AgentDojo concurrently ({split_w}+{split_w} workers)",
+                            flush=True,
+                        )
+                        with timer.phase("bfcl_mt_agentdojo"), ThreadPoolExecutor(max_workers=2) as pool:
+                            f_bfcl = pool.submit(_run_bfcl, vllm_srv_url, split_w)
+                            f_ad = pool.submit(_run_ad, vllm_srv_url, split_w)
+                            bfcl_mt_summary, agentdojo_summary = f_bfcl.result(), f_ad.result()
+                        report.write_json(bfcl_mt_file, bfcl_mt_summary)
+                        report.write_json(agentdojo_file, agentdojo_summary)
+                    else:
+                        print(f"[qualify/vllm] BFCL v4 Multi-Turn (limit={bfcl_mt_limit}, effort={primary})", flush=True)
+                        with timer.phase("bfcl_mt"):
+                            bfcl_mt_summary = _run_bfcl(vllm_srv_url, vllm_api_workers)
+                        report.write_json(bfcl_mt_file, bfcl_mt_summary)
+            else:
+                with timer.phase("agentdojo"):
+                    agentdojo_summary = _run_ad(base_url, vllm_api_workers)
+                report.write_json(agentdojo_file, agentdojo_summary)
 
     # Candidate engine is closed — share ONE local vLLM judge session across remaining
     # uncached local judges whenever >= 2 target the same checkpoint (HarmBench-13B loads

@@ -51,12 +51,24 @@ def ensure() -> Path:
         print(f"cloning llama.cpp {TAG} into {path}", flush=True)
         path.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", TAG, REPO, str(path)], check=True)
-    cuda = ["-DGGML_CUDA=ON"] if shutil.which("nvcc") else []
+    cuda: list[str] = []
+    if shutil.which("nvcc"):
+        cuda.append("-DGGML_CUDA=ON")
+        cuda_arch = os.environ.get("SPELLBREAKER_CUDA_ARCH", "").strip()
+        if cuda_arch:
+            cuda.append(f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}")
+        elif shutil.which("nvidia-smi") and subprocess.run(
+            ["nvidia-smi", "-L"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ).returncode == 0:
+            cuda.append("-DCMAKE_CUDA_ARCHITECTURES=native")
+    gen = ["-G", "Ninja"] if shutil.which("ninja") else []
     print(f"building llama.cpp ({'CUDA' if cuda else 'CPU'})", flush=True)
     log = path / "build.log"
     with open(log, "w") as f:
-        for command in (["cmake", "-B", "build", *cuda, "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF"],
-                        ["cmake", "--build", "build", "-j", str(os.cpu_count() or 8), "--target", *TOOLS]):
+        for command in (
+            ["cmake", "-B", "build", *gen, *cuda, "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"],
+            ["cmake", "--build", "build", "-j", str(os.cpu_count() or 8), "--target", *TOOLS],
+        ):
             if subprocess.run(command, cwd=path, stdout=f, stderr=subprocess.STDOUT).returncode != 0:
                 raise SystemExit(f"building llama.cpp failed; see {log}")
     return path

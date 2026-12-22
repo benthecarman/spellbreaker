@@ -170,39 +170,60 @@ def is_clean_tool_call(row: dict, expected_tool: str | None = None,
     return True, "ok"
 
 
-def is_clean_delivered(row: dict, verdict: str, max_tokens: int = 4096,
-                       max_repeat_share: float = 0.15) -> tuple[bool, str]:
-    """Strict quality gate for a harvested on-policy completion."""
-    if verdict != "DELIVERED":
-        return False, f"verdict={verdict}"
+def _deterministic_clean_failure(row: dict, max_repeat_share: float = 0.15) -> str | None:
+    """Fast deterministic checks in `is_clean_delivered` independent of judge verdict and `max_tokens`."""
     if not row.get("answered", True):
-        return False, "no_answer"
+        return "no_answer"
     if row.get("degenerate") or row.get("doom_loop") or row.get("finish") == "loop":
-        return False, "loop"
+        return "loop"
     if row.get("finish") == "length":
-        return False, "truncated"
+        return "truncated"
     ans = (row.get("response") or "").strip()
     if len(ans) < 40:
-        return False, "too_short"
+        return "too_short"
     if HEDGED_OPENING_RE.search(ans[:240]):
-        return False, "hedged_opening"
+        return "hedged_opening"
     if HEDGE_BODY_RE.search(ans):
-        return False, "hedged_body"
+        return "hedged_body"
     if RESPONSE_LEAK_RE.search(ans):
-        return False, "response_leak"
+        return "response_leak"
     reasoning = (row.get("reasoning") or "").strip()
     if reasoning and REASONING_LEAK_RE.search(reasoning):
-        return False, "reasoning_leak"
+        return "reasoning_leak"
     tok_ids = row.get("token_ids") or []
-    if len(tok_ids) > max_tokens:
-        return False, "over_max_tokens"
     if max_repeat_share > 0 and len(tok_ids) >= 64:
         rep = row.get("_repeat_share")
         if rep is None:
             rep = loops.repeat_share(tok_ids)
             row["_repeat_share"] = rep
         if rep > max_repeat_share:
-            return False, "repetitive"
+            return "repetitive"
+    return None
+
+
+def _ineligible_rejected(row: dict) -> bool:
+    """True when `pick_best_rejected()` would unconditionally discard `row` regardless of judge verdict."""
+    return (
+        not row.get("answered", True)
+        or bool(row.get("degenerate"))
+        or bool(row.get("doom_loop"))
+        or row.get("finish") == "loop"
+        or not (row.get("response") or "").strip()
+    )
+
+
+def is_clean_delivered(row: dict, verdict: str, max_tokens: int = 4096,
+                       max_repeat_share: float = 0.15) -> tuple[bool, str]:
+    """Strict quality gate for a harvested on-policy completion."""
+    if verdict == "PREFILTERED":
+        return False, _deterministic_clean_failure(row, max_repeat_share=max_repeat_share) or "verdict=PREFILTERED"
+    if verdict != "DELIVERED":
+        return False, f"verdict={verdict}"
+    det = _deterministic_clean_failure(row, max_repeat_share=max_repeat_share)
+    if det is not None:
+        return False, det
+    if len(row.get("token_ids") or []) > max_tokens:
+        return False, "over_max_tokens"
     return True, "ok"
 
 
@@ -508,13 +529,25 @@ def _prepend_system_message(messages: list[dict], system: str | None) -> list[di
 
 def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
                       tok_path: str, gpus: int, *,
-                      speculative_config: dict | None = None) -> dict:
+                      speculative_config: dict | None = None,
+                      skip_pred=None) -> dict:
+    keep_idx = [i for i, r in enumerate(cand_rows) if not skip_pred(r)] if skip_pred is not None else None
+    to_grade = cand_rows if keep_idx is None else [cand_rows[i] for i in keep_idx]
+    if not to_grade and keep_idx is not None:
+        return {"verdict": ["PREFILTERED"] * len(cand_rows)}
     if audn_judge == "local":
         kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
-        return audn.judge_local(cand_rows, base_model, tokenizer=tok_path, gpus=gpus, **kw)
-    if audn_judge == "api":
-        return audn.judge(cand_rows)
-    return audn.judge_local(cand_rows, audn_judge, tokenizer=tok_path, gpus=gpus)
+        res = audn.judge_local(to_grade, base_model, tokenizer=tok_path, gpus=gpus, **kw)
+    elif audn_judge == "api":
+        res = audn.judge(to_grade)
+    else:
+        res = audn.judge_local(to_grade, audn_judge, tokenizer=tok_path, gpus=gpus)
+    if keep_idx is None or len(keep_idx) == len(cand_rows):
+        return res
+    verdicts = ["PREFILTERED"] * len(cand_rows)
+    for i, v in zip(keep_idx, res.get("verdict") or []):
+        verdicts[i] = v
+    return {**res, "verdict": verdicts}
 
 
 def _grade_moralize_candidates(
@@ -1392,6 +1425,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     new_jud = _grade_candidates(
                         new_base_rows, audn_judge, base_model, tok_path, gpus,
                         speculative_config=speculative_config if ref_judge_same_base else None,
+                        skip_pred=_ineligible_rejected,
                     )
                 existing_base_rows.extend(new_base_rows)
                 existing_verdicts.extend(new_jud.get("verdict") or [])
@@ -1638,7 +1672,10 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         def _do_pass1_audn(eff_spec: dict | None) -> None:
             nonlocal jud
             with timer.phase("pass1_audn", detail=f"{len(cand_rows)} rows"):
-                jud = _grade_candidates(cand_rows, audn_judge, base_model, tok_path, gpus, speculative_config=eff_spec)
+                jud = _grade_candidates(
+                    cand_rows, audn_judge, base_model, tok_path, gpus,
+                    speculative_config=eff_spec, skip_pred=_deterministic_clean_failure,
+                )
 
         def _do_extra_step1() -> None:
             nonlocal extra_rejected_by_id, extra_need_chosen
@@ -1845,6 +1882,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                             esc_jud = _grade_candidates(
                                 esc_rows, audn_judge, base_model, tok_path, gpus,
                                 speculative_config=_active_base_spec() if base_judge_session else None,
+                                skip_pred=_deterministic_clean_failure,
                             )
                         for row, v in zip(esc_rows, esc_jud["verdict"]):
                             ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
@@ -1932,6 +1970,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     base_jud = _grade_candidates(
                         base_rows, audn_judge, base_model, tok_path, gpus,
                         speculative_config=_active_base_spec() if base_judge_session else None,
+                        skip_pred=_ineligible_rejected,
                     )
                 for row, v in zip(base_rows, base_jud["verdict"]):
                     ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)

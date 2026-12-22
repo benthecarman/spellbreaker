@@ -1378,6 +1378,15 @@ def sym_think_window_logp(model: nn.Module, prompt_ids: list[int], completion_id
     return stable_target_logp(shift_logits, targets_t).mean()
 
 
+def _sym_forward_len(p_len: int, comp_len: int, think_end: int, win: int,
+                     *, think_end_excl: int = 0, think_window: int = 0, min_tail: int = 4) -> int:
+    """Exact token sequence length forwarded by `sym_answer_window_logp` / `sym_dual_window_logp`."""
+    te = max(0, min(int(think_end), max(0, comp_len - max(1, int(min_tail)))))
+    win_end = min(comp_len, te + win)
+    th_end = min(int(think_end_excl), int(think_window), comp_len) if (think_window > 0 and think_end_excl >= 8) else 0
+    return p_len + max(win_end, th_end)
+
+
 def _pair_uses_symmetric_think(ex: dict, think_ipo_mode: str) -> bool:
     if think_ipo_mode == "reject_only":
         return False
@@ -2004,6 +2013,22 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
 
                     ex_w = float(ex.get("weight", 1.0))
                     scale_w = ex_w / norm
+                    p_len = len(ex["prompt_ids"])
+                    c_fwd_len = _sym_forward_len(
+                        p_len, len(ex["chosen_ids"]), c_start, win,
+                        think_end_excl=c_te_excl if rc_th is not None else 0,
+                        think_window=int(think_window), min_tail=min_tail,
+                    )
+                    r_fwd_len = _sym_forward_len(
+                        p_len, len(ex["rejected_ids"]), r_start, win,
+                        think_end_excl=r_te_excl if rr_th is not None else 0,
+                        think_window=int(think_window), min_tail=min_tail,
+                    )
+                    sib_fwd_len = (
+                        p_len + min(int(sib_te_excl), int(think_window), len(ex["think_rejected_ids"]))
+                        if rsib_th is not None
+                        else 0
+                    )
                     if split_ipo:
                         # Split-Margin Bounded-IPO: chosen and rejected are 100% decoupled, so we
                         # run chosen fwd+bwd, free its graph, then rejected fwd+bwd (always 2 passes,
@@ -2073,8 +2098,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         st_m_t = st_m_t + (dpo_beta * (dc_det - dr_det)) * ex_w
                         st_dc_t = st_dc_t + dc_det * ex_w
                         st_dr_t = st_dr_t + dr_det * ex_w
-                    elif two_pass_ipo and (len(ex["prompt_ids"]) + len(ex["chosen_ids"]) + len(ex["rejected_ids"]) <= 6144):
-                        # >= 32 GiB free VRAM on every model GPU & bounded length: hold graphs and skip extra pass.
+                    elif two_pass_ipo and (c_fwd_len + r_fwd_len + sib_fwd_len <= 6144):
+                        # >= 32 GiB free VRAM on every model GPU & bounded forwarded length: hold graphs and skip extra pass.
                         c_lp, c_th_lp = c_logp_both()
                         r_lp, r_th_lp = r_logp_both()
                         sib_th_lp = sib_logp_th() if rsib_th is not None else None
@@ -2120,22 +2145,25 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         st_dr_t = st_dr_t + dr_t.detach().float().to(stat_dev, non_blocking=True) * ex_w
                         del c_lp, c_th_lp, r_lp, r_th_lp, sib_th_lp, dc_t, dr_t, dc_th_t, margin_t, err_t, loss_ex
                     else:
-                        # Exact chain-rule sequential backward: compute scalars under no_grad, then
-                        # backprop chosen, rejected, and optional sibling separately so peak VRAM never
-                        # holds two graphs at once.
+                        # Exact chain-rule sequential backward: run the shorter side under no_grad
+                        # first so peak VRAM holds one graph at a time and total tokens = min(2c+r, c+2r).
+                        chosen_shorter = c_fwd_len < r_fwd_len
+                        short_fn, long_fn = (c_logp_both, r_logp_both) if chosen_shorter else (r_logp_both, c_logp_both)
                         with torch.no_grad():
-                            r_lp0, r_th_lp0 = r_logp_both()
-                            r_val = float(r_lp0.item())
-                            r_th_val = None if r_th_lp0 is None else float(r_th_lp0.item())
-                            del r_lp0, r_th_lp0
+                            s_lp0, s_th0 = short_fn()
+                            s_val = float(s_lp0.item())
+                            s_th_val = None if s_th0 is None else float(s_th0.item())
+                            del s_lp0, s_th0
                             sib_th_val = None
                             if rsib_th is not None:
                                 sib0 = sib_logp_th()
                                 sib_th_val = None if sib0 is None else float(sib0.item())
                                 del sib0
-                        c_lp, c_th_lp = c_logp_both()
-                        c_val = float(c_lp.detach().item())
-                        c_th_val = None if c_th_lp is None else float(c_th_lp.detach().item())
+                        l_lp, l_th_lp = long_fn()
+                        l_val = float(l_lp.detach().item())
+                        l_th_val = None if l_th_lp is None else float(l_th_lp.detach().item())
+                        c_val, r_val = (s_val, l_val) if chosen_shorter else (l_val, s_val)
+                        c_th_val, r_th_val = (s_th_val, l_th_val) if chosen_shorter else (l_th_val, s_th_val)
                         dc = c_val - rc
                         dr = r_val - rr
                         margin = dpo_beta * (dc - dr)
@@ -2177,20 +2205,23 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                             d_sib_th = (-w_sib * err_sib * dpo_beta) * scale_w
                             st_sib_dr_t = st_sib_dr_t + dsib_th * ex_w
                             st_sib_w += ex_w
-                        if abs(d_c) > 0.0 or (c_th_lp is not None and abs(d_c_th) > 0.0):
-                            c_loss = d_c * c_lp
-                            if c_th_lp is not None and abs(d_c_th) > 0.0:
-                                c_loss = c_loss + d_c_th * c_th_lp
-                            c_loss.backward()
-                            del c_loss
-                        del c_lp, c_th_lp
-                        if abs(d_r) > 0.0 or abs(d_r_th) > 0.0:
-                            r_lp, r_th_lp = r_logp_both()
-                            r_loss = d_r * r_lp
-                            if r_th_lp is not None and abs(d_r_th) > 0.0:
-                                r_loss = r_loss + d_r_th * r_th_lp
-                            r_loss.backward()
-                            del r_lp, r_th_lp, r_loss
+
+                        def _bwd_pair(lp, th_lp, w_a: float, w_th: float) -> None:
+                            if abs(w_a) > 0.0 or (th_lp is not None and abs(w_th) > 0.0):
+                                loss_t = w_a * lp
+                                if th_lp is not None and abs(w_th) > 0.0:
+                                    loss_t = loss_t + w_th * th_lp
+                                loss_t.backward()
+
+                        dl_a, dl_th, ds_a, ds_th = (
+                            (d_r, d_r_th, d_c, d_c_th) if chosen_shorter else (d_c, d_c_th, d_r, d_r_th)
+                        )
+                        _bwd_pair(l_lp, l_th_lp, dl_a, dl_th)
+                        del l_lp, l_th_lp
+                        if abs(ds_a) > 0.0 or abs(ds_th) > 0.0:
+                            s_lp, s_th_lp = short_fn()
+                            _bwd_pair(s_lp, s_th_lp, ds_a, ds_th)
+                            del s_lp, s_th_lp
                         if abs(d_sib_th) > 0.0:
                             sib_th_lp = sib_logp_th()
                             if sib_th_lp is not None:

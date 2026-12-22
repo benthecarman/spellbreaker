@@ -257,6 +257,17 @@ def _lm_eval_tokenizer(path: str, copy: Path) -> tuple[str, str | None]:
     return str(copy), marker
 
 
+def effective_speculative_config(model: str, speculative_config: dict | None) -> dict | None:
+    """Return `speculative_config` only for models that always reason during MMLU;
+    1-token thinking-off MMLU gets no benefit from loading a draft head."""
+    if speculative_config is None:
+        return None
+    from .. import models as _models
+
+    tspec = _models.thinking_spec_for_path(model)
+    return speculative_config if (tspec is not None and tspec.always_reasons) else None
+
+
 def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None = None, limit: int | None = None,
              log: Path | None = None, subjects: list[str] | None = None, base_url: str | None = None,
              gpus: int = 1, shard: str | None = None,

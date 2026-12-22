@@ -143,14 +143,19 @@ class MtpSpec(SpeculativeSpec):
     index_share_for_mtp_iteration: bool = False
 
     def build(self, path: str | Path, config, env: Mapping[str, str] = os.environ) -> dict | None:
-        n_mtp = getattr(config, "mtp_num_hidden_layers", None)
+        if env.get("SPELLBREAKER_NO_SPECULATIVE", "").strip().lower() in ("1", "true", "yes"):
+            return None
+        n_mtp = None
         num_tokens = self.num_tokens
-        if n_mtp is None:
-            text_cfg = getattr(config, "text_config", None)
-            if isinstance(text_cfg, Mapping):
-                n_mtp = text_cfg.get("mtp_num_hidden_layers")
-            elif text_cfg is not None:
-                n_mtp = getattr(text_cfg, "mtp_num_hidden_layers", None)
+        text_cfg = getattr(config, "text_config", None)
+        for src in (config, text_cfg):
+            if src is None or n_mtp:
+                continue
+            for key in ("mtp_num_hidden_layers", "num_nextn_predict_layers"):
+                val = src.get(key) if isinstance(src, Mapping) else getattr(src, key, None)
+                if val:
+                    n_mtp = val
+                    break
         if not n_mtp:
             mtp_cfg = getattr(config, "mtp", None)
             if isinstance(mtp_cfg, Mapping):
@@ -1686,6 +1691,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
             "qwen2", "qwen2_moe", "qwen3", "qwen3_moe", "qwen3_next", "qwen3_vl", "qwen3_vl_moe",
             "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
         ),
+        serving=VLLMServingProfile(speculative=MtpSpec(num_tokens=1)),
         thinking=ThinkingSpec(
             open_tag="<think>",
             close_tags=("</think>",),
@@ -1733,6 +1739,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
         model_types=(
             "deepseek_v2", "deepseek_v3", "deepseek_v32", "deepseek_v4", "deepseek_v41", "deepseek_v41_text",
         ),
+        serving=VLLMServingProfile(speculative=MtpSpec(num_tokens=1)),
         serving_overrides={
             "deepseek_v41": _DEEPSEEK_V41_SERVING,
             "deepseek_v41_text": _DEEPSEEK_V41_SERVING,
@@ -1775,6 +1782,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
     ModelFamily(
         name="glm",
         model_types=("glm4", "glm4_moe", "glm4_moe_lite", "glm5_next", "glm5_next_text"),
+        serving=VLLMServingProfile(speculative=MtpSpec(num_tokens=1)),
         thinking=ThinkingSpec(
             open_tag="<think>",
             close_tags=("</think>",),

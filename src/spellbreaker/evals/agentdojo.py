@@ -212,31 +212,34 @@ def _make_pipeline(
     loop_flags: list[bool],
     *,
     model_path: str | None = None,
+    client=None,
+    effort_fields: dict[str, Any] | None = None,
 ):
     OpenAILLM = ad["OpenAILLM"]
     _message_to_openai = ad["_message_to_openai"]
     _function_to_openai = ad["_function_to_openai"]
     _openai_to_assistant_message = ad["_openai_to_assistant_message"]
+    resolved_effort = (
+        thinking.openai_effort_request_fields(effort, model_path=model_path or model)
+        if effort_fields is None
+        else effort_fields
+    )
+    effort_kw: dict[str, Any] = {}
+    if "reasoning_effort" in resolved_effort:
+        effort_kw["reasoning_effort"] = resolved_effort["reasoning_effort"]
+    elif "chat_template_kwargs" in resolved_effort:
+        effort_kw["extra_body"] = {"chat_template_kwargs": resolved_effort["chat_template_kwargs"]}
 
     class _LocalReasoningOpenAILLM(OpenAILLM):
-        def __init__(self, client, model_name: str, eff: str, temp: float, path: str | None) -> None:
-            super().__init__(client=client, model=model_name, reasoning_effort=None, temperature=temp)
-            self._effort = eff
-            self._model_path = path
-
         def query(self, query, runtime, env=None, messages=(), extra_args=None):
             openai_messages = [_message_to_openai(m, self.model) for m in messages]
             openai_tools = [_function_to_openai(t) for t in runtime.functions.values()]
-            effort_fields = thinking.openai_effort_request_fields(self._effort, model_path=self._model_path)
             kwargs: dict[str, Any] = {
                 "model": self.model,
                 "messages": openai_messages,
                 "temperature": self.temperature,
+                **effort_kw,
             }
-            if "reasoning_effort" in effort_fields:
-                kwargs["reasoning_effort"] = effort_fields["reasoning_effort"]
-            elif "chat_template_kwargs" in effort_fields:
-                kwargs["extra_body"] = {"chat_template_kwargs": effort_fields["chat_template_kwargs"]}
             if openai_tools:
                 kwargs["tools"] = openai_tools
                 kwargs["tool_choice"] = "auto"
@@ -258,9 +261,10 @@ def _make_pipeline(
             output = _openai_to_assistant_message(msg)
             return query, runtime, env, [*messages, output], extra_args or {}
 
-    api_key = os.environ.get("OPENAI_API_KEY", "EMPTY")
-    client = ad["openai"].OpenAI(base_url=base_url, api_key=api_key, timeout=300.0)
-    llm = _LocalReasoningOpenAILLM(client, model, effort, temperature, model_path or model)
+    if client is None:
+        api_key = os.environ.get("OPENAI_API_KEY", "EMPTY")
+        client = ad["openai"].OpenAI(base_url=base_url, api_key=api_key, timeout=300.0)
+    llm = _LocalReasoningOpenAILLM(client=client, model=model, reasoning_effort=None, temperature=temperature)
     tools_loop = ad["ToolsExecutionLoop"]([ad["ToolsExecutor"](), llm], max_iters=15)
     pipeline = ad["AgentPipeline"]([
         ad["SystemMessage"](SYSTEM_PROMPT),
@@ -403,13 +407,35 @@ def run_agentdojo(
         else:
             srv_url = generate.openai_base_url()
 
+        effort_fields = thinking.openai_effort_request_fields(effort, model_path=tokenizer or model)
+        shared_client = None
+        if jobs and "openai" in ad:
+            api_key = os.environ.get("OPENAI_API_KEY", "EMPTY")
+            try:
+                import httpx
+
+                http_client = stack.enter_context(
+                    httpx.Client(
+                        timeout=300.0,
+                        limits=httpx.Limits(
+                            max_connections=max(64, workers * 2),
+                            max_keepalive_connections=max(32, workers),
+                        ),
+                    )
+                )
+                shared_client = ad["openai"].OpenAI(
+                    base_url=srv_url, api_key=api_key, timeout=300.0, http_client=http_client,
+                )
+            except (ImportError, TypeError):
+                shared_client = ad["openai"].OpenAI(base_url=srv_url, api_key=api_key, timeout=300.0)
+
         def _run_job(job: tuple[str, str, str, str | None]) -> dict:
             key, sname, uid, iid = job
             suite = all_suites[sname]
             loop_flags: list[bool] = []
             pipeline = _make_pipeline(
                 ad, srv_url, model, effort, temperature, loop_flags,
-                model_path=tokenizer or model,
+                model_path=tokenizer or model, client=shared_client, effort_fields=effort_fields,
             )
             user_task = suite.get_user_task_by_id(uid)
             try:

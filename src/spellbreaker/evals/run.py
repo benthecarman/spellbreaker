@@ -606,11 +606,11 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                 print(f"[{name}] measuring MMLU ({'all' if not mmlu_limit else f'{mmlu_limit} per subject'}"
                       + (f", subjects {','.join(mmlu_subjects)}" if mmlu_subjects else "") + ")",
                       flush=True)
-                from .mmlu import run_mmlu
+                from .mmlu import effective_speculative_config, run_mmlu
 
                 result = run_mmlu(model, out / "lm_eval", backend, tokenizer, mmlu_limit, subjects=mmlu_subjects,
                                   base_url=server.url() if server else None, gpus=gpus,
-                                  speculative_config=speculative_config)
+                                  speculative_config=effective_speculative_config(model, speculative_config))
                 report.write_json(mmlu_path, {**result, "settings": mmlu_settings})
             mmlu_result = json.loads(mmlu_path.read_text())
 

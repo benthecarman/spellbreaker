@@ -47,6 +47,16 @@ def ensure_ssh_control_dir() -> Path:
     return SSH_CONTROL_DIR
 # A run folder without its exports, which are full copies of the model.
 RUN_FILTER = ["--exclude", "/exports/*"]
+# Periodic `copy_back()` syncs reports/plans/logs only, skipping multi-GB checkpoints & partials.
+COPY_BACK_FILTER = [
+    *RUN_FILTER,
+    "--exclude", "/decoupled/*",
+    "--exclude", "/release/*",
+    "--exclude", "*.safetensors",
+    "--exclude", "*.gguf",
+    "--exclude", "*.bin",
+    "--exclude", "*.partial",
+]
 # What the image brings and the install must not move.
 KEEP_PINNED = r"vllm|torch|torchvision|torchaudio|transformers|tokenizers|triton|xformers|flashinfer[a-z_-]*"
 
@@ -663,7 +673,7 @@ class Driver:
         self.log("EXPORTS NOT DOWNLOADED: they are lost with the machine")
 
     def copy_back(self) -> None:
-        self.rsync(f"root@{self.host}:/workspace/runs/{self.name}/", f"{self.local}/", *RUN_FILTER)
+        self.rsync(f"root@{self.host}:/workspace/runs/{self.name}/", f"{self.local}/", *COPY_BACK_FILTER)
         self.rsync(f"root@{self.host}:/workspace/out/run.log", str(self.local / "run.log"))
 
     def run(self, dry_run: bool = False) -> int:

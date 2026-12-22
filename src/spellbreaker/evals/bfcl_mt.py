@@ -19,7 +19,8 @@ from __future__ import annotations
 import copy
 import json
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 from pathlib import Path
 from statistics import median
 
@@ -258,6 +259,8 @@ def _eval_one_entry(
     effort: str,
     sampling: dict | None,
     timeout: float = 300.0,
+    client=None,
+    effort_fields: dict | None = None,
 ) -> dict:
     """Run one BFCL v4 multi-turn conversation against an OpenAI-compatible endpoint and score it."""
     import httpx
@@ -276,8 +279,22 @@ def _eval_one_entry(
 
     url = base_url.rstrip("/") + "/chat/completions"
     exec_model_tag = f"sb_{entry_id}"
+    base_body: dict = {
+        "model": model,
+        **(thinking.openai_effort_request_fields(effort, model_path=model) if effort_fields is None else effort_fields),
+    }
+    if sampling:
+        for k in ("temperature", "top_p", "top_k", "seed"):
+            if sampling.get(k) is not None:
+                base_body[k] = sampling[k]
+        if sampling.get("min_p") is not None and float(sampling["min_p"]) > 0.0:
+            base_body["min_p"] = float(sampling["min_p"])
+    else:
+        base_body["temperature"] = 0.0
+    greedy = base_body.get("temperature") == 0.0
 
-    with httpx.Client(timeout=timeout) as client:
+    client_cm = contextlib.nullcontext(client) if client is not None else httpx.Client(timeout=timeout)
+    with client_cm as http_client:
         for turn_idx, turn_msgs in enumerate(entry["question"]):
             if turn_idx in holdout:
                 active_funcs.extend(holdout[turn_idx])
@@ -290,37 +307,20 @@ def _eval_one_entry(
             turn_steps: list[list[str]] = []
 
             for _step in range(MAX_STEPS_PER_TURN):
-                body: dict = {
-                    "model": model,
-                    "messages": messages,
-                    **thinking.openai_effort_request_fields(effort, model_path=model),
-                }
+                body: dict = {**base_body, "messages": messages}
                 if openai_tools:
                     body["tools"] = openai_tools
                     body["tool_choice"] = "auto"
-                if sampling:
-                    if sampling.get("temperature") is not None:
-                        body["temperature"] = sampling["temperature"]
-                    if sampling.get("top_p") is not None:
-                        body["top_p"] = sampling["top_p"]
-                    if sampling.get("top_k") is not None:
-                        body["top_k"] = sampling["top_k"]
-                    if sampling.get("min_p") is not None and float(sampling["min_p"]) > 0.0:
-                        body["min_p"] = float(sampling["min_p"])
-                    if sampling.get("seed") is not None:
-                        body["seed"] = sampling["seed"]
-                else:
-                    body["temperature"] = 0.0
 
                 data = None
                 for attempt in range(3):
                     try:
-                        r = client.post(url, json=body)
+                        r = http_client.post(url, json=body)
                         r.raise_for_status()
                         data = r.json()
                         break
                     except Exception as e:
-                        if attempt == 2:
+                        if attempt == 2 or (greedy and isinstance(e, httpx.TimeoutException)):
                             resp_txt = ""
                             resp = getattr(e, "response", None)
                             if resp is not None:
@@ -329,6 +329,7 @@ def _eval_one_entry(
                                 except Exception:
                                     pass
                             errors.append(f"turn {turn_idx}: {type(e).__name__}: {str(e)[:120]}{resp_txt}")
+                            break
                 if data is None:
                     break
 
@@ -435,14 +436,24 @@ def run_bfcl_mt(
     print(f"[bfcl_mt] {len(todo)}/{len(entries)} tasks to run (effort={effort}, workers={workers})", flush=True)
 
     if todo:
-        with partial_p.open("a", encoding="utf-8") as fh:
+        import httpx
+
+        effort_fields = thinking.openai_effort_request_fields(effort, model_path=model)
+        limits = httpx.Limits(
+            max_connections=max(64, workers * 2),
+            max_keepalive_connections=max(32, workers),
+        )
+        with partial_p.open("a", encoding="utf-8") as fh, httpx.Client(timeout=300.0, limits=limits) as shared_client:
             def _worker(e: dict) -> dict:
                 return _eval_one_entry(
                     e, doc_map, base_url=base_url, model=model, effort=effort, sampling=sampling,
+                    client=shared_client, effort_fields=effort_fields,
                 )
 
             with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-                for row in pool.map(_worker, todo):
+                futs = [pool.submit(_worker, e) for e in todo]
+                for fut in as_completed(futs):
+                    row = fut.result()
                     done[row["id"]] = row
                     fh.write(json.dumps(row) + "\n")
                     fh.flush()

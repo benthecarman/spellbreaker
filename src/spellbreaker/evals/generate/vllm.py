@@ -722,17 +722,47 @@ def _vllm_prompt_request(tokenizer, prompt: str, image=None):
     return prompt
 
 
+_EFFORT_LPT_RANK = {
+    "xhigh": 0, "max": 0, "high": 1, "on": 2, "medium": 3,
+    "low": 4, "minimal": 5, "none": 5, "off": 5,
+}
+
+
+def _job_lpt_rank(job: dict) -> int:
+    """Longest-processing-time rank (smaller = enqueued earlier) to avoid long-tail starvation."""
+    targs = job.get("template_args") or {}
+    eff = str(targs.get("reasoning_effort") or targs.get("effort") or "").strip().lower()
+    if eff in _EFFORT_LPT_RANK:
+        rank = _EFFORT_LPT_RANK[eff]
+    elif "enable_thinking" in targs or "thinking" in targs:
+        on = targs.get("enable_thinking") if "enable_thinking" in targs else targs.get("thinking")
+        rank = 2 if on else 5
+    else:
+        rank = 3
+    return 6 if (job.get("tools_per_text") and rank >= 4) else rank
+
+
 def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[dict]) -> list[list[dict]]:
     all_prompts: list[str] = []
     all_rp_ids: list[list[int]] = []
     all_requests: list = []
     all_params: list = []
     all_lora_paths: list[str | None] = []
-    spans: list[tuple[int, int]] = []
-    for job in jobs:
+    spans: list[tuple[int, int]] = [(0, 0)] * len(jobs)
+
+    # Longest-job-first within each LoRA group so high-reasoning prompts start immediately
+    # instead of sitting behind short tool-call / thinking-off prompts at the end of a wave.
+    lora_group = {lp: i for i, lp in enumerate(dict.fromkeys(j.get("lora_path") for j in jobs))}
+    job_order = sorted(
+        range(len(jobs)),
+        key=lambda idx: (lora_group[jobs[idx].get("lora_path")], _job_lpt_rank(jobs[idx]), idx),
+    )
+
+    for orig_idx in job_order:
+        job = jobs[orig_idx]
         texts = job["texts"]
         if not texts:
-            spans.append((len(all_prompts), 0))
+            spans[orig_idx] = (len(all_prompts), 0)
             continue
         images = None
         image_files = job.get("image_files")
@@ -762,7 +792,7 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
         all_requests.extend(requests)
         all_params.extend(params)
         all_lora_paths.extend([job.get("lora_path")] * len(prompts))
-        spans.append((start, len(prompts)))
+        spans[orig_idx] = (start, len(prompts))
 
     if not all_requests:
         return [[] for _ in jobs]
@@ -888,6 +918,7 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
                 else:
                     continue
                 del active[out.request_id]
+                watch.release()
                 if rp_ids:
                     ids = rp_ids + watch.tokens
                     stop, degenerate = loops.stop_point(ids)
@@ -1049,6 +1080,7 @@ def _generate_stopping_loops_with_watches(
                 finish[i] = "loop"
             else:
                 continue
+            watches[i].release()
             done += 1
             if done % 64 == 0 or done == len(requests):
                 now = time.monotonic()

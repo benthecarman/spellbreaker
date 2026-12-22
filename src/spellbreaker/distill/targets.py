@@ -919,7 +919,8 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                               verbose: bool = True, resume: bool = False,
                               workers: int | None = None, symlink_untouched: bool = False,
                               keep_fp8: bool | None = None,
-                              strict_schema: bool = False) -> dict:
+                              strict_schema: bool = False,
+                              compute_hashes: bool | None = None) -> dict:
     """Permanently merge one or more stacked attention-only LoRA adapters into `src_release`
     in a single `fp64` rounding, writing standalone weights to `dst_release`.
 
@@ -977,6 +978,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
         metas.append({"path": str(adapter_path), "mult": mult if isinstance(mult, dict) else float(mult), "meta": meta})
 
     eff_keep_fp8 = any_fp8_qat if keep_fp8 is None else bool(keep_fp8)
+    do_hashes = bool(write_manifest) if compute_hashes is None else bool(compute_hashes)
 
     # Co-promote paired vLLM-fused attention siblings declared on `WeightMapSpec.fused_attn_groups`
     # when promoting to BF16 so fused modules never see mixed BF16 + FP8 weights.
@@ -1085,8 +1087,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                 "dtype": str(q_f8.dtype).removeprefix("torch."),
                 "shape": shape,
                 "rel_delta": round(rel, 6),
-                "sha256_orig": _tensor_sha256(t_src),
-                "sha256_merged": _tensor_sha256(q_f8),
+                **({"sha256_orig": _tensor_sha256(t_src), "sha256_merged": _tensor_sha256(q_f8)} if do_hashes else {}),
                 "kept_fp8": True,
                 "fp8_changed_frac": round(changed_frac, 6),
             }
@@ -1118,8 +1119,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                 "dtype": str(out_dtype).removeprefix("torch."),
                 "shape": shape,
                 "rel_delta": round(rel, 6),
-                "sha256_orig": _tensor_sha256(t_src),
-                "sha256_merged": _tensor_sha256(merged),
+                **({"sha256_orig": _tensor_sha256(t_src), "sha256_merged": _tensor_sha256(merged)} if do_hashes else {}),
                 "updated_qscale_weight": True,
             }
             return merged, s_new, st_info
@@ -1213,8 +1213,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                                         "dtype": str(out_dtype).removeprefix("torch."),
                                         "shape": list(t_src.shape),
                                         "rel_delta": round(rel, 6),
-                                        "sha256_orig": _tensor_sha256(t_src),
-                                        "sha256_merged": _tensor_sha256(expected),
+                                        **({"sha256_orig": _tensor_sha256(t_src), "sha256_merged": _tensor_sha256(expected)} if do_hashes else {}),
                                         **({"promoted_from": "float8_e4m3fn"} if n in shard_fp8_scales else {}),
                                     }
                             else:
@@ -1294,8 +1293,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
                                 "dtype": str(out_dtype).removeprefix("torch."),
                                 "shape": shape,
                                 "rel_delta": round(rel, 6),
-                                "sha256_orig": _tensor_sha256(t),
-                                "sha256_merged": _tensor_sha256(merged),
+                                **({"sha256_orig": _tensor_sha256(t), "sha256_merged": _tensor_sha256(merged)} if do_hashes else {}),
                                 **({"promoted_from": "float8_e4m3fn"} if n in shard_fp8_scales else {}),
                             }
                             writer.write(n, merged)
@@ -1646,12 +1644,14 @@ def decouple_attention_shards(
             for n, src_sh, off, nbytes in attn_sources:
                 if src_sh != cur_path:
                     if cur_fp is not None:
+                        writer.flush()
                         cur_fp.close()
                     cur_fp = open(src_sh, "rb")
                     cur_path = src_sh
                 writer.write_raw_from_file(n, cur_fp, off, nbytes)
         finally:
             if cur_fp is not None:
+                writer.flush()
                 cur_fp.close()
         writer.close()
     except BaseException:

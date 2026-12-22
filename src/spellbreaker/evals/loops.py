@@ -244,6 +244,12 @@ class LoopWatch:
                 return True
         return False
 
+    def release(self) -> None:
+        """Drop rolling n-gram tables once a request finishes while keeping `tokens`/`stop`/`degenerate`."""
+        self._grams.clear()
+        self._short.counts.clear()
+        self._long.clear()
+
     def extend(self, new: list[int]) -> bool:
         if self.stop is not None:
             return True

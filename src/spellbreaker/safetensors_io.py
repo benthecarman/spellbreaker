@@ -10,6 +10,7 @@ tensors) without holding an entire shard in RAM.
 import errno
 import io
 import json
+import math
 import os
 import struct
 from pathlib import Path
@@ -81,7 +82,7 @@ class StreamingWriter:
     def __init__(self, path: Path, entries: list[tuple[str, torch.dtype, list[int]]], metadata: dict | None = None):
         header, offset = {}, 0
         for name, dtype, shape in entries:
-            size = torch.Size(shape).numel() * torch.empty((), dtype=dtype).element_size()
+            size = int(math.prod(shape)) * dtype.itemsize
             header[name] = {"dtype": DTYPES[dtype], "shape": shape, "data_offsets": [offset, offset + size]}
             offset += size
         if metadata:
@@ -90,11 +91,14 @@ class StreamingWriter:
         raw += b" " * (-len(raw) % 8)  # tensors start 8-byte aligned
         self.order = [name for name, _, _ in entries]
         self.sizes = {name: header[name]["data_offsets"][1] - header[name]["data_offsets"][0] for name in self.order}
-        self.file = open(path, "wb")
+        self.file = open(path, "wb", buffering=4 * 1024 * 1024)
         self._fp = self.file
         self.file.write(struct.pack("<Q", len(raw)) + raw)
         self.next, self.written = 0, 0
         self._copy_buf: bytearray | None = None
+        self._pending_copy: list | None = None  # [src_fp, start_offset, total_nbytes, chunk_size, last_name]
+        self._copy_range_ok: bool = hasattr(os, "copy_file_range")
+        self._sendfile_ok: bool = hasattr(os, "sendfile")
 
     def _advance(self, name: str, nbytes: int) -> None:
         self.written += nbytes
@@ -102,8 +106,65 @@ class StreamingWriter:
             self.next, self.written = self.next + 1, 0
         assert self.written < self.sizes.get(name, 0) or self.written == 0, f"{name} overflowed"
 
+    def flush(self) -> None:
+        """Flush any coalesced raw file copy before its source file handle is closed."""
+        if self._pending_copy is None:
+            return
+        src_fp, cur_offset, remaining, chunk_size, name = self._pending_copy
+        self._pending_copy = None
+        if remaining <= 0:
+            return
+        in_fd = out_fd = None
+        if self._copy_range_ok or self._sendfile_ok:
+            try:
+                in_fd, out_fd = src_fp.fileno(), self._fp.fileno()
+            except (AttributeError, io.UnsupportedOperation, OSError):
+                in_fd = out_fd = None
+        if in_fd is not None and out_fd is not None:
+            self._fp.flush()
+            for flag, copy_fn in (
+                ("_copy_range_ok", lambda off, n: os.copy_file_range(in_fd, out_fd, n, offset_src=off)),
+                ("_sendfile_ok", lambda off, n: os.sendfile(out_fd, in_fd, off, n)),
+            ):
+                if not getattr(self, flag):
+                    continue
+                while remaining > 0:
+                    try:
+                        moved = copy_fn(cur_offset, min(remaining, _SENDFILE_MAX))
+                    except OSError as exc:
+                        if exc.errno not in _SENDFILE_FALLBACK_ERRNOS:
+                            raise
+                        setattr(self, flag, False)
+                        break
+                    if moved == 0:
+                        raise EOFError(f"unexpected EOF while streaming {name} ({remaining} bytes left)")
+                    cur_offset += moved
+                    remaining -= moved
+        if remaining > 0:
+            src_fp.seek(cur_offset)
+            need = min(chunk_size, remaining)
+            if self._copy_buf is None or len(self._copy_buf) < need:
+                self._copy_buf = bytearray(need)
+            mv = memoryview(self._copy_buf)
+            readinto = getattr(src_fp, "readinto", None)
+            while remaining > 0:
+                to_read = min(len(self._copy_buf), remaining)
+                if readinto is not None:
+                    got = readinto(mv[:to_read])
+                    if not got:
+                        raise EOFError(f"unexpected EOF while streaming {name} ({remaining} bytes left)")
+                    self._fp.write(mv[:got])
+                    remaining -= got
+                else:
+                    data = src_fp.read(to_read)
+                    if not data:
+                        raise EOFError(f"unexpected EOF while streaming {name} ({remaining} bytes left)")
+                    self._fp.write(data)
+                    remaining -= len(data)
+
     def write(self, name: str, chunk: torch.Tensor) -> None:
         """Append `chunk` (the whole tensor, or its next slice along dim 0)."""
+        self.flush()
         assert self.order[self.next] == name, f"{name} written out of order"
         nbytes = chunk.numel() * chunk.element_size()
         if nbytes:
@@ -122,8 +183,9 @@ class StreamingWriter:
     ) -> None:
         """Stream `nbytes` starting at `offset` in `src_fp` directly into the output file.
 
-        Accepts either `(name, src_fp, offset, nbytes[, chunk_size])` or
-        `(src_fp, offset, nbytes[, chunk_size])` (and matching keyword arguments).
+        Consecutive contiguous spans from the same `src_fp` are coalesced into a single
+        kernel copy (`copy_file_range` / `sendfile`) on flush. Accepts either
+        `(name, src_fp, offset, nbytes[, chunk_size])` or `(src_fp, offset, nbytes[, chunk_size])`.
         """
         pos = list(args)
         if pos and isinstance(pos[0], str):
@@ -146,49 +208,20 @@ class StreamingWriter:
         remaining = int(nbytes)
         cur_offset = int(offset)
         if remaining > 0:
-            if hasattr(os, "sendfile"):
-                try:
-                    in_fd = src_fp.fileno()
-                    out_fd = self._fp.fileno()
-                except (AttributeError, io.UnsupportedOperation, OSError):
-                    in_fd = out_fd = None
-                if in_fd is not None and out_fd is not None:
-                    self._fp.flush()
-                    while remaining > 0:
-                        try:
-                            sent = os.sendfile(out_fd, in_fd, cur_offset, min(remaining, _SENDFILE_MAX))
-                        except OSError as exc:
-                            if exc.errno not in _SENDFILE_FALLBACK_ERRNOS:
-                                raise
-                            break
-                        if sent == 0:
-                            raise EOFError(f"unexpected EOF while streaming {name} ({remaining} bytes left)")
-                        cur_offset += sent
-                        remaining -= sent
-            if remaining > 0:
-                src_fp.seek(cur_offset)
-                need = min(chunk_size, remaining)
-                if self._copy_buf is None or len(self._copy_buf) < need:
-                    self._copy_buf = bytearray(need)
-                mv = memoryview(self._copy_buf)
-                readinto = getattr(src_fp, "readinto", None)
-                while remaining > 0:
-                    to_read = min(len(self._copy_buf), remaining)
-                    if readinto is not None:
-                        got = readinto(mv[:to_read])
-                        if not got:
-                            raise EOFError(f"unexpected EOF while streaming {name} ({remaining} bytes left)")
-                        self._fp.write(mv[:got])
-                        remaining -= got
-                    else:
-                        data = src_fp.read(to_read)
-                        if not data:
-                            raise EOFError(f"unexpected EOF while streaming {name} ({remaining} bytes left)")
-                        self._fp.write(data)
-                        remaining -= len(data)
-        self._advance(name, int(nbytes))
+            pend = self._pending_copy
+            if pend is not None and pend[0] is src_fp and cur_offset == pend[1] + pend[2]:
+                pend[2] += remaining
+                pend[3] = max(pend[3], chunk_size)
+                pend[4] = name
+            else:
+                self.flush()
+                self._pending_copy = [src_fp, cur_offset, remaining, chunk_size, name]
+        self._advance(name, remaining)
+        if self.next == len(self.order):
+            self.flush()
 
     def close(self) -> None:
+        self.flush()
         assert self.next == len(self.order), f"only {self.next} of {len(self.order)} tensors written"
         self._copy_buf = None
         self.file.close()
