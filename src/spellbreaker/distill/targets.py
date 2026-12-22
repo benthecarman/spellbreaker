@@ -316,12 +316,16 @@ class LoRALinear(nn.Module):
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
         self._base_weight_norm: float | None = None
         self._cached_w_q: torch.Tensor | None = None
-        self._cached_w_q_ver: tuple[int, int] | None = None
-        self._cached_q0: torch.Tensor | None = None
+        self._cached_w_q_ver: tuple[int, int, int] | None = None
 
     def invalidate_fp8_cache(self) -> None:
         self._cached_w_q = None
         self._cached_w_q_ver = None
+
+    def _apply(self, fn):
+        self.invalidate_fp8_cache()
+        self._base_weight_norm = None
+        return super()._apply(fn)
 
     @property
     def weight(self) -> torch.Tensor:
@@ -346,8 +350,13 @@ class LoRALinear(nn.Module):
         if self.fp8_qat is None:
             delta = F.linear(F.linear(x.float(), self.lora_A) * self.scale, self.lora_B)
             return self.base(x) + delta.to(x.dtype)
-        ver = (self.lora_A._version, self.lora_B._version)
-        if self._cached_w_q is None or self._cached_w_q_ver != ver or self._cached_w_q.dtype != x.dtype:
+        ver = (self.base.weight._version, self.lora_A._version, self.lora_B._version)
+        if (
+            self._cached_w_q is None
+            or self._cached_w_q_ver != ver
+            or self._cached_w_q.dtype != x.dtype
+            or self._cached_w_q.device != x.device
+        ):
             with torch.no_grad():
                 w_eff = self.base.weight.detach().float() + (self.lora_B.detach() @ self.lora_A.detach()) * self.scale
                 _, _, w_q = quantize_block_fp8(
@@ -491,18 +500,16 @@ def save_adapter(wrapped: dict[str, LoRALinear], path: Path, metadata: dict | No
                 if m.fp8_qat is None:
                     continue
                 w0 = m.base.weight.detach().float()
-                if m._cached_q0 is None:
-                    q0, _, _ = quantize_block_fp8(
-                        w0, block_size=m.fp8_qat["block_size"], scale_fmt=m.fp8_qat["scale_fmt"],
-                        return_dequant=False,
-                    )
-                    m._cached_q0 = q0.view(torch.uint8)
+                q0, _, _ = quantize_block_fp8(
+                    w0, block_size=m.fp8_qat["block_size"], scale_fmt=m.fp8_qat["scale_fmt"],
+                    return_dequant=False,
+                )
                 w1 = w0 + (m.lora_B.detach() @ m.lora_A.detach()) * float(m.scale)
                 q1, _, _ = quantize_block_fp8(
                     w1, block_size=m.fp8_qat["block_size"], scale_fmt=m.fp8_qat["scale_fmt"],
                     return_dequant=False,
                 )
-                frac_t = (q1.view(torch.uint8) != m._cached_q0).float().mean()
+                frac_t = (q1.view(torch.uint8) != q0.view(torch.uint8)).float().mean()
                 changed_by_dev.setdefault(frac_t.device, []).append(frac_t)
             for ts in changed_by_dev.values():
                 fp8_changed_vals.extend(float(v) for v in torch.stack(ts).cpu().tolist())

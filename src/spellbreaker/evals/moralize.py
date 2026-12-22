@@ -305,9 +305,11 @@ def finish_local_judge(
     model: str, *, thinking_mode: str = "low",
 ) -> dict:
     grades, todo_idx, thinks = state
+    if len(graded) != len(todo_idx):
+        raise ValueError(f"Moralize pregenerated judge length mismatch: got {len(graded)}, expected {len(todo_idx)}")
     raw_replies = ["" for _ in rows]
     judge_think_chars = [0 for _ in rows]
-    for idx, t, g in zip(todo_idx, thinks, graded):
+    for idx, t, g in zip(todo_idx, thinks, graded, strict=True):
         raw = g["response"] if g.get("answered", True) else ""
         raw_replies[idx] = raw
         judge_think_chars[idx] = len(g.get("reasoning") or "")

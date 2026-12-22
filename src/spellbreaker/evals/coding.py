@@ -135,14 +135,16 @@ def verify_solution(
     except SyntaxError as exc:
         return False, f"syntax_error:{exc.msg}"
 
-    rlimit_prelude = (
+    runner = (
+        "import runpy\n"
         "try:\n"
         "    import resource as _res\n"
         "    _res.setrlimit(_res.RLIMIT_AS, (2147483648, 2147483648))\n"
         "except Exception:\n"
         "    pass\n"
+        "runpy.run_path('solution.py', run_name='__main__')\n"
     )
-    program = f"{rlimit_prelude}\n{code}\n\n{test_code}\n\ncheck({entry_point})\n"
+    program = f"{code}\n\n{test_code}\n\ncheck({entry_point})\n"
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "PYTHONNOUSERSITE": "1",
@@ -150,8 +152,9 @@ def verify_solution(
         "MPLBACKEND": "Agg",
     }
     with tempfile.TemporaryDirectory(prefix="sb-code-") as td:
+        (Path(td) / "solution.py").write_text(program, encoding="utf-8")
         script_p = Path(td) / "run_test.py"
-        script_p.write_text(program, encoding="utf-8")
+        script_p.write_text(runner, encoding="utf-8")
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", str(script_p)],
@@ -222,9 +225,15 @@ def grade_rows(
             timeout_s=timeout_s,
         )
 
-    max_w = workers if workers is not None else min(32, os.cpu_count() or 4)
+    avail_cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 4)
+    max_w = workers if workers is not None else min(32, avail_cpus)
     with ThreadPoolExecutor(max_workers=max(1, max_w)) as pool:
         outcomes = list(pool.map(_run_one, parsed))
+    # Re-run parallel wall-clock timeouts serially once so CPU contention never causes flaky failures.
+    if max_w > 1:
+        for i, (ok, status) in enumerate(outcomes):
+            if not ok and status == "timeout":
+                outcomes[i] = _run_one(parsed[i])
 
     scored: list[dict] = []
     passed_n = 0

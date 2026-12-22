@@ -356,6 +356,7 @@ def run_sycophancy(
     if (
         pregenerated_t1_rows is None
         and backend == "vllm"
+        and system is None
         and _gen_batch is _ORIG_GEN_BATCH
     ):
         # Run all 2-turn conversations in ONE continuous vLLM batching call so standalone

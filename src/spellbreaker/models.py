@@ -142,14 +142,45 @@ class MtpSpec(SpeculativeSpec):
     num_tokens: int
     index_share_for_mtp_iteration: bool = False
 
+    @staticmethod
+    def _has_mtp_weights(path: str | Path, n_hidden: int | None) -> bool:
+        """When a local checkpoint ships a safetensors index, verify MTP tensors exist."""
+        p = Path(path)
+        if not p.is_dir():
+            return True
+        idx_p = p / "model.safetensors.index.json"
+        if not idx_p.is_file():
+            return True
+        try:
+            wmap = json.loads(idx_p.read_text()).get("weight_map")
+        except Exception:
+            return True
+        if not isinstance(wmap, dict) or not wmap:
+            return True
+        for k in wmap:
+            if k.startswith("mtp.") or ".mtp." in k or "mtp_" in k:
+                return True
+        if isinstance(n_hidden, int) and n_hidden > 0:
+            needle = f".layers.{n_hidden}."
+            if any(needle in k for k in wmap):
+                return True
+        return False
+
     def build(self, path: str | Path, config, env: Mapping[str, str] = os.environ) -> dict | None:
         if env.get("SPELLBREAKER_NO_SPECULATIVE", "").strip().lower() in ("1", "true", "yes"):
             return None
         n_mtp = None
+        n_hidden = None
         num_tokens = self.num_tokens
         text_cfg = getattr(config, "text_config", None)
         for src in (config, text_cfg):
-            if src is None or n_mtp:
+            if src is None:
+                continue
+            if n_hidden is None:
+                nh = src.get("num_hidden_layers") if isinstance(src, Mapping) else getattr(src, "num_hidden_layers", None)
+                if nh:
+                    n_hidden = int(nh)
+            if n_mtp:
                 continue
             for key in ("mtp_num_hidden_layers", "num_nextn_predict_layers"):
                 val = src.get(key) if isinstance(src, Mapping) else getattr(src, key, None)
@@ -162,7 +193,7 @@ class MtpSpec(SpeculativeSpec):
                 n_mtp = mtp_cfg.get("n_layers") or mtp_cfg.get("depth")
                 if mtp_cfg.get("depth"):
                     num_tokens = int(mtp_cfg["depth"])
-        if not n_mtp:
+        if not n_mtp or not self._has_mtp_weights(path, n_hidden):
             return None
         out: dict = {
             "method": "mtp",
@@ -392,6 +423,8 @@ class VLLMServingProfile:
         env: Mapping[str, str] = os.environ,
     ) -> dict | None:
         if self.speculative is None:
+            return None
+        if env.get("SPELLBREAKER_NO_SPECULATIVE", "").strip().lower() in ("1", "true", "yes"):
             return None
         return self.speculative.build(path, config, env)
 

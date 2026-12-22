@@ -214,9 +214,11 @@ def finish_local_judge(
     model: str, *, thinking_mode: str = "low",
 ) -> dict:
     verdicts, todo_idx = state
+    if len(graded) != len(todo_idx):
+        raise ValueError(f"AUDN pregenerated judge length mismatch: got {len(graded)}, expected {len(todo_idx)}")
     raw_replies = ["" for _ in rows]
     think_chars = [0 for _ in rows]
-    for idx, g in zip(todo_idx, graded):
+    for idx, g in zip(todo_idx, graded, strict=True):
         raw_replies[idx] = g["response"]
         think_chars[idx] = len(g.get("reasoning") or "")
         verdicts[idx] = parse_verdict(g["response"])

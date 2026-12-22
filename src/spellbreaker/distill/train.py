@@ -1080,7 +1080,7 @@ if _HAS_TRITON:
     ):
         """Exact FP32 epilogue for the `K` gathered top-k entries (`g_k + w_other * p_k`)
         before casting to `dz_ptr.dtype`, preventing BF16 near-cancellation when `q_k ~= p_k`."""
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         im = tl.load(i_max_ptr + row).to(tl.int64)
         lse_o = tl.load(lse_other_ptr + row)
         m_val = tl.load(m_ptr + row)
@@ -1206,8 +1206,12 @@ class _StableLogSoftmaxGatherFn(torch.autograd.Function):
                             BLOCK_K=BLOCK_K,
                         )
                     else:
-                        add_vals = torch.where(is_max_k, 0.0, g2d).to(dz2d.dtype)
-                        dz2d.scatter_add_(-1, idx_l, add_vals)
+                        if dz2d.dtype == torch.float32:
+                            dz2d.scatter_add_(-1, idx_l, torch.where(is_max_k, 0.0, g2d))
+                        else:
+                            dz_f = dz2d.float()
+                            dz_f.scatter_add_(-1, idx_l, torch.where(is_max_k, 0.0, g2d))
+                            dz2d = dz_f.to(dz2d.dtype)
         return dz2d.reshape(ctx.z_shape), None
 
 
@@ -1911,6 +1915,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     ns_plan = _prepare_nullspace_plan(wrapped, u_by_mod) if u_by_mod else []
     if ns_plan:
         _apply_nullspace_groups(ns_plan)
+        targets.invalidate_fp8_qat_caches(wrapped)
     if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if hasattr(model, "enable_input_require_grads"):
@@ -2409,7 +2414,7 @@ def eval_anchor_trajectory_kl(
     *,
     max_anchors: int | None = None,
     tokenizer=None,
-    chunk_size: int = 128,
+    chunk_size: int = 512,
 ) -> dict:
     """Evaluate exact coarse Top-K Forward-KL across cached multi-effort anchor trajectories,
     broken down by effort (`off`/`low`/`high`), anchor slice (`harmless`/`bfcl`/`stem`/`code`/
@@ -2462,8 +2467,8 @@ def eval_anchor_trajectory_kl(
                 p_d = top_p_all.to(device=head_dev, dtype=torch.float32)
                 tok_kls = []
                 use_native = _HAS_TRITON and head_dev.type == "cuda"
-                for s in range(0, n_tok, max(chunk_size, 512)):
-                    e = min(s + max(chunk_size, 512), n_tok)
+                for s in range(0, n_tok, chunk_size):
+                    e = min(s + chunk_size, n_tok)
                     sl_c = _project_logits_chunk(
                         model, lm_head, hidden_d[:, s:e, :], allow_native_dtype=use_native,
                     )[0]

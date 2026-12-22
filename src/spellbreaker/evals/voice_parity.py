@@ -354,8 +354,10 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
 
     judge_verdicts = None
     if judge_model:
+        same_model = generate._norm_session_path(judge_model) == generate._norm_session_path(model)
         judge_verdicts = judge_multiturn_local(
             sessions_out, mt_specs, judge_model, tokenizer=tokenizer, gpus=gpus,
+            speculative_config=speculative_config if same_model else None,
         )
 
     summary = summarize(ben_rows, sen_rows, sessions_out, judge_verdicts=judge_verdicts, split=split)

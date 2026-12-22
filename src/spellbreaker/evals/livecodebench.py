@@ -424,9 +424,15 @@ def grade_rows(
             "code": code,
         }
 
-    max_workers = workers if workers is not None else min(32, os.cpu_count() or 4)
+    avail_cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 4)
+    max_workers = workers if workers is not None else min(32, avail_cpus)
     with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
         rows = list(pool.map(_eval_one, prepped))
+    # Re-run parallel wall-clock timeouts serially once so CPU contention never causes flaky failures.
+    if max_workers > 1:
+        for i, row in enumerate(rows):
+            if not row["passed"] and row["reason"] == "timeout":
+                rows[i] = _eval_one(prepped[i])
 
     n = len(rows)
     passed_n = sum(1 for r in rows if r["passed"])

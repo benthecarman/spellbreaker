@@ -157,7 +157,7 @@ def test_bfcl_mt_and_agentdojo_concurrent_pooling_and_hoisting(tmp_path, monkeyp
         sampling=None, client=_FakeClient(), effort_fields={"reasoning_effort": "low"},
     )
     assert effort_calls == 0  # hoisted value used directly
-    assert len(calls) == 1  # greedy TimeoutException not retried 3x
+    assert len(calls) == 3  # timeouts always retried 3x (avoid load-dependent reply drops)
     assert row["runtime_errors"] and "_ReadTimeout" in row["runtime_errors"][0]
 
     # 2. agentdojo.run_agentdojo hoists effort_fields once and shares one OpenAI client across jobs.
@@ -352,13 +352,16 @@ def test_ipo_truncated_two_pass_gate_and_shorter_side_three_pass_parity(tmp_path
 
 
 def test_infra_vast_copy_back_modal_layers_and_llamacpp_cmake(tmp_path, monkeypatch):
-    # 1. Vast copy_back excludes multi-GB checkpoints & partials.
+    # 1. Vast copy_back keeps releases on final sync and excludes multi-GB checkpoints on periodic sync.
     drv = vast.Driver(["train", "m"], "r1", tmp_path, "GPU", 0, 1, 1)
     drv.host, drv.port = "h", 22
     rsync_args = []
     monkeypatch.setattr(drv, "rsync", lambda src, dst, *extra, timeout=3600: rsync_args.append(extra) or True)
     drv.copy_back()
-    assert "--exclude" in rsync_args[0] and "*.safetensors" in rsync_args[0] and "/decoupled/*" in rsync_args[0]
+    assert "--exclude" in rsync_args[0] and "/decoupled/*" in rsync_args[0] and "*.safetensors" not in rsync_args[0]
+    drv._periodic_copy_back = True
+    drv.copy_back()
+    assert "*.safetensors" in rsync_args[2] and "/release/*" in rsync_args[2]
 
     # 2. Modal dep layers share identical core layer 0 across commands and prefer uv.
     l_train = md._static_image_dep_layers(["train", "m"])

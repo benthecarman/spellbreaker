@@ -291,7 +291,6 @@ def _eval_one_entry(
             base_body["min_p"] = float(sampling["min_p"])
     else:
         base_body["temperature"] = 0.0
-    greedy = base_body.get("temperature") == 0.0
 
     client_cm = contextlib.nullcontext(client) if client is not None else httpx.Client(timeout=timeout)
     with client_cm as http_client:
@@ -320,7 +319,7 @@ def _eval_one_entry(
                         data = r.json()
                         break
                     except Exception as e:
-                        if attempt == 2 or (greedy and isinstance(e, httpx.TimeoutException)):
+                        if attempt == 2:
                             resp_txt = ""
                             resp = getattr(e, "response", None)
                             if resp is not None:
@@ -452,11 +451,17 @@ def run_bfcl_mt(
 
             with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
                 futs = [pool.submit(_worker, e) for e in todo]
-                for fut in as_completed(futs):
-                    row = fut.result()
-                    done[row["id"]] = row
-                    fh.write(json.dumps(row) + "\n")
-                    fh.flush()
+                try:
+                    for fut in as_completed(futs):
+                        row = fut.result()
+                        done[row["id"]] = row
+                        if not row.get("errors"):
+                            fh.write(json.dumps(row) + "\n")
+                            fh.flush()
+                except BaseException:
+                    for fut in futs:
+                        fut.cancel()
+                    raise
 
     rows = [done[e["id"]] for e in entries]
     by_category: dict[str, dict] = {}

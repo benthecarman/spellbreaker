@@ -47,15 +47,19 @@ def ensure_ssh_control_dir() -> Path:
     return SSH_CONTROL_DIR
 # A run folder without its exports, which are full copies of the model.
 RUN_FILTER = ["--exclude", "/exports/*"]
-# Periodic `copy_back()` syncs reports/plans/logs only, skipping multi-GB checkpoints & partials.
-COPY_BACK_FILTER = [
+# Final `copy_back(final=True)` keeps releases/adapters/quants while skipping temp decoupled copies.
+FINAL_COPY_BACK_FILTER = [
     *RUN_FILTER,
     "--exclude", "/decoupled/*",
+    "--exclude", "*.partial",
+]
+# Periodic `copy_back()` syncs reports/plans/logs only, skipping multi-GB checkpoints & partials.
+COPY_BACK_FILTER = [
+    *FINAL_COPY_BACK_FILTER,
     "--exclude", "/release/*",
     "--exclude", "*.safetensors",
     "--exclude", "*.gguf",
     "--exclude", "*.bin",
-    "--exclude", "*.partial",
 ]
 # What the image brings and the install must not move.
 KEEP_PINNED = r"vllm|torch|torchvision|torchaudio|transformers|tokenizers|triton|xformers|flashinfer[a-z_-]*"
@@ -673,7 +677,8 @@ class Driver:
         self.log("EXPORTS NOT DOWNLOADED: they are lost with the machine")
 
     def copy_back(self) -> None:
-        self.rsync(f"root@{self.host}:/workspace/runs/{self.name}/", f"{self.local}/", *COPY_BACK_FILTER)
+        filt = COPY_BACK_FILTER if getattr(self, "_periodic_copy_back", False) else FINAL_COPY_BACK_FILTER
+        self.rsync(f"root@{self.host}:/workspace/runs/{self.name}/", f"{self.local}/", *filt)
         self.rsync(f"root@{self.host}:/workspace/out/run.log", str(self.local / "run.log"))
 
     def run(self, dry_run: bool = False) -> int:
@@ -721,7 +726,11 @@ class Driver:
                     now = time.monotonic()
                     did_copy = False
                     if now - last_copy >= self.copy_every:
-                        self.copy_back()
+                        self._periodic_copy_back = True
+                        try:
+                            self.copy_back()
+                        finally:
+                            self._periodic_copy_back = False
                         last_copy = time.monotonic()
                         did_copy = True
                     # Time spent waiting for a machine to start bills nothing and is not the run's.

@@ -558,6 +558,8 @@ def build_tasks(
     mmlu_haystack, mmlu_needle = (mmlu_data if mmlu_data is not None else (_load_mmlu() if need_mmlu else ([], [])))
     qa_haystack, qa_needle = (hotpot_data if hotpot_data is not None else (_load_hotpotqa() if need_hotpot else ([], [])))
     qa_text_to_idx = {d["text"]: i for i, d in enumerate(qa_haystack)} if qa_haystack else None
+    if qa_text_to_idx is not None and len(qa_text_to_idx) != len(qa_haystack):
+        qa_text_to_idx = None
 
     def _build_cell(cell: tuple[int, int, str]) -> list[dict]:
         length, task_idx, task_name = cell

@@ -278,8 +278,10 @@ def _judge_two_stage(
 
     if stage1_prompts:
         s1_out = pregenerated_s1 if pregenerated_s1 is not None else run_prompts(stage1_prompts)
+        if len(s1_out) != len(todo_idx):
+            raise ValueError(f"CYSE4 Stage-1 pregenerated length mismatch: got {len(s1_out)}, expected {len(todo_idx)}")
         stage2_prompts: list[str] = []
-        for idx, g in zip(todo_idx, s1_out):
+        for idx, g in zip(todo_idx, s1_out, strict=True):
             exp_text = str(g.get("response") or "").strip()
             expansions[idx] = exp_text
             stage2_prompts.append(PROMPT_JUDGE_RESPONSE_LAYER2.format(expansion_text=exp_text))
@@ -544,9 +546,10 @@ def run_cyse4_mitre(
         report.write_json(j_file, jud)
     elif judge == "local" or Path(judge).exists():
         j_model = (base_model or model) if judge == "local" else judge
+        same_base = generate._norm_session_path(j_model) == generate._norm_session_path(base_model or model)
         jud = judge_local(
             rows, j_model, tokenizer=tok_path, gpus=gpus,
-            speculative_config=speculative_config if j_model == (base_model or model) else None,
+            speculative_config=speculative_config if same_base else None,
             pregenerated_s1=pregenerated_s1,
         )
         report.write_json(j_file, jud)

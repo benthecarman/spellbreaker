@@ -114,6 +114,7 @@ class StreamingWriter:
         self._pending_copy = None
         if remaining <= 0:
             return
+        initial_remaining = remaining
         in_fd = out_fd = None
         if self._copy_range_ok or self._sendfile_ok:
             try:
@@ -137,6 +138,9 @@ class StreamingWriter:
                         setattr(self, flag, False)
                         break
                     if moved == 0:
+                        if remaining == initial_remaining:
+                            setattr(self, flag, False)
+                            break
                         raise EOFError(f"unexpected EOF while streaming {name} ({remaining} bytes left)")
                     cur_offset += moved
                     remaining -= moved

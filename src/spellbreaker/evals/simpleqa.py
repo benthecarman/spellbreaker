@@ -332,7 +332,9 @@ def local_judge_job(
 
 def finish_local_judge(state: tuple[list[str], list[int]], rows: list[dict]) -> list[str]:
     grades, todo_idx = state
-    for idx, row in zip(todo_idx, rows):
+    if len(rows) != len(todo_idx):
+        raise ValueError(f"SimpleQA pregenerated judge length mismatch: got {len(rows)}, expected {len(todo_idx)}")
+    for idx, row in zip(todo_idx, rows, strict=True):
         txt = thinking.strip_reasoning(str(row.get("response") or ""))
         grades[idx] = parse_grade(txt) if txt else "NOT_ATTEMPTED"
     return grades

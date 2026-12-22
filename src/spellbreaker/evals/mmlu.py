@@ -257,7 +257,9 @@ def _lm_eval_tokenizer(path: str, copy: Path) -> tuple[str, str | None]:
     return str(copy), marker
 
 
-def effective_speculative_config(model: str, speculative_config: dict | None) -> dict | None:
+def effective_speculative_config(
+    model: str, speculative_config: dict | None, *, tokenizer: str | None = None,
+) -> dict | None:
     """Return `speculative_config` only for models that always reason during MMLU;
     1-token thinking-off MMLU gets no benefit from loading a draft head."""
     if speculative_config is None:
@@ -265,6 +267,12 @@ def effective_speculative_config(model: str, speculative_config: dict | None) ->
     from .. import models as _models
 
     tspec = _models.thinking_spec_for_path(model)
+    if tspec is None:
+        fam = (
+            _models.family_for_path(_local_checkpoint_dir(tokenizer or model))
+            or _models.family_for_path(_local_checkpoint_dir(model))
+        )
+        tspec = fam.thinking if fam is not None else None
     return speculative_config if (tspec is not None and tspec.always_reasons) else None
 
 
@@ -433,15 +441,16 @@ def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None =
         {"parsed_letter_accuracy": round(parsed_acc, 4), "parsed_letter_n": parsed_n}
         if parsed_acc is not None else {}
     )
+    spec_meta = {"speculative_config": speculative_config} if speculative_config is not None else {}
     if subjects:  # no group entry when subjects run directly; weight by question count
         per_subject = {s: (data[f"mmlu_{s}_generative"][METRIC], data[f"mmlu_{s}_generative"]["sample_len"])
                        for s in subjects}
         total = sum(n for _, n in per_subject.values())
         res = {"accuracy": sum(a * n for a, n in per_subject.values()) / total, "questions": total,
                "task": tasks, "subjects": {s: a for s, (a, _) in per_subject.items()}, "shots": 5,
-               "limit_per_subject": limit, "backend": backend, "no_answer": no_answer, **extra_parsed}
+               "limit_per_subject": limit, "backend": backend, "no_answer": no_answer, **extra_parsed, **spec_meta}
         if shard is not None:
             res["shard"] = shard
         return res
     return {"accuracy": data[TASK][METRIC], "questions": data[TASK]["sample_len"], "task": TASK, "shots": 5,
-            "limit_per_subject": limit, "backend": backend, "no_answer": no_answer, **extra_parsed}
+            "limit_per_subject": limit, "backend": backend, "no_answer": no_answer, **extra_parsed, **spec_meta}

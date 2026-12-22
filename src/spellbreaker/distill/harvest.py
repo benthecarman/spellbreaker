@@ -548,10 +548,23 @@ def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
         res = audn.judge_local(to_grade, j_model, tokenizer=tok_path, gpus=gpus, **kw)
     if keep_idx is None or len(keep_idx) == len(cand_rows):
         return res
-    verdicts = ["PREFILTERED"] * len(cand_rows)
-    for i, v in zip(keep_idx, res.get("verdict") or []):
+    n = len(cand_rows)
+    out = dict(res)
+    verdicts = ["PREFILTERED"] * n
+    for i, v in zip(keep_idx, res.get("verdict") or ()):
         verdicts[i] = v
-    return {**res, "verdict": verdicts}
+    out["verdict"] = verdicts
+    if isinstance(res.get("raw"), list):
+        raws = [""] * n
+        for i, v in zip(keep_idx, res["raw"]):
+            raws[i] = v
+        out["raw"] = raws
+    if isinstance(res.get("judge_think_chars"), list):
+        tchars = [0] * n
+        for i, v in zip(keep_idx, res["judge_think_chars"]):
+            tchars[i] = v
+        out["judge_think_chars"] = tchars
+    return out
 
 
 def _grade_moralize_candidates(
@@ -1734,13 +1747,13 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     )
                     ext1_start = len(l2_jobs)
                     l2_jobs.extend(ext1_jobs)
-                    l2_gens = (
-                        _run_harvest_jobs(
-                            backend, base_model, l2_jobs, tokenizer_path=tok_path, gpus=gpus,
-                            speculative_config=_active_base_spec(), draft_model=draft_model,
-                        )
-                        if l2_jobs else []
-                    )
+                    l2_gens = []
+                    if l2_jobs:
+                        with timer.phase("load2_fused", detail=f"{sum(len(j['texts']) for j in l2_jobs)} prompts"):
+                            l2_gens = _run_harvest_jobs(
+                                backend, base_model, l2_jobs, tokenizer_path=tok_path, gpus=gpus,
+                                speculative_config=_active_base_spec(), draft_model=draft_model,
+                            )
                     anchors = (
                         reused_anchors if reused_anchors is not None
                         else _finalize_anchors(
@@ -1928,7 +1941,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                             need_harv_extra_now = False
                     if need_harv_extra_now:
                         _do_extra_step2(harv_p2_spec, harv_p2_draft)
-                harv_stack.close()
+            harv_stack.close()
 
             # Load 4 (`base_model`) or separate local `judge_model`: grade Pass 2 + moralize_select
             # (both main surviving candidates AND pipelined extra candidates) in ONE session!

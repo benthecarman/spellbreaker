@@ -61,7 +61,7 @@ def ensure() -> Path:
             ["nvidia-smi", "-L"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         ).returncode == 0:
             cuda.append("-DCMAKE_CUDA_ARCHITECTURES=native")
-    gen = ["-G", "Ninja"] if shutil.which("ninja") else []
+    gen = ["-G", "Ninja"] if (shutil.which("ninja") and not (path / "build" / "CMakeCache.txt").exists()) else []
     print(f"building llama.cpp ({'CUDA' if cuda else 'CPU'})", flush=True)
     log = path / "build.log"
     with open(log, "w") as f:

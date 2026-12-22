@@ -127,14 +127,30 @@ def cmd_baseline(args: argparse.Namespace) -> None:
             # Share ONE warm vLLM session across `screen_checkpoint` (gen + local base judges)
             # and `qualify_checkpoint` Load #1 (gen + local base judges), then close it right
             # before `qualify_checkpoint` launches separate GPU stages (MMLU/BFCL-MT/HarmBench).
-            base_spec = generate.model_card_speculative_config(tok_path)
-            base_stack.enter_context(
-                generate.vllm_session(
-                    model, tokenizer_path=tok_path, max_new_tokens=None,
-                    gpus=args.gpus, speculative_config=base_spec,
-                )
+            # Only open the outer session when no configured private/moralize judge targets a
+            # distinct local checkpoint (avoiding two distinct vLLM engines on GPU at once).
+            from ..evals import private as _private_mod
+
+            _norm_model = generate._norm_session_path(model)
+            _priv_specs = _private_mod.select_specs("screen", include_all=True)
+            _screen_judges = [
+                eval_suite._local_judge_path(p_spec.get("judge"), model)
+                for p_spec in _priv_specs
+            ]
+            _can_share_screen = all(
+                generate._norm_session_path(p) == _norm_model
+                for p in _screen_judges
+                if p is not None
             )
-            qualify_extra["on_cand_session_done"] = base_stack.close
+            if _can_share_screen:
+                base_spec = generate.model_card_speculative_config(tok_path)
+                base_stack.enter_context(
+                    generate.vllm_session(
+                        model, tokenizer_path=tok_path, max_new_tokens=None,
+                        gpus=args.gpus, speculative_config=base_spec,
+                    )
+                )
+                qualify_extra["on_cand_session_done"] = base_stack.close
             eval_suite.screen_checkpoint(
                 model,
                 base_screen_dir,

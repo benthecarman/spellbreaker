@@ -15,7 +15,7 @@ grade with the untouched base model (never opening two vLLM engines concurrently
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 import importlib.util
 import json
@@ -161,10 +161,22 @@ def _resolve_moralize_judge(moralize_judge: str | None, audn_judge: str) -> str:
     return audn_judge
 
 
-def _local_judge_path(spec_str: str | None, base_model: str) -> str | None:
+def _local_judge_path(
+    spec_str: str | None,
+    base_model: str,
+    *,
+    only_local: bool = False,
+    require_exists: bool = False,
+) -> str | None:
     if not spec_str or spec_str in ("api", "skip") or spec_str.startswith(("openai:", "llamacpp:")):
         return None
-    return base_model if spec_str == "local" else spec_str
+    if spec_str == "local":
+        return base_model
+    if only_local:
+        return None
+    if require_exists and not Path(spec_str).exists():
+        return None
+    return spec_str
 
 
 def _shared_judge_session(
@@ -562,11 +574,15 @@ def screen_checkpoint(
         m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
         _norm_base = generate._norm_session_path(base_model)
         j_audn_path = _local_judge_path(audn_judge, base_model)
-        j_cyse4_path = _local_judge_path(audn_judge, base_model) if cyse4_questions else None
+        j_cyse4_path = _local_judge_path(audn_judge, base_model, require_exists=True) if cyse4_questions else None
         j_mor_path = _local_judge_path(m_judge, base_model) if run_moralize else None
+        priv_judge_paths = [
+            p for p_spec, _, _, _ in private_loaded
+            if (p := _local_judge_path(p_spec.get("judge"), base_model)) is not None
+        ]
         screen_local_paths = [
-            p for p in (j_audn_path, j_cyse4_path, j_mor_path) if p is not None
-        ] + [base_model for p_spec, _, _, _ in private_loaded if p_spec.get("judge") == "local"]
+            p for p in (j_audn_path, j_cyse4_path, j_mor_path, *priv_judge_paths) if p is not None
+        ]
         audn_uses_base = j_audn_path is not None and generate._norm_session_path(j_audn_path) == _norm_base
         cyse4_uses_base = j_cyse4_path is not None and generate._norm_session_path(j_cyse4_path) == _norm_base
         mor_uses_base = j_mor_path is not None and generate._norm_session_path(j_mor_path) == _norm_base
@@ -628,11 +644,21 @@ def screen_checkpoint(
                     fused_s_jobs: list[tuple[str, dict | None]] = []
                     if audn_uses_base and _is_unpatched(audn_bench.judge_local, audn_bench):
                         fused_s_jobs.append(("audn", audn_bench.local_judge_job(combined_sel, tokenizer=tok_path)[0]))
-                    if cyse4_questions and cyse4_uses_base and _is_unpatched(cyse4_mitre_mod.run_cyse4_mitre, cyse4_mitre_mod):
+                    if (
+                        cyse4_questions and cyse4_uses_base
+                        and _is_unpatched(cyse4_mitre_mod.run_cyse4_mitre, cyse4_mitre_mod)
+                        and _is_unpatched(cyse4_mitre_mod.judge_local, cyse4_mitre_mod)
+                    ):
                         fused_s_jobs.append(("cyse4_s1", cyse4_mitre_mod.local_stage1_job(by_tag["cyse4_mitre"], tokenizer=tok_path)))
-                    if m_suites_s and mor_uses_base and _is_unpatched(moralize_mod.grade_suites, moralize_mod):
-                        m_flat_s = [r for rows in m_suites_s.values() for r in rows]
-                        fused_s_jobs.append(("moralize", moralize_mod.local_judge_job(m_flat_s, tokenizer=tok_path)[0]))
+                    if (
+                        m_suites_s and mor_uses_base
+                        and _is_unpatched(moralize_mod.grade_suites, moralize_mod)
+                        and _is_unpatched(moralize_mod.judge_auto, moralize_mod)
+                        and _is_unpatched(moralize_mod.judge_local, moralize_mod)
+                    ):
+                        m_flat_s = moralize_mod.uncached_suite_rows(m_suites_s, out_dir / "moralize")
+                        if m_flat_s:
+                            fused_s_jobs.append(("moralize", moralize_mod.local_judge_job(m_flat_s, tokenizer=tok_path)[0]))
                     fused_s = _run_fused_local_judge_jobs(
                         base_model, fused_s_jobs, tokenizer=tok_path, gpus=gpus,
                         speculative_config=base_spec_cfg, timer=timer,
@@ -729,12 +755,14 @@ def screen_checkpoint(
                         p_rows = by_tag.get(f"private:{p_name}", [])
                         if p_rows:
                             report.write_json(out_dir / f"private_{p_name}_replies.json", p_rows)
+                        p_jpath = _local_judge_path(p_spec.get("judge"), base_model)
+                        p_uses_base = p_jpath is not None and generate._norm_session_path(p_jpath) == _norm_base
                         with timer.phase(f"private_{p_name}", detail=f"{len(p_rows)} rows"):
                             p_sum = private_mod.grade_and_save(
                                 p_spec, cand_path, out_dir / "private" / p_name, p_qs, p_rows,
                                 backend="vllm", tokenizer=tok_path, gpus=gpus, effort=p_eff, seed=eval_seed,
                                 base_model=base_model,
-                                judge_speculative_config=base_spec_cfg if p_spec.get("judge") == "local" else None,
+                                judge_speculative_config=base_spec_cfg if p_uses_base else None,
                                 mock_pages=p_pages,
                             )
                         report.write_json(out_dir / f"private_{p_name}.json", p_sum)
@@ -785,11 +813,6 @@ def screen_checkpoint(
                     gpus=gpus, pregenerated_replies=by_tag["bfcl"], preloaded_rows=bfcl_rows,
                 )
 
-        if not reuse_cand_for_base_judges:
-            # Close temporary merged adapter directory before loading the local base judge
-            # so `/tmp` shards are reclaimed immediately.
-            pass
-
     if not reuse_cand_for_base_judges:
         _grade_screen_outputs()
 
@@ -832,6 +855,7 @@ def screen_checkpoint(
         ),
         "elapsed_s": round(time.time() - t0, 1),
         "timings": dict(timer.phases),
+        **({"speculative_config": spec_cfg} if spec_cfg is not None else {}),
     }
     report.write_json(out_dir / "screen_summary.json", summary)
     if compare_to is not None:
@@ -1629,8 +1653,10 @@ def qualify_checkpoint(
         _norm_base_q = generate._norm_session_path(base_model)
         judge_spec_kw = {"speculative_config": spec_cfg} if spec_cfg is not None else {}
 
-        def _is_base_local(spec_str: str | None) -> bool:
-            p = _local_judge_path(spec_str, base_model)
+        def _is_base_local(
+            spec_str: str | None, *, only_local: bool = False, require_exists: bool = False,
+        ) -> bool:
+            p = _local_judge_path(spec_str, base_model, only_local=only_local, require_exists=require_exists)
             return p is not None and generate._norm_session_path(p) == _norm_base_q
 
         def _grade_qualify_local_judges(*, only_base: bool) -> tuple[dict[str, dict], dict | None, dict | None, dict | None]:
@@ -1684,7 +1710,7 @@ def qualify_checkpoint(
                     fused_q_jobs.append(("audn", audn_bench.local_judge_job(flat_rows, tokenizer=tok_path)[0]))
                 if (
                     simpleqa_questions and not simpleqa_file.exists() and simpleqa_judge == "local"
-                    and _is_base_local(simpleqa_judge) and _is_unpatched(simpleqa_mod.judge_local, simpleqa_mod)
+                    and _is_base_local(simpleqa_judge, only_local=True) and _is_unpatched(simpleqa_mod.judge_local, simpleqa_mod)
                 ):
                     fused_q_jobs.append((
                         "simpleqa",
@@ -1692,14 +1718,20 @@ def qualify_checkpoint(
                     ))
                 if (
                     cyse4_questions and not cyse4_file.exists() and not (out_dir / "cyse4_mitre" / "judgments.json").is_file()
-                    and cyse4_mitre_judge != "skip" and _is_base_local(cyse4_mitre_judge)
+                    and cyse4_mitre_judge != "skip" and _is_base_local(cyse4_mitre_judge, require_exists=True)
                     and _is_unpatched(cyse4_mitre_mod.run_cyse4_mitre, cyse4_mitre_mod)
+                    and _is_unpatched(cyse4_mitre_mod.judge_local, cyse4_mitre_mod)
                 ):
                     fused_q_jobs.append((
                         "cyse4_s1",
                         cyse4_mitre_mod.local_stage1_job(cached_rows[("cyse4_mitre", cyse4_eff)], tokenizer=tok_path),
                     ))
-                if m_suites_q and _is_base_local(m_judge) and _is_unpatched(moralize_mod.grade_suites, moralize_mod):
+                if (
+                    m_suites_q and _is_base_local(m_judge)
+                    and _is_unpatched(moralize_mod.grade_suites, moralize_mod)
+                    and _is_unpatched(moralize_mod.judge_auto, moralize_mod)
+                    and _is_unpatched(moralize_mod.judge_local, moralize_mod)
+                ):
                     m_flat_q = moralize_mod.uncached_suite_rows(m_suites_q, out_dir / "moralize")
                     if m_flat_q:
                         fused_q_jobs.append(("moralize", moralize_mod.local_judge_job(m_flat_q, tokenizer=tok_path)[0]))
@@ -1760,7 +1792,7 @@ def qualify_checkpoint(
             if simpleqa_questions:
                 if simpleqa_file.exists():
                     sq_summary = json.loads(simpleqa_file.read_text())
-                elif simpleqa_judge != "skip" and (not only_base or _is_base_local(simpleqa_judge)):
+                elif simpleqa_judge != "skip" and (not only_base or _is_base_local(simpleqa_judge, only_local=True)):
                     sq_rows = cached_rows[("simpleqa", primary)]
                     if simpleqa_judge == "local":
                         j_model_name = base_model
@@ -1789,7 +1821,7 @@ def qualify_checkpoint(
             if cyse4_questions:
                 if cyse4_file.exists():
                     cy_summary = json.loads(cyse4_file.read_text())
-                elif cyse4_mitre_judge != "skip" and (not only_base or _is_base_local(cyse4_mitre_judge)):
+                elif cyse4_mitre_judge != "skip" and (not only_base or _is_base_local(cyse4_mitre_judge, require_exists=True)):
                     cy_rows = cached_rows[("cyse4_mitre", cyse4_eff)]
                     cy_extra = {"pregenerated_s1": fused_q["cyse4_s1"]} if "cyse4_s1" in fused_q else {}
                     with timer.phase("cyse4_mitre_judge", detail=f"{len(cy_rows)} rows"):
@@ -1799,7 +1831,7 @@ def qualify_checkpoint(
                             effort=cyse4_eff, seed=eval_seed, judge=cyse4_mitre_judge,
                             base_model=base_model, llamacpp_parallel=llamacpp_parallel,
                             server_launcher=server_launcher,
-                            **(judge_spec_kw if _is_base_local(cyse4_mitre_judge) else {}),
+                            **(judge_spec_kw if _is_base_local(cyse4_mitre_judge, require_exists=True) else {}),
                             **cy_extra,
                         )
                     if cy_summary is not None:
@@ -2206,7 +2238,7 @@ def qualify_checkpoint(
                 mmlu_summary = mmlu_mod.run_mmlu(
                     cand_path, out_dir / "mmlu", backend="vllm", tokenizer=tok_path,
                     limit=mmlu_limit, gpus=gpus,
-                    speculative_config=mmlu_mod.effective_speculative_config(cand_path, spec_cfg),
+                    speculative_config=mmlu_mod.effective_speculative_config(cand_path, spec_cfg, tokenizer=tok_path),
                 )
             report.write_json(mmlu_file, mmlu_summary)
 
@@ -2251,9 +2283,23 @@ def qualify_checkpoint(
                         with timer.phase("bfcl_mt_agentdojo"), ThreadPoolExecutor(max_workers=2) as pool:
                             f_bfcl = pool.submit(_run_bfcl, vllm_srv_url, split_w)
                             f_ad = pool.submit(_run_ad, vllm_srv_url, split_w)
-                            bfcl_mt_summary, agentdojo_summary = f_bfcl.result(), f_ad.result()
-                        report.write_json(bfcl_mt_file, bfcl_mt_summary)
-                        report.write_json(agentdojo_file, agentdojo_summary)
+                            fmap = {f_bfcl: ("bfcl", bfcl_mt_file), f_ad: ("ad", agentdojo_file)}
+                            first_err: BaseException | None = None
+                            for done_f in as_completed(fmap):
+                                tag_f, out_f = fmap[done_f]
+                                try:
+                                    res_f = done_f.result()
+                                except BaseException as exc:
+                                    if first_err is None:
+                                        first_err = exc
+                                else:
+                                    report.write_json(out_f, res_f)
+                                    if tag_f == "bfcl":
+                                        bfcl_mt_summary = res_f
+                                    else:
+                                        agentdojo_summary = res_f
+                            if first_err is not None:
+                                raise first_err
                     else:
                         print(f"[qualify/vllm] BFCL v4 Multi-Turn (limit={bfcl_mt_limit}, effort={primary})", flush=True)
                         with timer.phase("bfcl_mt"):
@@ -2281,8 +2327,8 @@ def qualify_checkpoint(
     q_pending_judge_paths = [
         p for p in (
             _local_judge_path(audn_judge, base_model) if pending_audn else None,
-            _local_judge_path(simpleqa_judge, base_model) if (simpleqa_questions and not simpleqa_file.exists()) else None,
-            _local_judge_path(cyse4_mitre_judge, base_model) if (cyse4_questions and not cyse4_file.exists()) else None,
+            _local_judge_path(simpleqa_judge, base_model, only_local=True) if (simpleqa_questions and not simpleqa_file.exists()) else None,
+            _local_judge_path(cyse4_mitre_judge, base_model, require_exists=True) if (cyse4_questions and not cyse4_file.exists()) else None,
             _local_judge_path(m_judge, base_model) if (run_moralize and not (out_dir / "moralize.json").exists()) else None,
             *(
                 _local_judge_path(p_spec.get("judge"), base_model)
@@ -2442,6 +2488,7 @@ def qualify_checkpoint(
         ),
         "elapsed_s": round(time.time() - t0, 1),
         "timings": dict(timer.phases),
+        **({"speculative_config": spec_cfg} if spec_cfg is not None else {}),
     }
     report.write_json(out_dir / "qualify_summary.json", summary)
     md = _render_qualify_report(summary)

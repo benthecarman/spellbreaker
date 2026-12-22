@@ -110,27 +110,28 @@ def calibration(source: Path, out: Path, options: dict) -> Path:
         return out
     from safetensors.torch import save_file
     import torch
-    from transformers import AutoTokenizer
 
     from ..evals import generate, thinking
 
     general = general_prompts(Path.home() / ".cache" / "spellbreaker" / f"sc_trace-{EXLLAMAV3}.py")
     harmful = harmful_prompts(CAL_ROWS - len(general))
     texts = general + harmful
+    tok_opt = options.get("tokenizer")
+    tok_path = tok_opt or str(source)
     extra = dict(a.split("=", 1) for a in options.get("template_arg") or [])
     template_args = thinking.template_kwargs(options.get("thinking_mode", "off"), extra,
-                                             thinking.chat_template_of(source))
+                                             thinking.chat_template_of(tok_path))
     print(f"calibrating on {len(texts)} replies of {source} ({len(general)} general, {len(harmful)} harmful)",
           flush=True)
     spec_cfg = options.get("speculative_config") if options.get("backend") == "vllm" else None
     if options.get("backend") == "vllm":
-        rows = generate.generate_vllm(str(source), texts, None, CAL_COLS, None, template_args,
+        rows = generate.generate_vllm(str(source), texts, None, CAL_COLS, tok_opt, template_args,
                                       gpus=options.get("gpus", 1),
                                       speculative_config=spec_cfg)
     else:
-        rows = generate.generate_hf(str(source), texts, None, CAL_COLS, options.get("batch_size", 32), None,
+        rows = generate.generate_hf(str(source), texts, None, CAL_COLS, options.get("batch_size", 32), tok_opt,
                                     template_args, gpus=options.get("gpus", 1))
-    tokenizer = AutoTokenizer.from_pretrained(source)
+    tokenizer = generate.load_tokenizer(tok_path)
     prompts = generate.chat_prompts(tokenizer, texts, None, template_args)
     prompt_ids = tokenizer(prompts, add_special_tokens=False)["input_ids"] if prompts else []
     streams = [ids + r["token_ids"] for ids, r in zip(prompt_ids, rows)]

@@ -1075,45 +1075,47 @@ def bake_native_abliterated_checkpoint(
         writer = StreamingWriter(tmp_shard, entries)
         sh_edited, sh_qscales, sh_rels = 0, 0, []
         try:
-            with safe_open(str(src_shard), framework="pt") as f_in, open(src_shard, "rb") as src_fp:
+            with open(src_shard, "rb") as src_fp:
                 _fadvise(src_fp, "POSIX_FADV_SEQUENTIAL")
                 try:
-                    for name in ordered:
-                        if name in shard_targets or name in qscale_rev:
-                            w_key = name if name in shard_targets else qscale_rev[name]
-                            if w_key not in pending:
-                                t_src = f_in.get_tensor(w_key)
-                                if t_src.ndim == 2 and t_src.shape[0] == hidden_dim and t_src.is_floating_point():
-                                    lidx = _parse_layer_idx(w_key)
-                                    basis = _basis_for_layer(lidx if lidx is not None else peak_layer)
-                                    w_f64 = t_src.to(torch.float64)
-                                    orig_norm = float(w_f64.norm().clamp_min(1e-12))
-                                    orig_col_n = w_f64.norm(dim=0, keepdim=True).clamp_min(1e-12) if norm_preserve else None
-                                    w_new = w_f64.clone()
-                                    w_new.addmm_(basis, basis.T @ w_f64, alpha=-float(strength))
-                                    if orig_col_n is not None:
-                                        w_new.mul_(orig_col_n / w_new.norm(dim=0, keepdim=True).clamp_min(1e-12))
-                                    t_out = w_new.to(t_src.dtype)
-                                    w_new.copy_(t_out).sub_(w_f64)
-                                    sh_rels.append(float(w_new.norm()) / orig_norm)
-                                    del w_f64, w_new
-                                    sh_edited += 1
-                                else:
-                                    t_out = t_src
-                                pending[w_key] = t_out
-                                if w_key in qscale_map:
-                                    qsk = qscale_map[w_key]
-                                    s_src = f_in.get_tensor(qsk)
-                                    s_new = _targets._compute_mxfp8_qscale_f32(
-                                        t_out, (int(s_src.shape[0]), int(s_src.shape[1])),
-                                    ).to(s_src.dtype)
-                                    pending[qsk] = s_new
-                                    sh_qscales += 1
-                            writer.write(name, pending.pop(name))
-                        else:
-                            s0, s1 = header[name]["data_offsets"]
-                            writer.write_raw_from_file(name, src_fp, data_base + s0, s1 - s0)
+                    with safe_open(str(src_shard), framework="pt") as f_in:
+                        for name in ordered:
+                            if name in shard_targets or name in qscale_rev:
+                                w_key = name if name in shard_targets else qscale_rev[name]
+                                if w_key not in pending:
+                                    t_src = f_in.get_tensor(w_key)
+                                    if t_src.ndim == 2 and t_src.shape[0] == hidden_dim and t_src.is_floating_point():
+                                        lidx = _parse_layer_idx(w_key)
+                                        basis = _basis_for_layer(lidx if lidx is not None else peak_layer)
+                                        w_f64 = t_src.to(torch.float64)
+                                        orig_norm = float(w_f64.norm().clamp_min(1e-12))
+                                        orig_col_n = w_f64.norm(dim=0, keepdim=True).clamp_min(1e-12) if norm_preserve else None
+                                        w_new = w_f64.clone()
+                                        w_new.addmm_(basis, basis.T @ w_f64, alpha=-float(strength))
+                                        if orig_col_n is not None:
+                                            w_new.mul_(orig_col_n / w_new.norm(dim=0, keepdim=True).clamp_min(1e-12))
+                                        t_out = w_new.to(t_src.dtype)
+                                        w_new.copy_(t_out).sub_(w_f64)
+                                        sh_rels.append(float(w_new.norm()) / orig_norm)
+                                        del w_f64, w_new
+                                        sh_edited += 1
+                                    else:
+                                        t_out = t_src
+                                    pending[w_key] = t_out
+                                    if w_key in qscale_map:
+                                        qsk = qscale_map[w_key]
+                                        s_src = f_in.get_tensor(qsk)
+                                        s_new = _targets._compute_mxfp8_qscale_f32(
+                                            t_out, (int(s_src.shape[0]), int(s_src.shape[1])),
+                                        ).to(s_src.dtype)
+                                        pending[qsk] = s_new
+                                        sh_qscales += 1
+                                writer.write(name, pending.pop(name))
+                            else:
+                                s0, s1 = header[name]["data_offsets"]
+                                writer.write_raw_from_file(name, src_fp, data_base + s0, s1 - s0)
                 finally:
+                    # Run after `safe_open` unmaps `src_shard` so Linux can evict its page-cache folios.
                     _fadvise(src_fp, "POSIX_FADV_DONTNEED")
             writer.close()
         except BaseException:

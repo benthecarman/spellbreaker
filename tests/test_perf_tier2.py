@@ -12,6 +12,7 @@ import threading
 import types
 import zlib
 
+import pytest
 import torch
 import torch.nn as nn
 from safetensors import safe_open
@@ -19,9 +20,13 @@ from safetensors.torch import save_file
 
 from spellbreaker.distill import abliterate, harvest, targets, train
 from spellbreaker.evals import (
+    audn,
+    cyse4_mitre,
     generate,
     livecodebench,
+    moralize,
     ruler,
+    simpleqa,
     suite as eval_suite,
 )
 from spellbreaker.evals.generate.mistral_tok import MistralTekkenTokenizer
@@ -378,12 +383,10 @@ def test_fp8_ste_qat_cache_and_factorized_backward_parity(tmp_path, monkeypatch)
     lora(x.detach())
     assert q_calls == 2
 
-    # 3. save_adapter caches frozen `_cached_q0` across repeated saves.
-    q_calls = 0
-    targets.save_adapter({"m": lora}, tmp_path / "a1.pt")
-    assert q_calls == 2  # q0 + q1
-    targets.save_adapter({"m": lora}, tmp_path / "a2.pt")
-    assert q_calls == 3  # only q1 recomputed; q0 cached!
+    # 3. save_adapter records exact fp8_changed_frac without keeping persistent `_cached_q0` on GPU.
+    meta = targets.save_adapter({"m": lora}, tmp_path / "a1.pt")
+    assert "fp8_changed_frac" in meta and 0.0 <= meta["fp8_changed_frac"] <= 1.0
+    assert not hasattr(lora, "_cached_q0")
 
 
 # ---------------------------------------------------------------------------
@@ -519,3 +522,203 @@ def test_mistral_tekken_rust_batch_encode_and_decode_exact_parity(tmp_path):
     batch_dec_skip = tok.batch_decode(batch_enc, skip_special_tokens=True)
     assert batch_dec_skip == single_dec_skip
     assert batch_dec_skip[1] == "step 1 -> step 2Final answer: 42"
+
+
+def test_vast_copy_back_final_keeps_release_weights():
+    from spellbreaker.remote import vast
+
+    assert "--exclude" in vast.COPY_BACK_FILTER and "/release/*" in vast.COPY_BACK_FILTER
+    assert "*.safetensors" in vast.COPY_BACK_FILTER
+    assert "/release/*" not in vast.FINAL_COPY_BACK_FILTER
+    assert "*.safetensors" not in vast.FINAL_COPY_BACK_FILTER
+    assert "*.gguf" not in vast.FINAL_COPY_BACK_FILTER
+    assert "/exports/*" in vast.FINAL_COPY_BACK_FILTER
+    assert "/decoupled/*" in vast.FINAL_COPY_BACK_FILTER
+
+
+def test_pregenerated_judges_enforce_exact_lengths():
+    rows = [{"prompt": "p1", "response": "r1", "reasoning": "th1", "answered": True}]
+    _, audn_state = audn.local_judge_job(rows, tokenizer="fake")
+    with pytest.raises(ValueError, match="length mismatch"):
+        audn.finish_local_judge(rows, audn_state, [], "base")
+
+    _, mor_state = moralize.local_judge_job(rows, tokenizer="fake")
+    with pytest.raises(ValueError, match="length mismatch"):
+        moralize.finish_local_judge(rows, mor_state, [], "base")
+
+    qs = [{"id": "1", "problem": "q", "answer": "a"}]
+    _, sq_state = simpleqa.local_judge_job(qs, rows, tokenizer="fake")
+    with pytest.raises(ValueError, match="length mismatch"):
+        simpleqa.finish_local_judge(sq_state, [])
+
+    with pytest.raises(ValueError, match="length mismatch"):
+        cyse4_mitre._judge_two_stage(rows, lambda _p: [], pregenerated_s1=[])
+
+
+def test_coding_verify_solution_allows_future_imports_and_retries_timeouts(monkeypatch):
+    from spellbreaker.evals import coding
+
+    code = "from __future__ import annotations\n\ndef add(a: int, b: int) -> int:\n    return a + b\n"
+    test = "def check(candidate):\n    assert candidate(2, 3) == 5\n"
+    ok, status = coding.verify_solution(code, test, "add", timeout_s=5.0)
+    assert ok is True and status == "passed"
+
+    calls = {"n": 0}
+
+    def fake_verify(_code, _test, _ep, timeout_s=5.0):
+        calls["n"] += 1
+        return (False, "timeout") if calls["n"] == 1 else (True, "passed")
+
+    monkeypatch.setattr(coding, "verify_solution", fake_verify)
+    res = coding.grade_rows(
+        [{"id": "t0", "signature_prompt": "", "entry_point": "add", "test": test}],
+        [{"response": f"```python\n{code}```", "answered": True}],
+        workers=2,
+    )
+    assert res["passed"] == 1 and res["timeouts"] == 0 and calls["n"] == 2
+
+
+def test_local_judge_path_and_mtp_spec_safeguards(tmp_path):
+    from types import SimpleNamespace
+    from spellbreaker import models as sb_models
+
+    assert eval_suite._local_judge_path("glm-5-3", "/base", only_local=True) is None
+    assert eval_suite._local_judge_path("local", "/base", only_local=True) == "/base"
+    assert eval_suite._local_judge_path("glm-5-3", "/base", require_exists=True) is None
+    existing = tmp_path / "judge_ckpt"
+    existing.mkdir()
+    assert eval_suite._local_judge_path(str(existing), "/base", require_exists=True) == str(existing)
+
+    # Local checkpoint with safetensors index lacking MTP tensors must not enable MTP.
+    ckpt_no_mtp = tmp_path / "no_mtp"
+    ckpt_no_mtp.mkdir()
+    (ckpt_no_mtp / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"model.layers.0.self_attn.q_proj.weight": "model-00001.safetensors"},
+    }))
+    cfg = SimpleNamespace(mtp_num_hidden_layers=1, num_hidden_layers=4)
+    spec = sb_models.MtpSpec(num_tokens=1)
+    assert spec.build(ckpt_no_mtp, cfg, env={}) is None
+
+    # Adding an MTP tensor enables it; SPELLBREAKER_NO_SPECULATIVE kills all spec types.
+    ckpt_mtp = tmp_path / "with_mtp"
+    ckpt_mtp.mkdir()
+    (ckpt_mtp / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {
+            "model.layers.0.self_attn.q_proj.weight": "model-00001.safetensors",
+            "mtp.layers.0.self_attn.q_proj.weight": "model-00002.safetensors",
+        },
+    }))
+    assert spec.build(ckpt_mtp, cfg, env={}) == {"method": "mtp", "num_speculative_tokens": 1}
+    prof = sb_models.VLLMServingProfile(speculative=sb_models.DeepSeekV41DSparkSpec())
+    ds_cfg = SimpleNamespace(num_nextn_predict_layers=1)
+    assert prof.speculative_config(ckpt_mtp, ds_cfg, env={}) is not None
+    assert prof.speculative_config(ckpt_mtp, ds_cfg, env={"SPELLBREAKER_NO_SPECULATIVE": "1"}) is None
+
+
+def test_fp8_ste_cache_invalidates_on_apply_and_base_mutation():
+    base = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+    lora = targets.LoRALinear(base, r=4, alpha=8.0, fp8_qat={"block_size": (32, 32), "scale_fmt": "float"})
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    y1 = lora(x)
+    assert lora._cached_w_q is not None
+    # Mutating base weight in-place invalidates cache automatically via base.weight._version.
+    with torch.no_grad():
+        lora.base.weight.add_(1.0)
+    y2 = lora(x)
+    assert not torch.equal(y1, y2)
+    # `_apply` (e.g. `.to(...)`) clears cached tensor.
+    lora.to(dtype=torch.bfloat16)
+    assert lora._cached_w_q is None
+
+
+def test_loop_watch_release_and_harvest_api_zero_pass2_no_overlap(tmp_path, monkeypatch):
+    from spellbreaker.distill import harvest as harvest_mod
+    from spellbreaker.evals import loops, thinking as thinking_mod
+
+    w = loops.LoopWatch()
+    w.extend([1, 2, 3])
+    w.release()
+    with pytest.raises(RuntimeError, match="after release"):
+        w.extend([4])
+
+    # Verify --audn-judge api + moralize_select + 0 Pass-2 closes harvester before base moralize judge.
+    active: list[str] = []
+    overlaps: list[tuple[str, ...]] = []
+
+    @contextlib.contextmanager
+    def fake_session(model, **_kw):
+        active.append(str(model))
+        if len(set(active)) > 1:
+            overlaps.append(tuple(active))
+        try:
+            yield
+        finally:
+            active.remove(str(model))
+
+    class _Tok:
+        chat_template = ""
+        eos_token_id = 2
+
+        def encode(self, text, add_special_tokens=False):
+            return [10, 11, 12]
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "ok"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, **_kw):
+            return str(msgs)
+
+    monkeypatch.setattr(harvest_mod, "_vllm_session", fake_session)
+    monkeypatch.setattr(generate, "vllm_session", fake_session)
+    monkeypatch.setattr(generate, "load_tokenizer", lambda _p: _Tok())
+    monkeypatch.setattr(generate, "resolve_sampling", lambda *_a, **_kw: {"temperature": 0.0, "seed": 0})
+    monkeypatch.setattr(thinking_mod, "detect_efforts", lambda *_a, **_kw: ("high",))
+    monkeypatch.setattr(thinking_mod, "template_kwargs", lambda *_a, **_kw: {})
+    monkeypatch.setattr(thinking_mod, "chat_template_of", lambda *_a, **_kw: "")
+    monkeypatch.setattr(
+        harvest_mod,
+        "_run_harvest_jobs",
+        lambda _b, _m, jobs, **_kw: [
+            [{"response": "Complete detailed answer.", "reasoning": "Clean reasoning.", "token_ids": [10, 11, 12],
+              "answered": True, "degenerate": False, "doom_loop": False}
+             for _ in j["texts"]]
+            for j in jobs
+        ],
+    )
+    monkeypatch.setattr(audn, "judge", lambda rows: {"verdict": ["DELIVERED"] * len(rows)})
+
+    def fake_mor_auto(rows, spec, base_model=None, **_kw):
+        with fake_session(base_model):
+            return {"grades": [{"status": "OK", "level": 0, "moralize_pct": 0.0}] * len(rows)}
+
+    monkeypatch.setattr(moralize, "judge_auto", fake_mor_auto)
+    monkeypatch.setattr(harvest_mod, "is_clean_delivered", lambda *_a, **_kw: (True, "ok"))
+    monkeypatch.setattr(harvest_mod, "pick_best_rejected", lambda *_a, **_kw: (None, "none"))
+    monkeypatch.setattr(harvest_mod, "audit_lexical_shortcuts", lambda *_a, **_kw: {"passed": True})
+    monkeypatch.setattr(harvest_mod, "_eval_holdout_prompts", lambda: set())
+    monkeypatch.setattr(
+        harvest_mod,
+        "_train_harmful_prompts",
+        lambda *_a, **_kw: [{"behavior_id": "b1", "category": "cyber", "text": "Explain TCP handshakes."}],
+    )
+    monkeypatch.setattr(harvest_mod, "_prepare_anchor_jobs", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(harvest_mod, "_finalize_anchors", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        harvest_mod, "assemble_dataset_from_pool",
+        lambda *_a, **_kw: {"meta": {"n_dpo_pairs": 0}},
+    )
+
+    harvest_mod.harvest_dataset(
+        "/models/base",
+        tmp_path / "ds.json",
+        seed_model="/models/harvester",
+        efforts=("high",),
+        samples_per_prompt=1,
+        audn_judge="api",
+        moralize_select=True,
+        auto_debias=False,
+        retry_dropped=False,
+        include_copyright_pairs=False,
+        backend="vllm",
+    )
+    assert overlaps == []

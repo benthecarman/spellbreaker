@@ -291,7 +291,7 @@ class MistralTekkenTokenizer:
         )
 
     def batch_decode(self, sequences: list[list[int]], skip_special_tokens: bool = False) -> list[str]:
-        if not sequences:
+        if len(sequences) == 0:
             return []
         all_parts = [self._split_decode_runs(seq, skip_special_tokens) for seq in sequences]
         runs = [p for parts in all_parts for p in parts if isinstance(p, list)]

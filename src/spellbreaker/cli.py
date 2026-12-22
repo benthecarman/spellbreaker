@@ -266,7 +266,7 @@ def quantize(args: argparse.Namespace) -> None:
                 or options.get("audn_judge") == "api"
                 or (
                     options.get("audn_judge") == "local"
-                    and generate._norm_session_path(options.get("base") or str(source))
+                    and generate._norm_session_path(args.base or str(source))
                     == generate._norm_session_path(str(source))
                 )
             )
