@@ -45,6 +45,7 @@ import argparse
 import functools
 import json
 import os
+import platform
 import shlex
 from pathlib import Path
 
@@ -468,6 +469,16 @@ def cmd_config(args: argparse.Namespace) -> None:
     raise SystemExit(f"Unknown config action: {action!r}")
 
 
+def persist_kernel_cache() -> None:
+    """Keep compiled Triton kernels beside vLLM's own cache unless TRITON_CACHE_DIR is set.
+
+    Local containers mount vLLM's cache from the host but not ~/.triton, so each new one
+    recompiled every kernel. Per CPU type, as the cache holds host code too."""
+    vllm_root = os.environ.get("VLLM_CACHE_ROOT") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "vllm")
+    os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(vllm_root, f"triton-{platform.machine()}"))
+
+
 def main() -> None:
     from .distill import run as distill_run
 
@@ -589,6 +600,7 @@ def main() -> None:
     cfg_path.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml")
 
     args = parser.parse_args()
+    persist_kernel_cache()
     cfg_path = getattr(args, "config", None) or getattr(args, "root_config", None)
     if cfg_path is not None:
         config.configure(cfg_path)

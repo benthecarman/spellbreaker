@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import os
 import pickle
 import random
 import sys
@@ -745,3 +746,17 @@ def test_bfcl_mt_retries_rows_whose_requests_failed(tmp_path, monkeypatch):
     summary = run()
     assert ran == ["failed", "stops"]
     assert (summary["passed"], summary["runtime_errors"]) == (3, 0)
+
+
+def test_cli_keeps_triton_kernels_beside_the_vllm_cache(tmp_path, monkeypatch):
+    import platform
+
+    from spellbreaker import cli
+
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/already/set")  # as Modal does
+    cli.persist_kernel_cache()
+    assert os.environ["TRITON_CACHE_DIR"] == "/already/set"
+    monkeypatch.delenv("TRITON_CACHE_DIR")
+    cli.persist_kernel_cache()
+    assert os.environ["TRITON_CACHE_DIR"] == str(tmp_path / f"triton-{platform.machine()}")
