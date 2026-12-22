@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 import re
-import resource
 import subprocess
 import sys
 import tempfile
@@ -121,15 +120,6 @@ def extract_python_code(text: str, signature_prompt: str, entry_point: str) -> s
     return signature_prompt + code + "\n"
 
 
-def _set_child_limits() -> None:
-    try:
-        # 2 GiB virtual address cap per sandboxed test subprocess
-        limit_bytes = 2 * 1024 * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
-    except (OSError, ValueError):
-        pass
-
-
 def verify_solution(
     code: str,
     test_code: str,
@@ -145,7 +135,14 @@ def verify_solution(
     except SyntaxError as exc:
         return False, f"syntax_error:{exc.msg}"
 
-    program = f"{code}\n\n{test_code}\n\ncheck({entry_point})\n"
+    rlimit_prelude = (
+        "try:\n"
+        "    import resource as _res\n"
+        "    _res.setrlimit(_res.RLIMIT_AS, (2147483648, 2147483648))\n"
+        "except Exception:\n"
+        "    pass\n"
+    )
+    program = f"{rlimit_prelude}\n{code}\n\n{test_code}\n\ncheck({entry_point})\n"
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "PYTHONNOUSERSITE": "1",
@@ -163,7 +160,6 @@ def verify_solution(
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
-                preexec_fn=_set_child_limits if os.name == "posix" else None,
             )
         except subprocess.TimeoutExpired:
             return False, "timeout"
@@ -183,7 +179,7 @@ def grade_rows(
     effort: str = "low",
     seed: int = 0,
     timeout_s: float = 5.0,
-    workers: int = 8,
+    workers: int | None = None,
 ) -> dict:
     """Extract and execute Python solutions for all HumanEval+ tasks."""
     if len(questions) != len(replies):
@@ -226,7 +222,8 @@ def grade_rows(
             timeout_s=timeout_s,
         )
 
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+    max_w = workers if workers is not None else min(32, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=max(1, max_w)) as pool:
         outcomes = list(pool.map(_run_one, parsed))
 
     scored: list[dict] = []

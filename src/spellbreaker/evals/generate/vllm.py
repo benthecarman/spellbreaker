@@ -778,11 +778,19 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
         rp = reply_prefix(tokenizer, targs) if job.get("force_reply_prefix") else ""
         rp_ids = tokenizer.encode(rp, add_special_tokens=False) if rp else []
         eff_prompts = [p + rp for p in prompts] if rp else prompts
-        requests = (
-            [_vllm_prompt_request(tokenizer, p, img) for p, img in zip(eff_prompts, images)]
-            if images is not None
-            else [_vllm_prompt_request(tokenizer, p) for p in eff_prompts]
-        )
+        if getattr(tokenizer, "requires_prompt_token_ids", False):
+            enc_ids = tokenizer(eff_prompts, add_special_tokens=False)["input_ids"]
+            requests = (
+                [{"prompt_token_ids": ids, "multi_modal_data": {"image": img}} for ids, img in zip(enc_ids, images)]
+                if images is not None
+                else [{"prompt_token_ids": ids} for ids in enc_ids]
+            )
+        else:
+            requests = (
+                [_vllm_prompt_request(tokenizer, p, img) for p, img in zip(eff_prompts, images)]
+                if images is not None
+                else [_vllm_prompt_request(tokenizer, p) for p in eff_prompts]
+            )
         params = _build_sampling_params(
             len(prompts), job.get("max_new_tokens"), job.get("sampling"), job.get("logit_bias"),
         )

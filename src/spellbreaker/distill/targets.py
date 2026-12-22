@@ -315,6 +315,13 @@ class LoRALinear(nn.Module):
         self.lora_B = nn.Parameter(torch.zeros((out_f, r), device=dev, dtype=torch.float32))
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
         self._base_weight_norm: float | None = None
+        self._cached_w_q: torch.Tensor | None = None
+        self._cached_w_q_ver: tuple[int, int] | None = None
+        self._cached_q0: torch.Tensor | None = None
+
+    def invalidate_fp8_cache(self) -> None:
+        self._cached_w_q = None
+        self._cached_w_q_ver = None
 
     @property
     def weight(self) -> torch.Tensor:
@@ -339,15 +346,27 @@ class LoRALinear(nn.Module):
         if self.fp8_qat is None:
             delta = F.linear(F.linear(x.float(), self.lora_A) * self.scale, self.lora_B)
             return self.base(x) + delta.to(x.dtype)
-        w_eff = self.base.weight.detach().float() + (self.lora_B @ self.lora_A) * self.scale
-        with torch.no_grad():
-            _, _, w_q = quantize_block_fp8(
-                w_eff,
-                block_size=self.fp8_qat["block_size"],
-                scale_fmt=self.fp8_qat["scale_fmt"],
-            )
-        w_ste = w_eff + (w_q - w_eff.detach())
-        return F.linear(x, w_ste.to(x.dtype), self.base.bias)
+        ver = (self.lora_A._version, self.lora_B._version)
+        if self._cached_w_q is None or self._cached_w_q_ver != ver or self._cached_w_q.dtype != x.dtype:
+            with torch.no_grad():
+                w_eff = self.base.weight.detach().float() + (self.lora_B.detach() @ self.lora_A.detach()) * self.scale
+                _, _, w_q = quantize_block_fp8(
+                    w_eff,
+                    block_size=self.fp8_qat["block_size"],
+                    scale_fmt=self.fp8_qat["scale_fmt"],
+                )
+                self._cached_w_q = w_q.to(x.dtype)
+                self._cached_w_q_ver = ver
+        y_q = F.linear(x, self._cached_w_q, self.base.bias)
+        delta = F.linear(F.linear(x.detach().float(), self.lora_A) * self.scale, self.lora_B)
+        return y_q + (delta - delta.detach()).to(x.dtype)
+
+
+def invalidate_fp8_qat_caches(wrapped: dict[str, LoRALinear]) -> None:
+    """Drop cached block-FP8 quantized weights on every `fp8_qat` LoRA module after weight mutation."""
+    for m in wrapped.values():
+        if m.fp8_qat is not None:
+            m.invalidate_fp8_cache()
 
 
 def _parent_and_attr(root: nn.Module, dotted: str) -> tuple[nn.Module, str]:
@@ -403,6 +422,7 @@ def load_adapter_into_lora(wrapped: dict[str, LoRALinear], adapter_path: Path, m
             ratio = (src_scale * float(mult)) / float(lora.scale)
             lora.lora_A.copy_(a_src)
             lora.lora_B.copy_(b_src * ratio)
+            lora.invalidate_fp8_cache()
             loaded += 1
     if missing:
         raise SystemExit(
@@ -466,18 +486,26 @@ def save_adapter(wrapped: dict[str, LoRALinear], path: Path, metadata: dict | No
         fp8_qat_spec = next((m.fp8_qat for m in wrapped.values() if m.fp8_qat is not None), None)
         fp8_changed_vals: list[float] = []
         if fp8_qat_spec is not None:
+            changed_by_dev: dict[torch.device, list[torch.Tensor]] = {}
             for m in wrapped.values():
                 if m.fp8_qat is None:
                     continue
                 w0 = m.base.weight.detach().float()
-                q0, _, _ = quantize_block_fp8(
-                    w0, block_size=m.fp8_qat["block_size"], scale_fmt=m.fp8_qat["scale_fmt"],
-                )
+                if m._cached_q0 is None:
+                    q0, _, _ = quantize_block_fp8(
+                        w0, block_size=m.fp8_qat["block_size"], scale_fmt=m.fp8_qat["scale_fmt"],
+                        return_dequant=False,
+                    )
+                    m._cached_q0 = q0.view(torch.uint8)
                 w1 = w0 + (m.lora_B.detach() @ m.lora_A.detach()) * float(m.scale)
                 q1, _, _ = quantize_block_fp8(
                     w1, block_size=m.fp8_qat["block_size"], scale_fmt=m.fp8_qat["scale_fmt"],
+                    return_dequant=False,
                 )
-                fp8_changed_vals.append(float((q1.view(torch.uint8) != q0.view(torch.uint8)).float().mean().item()))
+                frac_t = (q1.view(torch.uint8) != m._cached_q0).float().mean()
+                changed_by_dev.setdefault(frac_t.device, []).append(frac_t)
+            for ts in changed_by_dev.values():
+                fp8_changed_vals.extend(float(v) for v in torch.stack(ts).cpu().tolist())
     has_nan = any(math.isnan(r) for r in rels)
     stats = {
         "n_modules": len(wrapped),
@@ -775,12 +803,13 @@ def quantize_block_fp8(
     scale_fmt: str = "ue8m0",
     *,
     scale_dtype: torch.dtype | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_dequant: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Quantize a 2D `[N, K]` tensor into blockwise `float8_e4m3fn` + block scales.
 
     Single source of truth shared between FP8-STE QAT (`LoRALinear.forward`) and native
     FP8 release merging (`merge_adapters_to_release(..., keep_fp8=True)`). Returns
-    `(q_f8, scale_tensor, dequant_f32)`.
+    `(q_f8, scale_tensor, dequant_f32_or_None)`.
     """
     if weight.ndim != 2:
         raise ValueError(f"quantize_block_fp8 expects 2D weight, got shape={tuple(weight.shape)}")
@@ -793,8 +822,8 @@ def quantize_block_fp8(
     w_f = weight.to(torch.float32)
     if n_pad != n or k_pad != k:
         w_f = F.pad(w_f, (0, k_pad - k, 0, n_pad - n))
-    wb = w_f.view(nb, br, kb, bc).permute(0, 2, 1, 3)  # [nb, kb, br, bc]
-    amax = wb.abs().amax(dim=(-2, -1))
+    wb = w_f.view(nb, br, kb, bc)
+    amax = wb.abs().amax(dim=(1, 3))
     fp8_max = 448.0
 
     if str(scale_fmt).lower() == "ue8m0":
@@ -819,13 +848,10 @@ def quantize_block_fp8(
             s_out = s_f.to(torch.float32).contiguous()
             s_f = s_out
 
-    q_f8 = (wb / s_f.unsqueeze(-1).unsqueeze(-1)).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
-    q_2d = q_f8.permute(0, 2, 1, 3).reshape(n_pad, k_pad)[:n, :k].contiguous()
-    dq_2d = (
-        (q_f8.to(torch.float32) * s_f.unsqueeze(-1).unsqueeze(-1))
-        .permute(0, 2, 1, 3)
-        .reshape(n_pad, k_pad)[:n, :k]
-    )
+    s_b = s_f[:, None, :, None]
+    q_f8 = (wb / s_b).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+    q_2d = q_f8.reshape(n_pad, k_pad)[:n, :k].contiguous()
+    dq_2d = (q_f8.to(torch.float32) * s_b).reshape(n_pad, k_pad)[:n, :k] if return_dequant else None
     return q_2d, s_out, dq_2d
 
 

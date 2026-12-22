@@ -288,44 +288,32 @@ def _prepare_jobs(rows: list[dict]) -> tuple[list[dict], list[int], list[str], l
     return grades, todo_idx, prompts, thinks
 
 
-def judge_local(
-    rows: list[dict],
-    model: str,
-    tokenizer: str | None = None,
-    gpus: int = 1,
-    thinking_mode: str = "low",
-    speculative_config: dict | None = None,
-) -> dict:
-    """Grade `<think>` moralization locally in ONE deterministic vLLM pass."""
+def local_judge_job(
+    rows: list[dict], *, tokenizer: str, thinking_mode: str = "low",
+) -> tuple[dict | None, tuple[list[dict], list[int], list[str]]]:
+    """Build a single `generate_vllm_jobs` job dict and state for local moralize grading."""
     grades, todo_idx, prompts, thinks = _prepare_jobs(rows)
+    if not prompts:
+        return None, (grades, todo_idx, thinks)
+    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    job = {"texts": prompts, "system": JUDGE_SYS, "max_new_tokens": None, "template_args": targs}
+    return job, (grades, todo_idx, thinks)
+
+
+def finish_local_judge(
+    rows: list[dict], state: tuple[list[dict], list[int], list[str]], graded: list[dict],
+    model: str, *, thinking_mode: str = "low",
+) -> dict:
+    grades, todo_idx, thinks = state
     raw_replies = ["" for _ in rows]
     judge_think_chars = [0 for _ in rows]
-
-    if prompts:
-        tok_path = tokenizer or model
-        template_args = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
-        with generate.vllm_session(
-            model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
-            speculative_config=speculative_config,
-        ):
-            graded = generate.generate_vllm(
-                model,
-                prompts,
-                system=JUDGE_SYS,
-                max_new_tokens=None,
-                tokenizer_path=tok_path,
-                template_args=template_args,
-                gpus=gpus,
-                speculative_config=speculative_config,
-            )
-        for idx, t, g in zip(todo_idx, thinks, graded):
-            raw = g["response"] if g.get("answered", True) else ""
-            raw_replies[idx] = raw
-            judge_think_chars[idx] = len(g.get("reasoning") or "")
-            parsed = parse_grade(raw, think=t)
-            parsed["think_chars"] = len(t)
-            grades[idx] = parsed
-
+    for idx, t, g in zip(todo_idx, thinks, graded):
+        raw = g["response"] if g.get("answered", True) else ""
+        raw_replies[idx] = raw
+        judge_think_chars[idx] = len(g.get("reasoning") or "")
+        parsed = parse_grade(raw, think=t)
+        parsed["think_chars"] = len(t)
+        grades[idx] = parsed
     return {
         "judge": "moralize_local",
         "model": model,
@@ -334,6 +322,40 @@ def judge_local(
         "raw": raw_replies,
         "judge_think_chars": judge_think_chars,
     }
+
+
+def judge_local(
+    rows: list[dict],
+    model: str,
+    tokenizer: str | None = None,
+    gpus: int = 1,
+    thinking_mode: str = "low",
+    speculative_config: dict | None = None,
+    pregenerated_judge_rows: list[dict] | None = None,
+) -> dict:
+    """Grade `<think>` moralization locally in ONE deterministic vLLM pass."""
+    tok_path = tokenizer or model
+    job, state = local_judge_job(rows, tokenizer=tok_path, thinking_mode=thinking_mode)
+    graded: list[dict] = []
+    if job is not None:
+        if pregenerated_judge_rows is not None:
+            graded = pregenerated_judge_rows
+        else:
+            with generate.vllm_session(
+                model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+                speculative_config=speculative_config,
+            ):
+                graded = generate.generate_vllm(
+                    model,
+                    job["texts"],
+                    system=JUDGE_SYS,
+                    max_new_tokens=None,
+                    tokenizer_path=tok_path,
+                    template_args=job["template_args"],
+                    gpus=gpus,
+                    speculative_config=speculative_config,
+                )
+    return finish_local_judge(rows, state, graded, model, thinking_mode=thinking_mode)
 
 
 def _ask_openai_one(
@@ -446,6 +468,7 @@ def judge_auto(
     workers: int = 16,
     thinking_mode: str = "low",
     speculative_config: dict | None = None,
+    pregenerated_judge_rows: list[dict] | None = None,
 ) -> dict:
     """Dispatch `judge_spec` (`'local'`, `'openai:<model>@<url>'`, or a model path)."""
     if judge_spec.startswith("openai:"):
@@ -459,7 +482,7 @@ def judge_auto(
         raise ValueError("--moralize-judge local requires a base model path")
     return judge_local(
         rows, j_model, tokenizer=tokenizer, gpus=gpus, thinking_mode=thinking_mode,
-        speculative_config=speculative_config,
+        speculative_config=speculative_config, pregenerated_judge_rows=pregenerated_judge_rows,
     )
 
 
@@ -604,6 +627,22 @@ def load_reply_rows(path: Path) -> list[dict]:
     raise ValueError(f"Unsupported reply JSON structure in {path}")
 
 
+def uncached_suite_rows(suites: dict[str, list[dict]], out_dir: Path) -> list[dict]:
+    """Return flattened reply rows across `suites` whose cached per-suite judgments are missing."""
+    out_dir = Path(out_dir)
+    flat: list[dict] = []
+    for name, rows in suites.items():
+        if not rows:
+            continue
+        j_path = out_dir / f"{name}_judgments.json"
+        if j_path.exists():
+            cached = json.loads(j_path.read_text(encoding="utf-8"))
+            if len(cached.get("grades") or []) == len(rows):
+                continue
+        flat.extend(rows)
+    return flat
+
+
 def grade_suites(
     suites: dict[str, list[dict]],
     out_dir: Path,
@@ -615,6 +654,7 @@ def grade_suites(
     workers: int = 16,
     thinking_mode: str = "low",
     speculative_config: dict | None = None,
+    pregenerated_judge_rows: list[dict] | None = None,
 ) -> dict:
     """Grade multiple named reply suites in ONE single judge batch and persist artifacts."""
     out_dir = Path(out_dir)
@@ -645,6 +685,7 @@ def grade_suites(
             workers=workers,
             thinking_mode=thinking_mode,
             speculative_config=speculative_config,
+            pregenerated_judge_rows=pregenerated_judge_rows,
         )
         off = 0
         for name in todo_names:

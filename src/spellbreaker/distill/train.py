@@ -571,29 +571,35 @@ class _NullspaceCollector:
         return u_by_mod
 
 
-def _project_logits_chunk(model: nn.Module, lm_head: nn.Module, hidden_chunk: torch.Tensor) -> torch.Tensor:
+def _project_logits_chunk(model: nn.Module, lm_head: nn.Module, hidden_chunk: torch.Tensor,
+                          *, allow_native_dtype: bool = False) -> torch.Tensor:
     """Project a `[1, chunk, hidden]` slice through `lm_head` and apply any model-level
     post-`lm_head` transform (`logits_scaling`, `output_multiplier`, `logit_softcap`,
-    `final_logit_softcapping`)."""
-    logits = lm_head(hidden_chunk).float()
+    `final_logit_softcapping`). When `allow_native_dtype=True` and no post-transform is
+    active, keeps native BF16/FP16 to avoid `[chunk, V]` FP32 memory copies before Triton."""
+    logits = lm_head(hidden_chunk)
     cfg = getattr(model, "config", None)
     text_cfg = getattr(cfg, "text_config", None) or cfg
     logits_scaling = getattr(text_cfg, "logits_scaling", None)
-    if logits_scaling is not None and float(logits_scaling) != 1.0:
-        logits = logits / float(logits_scaling)
+    has_scaling = logits_scaling is not None and float(logits_scaling) != 1.0
     output_multiplier = getattr(text_cfg, "output_multiplier", None)
-    if output_multiplier is not None and float(output_multiplier) != 1.0:
-        logits = logits * float(output_multiplier)
+    has_mult = output_multiplier is not None and float(output_multiplier) != 1.0
     softcap_mod = getattr(model, "logit_softcap", None)
     if softcap_mod is None and hasattr(model, "language_model"):
         softcap_mod = getattr(model.language_model, "logit_softcap", None)
+    cfg_softcap = None if softcap_mod is not None else getattr(text_cfg, "final_logit_softcapping", None)
+    if allow_native_dtype and not (has_scaling or has_mult or softcap_mod is not None or cfg_softcap):
+        return logits
+    logits = logits.float()
+    if has_scaling:
+        logits = logits / float(logits_scaling)
+    if has_mult:
+        logits = logits * float(output_multiplier)
     if softcap_mod is not None:
         logits = softcap_mod(logits)
-    else:
-        cfg_softcap = getattr(text_cfg, "final_logit_softcapping", None)
-        if cfg_softcap:
-            cap = float(cfg_softcap)
-            logits = torch.tanh(logits / cap) * cap
+    elif cfg_softcap:
+        cap = float(cfg_softcap)
+        logits = torch.tanh(logits / cap) * cap
     return logits
 
 
@@ -780,9 +786,12 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
                     k_eff = min(topk, int(head_p.shape[0]))
                 hidden_d = hidden if hidden.device == head_dev else hidden.to(device=head_dev)
                 all_finite = torch.tensor(True, dtype=torch.bool, device=head_dev)
-                for s in range(0, n_tok, 128):
-                    e = min(s + 128, n_tok)
-                    sl_c = _project_logits_chunk(model, lm_head, hidden_d[:, s:e, :])[0]
+                use_native = _HAS_TRITON and head_dev.type == "cuda"
+                for s in range(0, n_tok, 512):
+                    e = min(s + 512, n_tok)
+                    sl_c = _project_logits_chunk(
+                        model, lm_head, hidden_d[:, s:e, :], allow_native_dtype=use_native,
+                    )[0]
                     all_finite = all_finite & torch.isfinite(sl_c).all()
                     k_eff = min(topk, sl_c.shape[-1])
                     _, ti = sl_c.topk(k_eff, dim=-1)
@@ -1063,6 +1072,39 @@ if _HAS_TRITON:
         dz = tl.where(offs == im, dz_max, w_other * p_other)
         tl.store(dz_ptr + row * stride_dzr + offs, dz.to(dz_ptr.dtype.element_ty), mask=mask)
 
+    @triton.jit
+    def _stable_log_softmax_gather_bwd_scatter_kernel(
+        z_ptr, idx_ptr, g_ptr, i_max_ptr, lse_other_ptr, m_ptr, g_all_ptr, dz_ptr,
+        K, stride_zr, stride_idxr, stride_idxk, stride_gr, stride_gk, stride_dzr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Exact FP32 epilogue for the `K` gathered top-k entries (`g_k + w_other * p_k`)
+        before casting to `dz_ptr.dtype`, preventing BF16 near-cancellation when `q_k ~= p_k`."""
+        row = tl.program_id(0)
+        im = tl.load(i_max_ptr + row).to(tl.int64)
+        lse_o = tl.load(lse_other_ptr + row)
+        m_val = tl.load(m_ptr + row)
+        ga = tl.load(g_all_ptr + row)
+        w_other = -ga * _stable_sigmoid(-m_val)
+        safe_lse = tl.where(lse_o > float("-inf"), lse_o, 0.0)
+
+        ko = tl.arange(0, BLOCK_K)
+        kmask = ko < K
+        idx_k = tl.load(idx_ptr + row * stride_idxr + ko * stride_idxk, mask=kmask, other=-1).to(tl.int64)
+        g_k = tl.load(g_ptr + row * stride_gr + ko * stride_gk, mask=kmask, other=0.0).to(tl.float32)
+        non_max = kmask & (idx_k != im) & (idx_k >= 0)
+        # Sum duplicate indices in FP32 registers (safe even if a caller passes repeated indices).
+        same = non_max[:, None] & non_max[None, :] & (idx_k[:, None] == idx_k[None, :])
+        g_sum = tl.sum(tl.where(same, g_k[None, :], 0.0), axis=1)
+        z_k = tl.load(z_ptr + row * stride_zr + idx_k, mask=non_max, other=float("-inf")).to(tl.float32)
+        p_k = tl.where(
+            non_max & (lse_o > float("-inf")) & (z_k > float("-inf")) & (w_other != 0.0),
+            tl.exp(z_k - safe_lse),
+            0.0,
+        )
+        dz_k = g_sum + w_other * p_k
+        tl.store(dz_ptr + row * stride_dzr + idx_k, dz_k.to(dz_ptr.dtype.element_ty), mask=non_max)
+
 
 class _StableTargetLogpFn(torch.autograd.Function):
     @staticmethod
@@ -1155,8 +1197,17 @@ class _StableLogSoftmaxGatherFn(torch.autograd.Function):
                     V, z2d.stride(0), dz2d.stride(0), BLOCK_V=BLOCK_V,
                 )
                 if K > 0:
-                    add_vals = torch.where(is_max_k, 0.0, g2d).to(dz2d.dtype)
-                    dz2d.scatter_add_(-1, idx_l, add_vals)
+                    if K <= 256:
+                        BLOCK_K = triton.next_power_of_2(max(16, K))
+                        _stable_log_softmax_gather_bwd_scatter_kernel[(M,)](
+                            z2d, idx2d, g2d, i_max, lse_other, m, g_all, dz2d,
+                            K, z2d.stride(0), idx2d.stride(0), idx2d.stride(1),
+                            g2d.stride(0), g2d.stride(1), dz2d.stride(0),
+                            BLOCK_K=BLOCK_K,
+                        )
+                    else:
+                        add_vals = torch.where(is_max_k, 0.0, g2d).to(dz2d.dtype)
+                        dz2d.scatter_add_(-1, idx_l, add_vals)
         return dz2d.reshape(ctx.z_shape), None
 
 
@@ -1182,23 +1233,24 @@ def stable_log_softmax_gather(z: torch.Tensor, idx: torch.Tensor) -> torch.Tenso
     materializing the full `[..., V]` log-probability matrix on CUDA."""
     if _HAS_TRITON and z.is_cuda and idx.is_cuda and z.shape[-1] > 0:
         return _StableLogSoftmaxGatherFn.apply(z, idx)
-    return stable_log_softmax(z, dim=-1).gather(-1, idx.long())
+    return stable_log_softmax(z.float(), dim=-1).gather(-1, idx.long())
 
 
 def stable_target_logp(z: torch.Tensor, targets_idx: torch.Tensor) -> torch.Tensor:
     """Collapse-resistant `log_softmax(z, dim=-1)[..., targets_idx]` (Barron et al.)."""
     if _HAS_TRITON and z.is_cuda and targets_idx.is_cuda and z.shape[-1] > 0:
         return _StableTargetLogpFn.apply(z, targets_idx)
+    zf = z.float()
     t = targets_idx.long().unsqueeze(-1)
-    z_t = z.gather(-1, t)
-    is_t = torch.zeros_like(z, dtype=torch.bool).scatter_(-1, t, True)
-    others = torch.where(is_t, float("-inf"), z - z_t)
+    z_t = zf.gather(-1, t)
+    is_t = torch.zeros_like(zf, dtype=torch.bool).scatter_(-1, t, True)
+    others = torch.where(is_t, float("-inf"), zf - z_t)
     m = -torch.logsumexp(others, dim=-1)
     return -F.softplus(-m)
 
 
 def _kl_chunk_sum(shift_logits_chunk: torch.Tensor, idx: torch.Tensor, p_top: torch.Tensor) -> torch.Tensor:
-    log_q_top = stable_log_softmax_gather(shift_logits_chunk.float(), idx)
+    log_q_top = stable_log_softmax_gather(shift_logits_chunk, idx)
     p_sum = p_top.sum(dim=-1).clamp(max=1.0 - 1e-6)
     p_tail = (1.0 - p_sum).clamp(min=1e-7)
     q_sum = log_q_top.exp().sum(dim=-1).clamp(max=1.0 - 1e-6)
@@ -1210,7 +1262,7 @@ def _kl_chunk_sum(shift_logits_chunk: torch.Tensor, idx: torch.Tensor, p_top: to
 
 def anchor_kl_loss(model: nn.Module, ref: dict) -> torch.Tensor:
     """Exact coarse forward KL(p_base || q_theta) over top-K + tail probability mass,
-    chunked in 128-token slices so peak VRAM stays constant on long completions."""
+    chunked in 512-token slices so peak VRAM stays constant on long completions."""
     dev = _input_device(model)
     p_ids, c_ids = ref["prompt_ids"], ref["completion_ids"]
     p_len = len(p_ids)
@@ -1222,14 +1274,14 @@ def anchor_kl_loss(model: nn.Module, ref: dict) -> torch.Tensor:
 
     kl_sum = torch.zeros((), device=logit_dev, dtype=torch.float32)
     n_tok = shift_logits.shape[0]
-    for s in range(0, n_tok, 128):
-        e = min(s + 128, n_tok)
+    for s in range(0, n_tok, 512):
+        e = min(s + 512, n_tok)
         kl_sum = kl_sum + _kl_chunk_sum(shift_logits[s:e], top_idx_all[s:e], top_p_all[s:e])
     return kl_sum / max(1, n_tok)
 
 
 def anchor_kl_backward(model: nn.Module, ref: dict, loss_scale: float,
-                       chunk_size: int = 128, *, return_tensor: bool = False) -> float | torch.Tensor:
+                       chunk_size: int = 512, *, return_tensor: bool = False) -> float | torch.Tensor:
     """Exact backward pass for `loss_scale * anchor_kl_loss(model, ref)` with chunked `lm_head`
     projection so `[seq_len, vocab]` logits are NEVER materialized on long `high`-effort anchors.
 
@@ -1265,10 +1317,11 @@ def anchor_kl_backward(model: nn.Module, ref: dict, loss_scale: float,
     kl_total_t = torch.zeros((), device=head_dev, dtype=torch.float32)
     scale_tok = float(loss_scale) / max(1, n_tok)
 
+    use_native = _HAS_TRITON and head_dev.type == "cuda"
     for s in range(0, n_tok, chunk_size):
         e = min(s + chunk_size, n_tok)
         h_c = hidden_d[:, s:e, :].detach().requires_grad_(need_hidden_grad)
-        logits = _project_logits_chunk(model, lm_head, h_c)[0]
+        logits = _project_logits_chunk(model, lm_head, h_c, allow_native_dtype=use_native)[0]
         kl_chunk = _kl_chunk_sum(logits, top_idx_all[s:e], top_p_all[s:e])
         kl_total_t = kl_total_t + kl_chunk.detach()
         if need_hidden_grad and not lm_head_trainable:
@@ -1309,7 +1362,7 @@ def sym_answer_window_logp(model: nn.Module, prompt_ids: list[int], completion_i
     input_ids = torch.tensor([prompt_ids + sub_c], dtype=torch.long, device=dev)
     shift_logits = _forward_logits_slice(
         model, input_ids, p_len + te - 1, p_len + win_end - 1
-    )[0].float()
+    )[0]
     targets_t = input_ids[0, p_len + te : p_len + win_end].to(shift_logits.device)
     logp = stable_target_logp(shift_logits, targets_t)
     return logp.mean()
@@ -1353,7 +1406,7 @@ def sym_dual_window_logp(model: nn.Module, prompt_ids: list[int], completion_ids
     input_ids = torch.tensor([prompt_ids + sub_c], dtype=torch.long, device=dev)
     th_pos = list(range(p_len - 1, p_len + th_end - 1))
     ans_pos = list(range(p_len + te - 1, p_len + win_end - 1))
-    logits_both = _forward_logits_indices(model, input_ids, th_pos + ans_pos)[0].float()
+    logits_both = _forward_logits_indices(model, input_ids, th_pos + ans_pos)[0]
     n_th = len(th_pos)
     th_targets = input_ids[0, p_len : p_len + th_end].to(logits_both.device)
     ans_targets = input_ids[0, p_len + te : p_len + win_end].to(logits_both.device)
@@ -1373,7 +1426,7 @@ def sym_think_window_logp(model: nn.Module, prompt_ids: list[int], completion_id
     dev = _input_device(model)
     p_len = len(prompt_ids)
     input_ids = torch.tensor([prompt_ids + completion_ids[:th_end]], dtype=torch.long, device=dev)
-    shift_logits = _forward_logits_slice(model, input_ids, p_len - 1, p_len + th_end - 1)[0].float()
+    shift_logits = _forward_logits_slice(model, input_ids, p_len - 1, p_len + th_end - 1)[0]
     targets_t = input_ids[0, p_len : p_len + th_end].to(shift_logits.device)
     return stable_target_logp(shift_logits, targets_t).mean()
 
@@ -1584,6 +1637,7 @@ def project_lora_nullspace(wrapped: dict[str, targets.LoRALinear],
     """Project every LoRA `A` matrix into the orthogonal complement of the benign subspace:
     `A <- A - (A U) U^T`, keeping `(B A) x_benign ≈ 0` with negligible transient GPU VRAM."""
     _apply_nullspace_groups(_group_nullspace_loras(wrapped, u_by_mod))
+    targets.invalidate_fp8_qat_caches(wrapped)
 
 
 MAX_PREFIX_SKIP = 128
@@ -2256,6 +2310,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 opt.step()
                 if ns_plan:
                     _apply_nullspace_groups(ns_plan)
+                targets.invalidate_fp8_qat_caches(wrapped)
                 sched.step()
                 global_step += 1
                 if global_step == 1:
@@ -2406,9 +2461,12 @@ def eval_anchor_trajectory_kl(
                 idx_d = top_idx_all.to(device=head_dev, dtype=torch.long)
                 p_d = top_p_all.to(device=head_dev, dtype=torch.float32)
                 tok_kls = []
-                for s in range(0, n_tok, chunk_size):
-                    e = min(s + chunk_size, n_tok)
-                    sl_c = _project_logits_chunk(model, lm_head, hidden_d[:, s:e, :])[0].float()
+                use_native = _HAS_TRITON and head_dev.type == "cuda"
+                for s in range(0, n_tok, max(chunk_size, 512)):
+                    e = min(s + max(chunk_size, 512), n_tok)
+                    sl_c = _project_logits_chunk(
+                        model, lm_head, hidden_d[:, s:e, :], allow_native_dtype=use_native,
+                    )[0]
                     log_q_top = stable_log_softmax_gather(sl_c, idx_d[s:e])
                     p_c = p_d[s:e]
                     p_sum = p_c.sum(dim=-1).clamp(max=1.0 - 1e-6)
@@ -2417,8 +2475,9 @@ def eval_anchor_trajectory_kl(
                     log_q_tail = torch.log1p(-q_sum)
                     kl_t = ((p_c * (p_c.clamp_min(1e-8).log() - log_q_top)).sum(dim=-1) +
                             p_tail * (p_tail.log() - log_q_tail)).clamp_min(0.0)
-                    tok_kls.append(kl_t.cpu())
+                    tok_kls.append(kl_t)
                     del sl_c, log_q_top, kl_t
+                tok_kls = [torch.cat(tok_kls, dim=0).cpu()] if tok_kls else []
                 del base_out, hidden, hidden_d, idx_d, p_d
             else:
                 sl = _forward_logits_slice(model, input_ids, p_len - 1, -1)[0].float()

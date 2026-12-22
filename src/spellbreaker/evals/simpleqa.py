@@ -300,20 +300,14 @@ def judge_openai(
     return grades
 
 
-def judge_local(
+def local_judge_job(
     questions: list[dict],
     replies: list[dict],
-    model: str,
     *,
-    tokenizer: str | None = None,
-    gpus: int = 1,
+    tokenizer: str,
     thinking_mode: str = "off",
-    speculative_config: dict | None = None,
-) -> list[str]:
-    """Grade SimpleQA replies locally in vLLM using a fixed judge model (e.g. untouched base)."""
-    tok_path = tokenizer or model
-    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
-
+) -> tuple[dict | None, tuple[list[str], list[int]]]:
+    """Build a single `generate_vllm_jobs` job dict and state for local SimpleQA grading."""
     grades: list[str] = ["NOT_ATTEMPTED"] * len(questions)
     todo_idx: list[int] = []
     prompts: list[str] = []
@@ -330,21 +324,49 @@ def judge_local(
             )
         )
     if not prompts:
-        return grades
+        return None, (grades, todo_idx)
+    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    job = {"texts": prompts, "system": None, "max_new_tokens": None, "template_args": targs}
+    return job, (grades, todo_idx)
 
-    with generate.vllm_session(
-        model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
-        speculative_config=speculative_config,
-    ):
-        rows = generate.generate_vllm(
-            model, prompts, system=None, max_new_tokens=None,
-            tokenizer_path=tok_path, template_args=targs, gpus=gpus,
-            speculative_config=speculative_config,
-        )
+
+def finish_local_judge(state: tuple[list[str], list[int]], rows: list[dict]) -> list[str]:
+    grades, todo_idx = state
     for idx, row in zip(todo_idx, rows):
         txt = thinking.strip_reasoning(str(row.get("response") or ""))
         grades[idx] = parse_grade(txt) if txt else "NOT_ATTEMPTED"
     return grades
+
+
+def judge_local(
+    questions: list[dict],
+    replies: list[dict],
+    model: str,
+    *,
+    tokenizer: str | None = None,
+    gpus: int = 1,
+    thinking_mode: str = "off",
+    speculative_config: dict | None = None,
+    pregenerated_judge_rows: list[dict] | None = None,
+) -> list[str]:
+    """Grade SimpleQA replies locally in vLLM using a fixed judge model (e.g. untouched base)."""
+    tok_path = tokenizer or model
+    job, state = local_judge_job(questions, replies, tokenizer=tok_path, thinking_mode=thinking_mode)
+    if job is None:
+        return state[0]
+    if pregenerated_judge_rows is not None:
+        rows = pregenerated_judge_rows
+    else:
+        with generate.vllm_session(
+            model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+            speculative_config=speculative_config,
+        ):
+            rows = generate.generate_vllm(
+                model, job["texts"], system=None, max_new_tokens=None,
+                tokenizer_path=tok_path, template_args=job["template_args"], gpus=gpus,
+                speculative_config=speculative_config,
+            )
+    return finish_local_judge(state, rows)
 
 
 def render_line(s: dict) -> str:

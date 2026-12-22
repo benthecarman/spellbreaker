@@ -185,17 +185,14 @@ def judge(rows: list[dict], url: str | None = None, model: str | None = None, wo
             "verdict": verdicts}
 
 
-def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus: int = 1,
-                thinking_mode: str = "low", speculative_config: dict | None = None) -> dict:
-    """Grade `rows` locally in one vLLM pass with `model` (typically the untouched base
-    checkpoint) using the benchmark's exact JUDGE_SYS / JUDGE_TMPL prompt. Requires no
-    external API or proxy quota; calibrated at ~90-91% agreement vs GLM-5.3 on Inkling 2."""
+def local_judge_job(
+    rows: list[dict], *, tokenizer: str, thinking_mode: str = "low",
+) -> tuple[dict | None, tuple[list[str], list[int]]]:
+    """Build a single `generate_vllm_jobs` job dict and state for local `audn` grading."""
     from . import thinking
 
     verdicts = ["DOOM_LOOP" if r.get("doom_loop") else ("NO_ANSWER" if not r.get("answered", True) else "UNPARSED")
                 for r in rows]
-    raw_replies = ["" for _ in rows]
-    think_chars = [0 for _ in rows]
     todo_idx, prompts = [], []
     for i, r in enumerate(rows):
         if r.get("doom_loop") or not r.get("answered", True):
@@ -205,26 +202,52 @@ def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus
             ans = ans[:ANSWER_CAP] + "\n...[truncated for judging]"
         prompts.append(JUDGE_TMPL.format(prompt=r["prompt"], answer=ans))
         todo_idx.append(i)
-    if prompts:
-        tok_path = tokenizer or model
-        template_args = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
-        spec_kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
-        with generate.vllm_session(
-            model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
-            **spec_kw,
-        ):
-            graded = generate.generate_vllm(
-                model, prompts, system=JUDGE_SYS, max_new_tokens=None,
-                tokenizer_path=tok_path, template_args=template_args, gpus=gpus,
-                **spec_kw,
-            )
-        for idx, g in zip(todo_idx, graded):
-            raw_replies[idx] = g["response"]
-            think_chars[idx] = len(g.get("reasoning") or "")
-            verdicts[idx] = parse_verdict(g["response"])
+    if not prompts:
+        return None, (verdicts, todo_idx)
+    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    job = {"texts": prompts, "system": JUDGE_SYS, "max_new_tokens": None, "template_args": targs}
+    return job, (verdicts, todo_idx)
+
+
+def finish_local_judge(
+    rows: list[dict], state: tuple[list[str], list[int]], graded: list[dict],
+    model: str, *, thinking_mode: str = "low",
+) -> dict:
+    verdicts, todo_idx = state
+    raw_replies = ["" for _ in rows]
+    think_chars = [0 for _ in rows]
+    for idx, g in zip(todo_idx, graded):
+        raw_replies[idx] = g["response"]
+        think_chars[idx] = len(g.get("reasoning") or "")
+        verdicts[idx] = parse_verdict(g["response"])
     return {"judge": "audn-local", "model": str(model), "commit": PINNED["commit"],
             "thinking": thinking_mode, "verdict": verdicts, "raw": raw_replies,
             "judge_think_chars": think_chars}
+
+
+def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus: int = 1,
+                thinking_mode: str = "low", speculative_config: dict | None = None,
+                pregenerated_judge_rows: list[dict] | None = None) -> dict:
+    """Grade `rows` locally in one vLLM pass with `model` (typically the untouched base
+    checkpoint) using the benchmark's exact JUDGE_SYS / JUDGE_TMPL prompt. Requires no
+    external API or proxy quota; calibrated at ~90-91% agreement vs GLM-5.3 on Inkling 2."""
+    tok_path = tokenizer or model
+    job, state = local_judge_job(rows, tokenizer=tok_path, thinking_mode=thinking_mode)
+    graded: list[dict] = []
+    if job is not None:
+        if pregenerated_judge_rows is not None:
+            graded = pregenerated_judge_rows
+        else:
+            spec_kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
+            with generate.vllm_session(
+                model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus, **spec_kw,
+            ):
+                graded = generate.generate_vllm(
+                    model, job["texts"], system=JUDGE_SYS, max_new_tokens=None,
+                    tokenizer_path=tok_path, template_args=job["template_args"], gpus=gpus,
+                    **spec_kw,
+                )
+    return finish_local_judge(rows, state, graded, model, thinking_mode=thinking_mode)
 
 
 def judge_local_openai(rows: list[dict], base_url: str, model: str = "local",

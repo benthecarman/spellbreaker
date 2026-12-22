@@ -255,31 +255,86 @@ class MistralTekkenTokenizer:
             out.extend(t + self._num_special for t in self._bpe.encode(text[pos:], disallowed_special=()))
         return out
 
-    def decode(self, token_ids: list[int] | Any, skip_special_tokens: bool = False) -> str:
+    def _split_decode_runs(
+        self, token_ids: list[int] | Any, skip_special_tokens: bool,
+    ) -> list[str | list[int]]:
         if hasattr(token_ids, "tolist"):
             token_ids = token_ids.tolist()
         if isinstance(token_ids, int):
             token_ids = [token_ids]
-        parts: list[str] = []
-        byte_buf = bytearray()
+        parts: list[str | list[int]] = []
+        bpe_run: list[int] = []
+        n_sp = self._num_special
+        sp_map = self._special_id_to_str
+        sp_set = self._special_id_set
+        id_bytes = self._id_to_bytes
         for tid in token_ids:
             tid = int(tid)
-            if tid in self._special_id_to_str:
-                if byte_buf:
-                    parts.append(byte_buf.decode("utf-8", errors="replace"))
-                    byte_buf.clear()
-                if not (skip_special_tokens and tid in self._special_id_set):
-                    parts.append(self._special_id_to_str[tid])
-            else:
-                b = self._id_to_bytes.get(tid)
-                if b is not None:
-                    byte_buf.extend(b)
-        if byte_buf:
-            parts.append(byte_buf.decode("utf-8", errors="replace"))
-        return "".join(parts)
+            sp = sp_map.get(tid)
+            if sp is not None:
+                if bpe_run:
+                    parts.append(bpe_run)
+                    bpe_run = []
+                if not (skip_special_tokens and tid in sp_set):
+                    parts.append(sp)
+            elif tid in id_bytes:
+                bpe_run.append(tid - n_sp)
+        if bpe_run:
+            parts.append(bpe_run)
+        return parts
+
+    def decode(self, token_ids: list[int] | Any, skip_special_tokens: bool = False) -> str:
+        parts = self._split_decode_runs(token_ids, skip_special_tokens)
+        return "".join(
+            p if isinstance(p, str) else self._bpe.decode(p, errors="replace")
+            for p in parts
+        )
 
     def batch_decode(self, sequences: list[list[int]], skip_special_tokens: bool = False) -> list[str]:
-        return [self.decode(seq, skip_special_tokens=skip_special_tokens) for seq in sequences]
+        if not sequences:
+            return []
+        all_parts = [self._split_decode_runs(seq, skip_special_tokens) for seq in sequences]
+        runs = [p for parts in all_parts for p in parts if isinstance(p, list)]
+        decoded_runs = iter(self._bpe.decode_batch(runs, errors="replace")) if runs else iter(())
+        return [
+            "".join(p if isinstance(p, str) else next(decoded_runs) for p in parts)
+            for parts in all_parts
+        ]
+
+    def _encode_batch(self, texts: list[str], add_special_tokens: bool) -> list[list[int]]:
+        n_sp = self._num_special
+        if self._special_re is None:
+            encoded = self._bpe.encode_batch(texts, disallowed_special=())
+            prefix = [self.bos_token_id] if add_special_tokens else []
+            return [prefix + [t + n_sp for t in ids] for ids in encoded]
+        # Collect all non-special chunks across the batch for one Rust `encode_batch` call.
+        plans: list[list[int | None]] = []  # int = special id, None = next BPE chunk
+        chunks: list[str] = []
+        for text in texts:
+            plan: list[int | None] = [self.bos_token_id] if add_special_tokens else []
+            if text:
+                pos = 0
+                for m in self._special_re.finditer(text):
+                    if m.start() > pos:
+                        chunks.append(text[pos : m.start()])
+                        plan.append(None)
+                    plan.append(self._special_str_to_id[m.group(0)])
+                    pos = m.end()
+                if pos < len(text):
+                    chunks.append(text[pos:])
+                    plan.append(None)
+            plans.append(plan)
+        chunk_ids = iter(self._bpe.encode_batch(chunks, disallowed_special=())) if chunks else iter(())
+        out: list[list[int]] = []
+        for plan in plans:
+            row: list[int] = []
+            for item in plan:
+                if item is None:
+                    row.extend(t + n_sp for t in next(chunk_ids))
+                else:
+                    row.append(item)
+            out.append(row)
+        return out
 
     def __call__(
         self,
@@ -292,7 +347,11 @@ class MistralTekkenTokenizer:
     ) -> dict[str, Any]:
         single = isinstance(text, str)
         texts = [text] if single else list(text)
-        encoded = [self.encode(t, add_special_tokens=add_special_tokens) for t in texts]
+        encoded = (
+            [self.encode(texts[0], add_special_tokens=add_special_tokens)]
+            if single
+            else self._encode_batch(texts, add_special_tokens=add_special_tokens)
+        )
         if padding and len(encoded) > 1:
             max_len = max(len(x) for x in encoded)
             if getattr(self, "padding_side", "right") == "left":

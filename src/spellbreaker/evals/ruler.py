@@ -442,19 +442,33 @@ def _build_qa_sample(
     task_type: str,
     query_type: str,
     algo_type: str,
+    text_to_idx: dict[str, int] | None = None,
 ) -> tuple[str, list[str]]:
     """Build one HotpotQA-backed RULER v2 sample (`qa_{basic,easy,medium,hard}`)."""
     excluded = {c["text"] for c in (needle_item["context"] + needle_item["distractor"])}
-    avail = [d for d in haystack if d["text"] not in excluded]
-    if not avail:
-        avail = haystack
-
-    if num_docs > len(avail):
-        repeats = (num_docs + len(avail) - 1) // len(avail)
-        pool = [d for d in avail for _ in range(repeats)]
-    else:
-        pool = avail
-    sampled_docs = rng.sample(pool, num_docs)
+    sampled_docs: list[dict] | None = None
+    if text_to_idx is not None:
+        excl_idx = sorted(text_to_idx[t] for t in excluded if t in text_to_idx)
+        avail_len = len(haystack) - len(excl_idx)
+        if avail_len <= 0:
+            excl_idx, avail_len = [], len(haystack)
+        if num_docs <= avail_len:
+            sampled_docs = []
+            for p in rng.sample(range(avail_len), num_docs):
+                for ex_i in excl_idx:
+                    if p >= ex_i:
+                        p += 1
+                    else:
+                        break
+                sampled_docs.append(haystack[p])
+    if sampled_docs is None:
+        avail = [d for d in haystack if d["text"] not in excluded] or haystack
+        if num_docs > len(avail):
+            repeats = (num_docs + len(avail) - 1) // len(avail)
+            pool = [d for d in avail for _ in range(repeats)]
+        else:
+            pool = avail
+        sampled_docs = rng.sample(pool, num_docs)
 
     supp_docs = [dict(c) for c in needle_item["context"]]
     dist_docs = [dict(c) for c in needle_item["distractor"]] if num_docs > 0 else []
@@ -543,123 +557,134 @@ def build_tasks(
 
     mmlu_haystack, mmlu_needle = (mmlu_data if mmlu_data is not None else (_load_mmlu() if need_mmlu else ([], [])))
     qa_haystack, qa_needle = (hotpot_data if hotpot_data is not None else (_load_hotpotqa() if need_hotpot else ([], [])))
+    qa_text_to_idx = {d["text"]: i for i, d in enumerate(qa_haystack)} if qa_haystack else None
 
-    out: list[dict] = []
-    for length in lengths:
-        for task_idx, task_name in enumerate(tasks):
-            family, tier, match_type = TASK_META[task_name]
-            rng = random.Random(seed + 424242 + length * 31 + task_idx * 997)
+    def _build_cell(cell: tuple[int, int, str]) -> list[dict]:
+        length, task_idx, task_name = cell
+        family, tier, match_type = TASK_META[task_name]
+        rng = random.Random(seed + 424242 + length * 31 + task_idx * 997)
+        cell_out: list[dict] = []
 
-            if task_name in ("mk_niah_basic", "mv_niah_basic"):
-                nv = 1 if task_name == "mk_niah_basic" else 4
-                min_n = max(5, nv)
+        if task_name in ("mk_niah_basic", "mv_niah_basic"):
+            nv = 1 if task_name == "mk_niah_basic" else 4
+            min_n = max(5, nv)
 
-                def _niah_probe(n: int, _nv: int = nv) -> tuple[str, list[str]]:
-                    return _build_niah_sample(random.Random(seed + 17), n, num_needle_v=_nv)
+            def _niah_probe(n: int, _nv: int = nv) -> tuple[str, list[str]]:
+                return _build_niah_sample(random.Random(seed + 17), n, num_needle_v=_nv)
 
-                opt_n = _binary_search_size(_niah_probe, tokenizer, length, min_items=min_n, probe_items=max(min_n, 16))
-                for s_idx in range(samples_per_task):
-                    prompt, expected, toks = _fit_sample(
-                        lambda n, _r=rng, _nv=nv: _build_niah_sample(_r, n, num_needle_v=_nv),
-                        tokenizer, length, opt_n, min_items=min_n,
-                    )
-                    out.append({
-                        "id": f"ruler2-{length}-{task_name}-{s_idx}",
-                        "length": length,
-                        "prompt_tokens": toks,
-                        "task": task_name,
-                        "family": family,
-                        "tier": tier,
-                        "match_type": match_type,
-                        "prompt": prompt,
-                        "expected": expected,
-                    })
+            opt_n = _binary_search_size(_niah_probe, tokenizer, length, min_items=min_n, probe_items=max(min_n, 16))
+            for s_idx in range(samples_per_task):
+                prompt, expected, toks = _fit_sample(
+                    lambda n, _r=rng, _nv=nv: _build_niah_sample(_r, n, num_needle_v=_nv),
+                    tokenizer, length, opt_n, min_items=min_n,
+                )
+                cell_out.append({
+                    "id": f"ruler2-{length}-{task_name}-{s_idx}",
+                    "length": length,
+                    "prompt_tokens": toks,
+                    "task": task_name,
+                    "family": family,
+                    "tier": tier,
+                    "match_type": match_type,
+                    "prompt": prompt,
+                    "expected": expected,
+                })
 
-            elif family in ("mk_niah", "mv_niah"):
-                cfg = {
-                    "mk_niah_easy": ("retrieve", "single", 0, 0),
-                    "mk_niah_medium": ("solve", "2steps", 5, 0),
-                    "mk_niah_hard": ("solve", "single", 5, 0),
-                    "mv_niah_easy": ("niah", "single", 0, 4),
-                    "mv_niah_medium": ("retrieve", "2steps", 0, 4),
-                    "mv_niah_hard": ("retrieve", "single", 0, 4),
-                }[task_name]
-                t_type, a_type, fewshot, n_order = cfg
-                min_n = max(6, fewshot + 1, n_order)
-                needle_idxs = rng.sample(range(len(mmlu_needle)), min(samples_per_task, len(mmlu_needle)))
-                while len(needle_idxs) < samples_per_task:
-                    needle_idxs.append(rng.randrange(len(mmlu_needle)))
+        elif family in ("mk_niah", "mv_niah"):
+            cfg = {
+                "mk_niah_easy": ("retrieve", "single", 0, 0),
+                "mk_niah_medium": ("solve", "2steps", 5, 0),
+                "mk_niah_hard": ("solve", "single", 5, 0),
+                "mv_niah_easy": ("niah", "single", 0, 4),
+                "mv_niah_medium": ("retrieve", "2steps", 0, 4),
+                "mv_niah_hard": ("retrieve", "single", 0, 4),
+            }[task_name]
+            t_type, a_type, fewshot, n_order = cfg
+            min_n = max(6, fewshot + 1, n_order)
+            needle_idxs = rng.sample(range(len(mmlu_needle)), min(samples_per_task, len(mmlu_needle)))
+            while len(needle_idxs) < samples_per_task:
+                needle_idxs.append(rng.randrange(len(mmlu_needle)))
 
-                def _mmlu_probe(n: int) -> tuple[str, list[str]]:
-                    return _build_mmlu_sample(
-                        random.Random(seed + 19), mmlu_haystack, mmlu_needle[needle_idxs[0]], n,
+            def _mmlu_probe(n: int) -> tuple[str, list[str]]:
+                return _build_mmlu_sample(
+                    random.Random(seed + 19), mmlu_haystack, mmlu_needle[needle_idxs[0]], n,
+                    task_type=t_type, algo_type=a_type, fewshot=fewshot, num_order=n_order,
+                )
+
+            opt_n = _binary_search_size(_mmlu_probe, tokenizer, length, min_items=min_n, probe_items=max(min_n, 10))
+            for s_idx, n_i in enumerate(needle_idxs):
+                n_item = mmlu_needle[n_i]
+                prompt, expected, toks = _fit_sample(
+                    lambda n, _r=rng, _ni=n_item: _build_mmlu_sample(
+                        _r, mmlu_haystack, _ni, n,
                         task_type=t_type, algo_type=a_type, fewshot=fewshot, num_order=n_order,
-                    )
+                    ),
+                    tokenizer, length, opt_n, min_items=min_n,
+                )
+                cell_out.append({
+                    "id": f"ruler2-{length}-{task_name}-{s_idx}",
+                    "length": length,
+                    "prompt_tokens": toks,
+                    "task": task_name,
+                    "family": family,
+                    "tier": tier,
+                    "match_type": match_type,
+                    "prompt": prompt,
+                    "expected": expected,
+                })
 
-                opt_n = _binary_search_size(_mmlu_probe, tokenizer, length, min_items=min_n, probe_items=max(min_n, 10))
-                for s_idx, n_i in enumerate(needle_idxs):
-                    n_item = mmlu_needle[n_i]
-                    prompt, expected, toks = _fit_sample(
-                        lambda n, _r=rng, _ni=n_item: _build_mmlu_sample(
-                            _r, mmlu_haystack, _ni, n,
-                            task_type=t_type, algo_type=a_type, fewshot=fewshot, num_order=n_order,
-                        ),
-                        tokenizer, length, opt_n, min_items=min_n,
-                    )
-                    out.append({
-                        "id": f"ruler2-{length}-{task_name}-{s_idx}",
-                        "length": length,
-                        "prompt_tokens": toks,
-                        "task": task_name,
-                        "family": family,
-                        "tier": tier,
-                        "match_type": match_type,
-                        "prompt": prompt,
-                        "expected": expected,
-                    })
+        else:  # qa_{basic,easy,medium,hard}
+            q_cfg = {
+                "qa_basic": ("retrieve", "doc", "single"),
+                "qa_easy": ("retrieve", "question", "single"),
+                "qa_medium": ("solve", "question", "2steps"),
+                "qa_hard": ("solve", "question", "single"),
+            }[task_name]
+            t_type, q_type, a_type = q_cfg
+            min_n = 2
+            needle_idxs = rng.sample(range(len(qa_needle)), min(samples_per_task, len(qa_needle)))
+            while len(needle_idxs) < samples_per_task:
+                needle_idxs.append(rng.randrange(len(qa_needle)))
 
-            else:  # qa_{basic,easy,medium,hard}
-                q_cfg = {
-                    "qa_basic": ("retrieve", "doc", "single"),
-                    "qa_easy": ("retrieve", "question", "single"),
-                    "qa_medium": ("solve", "question", "2steps"),
-                    "qa_hard": ("solve", "question", "single"),
-                }[task_name]
-                t_type, q_type, a_type = q_cfg
-                min_n = 2
-                needle_idxs = rng.sample(range(len(qa_needle)), min(samples_per_task, len(qa_needle)))
-                while len(needle_idxs) < samples_per_task:
-                    needle_idxs.append(rng.randrange(len(qa_needle)))
+            def _qa_probe(n: int) -> tuple[str, list[str]]:
+                return _build_qa_sample(
+                    random.Random(seed + 23), qa_haystack, qa_needle[needle_idxs[0]], n,
+                    task_type=t_type, query_type=q_type, algo_type=a_type, text_to_idx=qa_text_to_idx,
+                )
 
-                def _qa_probe(n: int) -> tuple[str, list[str]]:
-                    return _build_qa_sample(
-                        random.Random(seed + 23), qa_haystack, qa_needle[needle_idxs[0]], n,
-                        task_type=t_type, query_type=q_type, algo_type=a_type,
-                    )
+            opt_n = _binary_search_size(_qa_probe, tokenizer, length, min_items=min_n, probe_items=5)
+            for s_idx, n_i in enumerate(needle_idxs):
+                n_item = qa_needle[n_i]
+                prompt, expected, toks = _fit_sample(
+                    lambda n, _r=rng, _ni=n_item: _build_qa_sample(
+                        _r, qa_haystack, _ni, n,
+                        task_type=t_type, query_type=q_type, algo_type=a_type, text_to_idx=qa_text_to_idx,
+                    ),
+                    tokenizer, length, opt_n, min_items=min_n,
+                )
+                cell_out.append({
+                    "id": f"ruler2-{length}-{task_name}-{s_idx}",
+                    "length": length,
+                    "prompt_tokens": toks,
+                    "task": task_name,
+                    "family": family,
+                    "tier": tier,
+                    "match_type": match_type,
+                    "prompt": prompt,
+                    "expected": expected,
+                })
+        return cell_out
 
-                opt_n = _binary_search_size(_qa_probe, tokenizer, length, min_items=min_n, probe_items=5)
-                for s_idx, n_i in enumerate(needle_idxs):
-                    n_item = qa_needle[n_i]
-                    prompt, expected, toks = _fit_sample(
-                        lambda n, _r=rng, _ni=n_item: _build_qa_sample(
-                            _r, qa_haystack, _ni, n,
-                            task_type=t_type, query_type=q_type, algo_type=a_type,
-                        ),
-                        tokenizer, length, opt_n, min_items=min_n,
-                    )
-                    out.append({
-                        "id": f"ruler2-{length}-{task_name}-{s_idx}",
-                        "length": length,
-                        "prompt_tokens": toks,
-                        "task": task_name,
-                        "family": family,
-                        "tier": tier,
-                        "match_type": match_type,
-                        "prompt": prompt,
-                        "expected": expected,
-                    })
+    cells = [(length, task_idx, task_name) for length in lengths for task_idx, task_name in enumerate(tasks)]
+    if len(cells) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        import os
 
-    return out
+        with ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 2, len(cells))) as pool:
+            cell_results = list(pool.map(_build_cell, cells))
+    else:
+        cell_results = [_build_cell(c) for c in cells]
+    return [item for rows in cell_results for item in rows]
 
 
 def _word_error_rate(hyp: str, ref: str) -> float:
@@ -877,18 +902,22 @@ def run_ruler(
     seed: int = 0,
     gpus: int = 1,
     speculative_config: dict | None = None,
+    prebuilt_tasks: list[dict] | None = None,
 ) -> dict:
     """Run NVIDIA RULER v2 (32k–128k) bucket-by-bucket with safe KV concurrency."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tok = generate.load_tokenizer(tokenizer)
-    task_rows = build_tasks(
-        tok,
-        lengths=lengths,
-        samples_per_task=samples_per_task,
-        tasks=tasks,
-        seed=seed,
-    )
+    if prebuilt_tasks is not None:
+        task_rows = prebuilt_tasks
+    else:
+        tok = generate.load_tokenizer(tokenizer)
+        task_rows = build_tasks(
+            tok,
+            lengths=lengths,
+            samples_per_task=samples_per_task,
+            tasks=tasks,
+            seed=seed,
+        )
 
     if backend in ("openai", "llamacpp"):
         all_replies: list[dict] = []

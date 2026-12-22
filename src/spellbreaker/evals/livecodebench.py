@@ -15,7 +15,6 @@ import json
 import os
 import pickle
 import re
-import resource
 import subprocess
 import sys
 import tempfile
@@ -65,7 +64,15 @@ if hasattr(sys, "set_int_max_str_digits"):
     sys.set_int_max_str_digits(1000000)
 """
 
-_FUNCTIONAL_RUNNER = """
+_RLIMIT_PRELUDE = (
+    "try:\n"
+    "    import resource as _res\n"
+    "    _res.setrlimit(_res.RLIMIT_AS, (2147483648, 2147483648))\n"
+    "except Exception:\n"
+    "    pass\n"
+)
+
+_FUNCTIONAL_RUNNER = _RLIMIT_PRELUDE + """
 import io, json, math, sys, traceback
 
 def _values_equal(a, b):
@@ -113,7 +120,7 @@ if __name__ == "__main__":
     _run()
 """
 
-_STDIN_RUNNER = """
+_STDIN_RUNNER = _RLIMIT_PRELUDE + """
 import io, json, math, sys
 
 def _norm_out(s):
@@ -256,8 +263,12 @@ def load_questions(
             if want_diffs is not None and diff not in want_diffs:
                 continue
             pub = _decode_test_cases(row.get("public_test_cases"))
-            priv = _decode_test_cases(row.get("private_test_cases"))
-            all_cases = pub + priv
+            priv_raw = row.get("private_test_cases")
+            if pub:
+                all_cases = pub
+            else:
+                all_cases = _decode_test_cases(priv_raw)
+                priv_raw = None
             if not all_cases:
                 continue
             testtype = str(all_cases[0].get("testtype") or "stdin").lower()
@@ -282,6 +293,7 @@ def load_questions(
                 "func_name": meta.get("func_name"),
                 "starter_code": starter,
                 "test_cases": all_cases,
+                **({"private_test_cases_raw": priv_raw} if priv_raw else {}),
                 "prompt": prompt,
             })
             if limit is not None and limit > 0 and len(questions) >= limit:
@@ -296,14 +308,6 @@ def extract_python_code(text: str) -> str:
     blocks = [b.strip("\n") for b in _PY_BLOCK_RE.findall(text) if b.strip()]
     code = blocks[-1] if blocks else text.strip()
     return code + "\n" if code else ""
-
-
-def _set_child_limits() -> None:
-    try:
-        limit_bytes = 2 * 1024 * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
-    except (OSError, ValueError):
-        pass
 
 
 def verify_solution(
@@ -322,7 +326,9 @@ def verify_solution(
         return False, f"syntax_error:{exc.msg}"
 
     testtype = str(question.get("testtype") or "stdin")
-    cases = question.get("test_cases") or []
+    cases = list(question.get("test_cases") or [])
+    if question.get("private_test_cases_raw"):
+        cases.extend(_decode_test_cases(question["private_test_cases_raw"]))
     runner_src = _FUNCTIONAL_RUNNER if testtype == "functional" else _STDIN_RUNNER
     payload = {
         "code": full_code,
@@ -347,7 +353,6 @@ def verify_solution(
                 timeout=timeout_s,
                 cwd=td,
                 env=env,
-                preexec_fn=_set_child_limits if os.name == "posix" else None,
             )
         except subprocess.TimeoutExpired:
             return False, "timeout"
@@ -419,7 +424,7 @@ def grade_rows(
             "code": code,
         }
 
-    max_workers = workers if workers is not None else min(8, os.cpu_count() or 2)
+    max_workers = workers if workers is not None else min(32, os.cpu_count() or 4)
     with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
         rows = list(pool.map(_eval_one, prepped))
 

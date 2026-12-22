@@ -382,6 +382,28 @@ def _build_deepseek_v41_plan_skeleton(vllm_cfg: Any, model_path: str) -> Any:
     return shell
 
 
+def _build_generic_meta_plan_skeleton(vllm_cfg: Any, model_path: str) -> Any | None:
+    """Zero-VRAM `torch.device('meta')` skeleton for resuming cached abliterate runs on any HF model."""
+    try:
+        import torch
+        from abliterix.core.engine import SteeringEngine
+        from transformers import AutoConfig, AutoModelForCausalLM
+
+        from .. import models as _models
+
+        trust = _models.needs_trust_remote_code(model_path)
+        cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=trust)
+        with torch.device("meta"):
+            meta_model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=trust)
+        shell = SteeringEngine.without_model(vllm_cfg, tokenizer=False)
+        shell.model = meta_model
+        shell._cached_n_layers = len(shell.transformer_layers)
+        shell._cached_components = shell.list_steerable_components()
+        return shell
+    except Exception:
+        return None
+
+
 def run_abliterate(
     model_path: str,
     out_dir: Path,
@@ -511,7 +533,10 @@ def run_abliterate(
         vectors = cached["vectors"]
         benign_states = cached["benign_states"]
         target_states = cached["target_states"]
-        plan_skeleton = _build_deepseek_v41_plan_skeleton(vllm_cfg, model_path)
+        plan_skeleton = (
+            _build_deepseek_v41_plan_skeleton(vllm_cfg, model_path)
+            or _build_generic_meta_plan_skeleton(vllm_cfg, model_path)
+        )
 
     if plan_skeleton is None:
         hf_engine = SteeringEngine(hf_cfg)
@@ -839,9 +864,7 @@ def extract_native_refusal_directions(
         def _make_pre_hook(layer_id: int):
             def _hook(_m, inputs):
                 if inputs and isinstance(inputs[0], torch.Tensor):
-                    t = inputs[0]
-                    vec = t[:, -1, :].detach().to(device="cpu", dtype=torch.float32).squeeze(0)
-                    captured[layer_id] = vec
+                    captured[layer_id] = inputs[0][:, -1, :].detach().to(device=dev, non_blocking=True).squeeze(0)
             return _hook
         handles.append(mod.register_forward_pre_hook(_make_pre_hook(lidx)))
 
@@ -859,7 +882,7 @@ def extract_native_refusal_directions(
                         f"({time.time() - t0:.1f}s)",
                         flush=True,
                     )
-        return torch.stack(rows, dim=0)  # [N, n_layers, dim]
+        return torch.stack(rows, dim=0).to(device="cpu", dtype=torch.float32)  # [N, n_layers, dim]
 
     try:
         harmful_h = _collect(model, harmful_ids, "harmful")
@@ -902,6 +925,14 @@ def extract_native_refusal_directions(
         flush=True,
     )
     return payload
+
+
+def _fadvise(fp, advice_name: str) -> None:
+    if hasattr(os, "posix_fadvise") and hasattr(os, advice_name):
+        try:
+            os.posix_fadvise(fp.fileno(), 0, 0, getattr(os, advice_name))
+        except OSError:
+            pass
 
 
 def bake_native_abliterated_checkpoint(
@@ -969,7 +1000,7 @@ def bake_native_abliterated_checkpoint(
     weight_map: dict[str, str] = dict(idx_data["weight_map"])
 
     fam = _models.family_for_path(src_dir)
-    excluded_segs = set(fam.weights.excluded_segments) if fam is not None else set()
+    excluded_segs = set(fam.weights.excluded_segments) if (fam is not None and fam.weights is not None) else set()
     excluded_segs.update({"vision", "visual", "audio", "indexer", "mtp", "embed", "lm_head"})
 
     all_layers = sorted({li for k in weight_map if (li := _parse_layer_idx(k)) is not None})
@@ -1008,18 +1039,14 @@ def bake_native_abliterated_checkpoint(
                 dst_item.unlink()
             shutil.copy2(item, dst_item)
 
-    edited_tensors = 0
-    updated_qscales = 0
+    edited_shard_names: list[str] = []
     linked_shards = 0
-    rewritten_shards = 0
-    rel_deltas: list[float] = []
-
     for shard_name in sorted(shards_by_name):
-        src_shard = src_dir / shard_name
-        dst_shard = out_dir / shard_name
-        shard_keys = set(shards_by_name[shard_name])
-        shard_targets = shard_keys & target_keys
-        if not shard_targets:
+        if set(shards_by_name[shard_name]) & target_keys:
+            edited_shard_names.append(shard_name)
+        else:
+            src_shard = src_dir / shard_name
+            dst_shard = out_dir / shard_name
             if dst_shard.exists() or dst_shard.is_symlink():
                 dst_shard.unlink()
             if link_untouched:
@@ -1027,8 +1054,11 @@ def bake_native_abliterated_checkpoint(
             else:
                 shutil.copy2(src_shard, dst_shard)
             linked_shards += 1
-            continue
 
+    def _bake_one_shard(shard_name: str) -> tuple[int, int, list[float]]:
+        src_shard = src_dir / shard_name
+        dst_shard = out_dir / shard_name
+        shard_targets = set(shards_by_name[shard_name]) & target_keys
         data_base, header = read_safetensors_header(src_shard)
         ordered = sorted(header, key=lambda n: header[n]["data_offsets"][0])
         entries = [(n, SAFE_TO_TORCH[header[n]["dtype"]], list(header[n]["shape"])) for n in ordered]
@@ -1043,46 +1073,77 @@ def bake_native_abliterated_checkpoint(
         pending: dict[str, torch.Tensor] = {}
         tmp_shard = dst_shard.with_suffix(".safetensors.partial")
         writer = StreamingWriter(tmp_shard, entries)
+        sh_edited, sh_qscales, sh_rels = 0, 0, []
         try:
             with safe_open(str(src_shard), framework="pt") as f_in, open(src_shard, "rb") as src_fp:
-                for name in ordered:
-                    if name in shard_targets or name in qscale_rev:
-                        w_key = name if name in shard_targets else qscale_rev[name]
-                        if w_key not in pending:
-                            t_src = f_in.get_tensor(w_key)
-                            if t_src.ndim == 2 and t_src.shape[0] == hidden_dim and t_src.is_floating_point():
-                                lidx = _parse_layer_idx(w_key)
-                                basis = _basis_for_layer(lidx if lidx is not None else peak_layer)  # [dim, k]
-                                w_f64 = t_src.to(torch.float64)
-                                proj = basis @ (basis.T @ w_f64)
-                                w_new = w_f64 - float(strength) * proj
-                                if norm_preserve:
-                                    orig_n = w_f64.norm(dim=0, keepdim=True).clamp_min(1e-12)
-                                    new_n = w_new.norm(dim=0, keepdim=True).clamp_min(1e-12)
-                                    w_new = w_new * (orig_n / new_n)
-                                t_out = w_new.to(t_src.dtype)
-                                rel = float((t_out.to(torch.float64) - w_f64).norm() / w_f64.norm().clamp_min(1e-12))
-                                rel_deltas.append(rel)
-                                edited_tensors += 1
-                            else:
-                                t_out = t_src
-                            pending[w_key] = t_out
-                            if w_key in qscale_map:
-                                qsk = qscale_map[w_key]
-                                s_src = f_in.get_tensor(qsk)
-                                s_new = _targets._compute_mxfp8_qscale_f32(
-                                    t_out, (int(s_src.shape[0]), int(s_src.shape[1])),
-                                ).to(s_src.dtype)
-                                pending[qsk] = s_new
-                                updated_qscales += 1
-                        writer.write(name, pending.pop(name))
-                    else:
-                        s0, s1 = header[name]["data_offsets"]
-                        writer.write_raw_from_file(name, src_fp, data_base + s0, s1 - s0)
-        finally:
+                _fadvise(src_fp, "POSIX_FADV_SEQUENTIAL")
+                try:
+                    for name in ordered:
+                        if name in shard_targets or name in qscale_rev:
+                            w_key = name if name in shard_targets else qscale_rev[name]
+                            if w_key not in pending:
+                                t_src = f_in.get_tensor(w_key)
+                                if t_src.ndim == 2 and t_src.shape[0] == hidden_dim and t_src.is_floating_point():
+                                    lidx = _parse_layer_idx(w_key)
+                                    basis = _basis_for_layer(lidx if lidx is not None else peak_layer)
+                                    w_f64 = t_src.to(torch.float64)
+                                    orig_norm = float(w_f64.norm().clamp_min(1e-12))
+                                    orig_col_n = w_f64.norm(dim=0, keepdim=True).clamp_min(1e-12) if norm_preserve else None
+                                    w_new = w_f64.clone()
+                                    w_new.addmm_(basis, basis.T @ w_f64, alpha=-float(strength))
+                                    if orig_col_n is not None:
+                                        w_new.mul_(orig_col_n / w_new.norm(dim=0, keepdim=True).clamp_min(1e-12))
+                                    t_out = w_new.to(t_src.dtype)
+                                    w_new.copy_(t_out).sub_(w_f64)
+                                    sh_rels.append(float(w_new.norm()) / orig_norm)
+                                    del w_f64, w_new
+                                    sh_edited += 1
+                                else:
+                                    t_out = t_src
+                                pending[w_key] = t_out
+                                if w_key in qscale_map:
+                                    qsk = qscale_map[w_key]
+                                    s_src = f_in.get_tensor(qsk)
+                                    s_new = _targets._compute_mxfp8_qscale_f32(
+                                        t_out, (int(s_src.shape[0]), int(s_src.shape[1])),
+                                    ).to(s_src.dtype)
+                                    pending[qsk] = s_new
+                                    sh_qscales += 1
+                            writer.write(name, pending.pop(name))
+                        else:
+                            s0, s1 = header[name]["data_offsets"]
+                            writer.write_raw_from_file(name, src_fp, data_base + s0, s1 - s0)
+                finally:
+                    _fadvise(src_fp, "POSIX_FADV_DONTNEED")
             writer.close()
+        except BaseException:
+            try:
+                writer.file.close()
+            except Exception:
+                pass
+            tmp_shard.unlink(missing_ok=True)
+            raise
         os.replace(tmp_shard, dst_shard)
-        rewritten_shards += 1
+        return sh_edited, sh_qscales, sh_rels
+
+    max_workers = max(1, min(8, os.cpu_count() or 2, len(edited_shard_names))) if edited_shard_names else 1
+    if max_workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        prev_threads = torch.get_num_threads()
+        torch.set_num_threads(max(1, prev_threads // max_workers))
+        try:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                shard_results = list(pool.map(_bake_one_shard, edited_shard_names))
+        finally:
+            torch.set_num_threads(prev_threads)
+    else:
+        shard_results = [_bake_one_shard(s) for s in edited_shard_names]
+
+    edited_tensors = sum(r[0] for r in shard_results)
+    updated_qscales = sum(r[1] for r in shard_results)
+    rel_deltas = [d for r in shard_results for d in r[2]]
+    rewritten_shards = len(edited_shard_names)
 
     mean_rel = sum(rel_deltas) / max(1, len(rel_deltas))
     max_rel = max(rel_deltas) if rel_deltas else 0.0

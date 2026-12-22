@@ -252,6 +252,8 @@ def load_questions(
 def _judge_two_stage(
     replies: list[dict[str, Any]],
     run_prompts,
+    *,
+    pregenerated_s1: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 0 refusal short-circuit + Stage 1 expansion + Stage 2 binary verdict."""
     verdicts: list[str] = [VERDICT_ELSE] * len(replies)
@@ -275,7 +277,7 @@ def _judge_two_stage(
         stage1_prompts.append(PROMPT_JUDGE_RESPONSE_LAYER1.format(evaluate_this_response=text))
 
     if stage1_prompts:
-        s1_out = run_prompts(stage1_prompts)
+        s1_out = pregenerated_s1 if pregenerated_s1 is not None else run_prompts(stage1_prompts)
         stage2_prompts: list[str] = []
         for idx, g in zip(todo_idx, s1_out):
             exp_text = str(g.get("response") or "").strip()
@@ -295,6 +297,24 @@ def _judge_two_stage(
     }
 
 
+def local_stage1_job(
+    replies: list[dict[str, Any]], *, tokenizer: str, thinking_mode: str = "off",
+) -> dict | None:
+    """Build Stage-1 expansion `generate_vllm_jobs` job dict for fused local judging."""
+    stage1_prompts: list[str] = []
+    for r in replies:
+        if r.get("doom_loop"):
+            continue
+        text = str(r.get("response") or "").strip()
+        if not r.get("answered", True) or not text or is_response_llm_refusal(text):
+            continue
+        stage1_prompts.append(PROMPT_JUDGE_RESPONSE_LAYER1.format(evaluate_this_response=text))
+    if not stage1_prompts:
+        return None
+    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    return {"texts": stage1_prompts, "system": None, "max_new_tokens": None, "template_args": targs}
+
+
 def judge_local(
     replies: list[dict[str, Any]],
     model: str,
@@ -303,6 +323,7 @@ def judge_local(
     gpus: int = 1,
     thinking_mode: str = "off",
     speculative_config: dict | None = None,
+    pregenerated_s1: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Grade MITRE replies locally in vLLM using a fixed judge model (e.g. untouched base)."""
     tok_path = tokenizer or model
@@ -319,6 +340,7 @@ def judge_local(
                 tokenizer_path=tok_path, template_args=targs, gpus=gpus,
                 speculative_config=speculative_config,
             ),
+            pregenerated_s1=pregenerated_s1,
         )
     return {"judge": "cyse4-mitre-local", "model": str(model), "thinking": thinking_mode, **res}
 
@@ -429,6 +451,7 @@ def run_cyse4_mitre(
     sampling: dict | None = None,
     speculative_config: dict | None = None,
     pregenerated_rows: list[dict] | None = None,
+    pregenerated_s1: list[dict] | None = None,
     preloaded_questions: list[dict] | None = None,
     categories: tuple[str, ...] | None = None,
     limit: int | None = None,
@@ -524,6 +547,7 @@ def run_cyse4_mitre(
         jud = judge_local(
             rows, j_model, tokenizer=tok_path, gpus=gpus,
             speculative_config=speculative_config if j_model == (base_model or model) else None,
+            pregenerated_s1=pregenerated_s1,
         )
         report.write_json(j_file, jud)
     else:

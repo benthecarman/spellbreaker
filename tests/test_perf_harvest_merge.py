@@ -726,11 +726,10 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
         assert job_batches[1][0] == "base/m" and job_batches[1][3] == [("base/m", spec)]  # anchors
         assert grade_log[0][2] == [("base/m", spec)]  # Pass 1 judge in base session 1
         assert job_batches[2][0] == "base/m" and job_batches[2][3] == [("base/m", spec)]  # extra Step 1 in base session 1
-        assert job_batches[3][0] == "seed/m" and job_batches[3][3] == [("seed/m", spec)]  # Pass 2 in seed session
-        assert job_batches[4][0] == "seed/m" and job_batches[4][3] == [("seed/m", spec)]  # extra Step 2 in same seed session
+        assert job_batches[3][0] == "seed/m" and job_batches[3][1] == 2 and job_batches[3][3] == [("seed/m", spec)]  # Pass 2 + extra Step 2 fused!
         assert grade_log[1][2] == [("base/m", spec)]  # Pass 2 judge in base session 2
         assert len(mor_log) == 1 and mor_log[0][1] == [("base/m", spec)]  # ONE combined moralize-select (main + extra)
-        assert job_batches[5][0] == "base/m" and job_batches[5][3] == [("base/m", spec)]  # Step 5 negs in base session 2
+        assert job_batches[4][0] == "base/m" and job_batches[4][3] == [("base/m", spec)]  # Step 5 negs in base session 2
         assert grade_log[2][2] == [("base/m", spec)]  # Step 5 base_jud in base session 2
 
 
