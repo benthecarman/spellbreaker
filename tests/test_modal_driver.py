@@ -139,7 +139,7 @@ def test_exports_come_down_through_a_cpu_sandbox(tmp_path, monkeypatch):
     driver.host, driver.port, driver.instance = "gpu-host", 1, "sb-gpu"
     commands, copies, made = [], [], []
     monkeypatch.setattr(driver, "ssh", lambda command, timeout=600: commands.append(command)
-                        or subprocess.CompletedProcess([], 0))
+                        or subprocess.CompletedProcess([], 0, stdout="" if command.startswith("find ") else "exports\nrelease\n"))
 
     def create(gpu, hours, helper=False):
         made.append((gpu, helper))
@@ -152,15 +152,26 @@ def test_exports_come_down_through_a_cpu_sandbox(tmp_path, monkeypatch):
     driver.download_exports()
     assert commands[0] == "sync /vol"  # the Volume committed before the GPU Sandbox goes
     assert gpu_sandbox.terminated and made == [(None, True)]  # then a CPU Sandbox
-    assert copies == [("root@cpu-host:/workspace/runs/test/exports/", f"{tmp_path}/runs/test/exports/")]
+    assert copies == [(f"root@cpu-host:/workspace/runs/test/{d}/", f"{tmp_path}/runs/test/{d}/")
+                      for d in ("exports", "release")]
     assert driver.sandbox is None
     assert "exports downloaded" in (tmp_path / "runs/test/remote.log").read_text()
+
+
+def test_no_gpu_waits_while_weights_are_copied(tmp_path, monkeypatch):
+    driver = make_driver(tmp_path, gpus=8)
+    driver.host, driver.port = "gpu-host", 1
+    filters = []
+    monkeypatch.setattr(driver, "rsync", lambda source, target, *extra, timeout=3600: filters.append(extra) or True)
+    driver.copy_back()  # the last copy, with the GPU Sandbox still up: the Volume keeps the rest
+    assert "/release/*" in filters[0] and "*.safetensors" in filters[0]
 
 
 def test_a_failed_export_download_says_so(tmp_path, monkeypatch):
     driver = make_driver(tmp_path)
     monkeypatch.setattr(driver, "create", lambda gpu, hours, helper=False: FakeSandbox())
-    monkeypatch.setattr(driver, "ssh", lambda command, timeout=600: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(driver, "ssh", lambda command, timeout=600: subprocess.CompletedProcess(
+        [], 0, stdout="" if command.startswith("find ") else "exports\n"))
     monkeypatch.setattr(driver, "rsync", lambda *args, **kwargs: False)
     assert not driver.fetch_exports()
     log = (tmp_path / "runs/test/remote.log").read_text()
@@ -181,7 +192,8 @@ def test_a_stopped_run_still_downloads_its_exports(tmp_path, monkeypatch):
     driver = make_driver(tmp_path)
     driver.stop.set()  # SIGINT or SIGTERM arrived
     monkeypatch.setattr(driver, "create", lambda gpu, hours, helper=False: FakeSandbox())
-    monkeypatch.setattr(driver, "ssh", lambda command, timeout=600: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(driver, "ssh", lambda command, timeout=600: subprocess.CompletedProcess(
+        [], 0, stdout="" if command.startswith("find ") else "exports\n"))
     monkeypatch.setattr(driver, "rsync", lambda *args, **kwargs: True)
     assert driver.fetch_exports()
     assert "exports downloaded" in (tmp_path / "runs/test/remote.log").read_text()

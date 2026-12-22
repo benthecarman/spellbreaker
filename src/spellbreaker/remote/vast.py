@@ -47,16 +47,17 @@ def ensure_ssh_control_dir() -> Path:
     return SSH_CONTROL_DIR
 # A run folder without its exports, which are full copies of the model.
 RUN_FILTER = ["--exclude", "/exports/*"]
-# Final `copy_back(final=True)` keeps releases/adapters/quants while skipping temp decoupled copies.
+# What the final copy leaves out: `download_exports()` brings `release/` itself, with retries.
 FINAL_COPY_BACK_FILTER = [
     *RUN_FILTER,
+    "--exclude", "/release/*",
     "--exclude", "/decoupled/*",
+    "--exclude", "/seed/*",  # the disposable Round-1 model
     "--exclude", "*.partial",
 ]
 # Periodic `copy_back()` syncs reports/plans/logs only, skipping multi-GB checkpoints & partials.
 COPY_BACK_FILTER = [
     *FINAL_COPY_BACK_FILTER,
-    "--exclude", "/release/*",
     "--exclude", "*.safetensors",
     "--exclude", "*.gguf",
     "--exclude", "*.bin",
@@ -106,6 +107,9 @@ NVFP4_FRACTION = 0.35
 
 
 class Driver:
+    outputs_persist = False  # whether the run's folder outlives the machine (Modal's Volume does)
+    _periodic_copy_back = False
+
     def __init__(self, command: list[str], name: str, runs: Path, gpu: str, disk: int | None, max_price: float,
                  max_hours: float, copy_every: int = 300, tunnel_ports: tuple[int, ...] = (),
                  gpus: int = 1, exports_to: Path | None = None,
@@ -661,24 +665,66 @@ class Driver:
                          "falling back to single-stream rsync")
         return self.rsync(f"root@{self.host}:{remote_exports}/", f"{local_exports}/", "--partial", timeout=6 * 3600)
 
-    def download_exports(self) -> None:
-        """The run's models -- the winners' exports, their replays and their quants -- copied
-        here before the machine goes; the periodic copies leave them out. A dropped transfer
-        resumes where it stopped."""
-        if self.ssh(f"test -d /workspace/runs/{self.name}/exports", timeout=150).returncode == 1:
-            return  # nothing exported (an eval run)
-        self.exports_to.mkdir(parents=True, exist_ok=True)
-        self.log(f"downloading the exports to {self.exports_to}")
+    def _model_dirs(self) -> list[tuple[str, Path]] | None:
+        """The run's folders of finished models on the machine, and where each goes here:
+        `exports/`, and the `release/` that `ship` writes. None if the machine can't say."""
+        root = f"/workspace/runs/{self.name}"
+        found = self.ssh(f"cd {shlex.quote(root)} 2>/dev/null || exit 0; "
+                         "for d in exports release; do [ -d $d ] && echo $d; done; true", timeout=150)
+        if found.returncode != 0:
+            return None
+        # `--exports-to` names a volume with room for models, so a release goes there too, under
+        # the run's name: runs can share that folder, and two releases must not mix.
+        release_to = (self.local / "release" if self.exports_to == self.local / "exports"
+                      else self.exports_to / f"{self.name}-release")
+        to = {"exports": self.exports_to, "release": release_to}
+        return [(f"{root}/{d}", to[d]) for d in (found.stdout or "").split() if d in to]
+
+    def _download_model_dirs(self, lost: str) -> bool:
+        """Copy every model folder here; a dropped transfer resumes where it stopped.
+        `lost` says in the log what becomes of a folder that could not be copied."""
         for attempt in range(5):
-            if self._rsync_exports(f"/workspace/runs/{self.name}/exports", self.exports_to):
-                self.log("exports downloaded")
-                return
-            self.log(f"export download attempt {attempt + 1} failed")
-        self.log("EXPORTS NOT DOWNLOADED: they are lost with the machine")
+            dirs = self._model_dirs()
+            if dirs is not None:
+                break
+            self.log(f"listing the run's models failed (attempt {attempt + 1})")
+            time.sleep(10)
+        else:
+            self.log(f"EXPORTS NOT DOWNLOADED: {lost}")
+            return False
+        complete = True
+        for remote_dir, local_dir in dirs:
+            what = remote_dir.rsplit("/", 1)[1]
+            local_dir.mkdir(parents=True, exist_ok=True)
+            self.log(f"downloading the {what} to {local_dir}")
+            for attempt in range(5):
+                if self._rsync_exports(remote_dir, local_dir):
+                    self.log(f"{what} downloaded")
+                    break
+                self.log(f"{what} download attempt {attempt + 1} failed")
+            else:
+                self.log(f"{what.upper()} NOT DOWNLOADED: {lost}")
+                complete = False
+        return complete
+
+    def download_exports(self) -> None:
+        """The run's models -- the winners' exports, their replays and quants, and a shipped
+        release -- copied here before the machine goes; the other copies leave them out."""
+        self._download_model_dirs("lost with the machine")
 
     def copy_back(self) -> None:
-        filt = COPY_BACK_FILTER if getattr(self, "_periodic_copy_back", False) else FINAL_COPY_BACK_FILTER
-        self.rsync(f"root@{self.host}:/workspace/runs/{self.name}/", f"{self.local}/", *filt)
+        """Everything but the models. The last copy also brings any other weights the run
+        wrote, and is retried: what it misses is lost with the machine."""
+        source, target = f"root@{self.host}:/workspace/runs/{self.name}/", f"{self.local}/"
+        if self._periodic_copy_back or self.outputs_persist:
+            self.rsync(source, target, *COPY_BACK_FILTER)
+        else:
+            for attempt in range(3):
+                if self.rsync(source, target, *FINAL_COPY_BACK_FILTER):
+                    break
+                self.log(f"final copy of the run attempt {attempt + 1} failed")
+            else:
+                self.log("RUN NOT FULLY COPIED: the rest is lost with the machine")
         self.rsync(f"root@{self.host}:/workspace/out/run.log", str(self.local / "run.log"))
 
     def run(self, dry_run: bool = False) -> int:

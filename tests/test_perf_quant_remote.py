@@ -258,7 +258,7 @@ def test_vast_rsync_exports_dedups_inodes_and_parallel_threshold_2(tmp_path, mon
         if command.startswith("find "):
             find_cmds.append(command)
             return subprocess.CompletedProcess([], 0, stdout=listing, stderr="")
-        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout="exports\n", stderr="")
 
     monkeypatch.setattr(driver, "ssh", fake_ssh)
 
@@ -301,7 +301,7 @@ def test_vast_rsync_exports_dedups_inodes_and_parallel_threshold_2(tmp_path, mon
     monkeypatch.setattr(
         driver2,
         "ssh",
-        lambda cmd, timeout=600: subprocess.CompletedProcess([], 0, stdout=listing2 if cmd.startswith("find ") else ""),
+        lambda cmd, timeout=600: subprocess.CompletedProcess([], 0, stdout=listing2 if cmd.startswith("find ") else "exports\n"),
     )
     calls2 = []
     monkeypatch.setattr(driver2, "rsync", lambda src, dst, *extra, timeout=3600: calls2.append(src) or True)

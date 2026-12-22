@@ -112,8 +112,9 @@
 - **Always download remote exports.** A rented machine's disk is lost when it
   is destroyed, and periodic syncs bring back only reports and plans.
   `spellbreaker remote` downloads the run's `exports/` (winners, replays,
-  quants) before tearing down the machine. Check `remote.log` for
-  `"exports downloaded"`; `"EXPORTS NOT DOWNLOADED"` means exports were not
+  quants) and a shipped `release/` before tearing down the machine. Check
+  `remote.log` for `"exports downloaded"` and `"release downloaded"`;
+  `"EXPORTS NOT DOWNLOADED"` or `"RELEASE NOT DOWNLOADED"` means they were not
   retrieved. Send large models to a high-capacity volume with `--exports-to`
   rather than a small root disk.
 - **Never cap model outputs.** Don't set `max_tokens`, `max_new_tokens`, or any

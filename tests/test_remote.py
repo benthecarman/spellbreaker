@@ -7,8 +7,8 @@ from spellbreaker.remote import vast
 from spellbreaker.remote.vast import Driver
 
 
-def make_driver(tmp_path, command):
-    return Driver(command, "test", tmp_path / "runs", "GPU", None, 2.5, 10)
+def make_driver(tmp_path, command, **options):
+    return Driver(command, "test", tmp_path / "runs", "GPU", None, 2.5, 10, **options)
 
 
 def fake_model(tmp_path, gb: float):
@@ -50,15 +50,53 @@ def test_disk_sizes_for_exl3(tmp_path):
     assert driver.plan_disk() == int(16 * 2 + 16 * (1 + 10 / 16 + 6 / 16) + 80)
 
 
-def test_exports_are_downloaded_before_the_machine_goes(tmp_path, monkeypatch):
-    driver = make_driver(tmp_path, ["distill", "model"])
-    driver.host, driver.port = "host", 22
-    monkeypatch.setattr(driver, "ssh", lambda command, timeout=600: subprocess.CompletedProcess([], 0))
+def machine_with(*folders):
+    """An `ssh` whose run folder holds these model folders, and nothing else to list."""
+    def ssh(command, timeout=600):
+        listing = "".join(f"{f}\n" for f in folders) if "for d in exports release" in command else ""
+        return subprocess.CompletedProcess([], 0, stdout=listing, stderr="")
+    return ssh
+
+
+def test_models_are_downloaded_before_the_machine_goes(tmp_path, monkeypatch):
+    remote, local = "root@host:/workspace/runs/test", f"{tmp_path}/runs/test"
     copies = []
-    monkeypatch.setattr(driver, "rsync", lambda source, target, *extra, timeout=3600: copies.append((source, target))
-                        or True)
-    driver.download_exports()
-    assert copies == [("root@host:/workspace/runs/test/exports/", f"{tmp_path}/runs/test/exports/")]
+
+    def download(folders, results=None, **options):
+        driver = make_driver(tmp_path, ["distill", "model"], **options)
+        driver.host, driver.port = "host", 22
+        monkeypatch.setattr(driver, "ssh", machine_with(*folders))
+        monkeypatch.setattr(driver, "rsync", lambda source, target, *extra, timeout=3600:
+                            copies.append((source, target)) or (results.pop(0) if results else True))
+        copies.clear()
+        driver.download_exports()
+        return copies
+
+    exports, release = (f"{remote}/exports/", f"{local}/exports/"), (f"{remote}/release/", f"{local}/release/")
+    assert download([]) == []
+    assert download(["exports"]) == [exports]
+    assert download(["release"], [False, False, True]) == [release] * 3  # a dropped transfer resumes
+    assert download(["exports", "release"]) == [exports, release]
+    # A shared --exports-to folder keeps each run's release apart.
+    big = tmp_path / "big"
+    assert download(["release"], exports_to=big) == [(f"{remote}/release/", f"{big}/test-release/")]
+
+    download(["release"], [False] * 5)
+    assert "RELEASE NOT DOWNLOADED: lost with the machine" in (tmp_path / "runs/test/remote.log").read_text()
+
+
+def test_the_last_copy_is_retried_and_leaves_models_to_the_download(tmp_path, monkeypatch):
+    driver = make_driver(tmp_path, ["ship", "model"])
+    driver.host, driver.port = "host", 22
+    calls, results = [], [False, True, True]
+    monkeypatch.setattr(driver, "rsync", lambda source, target, *extra, timeout=3600:
+                        calls.append((source, extra)) or (results.pop(0) if results else False))
+    driver.copy_back()
+    assert [source.rsplit("/workspace/", 1)[1] for source, _ in calls] == ["runs/test/", "runs/test/", "out/run.log"]
+    assert "/release/*" in calls[0][1] and "*.safetensors" not in calls[0][1]  # other weights still come
+
+    driver.copy_back()  # every attempt fails
+    assert "RUN NOT FULLY COPIED" in (tmp_path / "runs/test/remote.log").read_text()
 
 
 def test_disk_for_drafting_holds_each_model(tmp_path):
@@ -210,7 +248,7 @@ def test_download_exports_fans_out_large_shards_in_parallel(tmp_path, monkeypatc
     def fake_ssh(command, timeout=600):
         if command.startswith("find "):
             return subprocess.CompletedProcess([], 0, stdout=listing, stderr="")
-        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return machine_with("exports")(command)
 
     monkeypatch.setattr(driver, "ssh", fake_ssh)
     copies = []
@@ -231,7 +269,7 @@ def test_download_exports_falls_back_to_single_stream_on_shard_failure(tmp_path,
     def fake_ssh(command, timeout=600):
         if command.startswith("find "):
             return subprocess.CompletedProcess([], 0, stdout=listing, stderr="")
-        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return machine_with("exports")(command)
 
     monkeypatch.setattr(driver, "ssh", fake_ssh)
     copies = []

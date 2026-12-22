@@ -19,10 +19,10 @@ the hour cap. What Modal changes:
   Volume and the run resumes from its cached steps.
 - Before any GPU starts, a CPU Sandbox downloads the models the command names
   into the Volume, so no GPU time goes on downloads.
-- The exports are downloaded from a CPU Sandbox after the GPU Sandbox is
-  terminated: they are on the Volume, so the GPUs need not wait for the
-  transfer, and a lost GPU Sandbox does not lose them (--fetch-exports gets
-  them later).
+- The exports and a shipped release are downloaded from a CPU Sandbox after
+  the GPU Sandbox is terminated: they are on the Volume, so the GPUs need not
+  wait for the transfer, and a lost GPU Sandbox does not lose them
+  (--fetch-exports gets them later).
 - A Sandbox lives at most 24 hours (Modal's limit). Its timeout is the hour
   cap plus half an hour, so a Sandbox stops billing even if this server dies.
   A longer run continues in a new Sandbox.
@@ -240,6 +240,8 @@ def hub_models(command: list[str]) -> list[str]:
 
 
 class ModalDriver(Driver):
+    outputs_persist = True
+
     def __init__(self, command: list[str], name: str, runs: Path, gpu: str | None, max_hours: float,
                  gpus: int = 1, exports_to: Path | None = None, tunnel_ports: tuple[int, ...] = (),
                  copy_every: int = 300, volume: str | None = None, image: str = IMAGE,
@@ -583,7 +585,7 @@ class ModalDriver(Driver):
 
     def download_exports(self) -> None:
         """The run's models, copied here from a CPU Sandbox after the GPU Sandbox is
-        terminated: the exports are on the Volume, so no GPU waits for the transfer."""
+        terminated: they are on the Volume, so no GPU waits for the transfer."""
         if not self.fetch_exports_on_finish:
             if self.sandbox is not None:
                 self.sync()
@@ -591,35 +593,26 @@ class ModalDriver(Driver):
             return
         if self.sandbox is not None:
             self.sync()
-            if self.ssh(f"test -d /workspace/runs/{self.name}/exports", timeout=150).returncode == 1:
+            if self._model_dirs() == []:
                 return  # nothing exported (an eval run)
             self.destroy("the exports download from a CPU Sandbox")
         self.fetch_exports()
 
     def fetch_exports(self) -> bool:
-        """Download the run's exports from its Volume through a CPU Sandbox."""
+        """Download the run's exports and release from its Volume through a CPU Sandbox."""
+        kept = (f"still on Volume {self.volume_name}, under runs/{self.name} (spellbreaker remote "
+                f"--provider modal --fetch-exports --name {self.name})")
         try:
             self.log("starting a CPU Sandbox to download the exports")
             self.sandbox = self.create(None, MAX_SANDBOX_HOURS, helper=True)
             self.instance = self.sandbox and self.sandbox.object_id
             if self.sandbox is None or not self.reachable(stoppable=False):
-                self.log("EXPORTS NOT DOWNLOADED: no Sandbox to download from; they are still on Volume "
-                         f"{self.volume_name}, at runs/{self.name}/exports (spellbreaker remote --provider "
-                         f"modal --fetch-exports --name {self.name})")
+                self.log(f"EXPORTS NOT DOWNLOADED: no Sandbox to download from; {kept}")
                 return False
-            if self.ssh(f"test -d /workspace/runs/{self.name}/exports", timeout=150).returncode == 1:
+            if self._model_dirs() == []:
                 self.log("no exports on the Volume")
                 return True
-            self.exports_to.mkdir(parents=True, exist_ok=True)
-            self.log(f"downloading the exports to {self.exports_to}")
-            for attempt in range(5):
-                if self._rsync_exports(f"/workspace/runs/{self.name}/exports", self.exports_to):
-                    self.log("exports downloaded")
-                    return True
-                self.log(f"export download attempt {attempt + 1} failed")
-            self.log(f"EXPORTS NOT DOWNLOADED: they are still on Volume {self.volume_name}, at "
-                     f"runs/{self.name}/exports; retry with --fetch-exports")
-            return False
+            return self._download_model_dirs(kept)
         finally:
             self.destroy("exports download ended")
 

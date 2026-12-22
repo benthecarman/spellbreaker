@@ -524,18 +524,6 @@ def test_mistral_tekken_rust_batch_encode_and_decode_exact_parity(tmp_path):
     assert batch_dec_skip[1] == "step 1 -> step 2Final answer: 42"
 
 
-def test_vast_copy_back_final_keeps_release_weights():
-    from spellbreaker.remote import vast
-
-    assert "--exclude" in vast.COPY_BACK_FILTER and "/release/*" in vast.COPY_BACK_FILTER
-    assert "*.safetensors" in vast.COPY_BACK_FILTER
-    assert "/release/*" not in vast.FINAL_COPY_BACK_FILTER
-    assert "*.safetensors" not in vast.FINAL_COPY_BACK_FILTER
-    assert "*.gguf" not in vast.FINAL_COPY_BACK_FILTER
-    assert "/exports/*" in vast.FINAL_COPY_BACK_FILTER
-    assert "/decoupled/*" in vast.FINAL_COPY_BACK_FILTER
-
-
 def test_pregenerated_judges_enforce_exact_lengths():
     rows = [{"prompt": "p1", "response": "r1", "reasoning": "th1", "answered": True}]
     _, audn_state = audn.local_judge_job(rows, tokenizer="fake")
