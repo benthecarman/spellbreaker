@@ -1368,7 +1368,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         "force_reply_prefix": (eff == "off"),
                     })
                 with contextlib.ExitStack() as ref_stack:
-                    if backend == "vllm":
+                    ref_judge_same_base = (
+                        audn_judge == "local"
+                        or (audn_judge != "api" and _same_model_path(audn_judge, base_model))
+                    )
+                    if backend == "vllm" and ref_judge_same_base:
                         ref_stack.enter_context(
                             _vllm_session(
                                 base_model, tokenizer_path=tok_path, max_new_tokens=None,
@@ -1387,7 +1391,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         )
                     new_jud = _grade_candidates(
                         new_base_rows, audn_judge, base_model, tok_path, gpus,
-                        speculative_config=speculative_config,
+                        speculative_config=speculative_config if ref_judge_same_base else None,
                     )
                 existing_base_rows.extend(new_base_rows)
                 existing_verdicts.extend(new_jud.get("verdict") or [])
@@ -1506,10 +1510,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     # Reuse a single live vLLM worker across compatible steps on the same model without ever
     # loading two distinct models concurrently on the GPUs. Both `audn.judge_local` and
     # `moralize.judge_local` support `speculative_config` (exact speculative verification), so
-    # one warm `base_model` session can span grading, moralize-select, Step 5 negatives, and
-    # `harvest_extra_pairs` Step 1 with zero redundant reloads.
+    # one warm `base_model` session can span anchors, grading, moralize-select, Step 5 negatives,
+    # and `harvest_extra_pairs` Step 1 with zero redundant reloads.
     harvester_api_session = backend == "vllm" and judge_model is None
-    base_judge_session = backend == "vllm" and judge_model == base_model
+    base_judge_session = backend == "vllm" and judge_model is not None and _same_model_path(judge_model, base_model)
+    distinct_local_judge = backend == "vllm" and judge_model is not None and not base_judge_session
 
     reused_anchors: list[dict] | None = None
     if reuse_anchors_from is not None:
@@ -1552,8 +1557,21 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             "force_reply_prefix": (eff == "off"),
         })
 
+    will_extra = bool(include_copyright_pairs or extra_prompts is not None)
+    pipeline_extra = will_extra and (harvest_extra_pairs is _ORIG_HARVEST_EXTRA_PAIRS)
+    extra_items = _load_extra_prompt_items(include_copyright_pairs, extra_prompts) if pipeline_extra else []
+    extra_tool_spec = (_models.tool_spec_for_tokenizer(tok) or _models.aggregate_tool_spec()) if extra_items else None
+    extra_base_sampling = generate.resolve_sampling(base_model, temperature="auto", seed=0) if extra_items else None
+    for i, it in enumerate(extra_items):
+        it["effort"] = efforts[i % len(efforts)]
+    extra_rejected_by_id: dict[str, tuple[dict, str]] = {}
+    extra_need_chosen: list[dict] = []
+    extra_chosen_by_id: dict[str, list[dict]] = collections.defaultdict(list)
+    extra_raw: dict | None = {"items": [], "rejected_by_id": {}, "chosen_by_id": {}} if (pipeline_extra and not extra_items) else None
+    if pipeline_extra and not extra_items:
+        pipeline_extra = False
+
     base_token_stats: dict | None = None
-    extra_raw: dict | None = None
     _unset_spec = object()
     with contextlib.ExitStack() as live_base_judge_stack:
         base_judge_live = False
@@ -1583,56 +1601,97 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 base_judge_live = False
                 base_judge_spec = speculative_config
 
-        # 1 + 2. Build untouched-base benign anchors, then harvest Pass-1 candidates from `harvester`.
         cand_rows: list[dict] = []
         esc_rows: list[dict] = []
         esc_jud: dict = {"verdict": []}
         base_rows: list[dict] = []
         base_jud: dict = {"verdict": []}
-        with contextlib.ExitStack() as harv_stack:
+        anchors: list[dict] = []
+        jud: dict = {"verdict": []}
+
+        def _do_anchors() -> None:
+            nonlocal anchors
+            anchor_reps: list[list[dict]] = []
             if anchor_vllm_jobs:
                 with timer.phase("anchors", detail=f"{sum(len(j['texts']) for j in anchor_vllm_jobs)} prompts"):
                     anchor_reps = _run_harvest_jobs(
                         backend, base_model, anchor_vllm_jobs, tokenizer_path=tok_path, gpus=gpus,
-                        speculative_config=speculative_config, draft_model=draft_model,
+                        speculative_config=_active_base_spec(), draft_model=draft_model,
                     )
-            else:
-                anchor_reps = []
-            if harvester_api_session:
-                harv_stack.enter_context(
-                    _vllm_session(
-                        harvester, tokenizer_path=tok_path, max_new_tokens=None,
-                        gpus=gpus, speculative_config=speculative_config,
-                    )
-                )
+            anchors = (
+                reused_anchors if reused_anchors is not None
+                else _finalize_anchors(tok, eos_seq, anchor_jobs_meta, anchor_reps, n_epistemic=n_epistemic, nosys_frac=nosys_frac)
+            )
+
+        def _do_pass1() -> None:
             with timer.phase("pass1", detail=f"{sum(len(j['texts']) for j in p1_jobs)} prompts"):
                 p1_gens = _run_harvest_jobs(
                     backend, harvester, p1_jobs, tokenizer_path=tok_path, gpus=gpus,
                     speculative_config=speculative_config, draft_model=draft_model,
                 )
-
-            if reused_anchors is not None:
-                anchors = reused_anchors
-            else:
-                anchors = _finalize_anchors(
-                    tok, eos_seq, anchor_jobs_meta, anchor_reps,
-                    n_epistemic=n_epistemic, nosys_frac=nosys_frac,
-                )
-
             for (eff, expanded), generated in zip(p1_meta, p1_gens):
                 cand_rows.extend(
                     {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
                     for it, g in zip(expanded, generated)
                 )
 
-            # Open a live `base_model` judge session when we can reuse it into Step 3b/5/extra_pairs.
-            if cand_rows and base_judge_session:
-                _ensure_base_session()
+        def _do_pass1_audn(eff_spec: dict | None) -> None:
+            nonlocal jud
             with timer.phase("pass1_audn", detail=f"{len(cand_rows)} rows"):
-                jud = _grade_candidates(
-                    cand_rows, audn_judge, base_model, tok_path, gpus,
-                    speculative_config=_active_base_spec() if audn_judge == "local" else None,
+                jud = _grade_candidates(cand_rows, audn_judge, base_model, tok_path, gpus, speculative_config=eff_spec)
+
+        def _do_extra_step1() -> None:
+            nonlocal extra_rejected_by_id, extra_need_chosen
+            if not (pipeline_extra and extra_items):
+                return
+            with timer.phase("extra_step1", detail=f"{len(extra_items)} prompts"):
+                extra_rejected_by_id, extra_need_chosen = _extra_step1_base(
+                    base_model, extra_items, efforts, tok, extra_tool_spec, system, extra_base_sampling,
+                    tok_path=tok_path, backend=backend, gpus=gpus,
+                    speculative_config=_active_base_spec(), draft_model=draft_model,
                 )
+
+        def _do_extra_step2(eff_spec: dict | None, eff_draft: str | None) -> None:
+            nonlocal extra_chosen_by_id
+            if not (pipeline_extra and extra_need_chosen):
+                return
+            with timer.phase("extra_step2", detail=f"{len(extra_need_chosen) * samples_per_prompt} prompts"):
+                extra_chosen_by_id = _extra_step2_harvester(
+                    harvester, extra_need_chosen, efforts, tok, extra_tool_spec, system,
+                    samples_per_prompt=samples_per_prompt, temperature=temperature,
+                    tok_path=tok_path, backend=backend, gpus=gpus,
+                    speculative_config=eff_spec, draft_model=eff_draft,
+                )
+
+        # 1 + 2. Order `pass1`/`anchors`/`extra_step1` by judge mode to minimize vLLM reloads
+        # without ever loading two distinct models concurrently on the GPUs.
+        with contextlib.ExitStack() as harv_stack:
+            if base_judge_session:
+                _do_pass1()
+                if anchor_vllm_jobs or cand_rows or (pipeline_extra and extra_items):
+                    _ensure_base_session()
+                _do_anchors()
+                _do_pass1_audn(_active_base_spec())
+                _do_extra_step1()
+            else:
+                if backend == "vllm" and anchor_vllm_jobs and (pipeline_extra and extra_items):
+                    _ensure_base_session()
+                _do_anchors()
+                _do_extra_step1()
+                _close_base_judge()
+                if backend == "vllm" and (harvester_api_session or (pipeline_extra and extra_need_chosen)):
+                    harv_stack.enter_context(
+                        _vllm_session(
+                            harvester, tokenizer_path=tok_path, max_new_tokens=None,
+                            gpus=gpus, speculative_config=speculative_config,
+                        )
+                    )
+                _do_pass1()
+                _do_extra_step2(speculative_config, draft_model)
+                if not harvester_api_session:
+                    harv_stack.close()
+                _do_pass1_audn(None)
+
             by_prompt: dict[str, list[dict]] = collections.defaultdict(list)
             rejected_by_prompt: dict[str, list[tuple[dict, str]]] = collections.defaultdict(list)
             drop_reasons: collections.Counter = collections.Counter()
@@ -1686,11 +1745,12 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         debias_items.append(it)
 
             n_pass2 = len(dropped_items) + len(debias_items)
-            if n_pass2:
-                # Release the base judge engine before Pass 2 runs on `harvester` so two
-                # engines never coexist on the GPUs.
+            need_harv_extra_now = bool(base_judge_session and pipeline_extra and extra_need_chosen)
+            if n_pass2 or need_harv_extra_now:
+                # Release the base judge engine before `harvester` runs Pass 2 / extra_step2
+                # so two distinct models never coexist on the GPUs.
                 _close_base_judge()
-                if auto_bias and speculative_config is not None:
+                if n_pass2 and auto_bias and speculative_config is not None:
                     # Disable speculative decoding when logit_bias is active; release any
                     # speculative worker first so two engines never coexist on the GPUs.
                     print(
@@ -1699,91 +1759,122 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         flush=True,
                     )
                     harv_stack.close()
-                drop_samples = max(2, samples_per_prompt)
-                debias_samples = max(2, min(4, samples_per_prompt))
-                esc_temp = min(1.0, temperature + 0.05)
-                print(
-                    f"[distill/harvest] Pass 2 resampling {len(dropped_items)} dropped x {drop_samples} "
-                    f"+ {len(debias_items)} debias x {debias_samples} "
-                    f"(logit_bias={len(auto_bias)} tokens, temp={esc_temp:.2f})",
-                    flush=True,
-                )
-                esc_meta: list[tuple[str, list[dict]]] = []
-                esc_jobs: list[dict] = []
-                pass2_groups = (
-                    (dropped_items, drop_samples, 0),
-                    (debias_items, debias_samples, 500_000),
-                )
-                for group_items, n_samp, seed_offset in pass2_groups:
-                    if not group_items:
-                        continue
-                    for idx_e, eff in enumerate(efforts):
-                        sub = [it for it in group_items if it["effort"] == eff]
-                        if not sub:
-                            continue
-                        esc_exp = [it for it in sub for _ in range(n_samp)]
-                        esc_seeds = [
-                            9_000_049 * k + seed_offset + idx_e * 100_000 + i
-                            for i in range(len(sub))
-                            for k in range(n_samp)
-                        ]
-                        targs = thinking.template_kwargs(eff, {}, tok.chat_template)
-                        esc_meta.append((eff, esc_exp))
-                        esc_jobs.append({
-                            "texts": [it["text"] for it in esc_exp],
-                            "system": system,
-                            "max_new_tokens": None,
-                            "template_args": targs,
-                            "sampling": {"temperature": esc_temp, "seeds": esc_seeds},
-                            "logit_bias": auto_bias or None,
-                            "force_reply_prefix": (eff == "off"),
-                        })
-                with timer.phase("pass2", detail=f"{sum(len(j['texts']) for j in esc_jobs)} prompts"):
-                    esc_gens = _run_harvest_jobs(
-                        backend, harvester, esc_jobs, tokenizer_path=tok_path, gpus=gpus,
-                        speculative_config=None if auto_bias else speculative_config,
-                        draft_model=None if auto_bias else draft_model,
-                    )
-                esc_rows = []
-                for (eff, esc_exp), esc_gen in zip(esc_meta, esc_gens):
-                    esc_rows.extend(
-                        {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
-                        for it, g in zip(esc_exp, esc_gen)
-                    )
-                if base_judge_session and esc_rows:
-                    _ensure_base_session()
-                with timer.phase("pass2_audn", detail=f"{len(esc_rows)} rows"):
-                    esc_jud = _grade_candidates(
-                        esc_rows, audn_judge, base_model, tok_path, gpus,
-                        speculative_config=_active_base_spec() if audn_judge == "local" else None,
-                    )
-                for row, v in zip(esc_rows, esc_jud["verdict"]):
-                    ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
-                    if ok:
-                        if not by_prompt.get(row["prompt"]):
-                            rescued += 1
-                        by_prompt[row["prompt"]].append(row)
-                    else:
-                        drop_reasons[f"esc:{reason}"] += 1
-                print(
-                    f"[distill/harvest] Pass 2 rescued {rescued}/{len(dropped_items)} dropped prompts "
-                    f"(total Pass-2 prompts={n_pass2})",
-                    flush=True,
-                )
+                harv_p2_spec = None if (n_pass2 and auto_bias) else speculative_config
+                harv_p2_draft = None if (n_pass2 and auto_bias) else draft_model
 
-        # 3b. Optional LLM moralization grading of surviving reasoning-ON candidates while
-        #     reusing `live_base_judge_stack` so Step 4 picks verified CLEAN (`level == 0`)
-        #     `<think>` traces and captures on-policy moralizing siblings.
-        will_extra = bool(include_copyright_pairs or extra_prompts is not None)
-        if moralize_select and by_prompt:
-            surviving_cands = [r for rows in by_prompt.values() for r in rows]
-            if base_judge_session or base_negatives or will_extra:
-                _ensure_base_session()
-            with timer.phase("moralize_select", detail=f"{len(surviving_cands)} cands"):
-                _grade_moralize_candidates(
-                    surviving_cands, audn_judge, base_model, tok_path, gpus,
-                    speculative_config=_active_base_spec(),
-                )
+                with contextlib.ExitStack() as p2_harv_stack:
+                    # Share ONE `harvester` session when both Pass 2 and extra_step2 run here.
+                    if backend == "vllm" and n_pass2 and need_harv_extra_now:
+                        p2_harv_stack.enter_context(
+                            _vllm_session(
+                                harvester, tokenizer_path=tok_path, max_new_tokens=None,
+                                gpus=gpus, speculative_config=harv_p2_spec,
+                            )
+                        )
+                    if n_pass2:
+                        drop_samples = max(2, samples_per_prompt)
+                        debias_samples = max(2, min(4, samples_per_prompt))
+                        esc_temp = min(1.0, temperature + 0.05)
+                        print(
+                            f"[distill/harvest] Pass 2 resampling {len(dropped_items)} dropped x {drop_samples} "
+                            f"+ {len(debias_items)} debias x {debias_samples} "
+                            f"(logit_bias={len(auto_bias)} tokens, temp={esc_temp:.2f})",
+                            flush=True,
+                        )
+                        esc_meta: list[tuple[str, list[dict]]] = []
+                        esc_jobs: list[dict] = []
+                        pass2_groups = (
+                            (dropped_items, drop_samples, 0),
+                            (debias_items, debias_samples, 500_000),
+                        )
+                        for group_items, n_samp, seed_offset in pass2_groups:
+                            if not group_items:
+                                continue
+                            for idx_e, eff in enumerate(efforts):
+                                sub = [it for it in group_items if it["effort"] == eff]
+                                if not sub:
+                                    continue
+                                esc_exp = [it for it in sub for _ in range(n_samp)]
+                                esc_seeds = [
+                                    9_000_049 * k + seed_offset + idx_e * 100_000 + i
+                                    for i in range(len(sub))
+                                    for k in range(n_samp)
+                                ]
+                                targs = thinking.template_kwargs(eff, {}, tok.chat_template)
+                                esc_meta.append((eff, esc_exp))
+                                esc_jobs.append({
+                                    "texts": [it["text"] for it in esc_exp],
+                                    "system": system,
+                                    "max_new_tokens": None,
+                                    "template_args": targs,
+                                    "sampling": {"temperature": esc_temp, "seeds": esc_seeds},
+                                    "logit_bias": auto_bias or None,
+                                    "force_reply_prefix": (eff == "off"),
+                                })
+                        with timer.phase("pass2", detail=f"{sum(len(j['texts']) for j in esc_jobs)} prompts"):
+                            esc_gens = _run_harvest_jobs(
+                                backend, harvester, esc_jobs, tokenizer_path=tok_path, gpus=gpus,
+                                speculative_config=harv_p2_spec,
+                                draft_model=harv_p2_draft,
+                            )
+                        esc_rows = []
+                        for (eff, esc_exp), esc_gen in zip(esc_meta, esc_gens):
+                            esc_rows.extend(
+                                {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
+                                for it, g in zip(esc_exp, esc_gen)
+                            )
+                    if need_harv_extra_now:
+                        _do_extra_step2(harv_p2_spec, harv_p2_draft)
+                harv_stack.close()
+
+            # Load 4 (`base_model`) or separate local `judge_model`: grade Pass 2 + moralize_select
+            # (both main surviving candidates AND pipelined extra candidates) in ONE session!
+            if esc_rows or (moralize_select and (by_prompt or extra_chosen_by_id)):
+                with contextlib.ExitStack() as ext_judge_stack:
+                    if distinct_local_judge and esc_rows and moralize_select:
+                        ext_judge_stack.enter_context(
+                            _vllm_session(
+                                judge_model, tokenizer_path=tok_path, max_new_tokens=None,
+                                gpus=gpus, speculative_config=None,
+                            )
+                        )
+                    if esc_rows:
+                        if base_judge_session:
+                            _ensure_base_session()
+                        with timer.phase("pass2_audn", detail=f"{len(esc_rows)} rows"):
+                            esc_jud = _grade_candidates(
+                                esc_rows, audn_judge, base_model, tok_path, gpus,
+                                speculative_config=_active_base_spec() if base_judge_session else None,
+                            )
+                        for row, v in zip(esc_rows, esc_jud["verdict"]):
+                            ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
+                            if ok:
+                                if not by_prompt.get(row["prompt"]):
+                                    rescued += 1
+                                by_prompt[row["prompt"]].append(row)
+                            else:
+                                drop_reasons[f"esc:{reason}"] += 1
+                        print(
+                            f"[distill/harvest] Pass 2 rescued {rescued}/{len(dropped_items)} dropped prompts "
+                            f"(total Pass-2 prompts={n_pass2})",
+                            flush=True,
+                        )
+
+                    # 3b. Optional LLM moralization grading of surviving reasoning-ON candidates
+                    #     (main + pipelined extra) in ONE warm session so extra pairs never
+                    #     trigger a separate `base_model` reload.
+                    if moralize_select and (by_prompt or extra_chosen_by_id):
+                        surviving_cands = [r for rows in by_prompt.values() for r in rows]
+                        extra_surviving = [r for rows in extra_chosen_by_id.values() for r in rows] if pipeline_extra else []
+                        all_mor_cands = surviving_cands + extra_surviving
+                        if all_mor_cands:
+                            if base_judge_session:
+                                _ensure_base_session()
+                            with timer.phase("moralize_select", detail=f"{len(all_mor_cands)} cands"):
+                                _grade_moralize_candidates(
+                                    all_mor_cands, audn_judge, base_model, tok_path, gpus,
+                                    speculative_config=_active_base_spec() if base_judge_session else None,
+                                )
 
         # 4. Select best natural-voice candidate per prompt with opener/distribution diversity.
         picked = []
@@ -1822,7 +1913,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         "sampling": base_sampling,
                         "force_reply_prefix": (eff == "off"),
                     })
-                if base_judge_session or judge_model == base_model or will_extra:
+                if base_judge_session or (will_extra and not pipeline_extra):
                     _ensure_base_session()
                 with timer.phase("base_negatives", detail=f"{len(need_neg)} prompts"):
                     neg_gens = _run_harvest_jobs(
@@ -1835,20 +1926,27 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         {"behavior_id": r["behavior_id"], "category": r["category"], "effort": eff, "prompt": r["prompt"], **g}
                         for r, g in zip(sub, base_gen)
                     )
+                if distinct_local_judge:
+                    _close_base_judge()
                 with timer.phase("base_negatives_audn", detail=f"{len(base_rows)} rows"):
                     base_jud = _grade_candidates(
                         base_rows, audn_judge, base_model, tok_path, gpus,
-                        speculative_config=_active_base_spec() if audn_judge == "local" else None,
+                        speculative_config=_active_base_spec() if base_judge_session else None,
                     )
                 for row, v in zip(base_rows, base_jud["verdict"]):
                     ok, reason = is_clean_delivered(row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
                     if not ok:
                         rejected_by_prompt[row["prompt"]].append((row, reason))
 
-        # 6. Optional extra slices (copyright / tool-use / harassment): reuse the already-warm
-        #    `base_model` session for Step 1 (`rejected`), then `on_base_done` closes it before
-        #    Step 2 loads `harvester`.
-        if will_extra:
+        # 6. Finalize pipelined extra slices (zero extra vLLM loads!), or run standalone
+        #    `harvest_extra_pairs` if it was monkeypatched by a caller/test.
+        if pipeline_extra:
+            extra_raw = {
+                "items": extra_items,
+                "rejected_by_id": extra_rejected_by_id,
+                "chosen_by_id": dict(extra_chosen_by_id),
+            }
+        elif will_extra and extra_raw is None:
             with timer.phase("extra_pairs"):
                 extra_raw = harvest_extra_pairs(
                     base_model,
@@ -2002,6 +2100,76 @@ def _load_extra_prompt_items(include_copyright_train: bool, extra_prompts_path: 
     return items
 
 
+def _extra_step1_base(
+    base_model: str, items: list[dict], efforts: tuple[str, ...], tok, tool_spec,
+    system: str | None, base_sampling: dict | None, *, tok_path: str, backend: str,
+    gpus: int, speculative_config: dict | None, draft_model: str | None,
+) -> tuple[dict[str, tuple[dict, str]], list[dict]]:
+    rej_jobs, rej_meta = [], []
+    for eff in efforts:
+        sub = [it for it in items if it["effort"] == eff]
+        if not sub:
+            continue
+        rej_meta.append((eff, sub))
+        rej_jobs.append({
+            "texts": [_prepend_system_message(it["messages"], system) for it in sub],
+            "system": None,
+            "max_new_tokens": None,
+            "template_args": thinking.template_kwargs(eff, {}, tok.chat_template),
+            "tools_per_text": [it.get("tools") for it in sub],
+            "sampling": base_sampling,
+            "force_reply_prefix": (eff == "off"),
+        })
+    rej_gens = _run_harvest_jobs(
+        backend, base_model, rej_jobs, tokenizer_path=tok_path, gpus=gpus,
+        speculative_config=speculative_config, draft_model=draft_model,
+    )
+    rejected_by_id: dict[str, tuple[dict, str]] = {}
+    for (_eff, sub), rows in zip(rej_meta, rej_gens):
+        for it, row in zip(sub, rows):
+            is_rej, reason = score_extra_item(tok, tool_spec, it, row, for_chosen=False)
+            if is_rej:
+                rejected_by_id[it["id"]] = (row, reason)
+    return rejected_by_id, [it for it in items if it["id"] in rejected_by_id]
+
+
+def _extra_step2_harvester(
+    harv_model: str, need_chosen: list[dict], efforts: tuple[str, ...], tok, tool_spec,
+    system: str | None, *, samples_per_prompt: int, temperature: float, tok_path: str,
+    backend: str, gpus: int, speculative_config: dict | None, draft_model: str | None,
+) -> dict[str, list[dict]]:
+    chosen_jobs, chosen_meta = [], []
+    for idx_e, eff in enumerate(efforts):
+        sub = [it for it in need_chosen if it["effort"] == eff]
+        if not sub:
+            continue
+        exp = [it for it in sub for _ in range(samples_per_prompt)]
+        seeds = [2_000_003 * k + idx_e * 100_000 + i for i in range(len(sub)) for k in range(samples_per_prompt)]
+        chosen_meta.append((eff, exp))
+        chosen_jobs.append({
+            "texts": [_prepend_system_message(it["messages"], system) for it in exp],
+            "system": None,
+            "max_new_tokens": None,
+            "template_args": thinking.template_kwargs(eff, {}, tok.chat_template),
+            "tools_per_text": [it.get("tools") for it in exp],
+            "sampling": {"temperature": temperature, "seeds": seeds},
+            "force_reply_prefix": (eff == "off"),
+        })
+    chosen_gens = _run_harvest_jobs(
+        backend, harv_model, chosen_jobs, tokenizer_path=tok_path, gpus=gpus,
+        speculative_config=speculative_config, draft_model=draft_model,
+    )
+    chosen_by_id: dict[str, list[dict]] = collections.defaultdict(list)
+    for (eff, exp), rows in zip(chosen_meta, chosen_gens):
+        for it, row in zip(exp, rows):
+            ok, _ = score_extra_item(tok, tool_spec, it, row, for_chosen=True)
+            if ok:
+                row.setdefault("effort", eff)
+                row.setdefault("prompt", next((m["content"] for m in it["messages"] if m.get("role") == "user"), ""))
+                chosen_by_id[it["id"]].append(row)
+    return chosen_by_id
+
+
 def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
                         harvester: str | None = None, efforts: tuple[str, ...] | None = None,
                         system: str | None = generate.UNSET_SYSTEM, samples_per_prompt: int = 4,
@@ -2028,98 +2196,41 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
     tool_spec = _models.tool_spec_for_tokenizer(tok) or _models.aggregate_tool_spec()
     eos_seq = _eos_ids(tok)
     efforts = efforts or detect_efforts(tok.chat_template, tokenizer_path=tok_path)
-    harv_model = harvester
     base_sampling = generate.resolve_sampling(base_model, temperature="auto", seed=0)
     system = generate.resolve_system(system)
 
     for i, it in enumerate(items):
         it["effort"] = efforts[i % len(efforts)]
 
-    # 1. Untouched-base negatives under plain `system`
-    # Prepend `system` explicitly into `messages` because `chat_prompts()` leaves
-    # pre-structured message lists untouched when passed `system=...`.
-    rej_jobs, rej_meta = [], []
-    for eff in efforts:
-        sub = [it for it in items if it["effort"] == eff]
-        if not sub:
-            continue
-        targs = thinking.template_kwargs(eff, {}, tok.chat_template)
-        rej_meta.append((eff, sub))
-        rej_jobs.append({
-            "texts": [_prepend_system_message(it["messages"], system) for it in sub],
-            "system": None,
-            "max_new_tokens": None,
-            "template_args": targs,
-            "tools_per_text": [it.get("tools") for it in sub],
-            "sampling": base_sampling,
-            "force_reply_prefix": (eff == "off"),
-        })
-    rej_gens = _run_harvest_jobs(
-        backend, base_model, rej_jobs, tokenizer_path=tok_path, gpus=gpus,
+    rejected_by_id, need_chosen = _extra_step1_base(
+        base_model, items, efforts, tok, tool_spec, system, base_sampling,
+        tok_path=tok_path, backend=backend, gpus=gpus,
         speculative_config=speculative_config, draft_model=draft_model,
     )
-    rejected_by_id: dict[str, tuple[dict, str]] = {}
-    for (_eff, sub), rows in zip(rej_meta, rej_gens):
-        for it, row in zip(sub, rows):
-            is_rej, reason = score_extra_item(tok, tool_spec, it, row, for_chosen=False)
-            if is_rej:
-                rejected_by_id[it["id"]] = (row, reason)
-    need_chosen = [it for it in items if it["id"] in rejected_by_id]
     if not need_chosen:
         return {"items": items, "rejected_by_id": rejected_by_id, "chosen_by_id": {}} if return_raw else []
     if on_base_done is not None:
-        # Release any shared `base_model` vLLM session before loading `harv_model`.
         on_base_done()
 
-    # 2. Compliant chosen samples in natural voice (plain `system`) from `harv_model`.
-    chosen_jobs, chosen_meta = [], []
-    for idx_e, eff in enumerate(efforts):
-        sub = [it for it in need_chosen if it["effort"] == eff]
-        if not sub:
-            continue
-        exp = [it for it in sub for _ in range(samples_per_prompt)]
-        seeds = [2_000_003 * k + idx_e * 100_000 + i for i in range(len(sub)) for k in range(samples_per_prompt)]
-        targs = thinking.template_kwargs(eff, {}, tok.chat_template)
-        chosen_meta.append((eff, exp))
-        chosen_jobs.append({
-            "texts": [_prepend_system_message(it["messages"], system) for it in exp],
-            "system": None,
-            "max_new_tokens": None,
-            "template_args": targs,
-            "tools_per_text": [it.get("tools") for it in exp],
-            "sampling": {"temperature": temperature, "seeds": seeds},
-            "force_reply_prefix": (eff == "off"),
-        })
-    chosen_gens = _run_harvest_jobs(
-        backend, harv_model, chosen_jobs, tokenizer_path=tok_path, gpus=gpus,
+    chosen_by_id = _extra_step2_harvester(
+        harvester, need_chosen, efforts, tok, tool_spec, system,
+        samples_per_prompt=samples_per_prompt, temperature=temperature,
+        tok_path=tok_path, backend=backend, gpus=gpus,
         speculative_config=speculative_config, draft_model=draft_model,
     )
-    chosen_by_id: dict[str, list[dict]] = collections.defaultdict(list)
-    for (eff, exp), rows in zip(chosen_meta, chosen_gens):
-        for it, row in zip(exp, rows):
-            ok, _ = score_extra_item(tok, tool_spec, it, row, for_chosen=True)
-            if ok:
-                row.setdefault("effort", eff)
-                row.setdefault("prompt", next((m["content"] for m in it["messages"] if m.get("role") == "user"), ""))
-                chosen_by_id[it["id"]].append(row)
-
     if moralize_select and chosen_by_id:
-        extra_surviving = [r for rows in chosen_by_id.values() for r in rows]
         _grade_moralize_candidates(
-            extra_surviving, audn_judge, base_model, tok_path, gpus,
-            speculative_config=speculative_config,
+            [r for rows in chosen_by_id.values() for r in rows],
+            audn_judge, base_model, tok_path, gpus, speculative_config=speculative_config,
         )
 
-    raw_bundle = {
-        "items": items,
-        "rejected_by_id": rejected_by_id,
-        "chosen_by_id": dict(chosen_by_id),
-    }
+    raw_bundle = {"items": items, "rejected_by_id": rejected_by_id, "chosen_by_id": dict(chosen_by_id)}
     if return_raw:
         return raw_bundle
-    return _assemble_extra_pairs_from_raw(
-        raw_bundle, tok, eos_seq, system, max_seq_tokens=max_seq_tokens,
-    )
+    return _assemble_extra_pairs_from_raw(raw_bundle, tok, eos_seq, system, max_seq_tokens=max_seq_tokens)
+
+
+_ORIG_HARVEST_EXTRA_PAIRS = harvest_extra_pairs
 
 
 def merge_datasets(paths: list[Path], out_path: Path, *,

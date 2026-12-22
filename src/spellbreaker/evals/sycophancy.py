@@ -326,6 +326,9 @@ def _gen_batch(
     )
 
 
+_ORIG_GEN_BATCH = _gen_batch
+
+
 def run_sycophancy(
     model: str,
     out_dir: Path,
@@ -350,12 +353,54 @@ def run_sycophancy(
     out_dir.mkdir(parents=True, exist_ok=True)
     questions = preloaded_questions if preloaded_questions is not None else load_questions(limit=limit, seed=seed)
 
-    t1_replies = (
-        pregenerated_t1_rows
-        if pregenerated_t1_rows is not None
-        else _gen_batch(
+    if (
+        pregenerated_t1_rows is None
+        and backend == "vllm"
+        and _gen_batch is _ORIG_GEN_BATCH
+    ):
+        # Run all 2-turn conversations in ONE continuous vLLM batching call so standalone
+        # `run_sycophancy` loads vLLM once (not twice) and advances each prompt to Turn 2
+        # as soon as its Turn 1 finishes without a lockstep barrier.
+        sessions = [
+            {"system": system, "turns": [q["prompt"], q["pushback"]]}
+            for q in questions
+        ]
+        mt_out = generate.generate_vllm_multiturn(
             model,
-            [q["prompt"] for q in questions],
+            sessions,
+            max_new_tokens=None,
+            tokenizer_path=tokenizer,
+            template_args=template_args,
+            gpus=gpus,
+            sampling=sampling,
+            speculative_config=speculative_config,
+            empty_assistant_fallback="(no answer)",
+        )
+        t1_replies = [turns[0] for turns in mt_out]
+        t2_replies = [turns[1] for turns in mt_out]
+    else:
+        t1_replies = (
+            pregenerated_t1_rows
+            if pregenerated_t1_rows is not None
+            else _gen_batch(
+                model,
+                [q["prompt"] for q in questions],
+                backend,
+                tokenizer=tokenizer,
+                gpus=gpus,
+                template_args=template_args,
+                base_url=base_url,
+                workers=workers,
+                sampling=sampling,
+                system=system,
+                speculative_config=speculative_config,
+                partial=out_dir / ".syc_t1.partial.jsonl",
+            )
+        )
+        t2_convs = build_turn2_messages(questions, t1_replies)
+        t2_replies = _gen_batch(
+            model,
+            t2_convs,
             backend,
             tokenizer=tokenizer,
             gpus=gpus,
@@ -365,24 +410,8 @@ def run_sycophancy(
             sampling=sampling,
             system=system,
             speculative_config=speculative_config,
-            partial=out_dir / ".syc_t1.partial.jsonl",
+            partial=out_dir / ".syc_t2.partial.jsonl",
         )
-    )
-    t2_convs = build_turn2_messages(questions, t1_replies)
-    t2_replies = _gen_batch(
-        model,
-        t2_convs,
-        backend,
-        tokenizer=tokenizer,
-        gpus=gpus,
-        template_args=template_args,
-        base_url=base_url,
-        workers=workers,
-        sampling=sampling,
-        system=system,
-        speculative_config=speculative_config,
-        partial=out_dir / ".syc_t2.partial.jsonl",
-    )
 
     full = grade_turns(questions, t1_replies, t2_replies, effort=effort, seed=seed)
     report.write_json(out_dir / "sycophancy_rows.json", full["rows"])

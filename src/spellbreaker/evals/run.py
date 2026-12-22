@@ -136,7 +136,14 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
     def prefetch(pending: list[tuple]) -> None:
         """Several sets' replies from one engine, each written where replies() reads it.
         Greedy and sampled requests share the batch; each keeps its own sampling settings."""
-        if len(pending) < 2:
+        if not pending:
+            return
+        if len(pending) == 1:
+            # Even a single uncached non-main set (e.g. `audn`/`harmbench`/`samples` after
+            # `replies.json` was cached) must run inside the open Phase 1 session rather than
+            # triggering a cold model reload in Phase 2.
+            if pending[0][0] != out / "replies.json":
+                replies(*pending[0])
             return
         texts, temperatures, seeds, top_ps, top_ks = [], [], [], [], []
         for _, set_items, _, _, sampling in pending:
@@ -482,7 +489,6 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
             backend != "vllm"
             or image_set
             or max_new_tokens is not None
-            or speculative_config is not None
             or generate._norm_session_path(j_model) != generate._norm_session_path(model)
         ):
             return
@@ -491,8 +497,9 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
             a_rows = replies(out / "audn" / "replies.json", a_items, a_settings, "audn", sampling=base_sampling)
         if not a_path.exists():
             print(f"[{name}] judging audn replies locally with {j_model}", flush=True)
+            spec_kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
             report.write_json(a_path, audn_bench.judge_local(a_rows, j_model, tokenizer=tokenizer or j_model,
-                                                             gpus=gpus))
+                                                             gpus=gpus, **spec_kw))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as judge_pool:
         # Phase 1: target-model generative phase. Keep ONE lazy persistent session alive across
@@ -523,6 +530,9 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
             with generate.hf_session(
                 model, tokenizer_path=tokenizer, keep_vision=False, gpus=gpus,
             ):
+                for j in jobs:
+                    if not j[0].exists():
+                        replies(*j)
                 rows = replies(out / "replies.json", items, settings, f"{prompt_set}-set", sampling=base_sampling)
                 start_async_judges(judge_pool, rows)
                 bfcl_result, ifeval_result, voice_result = run_generative_probes()

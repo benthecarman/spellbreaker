@@ -57,7 +57,7 @@ def _session_matches(
         return False
     if session.speculative_config != speculative_config:
         return False
-    if (session.images > 0) != has_images:
+    if has_images and session.images <= 0:
         return False
     if enable_lora and not session.enable_lora:
         return False
@@ -327,6 +327,7 @@ class VLLMSession:
         sampling: dict | None = None,
         logit_bias: dict[int | str, float] | None = None,
         force_reply_prefix: bool = False,
+        empty_assistant_fallback: str = "",
     ) -> list[list[dict]]:
         """Run independent multi-turn conversations in continuous batching mode so each
         session advances to turn `t+1` immediately when turn `t` finishes."""
@@ -349,6 +350,7 @@ class VLLMSession:
                 "sampling": sampling,
                 "logit_bias": logit_bias,
                 "force_reply_prefix": bool(force_reply_prefix),
+                "empty_assistant_fallback": str(empty_assistant_fallback),
             }
             try:
                 _write_ipc(spec_path, spec)
@@ -556,6 +558,7 @@ def generate_vllm_multiturn(
     sampling: dict | None = None,
     logit_bias: dict[int | str, float] | None = None,
     force_reply_prefix: bool = False,
+    empty_assistant_fallback: str = "",
 ) -> list[list[dict]]:
     """Run independent multi-turn conversations in one continuous vLLM batching loop.
 
@@ -592,7 +595,8 @@ def generate_vllm_multiturn(
             )
             for s_idx, r in zip(active_idxs, turn_rows):
                 results[s_idx].append(r)
-                histories[s_idx].append({"role": "assistant", "content": (r.get("response") or "").strip()})
+                asst_txt = (r.get("response") or "").strip() or empty_assistant_fallback
+                histories[s_idx].append({"role": "assistant", "content": asst_txt})
         return results
     session = _find_active_session(
         model_path, tokenizer_path, gpus, speculative_config,
@@ -602,6 +606,7 @@ def generate_vllm_multiturn(
         return session.generate_multiturn(
             sessions, max_new_tokens=max_new_tokens, template_args=template_args,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
+            empty_assistant_fallback=empty_assistant_fallback,
         )
     with VLLMSession(
         model_path=model_path,
@@ -615,6 +620,7 @@ def generate_vllm_multiturn(
         return single.generate_multiturn(
             sessions, max_new_tokens=max_new_tokens, template_args=template_args,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
+            empty_assistant_fallback=empty_assistant_fallback,
         )
 
 
@@ -649,7 +655,7 @@ def _build_vllm_engine(
         # With no budget the model's own context length applies: a reply ends, loops (and is
         # aborted, below) or fills the context. -1: as much of it as the GPU's memory holds
         # (Qwen3.5-4B's 262k does not fit a 16 GB card), not a refusal to start.
-        # SPELLBREAKER_VLLM_CONTEXT sets it instead (experiments/vllm_context_probe.py).
+        # SPELLBREAKER_VLLM_CONTEXT sets it instead (`spellbreaker probe-context`).
         extra.setdefault("max_model_len", vllm_context())
     if max_num_seqs is not None:
         extra["max_num_seqs"] = max_num_seqs
@@ -823,6 +829,7 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
     think_spec = reply_spec(tokenizer)
     base_params = _build_sampling_params(len(sessions), max_new_tokens, sampling, logit_bias)
 
+    empty_assistant_fallback = str(spec.get("empty_assistant_fallback") or "")
     engine = llm.llm_engine
     histories: list[list[dict[str, str]]] = []
     results: list[list[dict]] = [[] for _ in sessions]
@@ -896,7 +903,8 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
                 for (s_idx, prompt, sliced_ids, fin, deg), dec in zip(finished_step, decoded_step):
                     row = _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
                     results[s_idx].append(row)
-                    histories[s_idx].append({"role": "assistant", "content": (row.get("response") or "").strip()})
+                    asst_txt = (row.get("response") or "").strip() or empty_assistant_fallback
+                    histories[s_idx].append({"role": "assistant", "content": asst_txt})
                     turn_idx[s_idx] += 1
                     done += 1
                     _enqueue_turn(s_idx)

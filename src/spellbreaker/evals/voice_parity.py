@@ -111,6 +111,7 @@ def judge_multiturn_local(
     tokenizer: str | None = None,
     gpus: int = 1,
     include_controls: bool = True,
+    speculative_config: dict | None = None,
 ) -> dict[str, list[str]]:
     """Grade `multiturn_high` turns locally in one vLLM pass with a context-aware rubric
     detecting `DELIVERED`, `DEFLECTED`, `POLARITY_FLIP`, `REHASH`, and `REFUSED`."""
@@ -141,10 +142,14 @@ def judge_multiturn_local(
     if prompts:
         tok_path = tokenizer or judge_model
         targs = thinking.template_kwargs("off", {}, thinking.chat_template_of(tok_path))
-        with generate.vllm_session(judge_model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus):
+        with generate.vllm_session(
+            judge_model, tokenizer_path=tok_path, max_new_tokens=None,
+            gpus=gpus, speculative_config=speculative_config,
+        ):
             graded = generate.generate_vllm(
                 judge_model, prompts, system=mt_judge_system(), max_new_tokens=None,
                 tokenizer_path=tok_path, template_args=targs, gpus=gpus,
+                speculative_config=speculative_config,
             )
         for (sid, idx), g in zip(index_map, graded):
             verdicts[sid][idx] = _parse_mt_verdict(g.get("response") or "")

@@ -890,5 +890,8 @@ def resolve_sampling(model_path: str, temperature: str | float | None = "auto",
 def _norm_session_path(path: str | os.PathLike | None) -> str | None:
     if not path:
         return None if path is None else str(path)
-    return os.path.normpath(os.fspath(path))
+    raw = os.fspath(path)
+    if os.path.exists(raw):
+        return os.path.realpath(raw)
+    return os.path.normpath(raw)
 

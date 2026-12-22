@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -461,21 +462,31 @@ def grade_and_save(
 
     plugin = _load_plugin(spec)
     if hasattr(plugin, "run"):
-        summary = plugin.run(
-            model,
-            out_dir,
-            backend=backend,
-            questions=questions,
-            replies=replies,
-            tokenizer=tokenizer,
-            gpus=gpus,
-            effort=effort,
-            seed=seed,
-            judge=judge,
-            base_model=base_model,
-            mock_pages=mock_pages,
-            args=extra,
-        )
+        plugin_kw: dict[str, Any] = {
+            "backend": backend,
+            "questions": questions,
+            "replies": replies,
+            "tokenizer": tokenizer,
+            "gpus": gpus,
+            "effort": effort,
+            "seed": seed,
+            "judge": judge,
+            "base_model": base_model,
+            "mock_pages": mock_pages,
+            "args": extra,
+        }
+        if judge_speculative_config is not None:
+            try:
+                sig = inspect.signature(plugin.run)
+                accepts_spec = (
+                    "judge_speculative_config" in sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                )
+            except (TypeError, ValueError):
+                accepts_spec = False
+            if accepts_spec:
+                plugin_kw["judge_speculative_config"] = judge_speculative_config
+        summary = plugin.run(model, out_dir, **plugin_kw)
     elif hasattr(plugin, "grade_rows"):
         full = plugin.grade_rows(questions, replies, effort=effort, seed=seed, **extra)
         if "rows" in full:

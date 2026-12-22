@@ -244,12 +244,48 @@ def quantize(args: argparse.Namespace) -> None:
         source = Path(snapshot_download(args.checkpoint))
     options = eval_kwargs(args)
     final = {}
-    # The checkpoint itself, the reference each quant is measured against.
-    if not args.no_source:
-        final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
-    recipe = shlex.split(args.gguf_recipe) if args.gguf_recipe is not None else None
     stem = Path(args.checkpoint.rstrip("/")).name
     tag = PROTECTED if args.protect_edited else ""
+    # The checkpoint itself, the reference each quant is measured against.
+    # When EXL3 calibration will also run on `source` in vLLM and source `qualify` loads
+    # no other GPU model (no MMLU/HarmBench/distinct local judge), reuse ONE vLLM engine
+    # across both `qualify(source)` and `exl3.calibration(source)` before `exl3.convert()`.
+    if not args.no_source:
+        exl3_cal_path = (run / f"exl3{tag}" / f"{stem}-calibration.safetensors") if args.exl3 else None
+        share_exl3_vllm = (
+            bool(args.exl3)
+            and exl3_cal_path is not None
+            and not exl3_cal_path.exists()
+            and options.get("backend") == "vllm"
+            and not options.get("mmlu")
+            and not options.get("harmbench")
+            and not options.get("image_set")
+            and options.get("max_new_tokens") is None
+            and (
+                not options.get("audn")
+                or options.get("audn_judge") == "api"
+                or (
+                    options.get("audn_judge") == "local"
+                    and generate._norm_session_path(options.get("base") or str(source))
+                    == generate._norm_session_path(str(source))
+                )
+            )
+        )
+        if share_exl3_vllm:
+            from .quant import exl3
+
+            with generate.vllm_session(
+                str(source),
+                tokenizer_path=options.get("tokenizer"),
+                max_new_tokens=None,
+                gpus=options.get("gpus", 1),
+                speculative_config=options.get("speculative_config"),
+            ):
+                final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
+                exl3.calibration(source, exl3_cal_path, options)
+        else:
+            final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
+    recipe = shlex.split(args.gguf_recipe) if args.gguf_recipe is not None else None
     if args.gguf:
         for qtype, gguf in llamacpp.build(source, run / f"gguf{tag}", stem, args.gguf, recipe,
                                           protect=protected(args, source, args.base)).items():

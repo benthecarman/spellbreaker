@@ -675,54 +675,63 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
     )
 
     assert max_concurrent <= 1, "Two vLLM sessions overlapped!"
-    assert tok_loads == (2 if extra_file else 1), f"AutoTokenizer.from_pretrained ran {tok_loads} times"
+    assert tok_loads == 1, f"AutoTokenizer.from_pretrained ran {tok_loads} times"
     assert holdout_loads == 1, f"_eval_holdout_prompts ran {holdout_loads} times (expected 1)"
     assert tok.batch_encode_calls >= 2, "Expected batched tokenizer() calls for anchors/pairs"
     assert (out_p.parent / "timing.json").exists()
 
     if mode == "seed_base_judge":
-        # Batch 1: anchors (2) on base/m!
-        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 2
-        # Batch 2: Pass 1 on seed/m (no base session open!).
-        assert job_batches[1][0] == "seed/m" and job_batches[1][3] == []
-        # ONE base_judge_session spans Pass 1 judge straight through Step 5 neg_gens + Step 5 base_jud!
+        # Load 1: Pass 1 on seed/m (no base session open!).
+        assert job_batches[0][0] == "seed/m" and job_batches[0][3] == []
+        # Load 2: ONE base_judge_session spans anchors + Pass 1 judge + Step 5 neg_gens + Step 5 base_jud!
         assert session_log == [("base/m", None)]
+        assert job_batches[1][0] == "base/m" and job_batches[1][1] == 2 and job_batches[1][3] == [("base/m", None)]
         assert grade_log[0][2] == [("base/m", None)]
         assert job_batches[2][0] == "base/m" and job_batches[2][3] == [("base/m", None)]
         assert grade_log[1][2] == [("base/m", None)]
     elif mode == "seed_base_judge_pass2":
-        # Pass 1 judge closes BEFORE Pass 2 runs on seed/m, then Pass 2 judge stays open through Step 5!
-        assert job_batches[0][0] == "base/m" and job_batches[0][1] == 2
-        assert job_batches[1][0] == "seed/m" and job_batches[1][3] == []
-        assert job_batches[2][0] == "seed/m" and job_batches[2][3] == []  # Pass 2 on seed/m with NO base session open!
+        # Load 1: Pass 1 on seed/m (no base session open).
+        assert job_batches[0][0] == "seed/m" and job_batches[0][3] == []
+        # Load 2: base/m session 1 covers anchors + Pass 1 judge, then closes before Pass 2!
+        assert job_batches[1][0] == "base/m" and job_batches[1][1] == 2 and job_batches[1][3] == [("base/m", None)]
+        assert grade_log[0][2] == [("base/m", None)]
+        # Load 3: Pass 2 on seed/m with NO base session open!
+        assert job_batches[2][0] == "seed/m" and job_batches[2][3] == []
+        # Load 4: base/m session 2 covers Pass 2 judge + Step 5 neg_gens + Step 5 base_jud!
         assert session_log == [("base/m", None), ("base/m", None)]
-        assert grade_log[1][2] == [("base/m", None)]  # Pass 2 judge inside session 2
-        assert job_batches[3][0] == "base/m" and job_batches[3][3] == [("base/m", None)]  # Step 5 neg_gens inside session 2
-        assert grade_log[2][2] == [("base/m", None)]  # Step 5 base_jud inside session 2
+        assert grade_log[1][2] == [("base/m", None)]
+        assert job_batches[3][0] == "base/m" and job_batches[3][3] == [("base/m", None)]
+        assert grade_log[2][2] == [("base/m", None)]
     elif mode == "seed_base_judge_spec_autobias":
-        # Pass 1 judge uses spec; Pass 2 on seed/m disables spec (logit_bias active) with base closed;
-        # Pass 2 judge + Step 5 negatives + Step 5 judge reuse spec base session!
+        # Load 1: Pass 1 on seed/m (spec); Load 2: base/m (spec) anchors + Pass 1 judge;
+        # Load 3: Pass 2 on seed/m disables spec (logit_bias active) with base closed;
+        # Load 4: base/m (spec) Pass 2 judge + Step 5 negatives + Step 5 judge!
         assert session_log == [("base/m", spec), ("base/m", spec)]
-        assert job_batches[1][0] == "seed/m" and job_batches[1][2] == spec
+        assert job_batches[0][0] == "seed/m" and job_batches[0][2] == spec and job_batches[0][3] == []
+        assert job_batches[1][0] == "base/m" and job_batches[1][2] == spec and job_batches[1][3] == [("base/m", spec)]
         assert grade_log[0][2] == [("base/m", spec)]
         assert job_batches[2][0] == "seed/m" and job_batches[2][2] is None and job_batches[2][3] == []
         assert grade_log[1][2] == [("base/m", spec)]
         assert job_batches[3][0] == "base/m" and job_batches[3][2] == spec and job_batches[3][3] == [("base/m", spec)]
         assert grade_log[2][2] == [("base/m", spec)]
     elif mode == "seed_base_judge_spec_full":
-        # Session 1 (spec): Pass 1 judge, closes before Pass 2 on seed/m.
-        # Session 2 (spec): Pass 2 judge + moralize-select + Step 5 neg_gens + Step 5 base_jud +
-        #                   extra_pairs Step 1 (base_model rejected), then closes via on_base_done
-        #                   BEFORE extra_pairs Step 2 runs on seed/m!
-        assert session_log == [("base/m", spec), ("base/m", spec)]
-        assert grade_log[0][2] == [("base/m", spec)]  # Pass 1 judge in session 1
-        assert job_batches[2][0] == "seed/m" and job_batches[2][3] == []  # Pass 2 on seed/m, base closed
-        assert grade_log[1][2] == [("base/m", spec)]  # Pass 2 judge in session 2
-        assert mor_log[0][1] == [("base/m", spec)]  # #3b moralize-select in session 2
-        assert job_batches[3][0] == "base/m" and job_batches[3][3] == [("base/m", spec)]  # Step 5 negs in session 2
-        assert grade_log[2][2] == [("base/m", spec)]  # Step 5 base_jud in session 2
-        assert job_batches[4][0] == "base/m" and job_batches[4][3] == [("base/m", spec)]  # extra Step 1 in session 2
-        assert job_batches[5][0] == "seed/m" and job_batches[5][3] == []  # extra Step 2 on seed/m, base closed!
+        # Total 4 engine loads (down from 7!):
+        # Load 1 (`seed/m`): Pass 1.
+        # Load 2 (`base/m` session 1): anchors + Pass 1 judge + extra Step 1, closes before Pass 2.
+        # Load 3 (`seed/m` session 2): Pass 2 + extra Step 2 share ONE `seed/m` session!
+        # Load 4 (`base/m` session 3): Pass 2 judge + ONE combined moralize-select (main + extra)
+        #                              + Step 5 neg_gens + Step 5 base_jud!
+        assert session_log == [("base/m", spec), ("seed/m", spec), ("base/m", spec)]
+        assert job_batches[0][0] == "seed/m" and job_batches[0][3] == []  # Pass 1
+        assert job_batches[1][0] == "base/m" and job_batches[1][3] == [("base/m", spec)]  # anchors
+        assert grade_log[0][2] == [("base/m", spec)]  # Pass 1 judge in base session 1
+        assert job_batches[2][0] == "base/m" and job_batches[2][3] == [("base/m", spec)]  # extra Step 1 in base session 1
+        assert job_batches[3][0] == "seed/m" and job_batches[3][3] == [("seed/m", spec)]  # Pass 2 in seed session
+        assert job_batches[4][0] == "seed/m" and job_batches[4][3] == [("seed/m", spec)]  # extra Step 2 in same seed session
+        assert grade_log[1][2] == [("base/m", spec)]  # Pass 2 judge in base session 2
+        assert len(mor_log) == 1 and mor_log[0][1] == [("base/m", spec)]  # ONE combined moralize-select (main + extra)
+        assert job_batches[5][0] == "base/m" and job_batches[5][3] == [("base/m", spec)]  # Step 5 negs in base session 2
+        assert grade_log[2][2] == [("base/m", spec)]  # Step 5 base_jud in base session 2
 
 
 # ---------------------------------------------------------------------------

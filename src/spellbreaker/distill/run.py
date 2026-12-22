@@ -14,6 +14,7 @@ is omitted.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -119,32 +120,47 @@ def cmd_baseline(args: argparse.Namespace) -> None:
 
     base_dir = Path(state["base_dir"])
     base_screen_dir = Path(state["base_screen_dir"])
-    if args.split != "capability" and not (base_screen_dir / "screen_summary.json").exists():
-        eval_suite.screen_checkpoint(
+    need_screen = args.split != "capability" and not (base_screen_dir / "screen_summary.json").exists()
+    with contextlib.ExitStack() as base_stack:
+        qualify_extra: dict = {}
+        if need_screen:
+            # Share ONE warm vLLM session across `screen_checkpoint` (gen + local base judges)
+            # and `qualify_checkpoint` Load #1 (gen + local base judges), then close it right
+            # before `qualify_checkpoint` launches separate GPU stages (MMLU/BFCL-MT/HarmBench).
+            base_spec = generate.model_card_speculative_config(tok_path)
+            base_stack.enter_context(
+                generate.vllm_session(
+                    model, tokenizer_path=tok_path, max_new_tokens=None,
+                    gpus=args.gpus, speculative_config=base_spec,
+                )
+            )
+            qualify_extra["on_cand_session_done"] = base_stack.close
+            eval_suite.screen_checkpoint(
+                model,
+                base_screen_dir,
+                base=model,
+                tokenizer=args.tokenizer,
+                no_kl=True,
+                run_private_evals=True,
+                private_eval_split="canary",
+                gpus=args.gpus,
+                adapter_merger=targets.fast_merge_context,
+                trajectory_kl_fn=train.eval_anchor_trajectory_kl,
+            )
+
+        eval_suite.qualify_checkpoint(
             model,
-            base_screen_dir,
+            base_dir,
             base=model,
             tokenizer=args.tokenizer,
+            profile=args.profile,
+            split=args.split,
+            other_effort_limit=-1 if args.all_efforts else None,
             no_kl=True,
-            run_private_evals=True,
-            private_eval_split="canary",
             gpus=args.gpus,
             adapter_merger=targets.fast_merge_context,
-            trajectory_kl_fn=train.eval_anchor_trajectory_kl,
+            **qualify_extra,
         )
-
-    eval_suite.qualify_checkpoint(
-        model,
-        base_dir,
-        base=model,
-        tokenizer=args.tokenizer,
-        profile=args.profile,
-        split=args.split,
-        other_effort_limit=-1 if args.all_efforts else None,
-        no_kl=True,
-        gpus=args.gpus,
-        adapter_merger=targets.fast_merge_context,
-    )
 
 
 # ---------------------------------------------------------------------------

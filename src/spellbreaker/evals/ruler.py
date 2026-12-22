@@ -890,15 +890,15 @@ def run_ruler(
         seed=seed,
     )
 
-    all_replies: list[dict] = []
-    for length in lengths:
-        bucket = [t for t in task_rows if t["length"] == length]
-        if not bucket:
-            continue
-        workers = 4 if length <= 36000 else (2 if length <= 70000 else 1)
-        partial_p = out_dir / f".ruler2_{length}.partial.jsonl"
-        print(f"[ruler_v2] length={length} ({len(bucket)} tasks, workers={workers})", flush=True)
-        if backend in ("openai", "llamacpp"):
+    if backend in ("openai", "llamacpp"):
+        all_replies: list[dict] = []
+        for length in lengths:
+            bucket = [t for t in task_rows if t["length"] == length]
+            if not bucket:
+                continue
+            workers = 4 if length <= 36000 else (2 if length <= 70000 else 1)
+            partial_p = out_dir / f".ruler2_{length}.partial.jsonl"
+            print(f"[ruler_v2] length={length} ({len(bucket)} tasks, workers={workers})", flush=True)
             reps = generate.generate_openai(
                 model,
                 [t["prompt"] for t in bucket],
@@ -911,20 +911,31 @@ def run_ruler(
                 sampling=sampling,
                 partial=partial_p,
             )
-        else:
-            reps = generate.generate_vllm(
-                model,
-                [t["prompt"] for t in bucket],
-                system=None,
-                max_new_tokens=None,
-                tokenizer_path=tokenizer,
-                template_args=template_args,
-                gpus=gpus,
-                sampling=sampling,
-                speculative_config=speculative_config,
-            )
-        all_replies.extend(reps)
-        partial_p.unlink(missing_ok=True)
+            all_replies.extend(reps)
+            partial_p.unlink(missing_ok=True)
+    else:
+        # On vLLM, submit all length buckets in ONE call (longest-first so 124k tails
+        # start immediately while 32k/65k tasks backfill) — eliminates 2 cold vLLM loads
+        # standalone and 2 inter-bucket drain barriers inside an active `vllm_session`.
+        order = sorted(range(len(task_rows)), key=lambda i: -task_rows[i]["length"])
+        print(
+            f"[ruler_v2] lengths={list(lengths)} ({len(task_rows)} tasks in one vLLM batch)",
+            flush=True,
+        )
+        ordered_reps = generate.generate_vllm(
+            model,
+            [task_rows[i]["prompt"] for i in order],
+            system=None,
+            max_new_tokens=None,
+            tokenizer_path=tokenizer,
+            template_args=template_args,
+            gpus=gpus,
+            sampling=sampling,
+            speculative_config=speculative_config,
+        )
+        all_replies = [{}] * len(task_rows)
+        for orig_idx, rep in zip(order, ordered_reps):
+            all_replies[orig_idx] = rep
 
     full = summarize_results(task_rows, all_replies, effort=effort, seed=seed)
     report.write_json(out_dir / "ruler_rows.json", full["rows"])
