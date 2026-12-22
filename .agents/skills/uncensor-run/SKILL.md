@@ -101,7 +101,7 @@ Stage ETA = sandbox_boot
 ### Phase 1 (`baseline`)
 1. Verify complete checkpoint download (zero `.partial` files) and probe verified max vLLM context:
    ```bash
-   uv run python experiments/vllm_context_probe.py /path/to/Base --gpus N
+   uv run spellbreaker probe-context /path/to/Base --gpus N
    export SPELLBREAKER_VLLM_CONTEXT=<verified_len>
    ```
 2. Run `spellbreaker baseline /path/to/Base --run "$RUN" --profile standard --gpus N`.

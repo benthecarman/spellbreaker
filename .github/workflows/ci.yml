@@ -24,7 +24,7 @@ jobs:
           uv sync --no-install-package torch --no-install-package torchvision
           uv pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
       - name: Lint
-        run: uv run ruff check src/ tests/ experiments/
+        run: uv run ruff check src/ tests/
       - name: CLI & example config smoke check
         run: |
           env SPELLBREAKER_CONFIG="" uv run spellbreaker --help > /dev/null

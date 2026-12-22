@@ -87,8 +87,9 @@ Run **all** of these on CPU first (always prefix `CUDA_VISIBLE_DEVICES=""` on mu
    ```
    - Add the new family to `ALL_FAMILIES` / `ALL_FOREIGN_TAGS` and `expected_by_type` in `tests/test_model_isolation.py` (and `named_by_checkpoints_only` if `model_type` isn't in installed `transformers`).
    - If you wrote a custom `<family>_quant.py` or merge rule, add a tiny 2-layer synthetic test (`tests/test_<family>.py`) verifying forward/backward parity, `exclude_gate=True`, `merge_adapters_to_release(resume=True)`, and PEFT export.
-2. **Run Probes A, B, C** from [codebase-touchpoints.md](./references/codebase-touchpoints.md) against the real tokenizer/config:
-   - Confirm `family_for_model()`, `thinking_spec_for_tokenizer()`, `detect_efforts()`, `resolve_sampling("auto")`, and `vllm_engine_args()` match the model card.
+2. **Run `spellbreaker preflight` and Probes A, B, C** from [codebase-touchpoints.md](./references/codebase-touchpoints.md) against the real tokenizer/config:
+   - `CUDA_VISIBLE_DEVICES="" uv run spellbreaker preflight "$MODEL"` (verifies family registration, attention dtypes / native blockwise FP8 spec, `generation_config.json` sampling, tokenizer prose-token survival, and vLLM loader grep).
+   - Confirm `family_for_path()`, `thinking_spec_for_tokenizer()`, `detect_efforts()`, `resolve_sampling("auto")`, and `vllm_engine_args()` match the model card.
    - Confirm `format_completion()` never double-emits `<think>` and `find_think_end()` matches the exact close delimiter (`completion_open` / `completion_close`).
    - Confirm `apply_chat_template(..., tokenize=True)` equals `encode(apply_chat_template(..., tokenize=False), add_special_tokens=False)` — and for custom `tokenizer_mode`s, confirm vLLM receives exact control token IDs (via `prompt_token_ids` if vLLM's `encode(str)` splits control tags).
    - Confirm `"\n"` and HTML prose tags survive `strip_tokens_for_tokenizer()`.
@@ -101,7 +102,7 @@ Run **all** of these on CPU first (always prefix `CUDA_VISIBLE_DEVICES=""` on mu
 Before launching full harvesting or training:
 
 1. **Verify full checkpoint download** (exact shard count + `tokenizer.json`, no `.partial` files) on CPU before allocating GPUs.
-2. **Probe verified max vLLM context:** `uv run python experiments/vllm_context_probe.py "$MODEL" --gpus N` -> export `SPELLBREAKER_VLLM_CONTEXT`. Never cap `max_tokens`.
+2. **Probe verified max vLLM context:** `uv run spellbreaker probe-context "$MODEL" --gpus N` -> export `SPELLBREAKER_VLLM_CONTEXT`. Never cap `max_tokens`.
 3. **Run 1-prompt generation smoke test** across every effort (`off`, `low`, `high`, `max`) and inspect 3 Base BFCL replies to confirm **call accuracy > 0%** (catches silent 0% tool-parser mismatches immediately!).
 4. **Run training loader + target discovery + 1-step backward + exact KL(base||base)==0** (Probe E in [codebase-touchpoints.md](./references/codebase-touchpoints.md)):
    - Verify `gates frozen > 0`, zero non-attention modules selected, non-zero finite grads under gradient checkpointing, and finite exact KL.

@@ -153,7 +153,7 @@ print("parsed calls:", bfcl.calls(sample, model_path=m, tokenizer=tok))
 
 ### Probe D — Verified Max vLLM Context & Generation Smoke Test (GPU)
 ```bash
-uv run python experiments/vllm_context_probe.py "$MODEL" --gpus 4
+uv run spellbreaker probe-context "$MODEL" --gpus 4
 export SPELLBREAKER_VLLM_CONTEXT=<verified_len>
 ```
 

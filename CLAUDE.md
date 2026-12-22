@@ -125,7 +125,7 @@
   new model family, read its model card, `generation_config.json`, and official
   vLLM recipe first and encode required engine args in `vllm_engine_args()`.
 - **Set vLLM's context to the largest length that fits on the GPU**, and set it
-  outright. Find it with `experiments/vllm_context_probe.py MODEL`, which uses
+  outright. Find it with `spellbreaker probe-context MODEL`, which uses
   `vllm_engine_args()` and tries lengths from 1M down until one starts, then
   pass it via `SPELLBREAKER_VLLM_CONTEXT`. A short context is a hidden reply
   cap and limits concurrency. The length vLLM's error reports as the maximum

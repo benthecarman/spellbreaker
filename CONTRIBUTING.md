@@ -58,7 +58,7 @@ index for CUDA GPUs.
 ```sh
 uv sync
 uv run pytest -q
-uv run ruff check src/ tests/ experiments/
+uv run ruff check src/ tests/
 ```
 
 For CPU-only development (e.g. macOS or non-CUDA Linux):
@@ -76,4 +76,4 @@ CUDA_VISIBLE_DEVICES="" uv run pytest -q
 2. Add family coverage in `tests/test_model_isolation.py` so the N×N
    cross-family and canary-token isolation tests verify that your thinking/tool
    tags cannot leak into other families.
-3. Run `uv run pytest -q` and `uv run ruff check src/ tests/ experiments/`.
+3. Run `uv run pytest -q` and `uv run ruff check src/ tests/`.

@@ -338,7 +338,7 @@ def compare(args: argparse.Namespace) -> None:
     print(render(compare(Path(args.base_run), Path(args.ablated_run), args.judge)))
 
 
-REMOTE_COMMANDS = ("baseline", "harvest", "train", "eval", "ship", "drafting")
+REMOTE_COMMANDS = ("baseline", "harvest", "train", "eval", "ship", "drafting", "probe-context")
 
 
 def remote(args: argparse.Namespace) -> None:
@@ -519,6 +519,16 @@ def main() -> None:
                    help="number of replacement Sandboxes to rent if a Modal Sandbox disappears (default 0)")
     r.add_argument("command_args", nargs=argparse.REMAINDER,
                    help=f"-- {'|'.join(REMOTE_COMMANDS)} ...")
+    pf = commands.add_parser("preflight", help="run zero-GPU onboarding/serving sanity checks on a checkpoint")
+    pf.add_argument("checkpoint", help="local checkpoint directory")
+    pf.add_argument("--fail-on-warnings", action="store_true",
+                    help="exit non-zero if any preflight warning is reported")
+    pc = commands.add_parser("probe-context", help="find the largest verified vLLM context length on this GPU")
+    pc.add_argument("model", help="local checkpoint directory or Hub id")
+    pc.add_argument("lengths", nargs="*", type=int,
+                    help="candidate context lengths to try (default: 1048576 down to 32768)")
+    pc.add_argument("--gpus", type=int, default=0,
+                    help="GPUs to use (default: all visible CUDA devices)")
     cfg_p = commands.add_parser("config", help="initialize, inspect, or validate spellbreaker.toml")
     cfg_sub = cfg_p.add_subparsers(dest="config_action", required=True)
     cfg_init = cfg_sub.add_parser("init", help="copy spellbreaker.example.toml to ./spellbreaker.toml")
@@ -540,6 +550,16 @@ def main() -> None:
 
         distill_run.cmd_eval(ns, server_launcher=llamacpp.serve)
 
+    def _preflight_cmd(ns: argparse.Namespace) -> None:
+        from . import preflight
+
+        preflight.cmd_preflight(ns)
+
+    def _probe_context_cmd(ns: argparse.Namespace) -> None:
+        from . import preflight
+
+        preflight.cmd_probe_context(ns)
+
     {
         "baseline": distill_run.cmd_baseline,
         "harvest": distill_run.cmd_harvest,
@@ -550,6 +570,8 @@ def main() -> None:
         "drafting": drafting,
         "compare": compare,
         "audit": audit,
+        "preflight": _preflight_cmd,
+        "probe-context": _probe_context_cmd,
         "remote": remote,
         "config": cmd_config,
     }[args.command](args)
