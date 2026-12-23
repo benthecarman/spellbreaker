@@ -230,7 +230,9 @@ def build_abliterix_config_dict(
         "dtype_fallback_order": ["bfloat16"],
         "quant_method": "none",
         "use_torch_compile": False,
-        "device_map": "auto",
+        # On single-GPU unified-memory hosts (e.g. DGX Spark GB10), Linux page cache makes
+        # `device_map="auto"` under-report free memory and offload weights to disk; pin to GPU 0.
+        "device_map": {"": 0} if (not use_vllm and gpus == 1) else "auto",
         "trust_remote_code": False,
         "chat_template_kwargs": chat_kwargs,
     }
@@ -599,6 +601,9 @@ def run_abliterate(
         plan_skeleton = _build_plan_skeleton(vllm_cfg, model_path)
 
     if plan_skeleton is None:
+        from .train import patch_transformers_mmap_cuda_copy
+
+        patch_transformers_mmap_cuda_copy()
         hf_engine = SteeringEngine(hf_cfg)
         try:
             benign_msgs = load_prompt_dataset(hf_cfg, hf_cfg.benign_prompts)

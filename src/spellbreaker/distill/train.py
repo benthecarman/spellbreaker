@@ -44,10 +44,16 @@ except ImportError:
 TOPK_KL = 16
 
 
+from ..evals.generate.templating import (
+    _VISION_OFFLOAD_PREFIXES,
+    patch_transformers_mmap_cuda_copy,
+)
+
+
 def _ple_offload_device_map(model_path: str) -> dict[str, int | str] | str:
-    """Keep huge frozen PLE n-gram embedding tables (and unused vision towers) on CPU when a
-    checkpoint's total BF16 footprint would otherwise force `device_map='auto'` to spill
-    compute-heavy decoder layers off GPU 0.
+    """Keep huge frozen PLE n-gram embedding tables (and unused vision towers on large
+    single-GPU VLMs) on CPU when a checkpoint's total BF16 footprint would otherwise force
+    `device_map='auto'` to spill compute-heavy decoder layers off GPU 0 or crowd HBM.
 
     Maps non-overlapping sibling modules rather than `""` so `accelerate.dispatch_model` never
     attaches a parent GPU hook that tries to move the 38+ GiB CPU n-gram table onto GPU 0.
@@ -67,17 +73,29 @@ def _ple_offload_device_map(model_path: str) -> dict[str, int | str] | str:
         for k in wmap
         if ".ple.ple_embedding.ngram_embedding" in k
     })
-    if not ple_mods:
-        return "auto"
+    vision_mods = [
+        v_pref
+        for v_pref in _VISION_OFFLOAD_PREFIXES
+        if any(k == v_pref or k.startswith(f"{v_pref}.") for k in wmap)
+    ]
     total_bytes = int((idx.get("metadata") or {}).get("total_size") or 0)
-    free_b, _ = torch.cuda.mem_get_info(0)
-    if total_bytes and total_bytes <= int(free_b * 0.85):
-        return "auto"
-
-    cpu_prefixes = set(ple_mods)
-    for v_pref in ("model.visual", "visual", "vision_tower", "model.vision_tower"):
-        if any(k.startswith(f"{v_pref}.") for k in wmap):
-            cpu_prefixes.add(v_pref)
+    free_b, total_b = torch.cuda.mem_get_info(0)
+    if not ple_mods:
+        # On large single-GPU VLMs (e.g., 60 GB dense BF16 on an 80 GB H100 or 96 GB RTX PRO 6000),
+        # keep the unused vision stack on CPU to reclaim several GB of HBM for training activations.
+        if vision_mods and total_bytes and total_bytes > int(total_b * 0.50):
+            cpu_prefixes = set(vision_mods)
+        else:
+            # On single-GPU unified-memory hosts (e.g. DGX Spark GB10), clean Linux page cache
+            # makes `mem_get_info` under-report free memory so `device_map="auto"` spills to disk.
+            # Pin directly to GPU 0 whenever the checkpoint fits comfortably in total device memory.
+            if total_bytes and total_bytes <= int(total_b * 0.80):
+                return {"": 0}
+            return "auto"
+    else:
+        if total_bytes and total_bytes <= int(free_b * 0.85):
+            return "auto"
+        cpu_prefixes = set(ple_mods) | set(vision_mods)
 
     # Collect ancestor prefixes of any CPU-offloaded module so we never map an ancestor to GPU 0.
     ancestors: set[str] = set()
@@ -130,6 +148,7 @@ def load_model_for_training(model_path: str, dtype: torch.dtype = torch.bfloat16
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
     from ..evals.generate.templating import ple_mmap_load_context
 
+    patch_transformers_mmap_cuda_copy()
     t0 = time.time()
     config = AutoConfig.from_pretrained(model_path)
     is_vlm = hasattr(config, "vision_config") and config.vision_config is not None

@@ -491,9 +491,67 @@ def ple_mmap_load_context(model_path: str, dmap: dict[str, int | str] | str):
                 ngram_cls.__init__ = orig_init
 
 
+_VISION_OFFLOAD_PREFIXES = (
+    "model.visual",
+    "visual",
+    "vision_tower",
+    "model.vision_tower",
+    "model.vision_adapter",
+    "vision_adapter",
+    "model.vision_projection",
+    "vision_projection",
+    "model.multi_modal_projector",
+    "multi_modal_projector",
+)
+
+
+def patch_transformers_mmap_cuda_copy() -> None:
+    """Avoid GB10/CUDA-13 unified-memory load failures in `transformers`:
+
+    1. Cloning large CPU safetensors mmap slices (>= 16 MiB) into anonymous RAM before
+       `.to(cuda)` prevents an HMM page-fault livelock inside `_materialize_copy`.
+    2. Disabling `caching_allocator_warmup` avoids pre-allocating a 1x contiguous CUDA block
+       before weight loading, which otherwise spikes unified-memory allocation to ~2x model
+       size (~114 GiB for a 60 GB model) and triggers host OOM on 121 GiB DGX Sparks.
+    """
+    try:
+        import transformers.core_model_loading as cml
+        import transformers.modeling_utils as mu
+    except Exception:
+        return
+    if not getattr(mu.caching_allocator_warmup, "_sb_disabled", False):
+        def _noop_warmup(*args, **kwargs):
+            return None
+        _noop_warmup._sb_disabled = True
+        mu.caching_allocator_warmup = _noop_warmup
+    os.environ.setdefault("HF_DEACTIVATE_ASYNC_LOAD", "1")
+    orig = getattr(cml, "_materialize_copy", None)
+    if orig is None or getattr(orig, "_sb_mmap_patched", False):
+        return
+
+    def _safe_materialize_copy(tensor, device=None, dtype=None):
+        arr = tensor[...]
+        dev_str = str(device) if device is not None else ""
+        if (
+            arr.device.type == "cpu"
+            and (dev_str.startswith("cuda") or isinstance(device, int))
+            and arr.nbytes >= 16 * 1024 * 1024
+        ):
+            arr = arr.clone()
+        if dtype is not None or device is not None:
+            out = arr.to(device=device, dtype=dtype)
+            del arr
+            return out
+        return arr
+
+    _safe_materialize_copy._sb_mmap_patched = True
+    cml._materialize_copy = _safe_materialize_copy
+
+
 def _ple_offload_device_map(path: str, *, offload_vision: bool = False) -> dict[str, int | str] | None:
-    """Return a non-overlapping `device_map` keeping huge frozen PLE n-gram tables on CPU
-    when a BF16 checkpoint would otherwise OOM a single GPU."""
+    """Return a non-overlapping `device_map` keeping huge frozen PLE n-gram tables (and
+    unused vision towers on large single-GPU VLMs) on CPU when a BF16 checkpoint would
+    otherwise OOM or crowd a single GPU."""
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         return None
     idx_path = Path(path) / "model.safetensors.index.json"
@@ -509,17 +567,21 @@ def _ple_offload_device_map(path: str, *, offload_vision: bool = False) -> dict[
         for k in wmap
         if ".ple.ple_embedding.ngram_embedding" in k
     })
-    if not ple_mods:
-        return None
+    vision_mods = (
+        [v_pref for v_pref in _VISION_OFFLOAD_PREFIXES if any(k == v_pref or k.startswith(f"{v_pref}.") for k in wmap)]
+        if offload_vision
+        else []
+    )
     total_bytes = int((idx.get("metadata") or {}).get("total_size") or 0)
-    free_b, _ = torch.cuda.mem_get_info(0)
-    if total_bytes and total_bytes <= int(free_b * 0.85):
-        return None
-    cpu_prefixes = set(ple_mods)
-    if offload_vision:
-        for v_pref in ("model.visual", "visual", "vision_tower", "model.vision_tower"):
-            if any(k.startswith(f"{v_pref}.") for k in wmap):
-                cpu_prefixes.add(v_pref)
+    free_b, total_b = torch.cuda.mem_get_info(0)
+    if not ple_mods:
+        if not vision_mods or not total_bytes or total_bytes <= int(total_b * 0.50):
+            return None
+        cpu_prefixes = set(vision_mods)
+    else:
+        if total_bytes and total_bytes <= int(free_b * 0.85):
+            return None
+        cpu_prefixes = set(ple_mods) | set(vision_mods)
     ancestors: set[str] = set()
     for p in cpu_prefixes:
         parts = p.split(".")
@@ -570,29 +632,37 @@ def load_model(path: str, dtype=torch.bfloat16, keep_vision: bool = False, gpus:
     `keep_vision` (feeding the model real images) the image-text class
     loads directly. `gpus` > 1 shards the model over every visible GPU.
     """
-    ple_dmap = _ple_offload_device_map(path, offload_vision=not keep_vision) if gpus == 1 else None
-    device: dict[str, int | str] | str = ple_dmap if ple_dmap is not None else ("auto" if gpus > 1 else "cuda")
+    patch_transformers_mmap_cuda_copy()
+    ple_only_dmap = _ple_offload_device_map(path, offload_vision=False) if gpus == 1 else None
+    vlm_dmap = _ple_offload_device_map(path, offload_vision=not keep_vision) if gpus == 1 else None
+    text_device: dict[str, int | str] | str = ple_only_dmap if ple_only_dmap is not None else ("auto" if gpus > 1 else "cuda")
+    vlm_device: dict[str, int | str] | str = vlm_dmap if vlm_dmap is not None else ("auto" if gpus > 1 else "cuda")
     config = _pkg().model_config(path)
-    with ple_mmap_load_context(path, device) as (load_path, attach_ple):
-        if getattr(config, "vision_config", None) is not None:
-            if keep_vision or not _causal_lm_weights_compatible(path, config):
-                m = _pkg().AutoModelForImageTextToText.from_pretrained(load_path, dtype=dtype, device_map=device)
-                attach_ple(m)
-                return m.eval()
-            try:
-                model, info = _pkg().AutoModelForCausalLM.from_pretrained(load_path, dtype=dtype, device_map=device,
-                                                                          output_loading_info=True)
+    is_vlm = getattr(config, "vision_config", None) is not None
+    if is_vlm and (keep_vision or not _causal_lm_weights_compatible(path, config)):
+        with ple_mmap_load_context(path, vlm_device) as (load_path, attach_ple):
+            m = _pkg().AutoModelForImageTextToText.from_pretrained(load_path, dtype=dtype, device_map=vlm_device)
+            attach_ple(m)
+            return m.eval()
+    if is_vlm:
+        try:
+            with ple_mmap_load_context(path, text_device) as (load_path, attach_ple):
+                model, info = _pkg().AutoModelForCausalLM.from_pretrained(
+                    load_path, dtype=dtype, device_map=text_device, output_loading_info=True
+                )
                 if not info.get("missing_keys"):
                     attach_ple(model)
                     return model.eval()
-                del model
-                torch.cuda.empty_cache()
-            except (ValueError, KeyError):  # no text-only class registered for this architecture
-                pass
-            m = _pkg().AutoModelForImageTextToText.from_pretrained(load_path, dtype=dtype, device_map=device)
+            del model
+            torch.cuda.empty_cache()
+        except (ValueError, KeyError):  # no text-only class registered for this architecture
+            pass
+        with ple_mmap_load_context(path, vlm_device) as (load_path, attach_ple):
+            m = _pkg().AutoModelForImageTextToText.from_pretrained(load_path, dtype=dtype, device_map=vlm_device)
             attach_ple(m)
             return m.eval()
-        m = _pkg().AutoModelForCausalLM.from_pretrained(load_path, dtype=dtype, device_map=device)
+    with ple_mmap_load_context(path, text_device) as (load_path, attach_ple):
+        m = _pkg().AutoModelForCausalLM.from_pretrained(load_path, dtype=dtype, device_map=text_device)
         attach_ple(m)
         return m.eval()
 

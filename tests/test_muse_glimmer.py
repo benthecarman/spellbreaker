@@ -321,3 +321,90 @@ def test_muse_glimmer_abliterate_config_uses_dense_bounds_and_user_marker(tmp_pa
     )
     assert cfg_off["model"]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
     assert cfg_off["inference"]["answer_marker"] == "to=user<|message|>"
+
+
+def test_dense_vlm_vision_offload_and_kl_mmap_patch(tmp_path, monkeypatch):
+    from spellbreaker.evals.generate import templating
+
+    assert train.patch_transformers_mmap_cuda_copy is templating.patch_transformers_mmap_cuda_copy
+
+    model_dir = tmp_path / "Muse-Glimmer-1.5-30B"
+    model_dir.mkdir()
+    index_data = {
+        "metadata": {"total_size": int(59.55 * 1024**3)},
+        "weight_map": {
+            "lm_head.weight": "s1.safetensors",
+            "model.language_model.embed_tokens.weight": "s1.safetensors",
+            "model.language_model.layers.0.self_attn.q_proj.weight": "s1.safetensors",
+            "model.language_model.norm.weight": "s1.safetensors",
+            "model.vision_tower.layers.0.attn.q_proj.weight": "s2.safetensors",
+            "model.vision_adapter.fc1.weight": "s2.safetensors",
+            "model.vision_projection.weight": "s2.safetensors",
+        },
+    }
+    (model_dir / "model.safetensors.index.json").write_text(json.dumps(index_data))
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+
+    # 80 GB H100 (or 96 GB RTX PRO 6000): 59.55 GB > 50% -> offload unused vision stack to CPU
+    for total_gb in (80, 96):
+        monkeypatch.setattr(
+            torch.cuda, "mem_get_info", lambda _idx=0, gb=total_gb: (int((gb - 2) * 1024**3), int(gb * 1024**3))
+        )
+        expected = {
+            "lm_head": 0,
+            "model.language_model": 0,
+            "model.vision_adapter": "cpu",
+            "model.vision_projection": "cpu",
+            "model.vision_tower": "cpu",
+        }
+        assert train._ple_offload_device_map(str(model_dir)) == expected
+        assert templating._ple_offload_device_map(str(model_dir), offload_vision=True) == expected
+        assert templating._ple_offload_device_map(str(model_dir), offload_vision=False) is None
+
+    # 128 GB unified host: 59.55 GB <= 50% -> train pins directly to GPU 0, templating returns None
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _idx=0: (int(12 * 1024**3), int(128 * 1024**3)))
+    assert train._ple_offload_device_map(str(model_dir)) == {"": 0}
+    assert templating._ple_offload_device_map(str(model_dir), offload_vision=True) is None
+
+    # `load_model()` must invoke `patch_transformers_mmap_cuda_copy()` and never pass vision keys to AutoModelForCausalLM
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _idx=0: (int(78 * 1024**3), int(80 * 1024**3)))
+    patched_calls: list[bool] = []
+    seen_calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(templating, "patch_transformers_mmap_cuda_copy", lambda: patched_calls.append(True))
+    monkeypatch.setattr(templating, "_causal_lm_weights_compatible", lambda _p, _c: True)
+
+    class _DummyModel:
+        def eval(self):
+            return self
+
+    class _FakeCausal:
+        @staticmethod
+        def from_pretrained(_p, *, dtype=None, device_map=None, output_loading_info=False):
+            seen_calls.append(("causal", device_map))
+            return (_DummyModel(), {"missing_keys": ["something"]}) if output_loading_info else _DummyModel()
+
+    class _FakeVLM:
+        @staticmethod
+        def from_pretrained(_p, *, dtype=None, device_map=None):
+            seen_calls.append(("vlm", device_map))
+            return _DummyModel()
+
+    monkeypatch.setattr(generate, "model_config", lambda _p: types.SimpleNamespace(vision_config=object()))
+    monkeypatch.setattr(generate, "AutoModelForCausalLM", _FakeCausal)
+    monkeypatch.setattr(generate, "AutoModelForImageTextToText", _FakeVLM)
+
+    templating.load_model(str(model_dir), keep_vision=False, gpus=1)
+    assert patched_calls == [True]
+    assert seen_calls[0] == ("causal", "cuda")
+    assert seen_calls[1] == (
+        "vlm",
+        {
+            "lm_head": 0,
+            "model.language_model": 0,
+            "model.vision_adapter": "cpu",
+            "model.vision_projection": "cpu",
+            "model.vision_tower": "cpu",
+        },
+    )
