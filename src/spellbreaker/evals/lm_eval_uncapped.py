@@ -112,32 +112,29 @@ def patch() -> None:
         stop: list[str] | None = None,
         **kwargs,
     ):
+        def _call_orig():
+            if sampling_params is not None:
+                return orig_model_generate(
+                    self, requests=requests, generate=generate, sampling_params=sampling_params,
+                )
+            return orig_model_generate(
+                self, requests=requests, generate=generate, max_tokens=max_tokens, stop=stop, **kwargs,
+            )
+
         if (
             not generate
             or not requests
             or getattr(self, "data_parallel_size", 1) > 1
             or getattr(self, "lora_request", None) is not None
         ):
-            if sampling_params is not None:
-                return orig_model_generate(
-                    self, requests=requests, generate=generate, sampling_params=sampling_params,
-                )
-            return orig_model_generate(
-                self, requests=requests, generate=generate, max_tokens=max_tokens, stop=stop, **kwargs,
-            )
+            return _call_orig()
         llm = getattr(self, "model", None)
         engine = getattr(llm, "llm_engine", None)
         if engine is None or not all(
             callable(getattr(engine, m, None))
             for m in ("add_request", "step", "abort_request", "has_unfinished_requests")
         ):
-            if sampling_params is not None:
-                return orig_model_generate(
-                    self, requests=requests, generate=generate, sampling_params=sampling_params,
-                )
-            return orig_model_generate(
-                self, requests=requests, generate=generate, max_tokens=max_tokens, stop=stop, **kwargs,
-            )
+            return _call_orig()
 
         SamplingParams = getattr(vllm_causallms, "SamplingParams", None)
         if SamplingParams is None:
@@ -158,6 +155,8 @@ def patch() -> None:
             if callable(getattr(self, "modify_gen_kwargs", None)):
                 try:
                     mod = self.modify_gen_kwargs(gen_kw)
+                    if isinstance(mod, tuple) and mod:
+                        mod = mod[0]
                     if isinstance(mod, dict):
                         gen_kw = mod
                 except TypeError:
