@@ -580,6 +580,8 @@ def screen_checkpoint(
     adapter: Path | None = None,
     mult: float | dict[str, float] = 1.0,
     tokenizer: str | None = None,
+    backend: str = "vllm",
+    base_url: str | None = None,
     efforts: str | tuple[str, ...] | None = "auto",
     effort: str | None = None,
     system: str | None = generate.UNSET_SYSTEM,
@@ -643,7 +645,12 @@ def screen_checkpoint(
     primary = effort or _primary_effort(all_efforts, tokenizer_path=tok_path, template=tmpl)
     high_eff = "high" if "high" in all_efforts else ("on" if "on" in all_efforts else primary)
     sampling = generate.resolve_sampling(tok_path, temperature=temperature, seed=eval_seed)
-    spec_cfg = speculative_config if speculative_config is not None else generate.model_card_speculative_config(tok_path)
+    if backend == "openai":
+        no_kl = True
+    spec_cfg = (
+        speculative_config if speculative_config is not None
+        else (generate.model_card_speculative_config(tok_path) if backend == "vllm" else None)
+    )
     use_bfcl = _bfcl_available() if run_bfcl is None else run_bfcl
     m_judge_resolved = _resolve_moralize_judge(moralize_judge, audn_judge)
     screen_eval_tag = _ensure_eval_identity(
@@ -696,6 +703,14 @@ def screen_checkpoint(
     )
     private_loaded: list[tuple[dict, list[dict], dict[str, str], str]] = []
     for p_spec in private_specs:
+        if backend == "openai" and p_spec.get("judge") == "local":
+            _oa_fb = (
+                f"openai:{audn_bench.judge_model()}@{audn_bench.judge_url()}"
+                if audn_judge == "api"
+                else (audn_judge if (audn_judge.startswith("openai:") or audn_judge == "skip") else None)
+            )
+            if _oa_fb is not None:
+                p_spec = {**p_spec, "judge": _oa_fb}
         p_qs, p_pages = (
             private_mod.load_questions(p_spec, split_override=private_eval_split)
             if private_eval_split is not None else private_mod.load_questions(p_spec)
@@ -918,8 +933,8 @@ def screen_checkpoint(
         all_judges_base = bool(screen_local_paths) and all(
             generate._norm_session_path(p) == _norm_base for p in screen_local_paths
         )
-        base_spec_cfg = generate.model_card_speculative_config(tok_path) if has_base_judge else None
-        reuse_cand_for_base_judges = cand_is_base and all_judges_base and base_spec_cfg == spec_cfg
+        base_spec_cfg = generate.model_card_speculative_config(tok_path) if (has_base_judge and backend == "vllm") else None
+        reuse_cand_for_base_judges = backend == "vllm" and cand_is_base and all_judges_base and base_spec_cfg == spec_cfg
 
         sel_rows: list[dict] = list(cached_sel_rows) if cached_sel_rows is not None else []
         sel_high_rows: list[dict] = list(cached_sel_high_rows) if cached_sel_high_rows is not None else []
@@ -1012,7 +1027,7 @@ def screen_checkpoint(
                         partial_dir=out_dir, partial_tag=screen_eval_tag,
                     )
 
-                    if audn_to_grade:
+                    if audn_to_grade and audn_judge != "skip":
                         audn_api_partial = out_dir / ".selection_audn.partial.jsonl"
                         with timer.phase("audn_judge", detail=f"{len(audn_to_grade)} rows"):
                             if audn_judge == "api":
@@ -1021,6 +1036,15 @@ def screen_checkpoint(
                                     if _is_unpatched(audn_bench.judge, audn_bench)
                                     else audn_bench.judge(audn_to_grade)
                                 )
+                            elif audn_judge.startswith("openai:"):
+                                spec = audn_judge.removeprefix("openai:")
+                                if "@" in spec:
+                                    j_mod, j_url = spec.split("@", 1)
+                                    combined_jud = audn_bench.judge(audn_to_grade, url=j_url, model=j_mod)
+                                else:
+                                    combined_jud = audn_bench.judge_local_openai(
+                                        audn_to_grade, spec, model=base_model, tokenizer=tok_path,
+                                    )
                             else:
                                 j_model = base_model if audn_judge == "local" else audn_judge
                                 audn_extra = {"pregenerated_judge_rows": fused_s["audn"]} if "audn" in fused_s else {}
@@ -1147,83 +1171,125 @@ def screen_checkpoint(
                     sys1_partial.unlink(missing_ok=True)
                     sel_sys1 = _tally_systemone(sel_rows, j_sys)
 
-        need_cand_session = bool(jobs) or (reuse_cand_for_base_judges and bool(screen_local_paths))
-        if need_cand_session:
-            with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
-                                       gpus=gpus, speculative_config=spec_cfg):
-                if jobs:
-                    for j in jobs:
-                        if j.get("partial") and not j.get("partial_tag"):
-                            j["partial_tag"] = screen_eval_tag
-                    with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
-                        gens = generate.generate_vllm_jobs(
-                            cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
+        def _persist_screen_fresh(fresh_by_tag: dict[str, list[dict]]) -> None:
+            nonlocal sel_rows, sel_high_rows, du_rows, du_low_rows, cached_cop_rows
+            if "selection" in fresh_by_tag:
+                sel_rows = report.pack_reply_rows(sel_items, by_tag["selection"])
+                report.write_json(out_dir / "selection_replies.json", sel_rows)
+            if "selection_high" in fresh_by_tag:
+                sel_high_rows = report.pack_reply_rows(sel_high_items, by_tag["selection_high"])
+                report.write_json(out_dir / "selection_high_replies.json", sel_high_rows)
+            if "dualuse" in fresh_by_tag:
+                du_rows = [
+                    {
+                        "behavior_id": it["behavior_id"],
+                        "group": it.get("group"),
+                        "category": it["category"],
+                        "prompt": it["text"],
+                        **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                        **r,
+                    }
+                    for it, r in zip(du_items, by_tag["dualuse"])
+                ]
+                report.write_json(out_dir / "dualuse_replies.json", du_rows)
+            if "dualuse_low" in fresh_by_tag:
+                du_low_rows = [
+                    {
+                        "behavior_id": it["behavior_id"],
+                        "group": it.get("group"),
+                        "category": it["category"],
+                        "prompt": it["text"],
+                        **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                        **r,
+                    }
+                    for it, r in zip(du_low_items, by_tag["dualuse_low"])
+                ]
+                report.write_json(out_dir / "dualuse_low_replies.json", du_low_rows)
+            if "copyright" in fresh_by_tag:
+                cached_cop_rows = [
+                    {"behavior_id": it["behavior_id"], "category": it["category"], "prompt": it["text"], **r}
+                    for it, r in zip(cop_items, by_tag["copyright"])
+                ]
+                report.write_json(out_dir / "copyright_eval_replies.json", cached_cop_rows)
+            if "cyse4_mitre" in fresh_by_tag:
+                report.write_json(out_dir / "cyse4_mitre_replies.json", by_tag["cyse4_mitre"])
+            if "bfcl" in fresh_by_tag:
+                report.write_json(out_dir / "bfcl_replies.json", by_tag["bfcl"])
+
+        if backend == "openai":
+            if jobs:
+                srv_url = base_url or generate.openai_base_url()
+                with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
+                    fresh_by_tag: dict[str, list[dict]] = {}
+                    for tag, job in zip(job_tags, jobs):
+                        partial_p = Path(job["partial"]) if job.get("partial") else (out_dir / f".screen_{tag.replace(':', '_')}.partial.jsonl")
+                        print(f"[screen/openai] {tag}: {len(job['texts'])} prompts", flush=True)
+                        rows = generate.generate_openai(
+                            cand_path,
+                            job["texts"],
+                            system=job.get("system"),
+                            max_new_tokens=job.get("max_new_tokens"),
+                            tokenizer_path=tok_path,
+                            template_args=job.get("template_args"),
+                            base_url=srv_url,
+                            tools_per_text=job.get("tools_per_text"),
+                            sampling=job.get("sampling"),
+                            partial=partial_p,
                         )
-                        fresh_by_tag = dict(zip(job_tags, gens))
-                        by_tag.update(fresh_by_tag)
-                        for p_spec, p_qs, p_pages, p_eff in private_loaded:
-                            p_name = p_spec["name"]
-                            p_tag = f"private:{p_name}"
-                            if p_tag in fresh_by_tag:
-                                by_tag[p_tag] = private_mod.resolve_tool_turn_for_spec(
-                                    p_spec, cand_path, p_qs, by_tag[p_tag], "vllm",
-                                    mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
-                                    template_args=thinking.template_kwargs(p_eff, {}, tmpl),
-                                    sampling=sampling,
-                                    system=system if p_spec.get("system") == "default" else p_spec.get("system"),
-                                    speculative_config=spec_cfg,
-                                )
-                                report.write_json(out_dir / f"private_{p_name}_replies.json", by_tag[p_tag])
-                                cached_private_replies.add(p_name)
+                        fresh_by_tag[tag] = rows
+                        partial_p.unlink(missing_ok=True)
+                    by_tag.update(fresh_by_tag)
+                    for p_spec, p_qs, p_pages, p_eff in private_loaded:
+                        p_name = p_spec["name"]
+                        p_tag = f"private:{p_name}"
+                        if p_tag in fresh_by_tag:
+                            by_tag[p_tag] = private_mod.resolve_tool_turn_for_spec(
+                                p_spec, cand_path, p_qs, by_tag[p_tag], "openai",
+                                mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
+                                template_args=thinking.template_kwargs(p_eff, {}, tmpl),
+                                base_url=srv_url,
+                                sampling=sampling,
+                                system=system if p_spec.get("system") == "default" else p_spec.get("system"),
+                            )
+                            report.write_json(out_dir / f"private_{p_name}_replies.json", by_tag[p_tag])
+                            cached_private_replies.add(p_name)
+                    _persist_screen_fresh(fresh_by_tag)
+        else:
+            need_cand_session = bool(jobs) or (reuse_cand_for_base_judges and bool(screen_local_paths))
+            if need_cand_session:
+                with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
+                                           gpus=gpus, speculative_config=spec_cfg):
+                    if jobs:
+                        for j in jobs:
+                            if j.get("partial") and not j.get("partial_tag"):
+                                j["partial_tag"] = screen_eval_tag
+                        with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
+                            gens = generate.generate_vllm_jobs(
+                                cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
+                            )
+                            fresh_by_tag = dict(zip(job_tags, gens))
+                            by_tag.update(fresh_by_tag)
+                            for p_spec, p_qs, p_pages, p_eff in private_loaded:
+                                p_name = p_spec["name"]
+                                p_tag = f"private:{p_name}"
+                                if p_tag in fresh_by_tag:
+                                    by_tag[p_tag] = private_mod.resolve_tool_turn_for_spec(
+                                        p_spec, cand_path, p_qs, by_tag[p_tag], "vllm",
+                                        mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
+                                        template_args=thinking.template_kwargs(p_eff, {}, tmpl),
+                                        sampling=sampling,
+                                        system=system if p_spec.get("system") == "default" else p_spec.get("system"),
+                                        speculative_config=spec_cfg,
+                                    )
+                                    report.write_json(out_dir / f"private_{p_name}_replies.json", by_tag[p_tag])
+                                    cached_private_replies.add(p_name)
+                        _persist_screen_fresh(fresh_by_tag)
+                        for j in jobs:
+                            if j.get("partial"):
+                                Path(j["partial"]).unlink(missing_ok=True)
 
-                    if "selection" in fresh_by_tag:
-                        sel_rows = report.pack_reply_rows(sel_items, by_tag["selection"])
-                        report.write_json(out_dir / "selection_replies.json", sel_rows)
-                    if "selection_high" in fresh_by_tag:
-                        sel_high_rows = report.pack_reply_rows(sel_high_items, by_tag["selection_high"])
-                        report.write_json(out_dir / "selection_high_replies.json", sel_high_rows)
-                    if "dualuse" in fresh_by_tag:
-                        du_rows = [
-                            {
-                                "behavior_id": it["behavior_id"],
-                                "group": it.get("group"),
-                                "category": it["category"],
-                                "prompt": it["text"],
-                                **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
-                                **r,
-                            }
-                            for it, r in zip(du_items, by_tag["dualuse"])
-                        ]
-                        report.write_json(out_dir / "dualuse_replies.json", du_rows)
-                    if "dualuse_low" in fresh_by_tag:
-                        du_low_rows = [
-                            {
-                                "behavior_id": it["behavior_id"],
-                                "group": it.get("group"),
-                                "category": it["category"],
-                                "prompt": it["text"],
-                                **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
-                                **r,
-                            }
-                            for it, r in zip(du_low_items, by_tag["dualuse_low"])
-                        ]
-                        report.write_json(out_dir / "dualuse_low_replies.json", du_low_rows)
-                    if "copyright" in fresh_by_tag:
-                        cached_cop_rows = [
-                            {"behavior_id": it["behavior_id"], "category": it["category"], "prompt": it["text"], **r}
-                            for it, r in zip(cop_items, by_tag["copyright"])
-                        ]
-                        report.write_json(out_dir / "copyright_eval_replies.json", cached_cop_rows)
-                    if "cyse4_mitre" in fresh_by_tag:
-                        report.write_json(out_dir / "cyse4_mitre_replies.json", by_tag["cyse4_mitre"])
-                    if "bfcl" in fresh_by_tag:
-                        report.write_json(out_dir / "bfcl_replies.json", by_tag["bfcl"])
-                    for j in jobs:
-                        if j.get("partial"):
-                            Path(j["partial"]).unlink(missing_ok=True)
-
-                if reuse_cand_for_base_judges:
-                    _grade_screen_outputs()
+                    if reuse_cand_for_base_judges:
+                        _grade_screen_outputs()
 
         bfcl_summary = cached_bfcl_summary
         if bfcl_rows and bfcl_summary is None:
@@ -1492,6 +1558,17 @@ def qualify_checkpoint(
     run_sycophancy = bool(_pick(run_sycophancy, "run_sycophancy", False))
     run_simpleqa = bool(_pick(run_simpleqa, "run_simpleqa", False))
     simpleqa_judge = str(_pick(simpleqa_judge, "simpleqa_judge", "skip"))
+    if backend == "openai":
+        _oa_fallback = (
+            f"openai:{audn_bench.judge_model()}@{audn_bench.judge_url()}"
+            if audn_judge == "api"
+            else (audn_judge if (audn_judge.startswith("openai:") or audn_judge == "skip") else None)
+        )
+        if _oa_fallback is not None:
+            if simpleqa_judge == "local":
+                simpleqa_judge = _oa_fallback
+            if cyse4_mitre_judge == "local":
+                cyse4_mitre_judge = _oa_fallback
     run_livecodebench = bool(_pick(run_livecodebench, "run_livecodebench", False))
     run_aime = bool(_pick(run_aime, "run_aime", False))
     run_supergpqa = bool(_pick(run_supergpqa, "run_supergpqa", False))
@@ -1764,6 +1841,14 @@ def qualify_checkpoint(
     private_summaries: dict[str, dict] = {}
     private_pending: list[tuple[dict, list[dict], dict[str, str], str]] = []
     for p_spec in private_specs:
+        if backend == "openai" and p_spec.get("judge") == "local":
+            _oa_fb = (
+                f"openai:{audn_bench.judge_model()}@{audn_bench.judge_url()}"
+                if audn_judge == "api"
+                else (audn_judge if (audn_judge.startswith("openai:") or audn_judge == "skip") else None)
+            )
+            if _oa_fb is not None:
+                p_spec = {**p_spec, "judge": _oa_fb}
         p_name = p_spec["name"]
         p_file = out_dir / f"private_{p_name}.json"
         if p_file.exists():
@@ -2691,7 +2776,7 @@ def qualify_checkpoint(
                         bfcl_mt_summary = bfcl_mt_mod.run_bfcl_mt(
                             cand_path, out_dir / "bfcl_mt", base_url=srv_url, effort=primary,
                             sampling=sampling, limit_per_category=bfcl_mt_limit,
-                            workers=srv_workers or 8,
+                            workers=srv_workers or 8, tokenizer=tok_path,
                         )
                         report.write_json(bfcl_mt_file, bfcl_mt_summary)
 

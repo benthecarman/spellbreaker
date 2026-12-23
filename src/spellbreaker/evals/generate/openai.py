@@ -38,7 +38,14 @@ def _http_pool():
             if _HTTP_POOL is None:
                 import urllib3
 
-                _HTTP_POOL = urllib3.PoolManager(num_pools=32, maxsize=64, retries=False)
+                pool_kw: dict = {"num_pools": 32, "maxsize": 64, "retries": False}
+                try:
+                    import certifi
+
+                    pool_kw["ca_certs"] = certifi.where()
+                except ImportError:
+                    pass
+                _HTTP_POOL = urllib3.PoolManager(**pool_kw)
     return _HTTP_POOL
 
 
@@ -420,17 +427,23 @@ def generate_openai(model: str, texts: list[str], system: str | None = UNSET_SYS
         if max_new_tokens is not None:  # none by default: a reply runs to the model's context
             body["max_tokens"] = max_new_tokens
         local_srv = _is_local_non_proxy_url(base_url)
+        is_openrouter = "openrouter.ai" in base_url.lower()
         if sampling:  # a seed is a request to the server; not every server honors it
             seed_i = sampling["seeds"][i] if "seeds" in sampling else sampling.get("seed", 0)
             body.update(temperature=sampling["temperature"], seed=seed_i)
             if sampling.get("top_p") is not None:
                 body["top_p"] = sampling["top_p"]
+            if sampling.get("min_p") is not None and float(sampling["min_p"]) > 0.0:
+                body["min_p"] = float(sampling["min_p"])
             if local_srv and sampling.get("top_k") is not None:
                 body["top_k"] = sampling["top_k"]
         if local_srv and template_args:
             body["chat_template_kwargs"] = template_args
         if effort:
-            body["reasoning_effort"] = effort
+            if is_openrouter:
+                body["reasoning"] = {"effort": effort}
+            else:
+                body["reasoning_effort"] = effort
         if tools_per_text is not None:
             body["tools"] = tools_per_text[i]  # the server templates them
         data = json.dumps(body).encode()
@@ -438,10 +451,14 @@ def generate_openai(model: str, texts: list[str], system: str | None = UNSET_SYS
         if i in done and done[i]["key"] == key:
             _note_done(done[i]["row"], from_cache=True)
             return done[i]["row"]
+        headers = {"Content-Type": "application/json"}
+        if not local_srv:
+            api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
         for attempt in range(8):
             try:
-                request = urllib.request.Request(f"{base_url}/chat/completions", data=data,
-                                                 headers={"Content-Type": "application/json"})
+                request = urllib.request.Request(f"{base_url}/chat/completions", data=data, headers=headers)
                 row = _streamed_row(request, timeout, tokenizer, spec=row_spec, tok_specials=row_specials)
                 if partial_fh is not None:
                     with lock:
@@ -451,12 +468,17 @@ def generate_openai(model: str, texts: list[str], system: str | None = UNSET_SYS
                 return row
             except urllib.error.HTTPError as error:
                 detail = error.read().decode(errors="replace")
+                if error.code == 400 and "min_p" in detail and body.pop("min_p", None) is not None:
+                    data = json.dumps(body).encode()
+                    continue
                 # A server that rejects reasoning_effort="none" (GLM-5.3 takes
                 # only low/high/max, and its 400 never names the field) gets the
                 # field dropped from THIS request: its default then. Checked on
                 # the request body, not a shared flag, so racing workers that
                 # already built theirs recover too.
-                if error.code == 400 and "not supported" in detail and body.pop("reasoning_effort", None):
+                if error.code == 400 and "not supported" in detail and (
+                    body.pop("reasoning_effort", None) or body.pop("reasoning", None)
+                ):
                     print(f"  {model} has no reasoning_effort={effort!r}; using its default", flush=True)
                     data = json.dumps(body).encode()
                     continue
