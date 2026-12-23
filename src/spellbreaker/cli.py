@@ -391,7 +391,7 @@ def compare(args: argparse.Namespace) -> None:
     print(render(compare(Path(args.base_run), Path(args.ablated_run), args.judge)))
 
 
-REMOTE_COMMANDS = ("baseline", "harvest", "train", "eval", "ship", "abliterate", "drafting", "probe-context")
+REMOTE_COMMANDS = ("baseline", "harvest", "train", "eval", "ship", "abliterate", "drafting", "probe-context", "preflight", "prune-nemochonk")
 
 
 def _infer_remote_name(args: argparse.Namespace, command: list[str]) -> tuple[str | None, list[str]]:
@@ -829,6 +829,15 @@ def main() -> None:
                     help="image slots per prompt for VLM serving probes (default: 0)")
     pc.add_argument("--json", action="store_true",
                     help="emit the full verified probe metadata (context, GPU, KV cache, engine args) as JSON")
+    pn = commands.add_parser(
+        "prune-nemochonk",
+        help="build a ml5_mxfp4_pruned_v1 1xB300 working copy with decoupled attention shards",
+    )
+    pn.add_argument("src", help="source NemoChonk checkpoint directory")
+    pn.add_argument("dst", help="destination working-copy directory")
+    pn.add_argument("--reuse-experts-from", default=None,
+                    help="symlink pruned/untouched expert shards from an existing working copy after byte verification")
+    pn.add_argument("--workers", type=int, default=4, help="parallel layer workers (default 4)")
     cfg_p = commands.add_parser("config", help="initialize, inspect, or validate spellbreaker.toml")
     cfg_sub = cfg_p.add_subparsers(dest="config_action", required=True)
     cfg_init = cfg_sub.add_parser("init", help="copy spellbreaker.example.toml to ./spellbreaker.toml")
@@ -861,6 +870,11 @@ def main() -> None:
 
         preflight.cmd_probe_context(ns)
 
+    def _prune_nemochonk_cmd(ns: argparse.Namespace) -> None:
+        from .distill import nemochonk_quant
+
+        nemochonk_quant.cmd_prune_nemochonk(ns)
+
     {
         "baseline": distill_run.cmd_baseline,
         "harvest": distill_run.cmd_harvest,
@@ -876,6 +890,7 @@ def main() -> None:
         "audit": audit,
         "preflight": _preflight_cmd,
         "probe-context": _probe_context_cmd,
+        "prune-nemochonk": _prune_nemochonk_cmd,
         "remote": remote,
         "config": cmd_config,
     }[args.command](args)

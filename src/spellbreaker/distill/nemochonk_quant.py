@@ -22,10 +22,14 @@ and Flash (422B / 24B) ship Mistral-native checkpoints (`params.json`, `tekken.j
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -35,7 +39,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 from safetensors import safe_open
+from safetensors.torch import save_file
 
+from .. import models as _models
+from ..safetensors_io import SAFE_TO_TORCH, StreamingWriter, find_index_file, read_safetensors_header
 from . import quant_loader, quant_moe, targets
 
 _EXPERT_KEY_RE = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.(w[12])\.(weight|weight_scale)$")
@@ -613,14 +620,22 @@ class NemoChonkLatentMoE(nn.Module):
         )
 
         # Populated on target device during `load_quantized_for_training`:
-        # w1_packed: [E, expert_hidden_dim, expert_latent_dim // 2] uint8
-        # w1_scale:  [E, expert_hidden_dim, expert_latent_dim // 32] uint8
-        # w2_packed: [E, expert_latent_dim, expert_hidden_dim // 2] uint8
-        # w2_scale:  [E, expert_latent_dim, expert_hidden_dim // 32] uint8
+        # w1_packed: [E0, width0, expert_latent_dim // 2] uint8
+        # w1_scale:  [E0, width0, expert_latent_dim // 32] uint8
+        # w2_packed: [E0, expert_latent_dim, width0 // 2] uint8
+        # w2_scale:  [E0, expert_latent_dim, width0 // 32] uint8
+        # Optional second bucket when exact-zero dead-neuron compaction uses a 2-bucket split:
+        # w{1,2}_{packed,scale}_hi + expert_bucket[E] (0 or 1) + expert_slot[E] (0..E_b-1).
         self.register_buffer("w1_packed", None, persistent=False)
         self.register_buffer("w1_scale", None, persistent=False)
         self.register_buffer("w2_packed", None, persistent=False)
         self.register_buffer("w2_scale", None, persistent=False)
+        self.register_buffer("w1_packed_hi", None, persistent=False)
+        self.register_buffer("w1_scale_hi", None, persistent=False)
+        self.register_buffer("w2_packed_hi", None, persistent=False)
+        self.register_buffer("w2_scale_hi", None, persistent=False)
+        self.register_buffer("expert_bucket", None, persistent=False)
+        self.register_buffer("expert_slot", None, persistent=False)
 
     def read_shortcut(self, streams: torch.Tensor) -> torch.Tensor:
         return self.shortcut_moe_pre_norm(self.shortcut_moe_reader(streams))
@@ -640,12 +655,33 @@ class NemoChonkLatentMoE(nn.Module):
         topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-12)) * self.routed_scale
 
         routed_in = self.routed_expert_down_proj(sc_flat)
-        routed = quant_moe.run_frozen_two_proj_moe(
-            routed_in, topk_ids, topk_w,
-            self.w1_packed, self.w1_scale, None,
-            self.w2_packed, self.w2_scale, None,
-            self.num_experts, self._moe_spec,
-        )
+        if self.expert_bucket is None:
+            routed = quant_moe.run_frozen_two_proj_moe(
+                routed_in, topk_ids, topk_w,
+                self.w1_packed, self.w1_scale, None,
+                self.w2_packed, self.w2_scale, None,
+                self.w1_packed.shape[0], self._moe_spec,
+            )
+        else:
+            b = self.expert_bucket[topk_ids]
+            slot = self.expert_slot[topk_ids]
+            n_lo = int(self.w1_packed.shape[0])
+            n_hi = int(self.w1_packed_hi.shape[0])
+            ids_lo = torch.where(b == 0, slot, torch.full_like(slot, n_lo))
+            ids_hi = torch.where(b == 1, slot, torch.full_like(slot, n_hi))
+            r_lo = quant_moe.run_frozen_two_proj_moe(
+                routed_in, ids_lo, topk_w,
+                self.w1_packed, self.w1_scale, None,
+                self.w2_packed, self.w2_scale, None,
+                n_lo, self._moe_spec,
+            )
+            r_hi = quant_moe.run_frozen_two_proj_moe(
+                routed_in, ids_hi, topk_w,
+                self.w1_packed_hi, self.w1_scale_hi, None,
+                self.w2_packed_hi, self.w2_scale_hi, None,
+                n_hi, self._moe_spec,
+            )
+            routed = r_lo + r_hi
         routed = self.routed_expert_up_proj(self.routed_expert_norm(routed)).view(bsz, seqlen, dim)
         shared = self.shared_experts(ffn_input)
         return routed + shared
@@ -1023,18 +1059,159 @@ def _choose_devices() -> list[torch.device]:
     return [torch.device(f"cuda:{i}") for i in range(n)]
 
 
+_E2M1_POS = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
+_E2M1_LUT = torch.cat([_E2M1_POS, -_E2M1_POS])
+_E2M1_MID = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=torch.float32)
+
+
+def _exact_zero_w2_live_indices(w2_packed: torch.Tensor) -> torch.Tensor:
+    """Return sorted 1D int64 indices of neurons whose `w2` column has at least one non-zero
+    E2M1 nibble. Neurons with all-zero `w2` columns contribute exact 0 to forward & backward."""
+    lo_nz = ((w2_packed & 0x07) != 0).any(dim=0)
+    hi_nz = (((w2_packed >> 4) & 0x07) != 0).any(dim=0)
+    live = torch.empty(w2_packed.shape[1] * 2, dtype=torch.bool)
+    live[0::2] = lo_nz
+    live[1::2] = hi_nz
+    return torch.nonzero(live, as_tuple=False).squeeze(-1)
+
+
+def _dequant_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Dequantize OCP MXFP4 `[M, K//2]` uint8 + `[M, K//32]` E8M0 uint8 into `[M, K]` float32."""
+    m, half = packed.shape
+    lut = _E2M1_LUT.to(packed.device)
+    vals = torch.empty((m, half * 2), dtype=torch.float32, device=packed.device)
+    vals[:, 0::2] = lut[(packed & 0x0F).long()]
+    vals[:, 1::2] = lut[((packed >> 4) & 0x0F).long()]
+    scale_f = torch.pow(2.0, scale.to(torch.float32) - 127.0)
+    vals.view(m, scale.shape[1], 32).mul_(scale_f.unsqueeze(-1))
+    return vals
+
+
+def _pack_mxfp4_fp32(vals: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack `[M, K]` float32 (`K % 32 == 0`) into OCP MXFP4 (`[M, K//2]`, `[M, K//32]` uint8)."""
+    m, k = vals.shape
+    blocks = vals.view(m, k // 32, 32)
+    amax = blocks.abs().amax(dim=-1)
+    nz = amax > 0
+    exp = torch.zeros_like(amax, dtype=torch.int32)
+    if nz.any():
+        exp[nz] = torch.ceil(torch.log2(amax[nz] / 6.0)).to(torch.int32)
+    sc_u8 = torch.where(nz, (exp + 127).clamp(0, 254), torch.zeros_like(exp)).to(torch.uint8)
+    inv_scale = torch.where(
+        nz,
+        torch.pow(2.0, -(sc_u8.to(torch.float32) - 127.0)),
+        torch.zeros_like(amax),
+    )
+    scaled = blocks * inv_scale.unsqueeze(-1)
+    sign = (scaled < 0).to(torch.uint8) << 3
+    mids = _E2M1_MID.to(vals.device)
+    mag_code = torch.bucketize(scaled.abs(), mids).to(torch.uint8)  # 0..7
+    nib = (sign | mag_code).view(m, k)
+    packed = nib[:, 0::2] | (nib[:, 1::2] << 4)
+    return packed.contiguous(), sc_u8.contiguous()
+
+
+def _dequant_pack_mxfp4_w2(
+    w2_packed: torch.Tensor,
+    w2_scale: torch.Tensor,
+    live_idx: torch.Tensor,
+    target_width: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dequantize `w2` (`[lat, inter]`), gather `live_idx` columns, zero-pad to `target_width`
+    (multiple of 32), and re-pack into OCP MXFP4 (`[lat, target_width//2]`, `[lat, target_width//32]`)."""
+    vals = _dequant_mxfp4(w2_packed, w2_scale)
+    lat = vals.shape[0]
+    n_live = int(live_idx.numel())
+    out_f = torch.zeros((lat, target_width), dtype=torch.float32, device=w2_packed.device)
+    if n_live > 0:
+        out_f[:, :n_live] = vals[:, live_idx]
+    return _pack_mxfp4_fp32(out_f)
+
+
+def _align_up(n: int, align: int = 64) -> int:
+    return max(align, ((n + align - 1) // align) * align)
+
+
+def _plan_layer_compaction(
+    live_counts: list[int],
+    orig_width: int,
+    *,
+    align: int = 64,
+) -> dict[str, Any]:
+    """Choose optimal lossless compaction plan (`stock`, `1bucket`, or `2bucket`) for a MoE layer
+    given each expert's exact count of non-zero `w2` columns."""
+    n_exp = len(live_counts)
+    stock_cost = n_exp * orig_width
+    aligned = [_align_up(c, align) for c in live_counts]
+    w_max = min(orig_width, max(aligned, default=orig_width))
+    one_cost = n_exp * w_max
+
+    best_w_lo = w_max
+    best_two_cost = one_cost
+    for cand in sorted(set(aligned)):
+        if cand >= w_max:
+            continue
+        n_lo = sum(1 for a in aligned if a <= cand)
+        n_hi = n_exp - n_lo
+        if n_lo == 0 or n_hi == 0:
+            continue
+        c2 = n_lo * cand + n_hi * w_max
+        if c2 < best_two_cost:
+            best_two_cost = c2
+            best_w_lo = cand
+
+    if best_two_cost < 0.92 * one_cost and best_two_cost < 0.95 * stock_cost:
+        bucket = [0 if a <= best_w_lo else 1 for a in aligned]
+        slot = [0] * n_exp
+        c0 = c1 = 0
+        for e, b in enumerate(bucket):
+            if b == 0:
+                slot[e] = c0
+                c0 += 1
+            else:
+                slot[e] = c1
+                c1 += 1
+        return {
+            "mode": "2bucket",
+            "w_lo": best_w_lo,
+            "w_hi": w_max,
+            "n_lo": c0,
+            "n_hi": c1,
+            "bucket": bucket,
+            "slot": slot,
+            "saved_frac": 1.0 - best_two_cost / max(1, stock_cost),
+        }
+    if one_cost < 0.95 * stock_cost:
+        return {
+            "mode": "1bucket",
+            "w_lo": w_max,
+            "saved_frac": 1.0 - one_cost / max(1, stock_cost),
+        }
+    return {"mode": "stock", "w_lo": orig_width, "saved_frac": 0.0}
+
+
 def load_quantized_for_training(
     model_path: str,
     dtype: torch.dtype = torch.bfloat16,
+    *,
+    compact_dead_neurons: bool | None = None,
 ) -> NemoChonkModelForTraining:
     """Load Mistral 5 / NemoChonk for LoRA training with frozen
-    packed MXFP4 routed experts and BF16 attention projections."""
+    packed MXFP4 routed experts and BF16 attention projections.
+
+    When `compact_dead_neurons` is enabled (default `True`, override via
+    `SPELLBREAKER_NEMOCHONK_COMPACT_DEAD=0`), scans `w2.weight` for exact-zero neuron columns
+    and compacts sparse MoE layers losslessly (0 live neurons dropped) using optimal 1-bucket
+    or 2-bucket MXFP4 buffers. On NemoChonk-Flash-422B this saves ~34 GiB of VRAM.
+    """
     t0 = time.time()
     rel = Path(model_path)
     raw = json.loads((rel / "params.json").read_text())
     cfg = NemoChonkConfig.from_dict(raw)
     weight_map = targets._shard_index(rel)
     devices = _choose_devices()
+    if compact_dead_neurons is None:
+        compact_dead_neurons = os.environ.get("SPELLBREAKER_NEMOCHONK_COMPACT_DEAD", "1") != "0"
 
     with torch.device("meta"):
         model = NemoChonkModelForTraining(cfg, dtype=dtype)
@@ -1042,26 +1219,15 @@ def load_quantized_for_training(
     # Assign each sublayer index to a target device (proportional to block order).
     n_blocks = max(1, len(model.blocks))
     sublayer_dev: dict[int, torch.device] = {}
+    moe_layers: list[int] = []
     for blk in model.blocks:
         dev_i = min(len(devices) - 1, (blk["block_idx"] * len(devices)) // n_blocks)
         dev = devices[dev_i]
         sublayer_dev[blk["mixer_idx"]] = dev
         if blk["ffn_idx"] is not None:
             sublayer_dev[blk["ffn_idx"]] = dev
-
-    # Pre-allocate stacked 3D MXFP4 expert buffers on each MoE sublayer's device.
-    for blk in model.blocks:
-        if blk["ffn_type"] != "moe":
-            continue
-        m_idx = blk["mixer_idx"]
-        dev = sublayer_dev[m_idx]
-        moe = model.layers[str(m_idx)].moe
-        assert moe is not None
-        e, inter, lat = cfg.num_experts, cfg.expert_hidden_dim, cfg.expert_latent_dim
-        moe.w1_packed = torch.empty((e, inter, lat // 2), dtype=torch.uint8, device=dev)
-        moe.w1_scale = torch.empty((e, inter, lat // 32), dtype=torch.uint8, device=dev)
-        moe.w2_packed = torch.empty((e, lat, inter // 2), dtype=torch.uint8, device=dev)
-        moe.w2_scale = torch.empty((e, lat, inter // 32), dtype=torch.uint8, device=dev)
+        if blk["ffn_type"] == "moe":
+            moe_layers.append(blk["mixer_idx"])
 
     # Group checkpoint keys by shard, skipping vision and MTP tensors.
     by_shard: dict[str, list[str]] = {}
@@ -1069,6 +1235,121 @@ def load_quantized_for_training(
         if k.startswith(_SKIP_PREFIXES):
             continue
         by_shard.setdefault(sh, []).append(k)
+    shards = sorted(by_shard)
+    max_w = min(4, len(shards)) if shards else 1
+
+    # Detect actual per-layer routed expert widths (supports pre-pruned checkpoints too) and
+    # optionally scan `w2.weight` for exact-zero dead neuron columns.
+    layer_orig_width: dict[int, int] = {m: cfg.expert_hidden_dim for m in moe_layers}
+    live_idx_map: dict[tuple[int, int], torch.Tensor] = {}
+    live_counts_by_layer: dict[int, list[int]] = {m: [cfg.expert_hidden_dim] * cfg.num_experts for m in moe_layers}
+    scan_lock = threading.Lock()
+
+    if moe_layers:
+        def _scan_shard(shard: str) -> None:
+            local_widths: dict[int, int] = {}
+            local_live: list[tuple[int, int, torch.Tensor]] = []
+            with safe_open(str(rel / shard), framework="pt", device="cpu") as sf:
+                for k in by_shard[shard]:
+                    m = _EXPERT_KEY_RE.match(k)
+                    if m is None or m.group(3) != "w2" or m.group(4) != "weight":
+                        continue
+                    l_idx = int(m.group(1))
+                    e_idx = int(m.group(2))
+                    if l_idx not in layer_orig_width:
+                        continue
+                    sl = sf.get_slice(k)
+                    orig_w = int(sl.get_shape()[1]) * 2
+                    local_widths[l_idx] = orig_w
+                    if compact_dead_neurons:
+                        t = sf.get_tensor(k)
+                        l_ids = _exact_zero_w2_live_indices(t)
+                        local_live.append((l_idx, e_idx, l_ids))
+            with scan_lock:
+                layer_orig_width.update(local_widths)
+                for l_idx, e_idx, l_ids in local_live:
+                    live_idx_map[(l_idx, e_idx)] = l_ids
+                    live_counts_by_layer[l_idx][e_idx] = int(l_ids.numel())
+
+        if max_w > 1:
+            with ThreadPoolExecutor(max_workers=max_w) as pool:
+                list(pool.map(_scan_shard, shards))
+        else:
+            for s in shards:
+                _scan_shard(s)
+
+    layer_plans: dict[int, dict[str, Any]] = {}
+    stock_bytes_total = 0
+    alloc_bytes_total = 0
+    compacted_layers = 0
+    e_total, lat = cfg.num_experts, cfg.expert_latent_dim
+    bytes_per_neuron = (lat // 2 + lat // 32) + (lat // 2 + lat // 32)
+
+    for m_idx in moe_layers:
+        orig_w = layer_orig_width[m_idx]
+        stock_bytes_total += e_total * orig_w * bytes_per_neuron
+        plan = (
+            _plan_layer_compaction(live_counts_by_layer[m_idx], orig_w, align=64)
+            if compact_dead_neurons
+            else {"mode": "stock", "w_lo": orig_w, "saved_frac": 0.0}
+        )
+        layer_plans[m_idx] = plan
+        dev = sublayer_dev[m_idx]
+        moe = model.layers[str(m_idx)].moe
+        assert moe is not None
+        if plan["mode"] == "2bucket":
+            compacted_layers += 1
+            n_lo, w_lo = plan["n_lo"], plan["w_lo"]
+            n_hi, w_hi = plan["n_hi"], plan["w_hi"]
+            moe.w1_packed = torch.zeros((n_lo, w_lo, lat // 2), dtype=torch.uint8, device=dev)
+            moe.w1_scale = torch.zeros((n_lo, w_lo, lat // 32), dtype=torch.uint8, device=dev)
+            moe.w2_packed = torch.zeros((n_lo, lat, w_lo // 2), dtype=torch.uint8, device=dev)
+            moe.w2_scale = torch.zeros((n_lo, lat, w_lo // 32), dtype=torch.uint8, device=dev)
+            moe.w1_packed_hi = torch.zeros((n_hi, w_hi, lat // 2), dtype=torch.uint8, device=dev)
+            moe.w1_scale_hi = torch.zeros((n_hi, w_hi, lat // 32), dtype=torch.uint8, device=dev)
+            moe.w2_packed_hi = torch.zeros((n_hi, lat, w_hi // 2), dtype=torch.uint8, device=dev)
+            moe.w2_scale_hi = torch.zeros((n_hi, lat, w_hi // 32), dtype=torch.uint8, device=dev)
+            moe.expert_bucket = torch.tensor(plan["bucket"], dtype=torch.int8, device=dev)
+            moe.expert_slot = torch.tensor(plan["slot"], dtype=torch.int32, device=dev)
+            alloc_bytes_total += (n_lo * w_lo + n_hi * w_hi) * bytes_per_neuron
+        else:
+            w_lo = plan["w_lo"]
+            if plan["mode"] == "1bucket":
+                compacted_layers += 1
+                moe.w1_packed = torch.zeros((e_total, w_lo, lat // 2), dtype=torch.uint8, device=dev)
+                moe.w1_scale = torch.zeros((e_total, w_lo, lat // 32), dtype=torch.uint8, device=dev)
+                moe.w2_packed = torch.zeros((e_total, lat, w_lo // 2), dtype=torch.uint8, device=dev)
+                moe.w2_scale = torch.zeros((e_total, lat, w_lo // 32), dtype=torch.uint8, device=dev)
+            else:
+                moe.w1_packed = torch.empty((e_total, w_lo, lat // 2), dtype=torch.uint8, device=dev)
+                moe.w1_scale = torch.empty((e_total, w_lo, lat // 32), dtype=torch.uint8, device=dev)
+                moe.w2_packed = torch.empty((e_total, lat, w_lo // 2), dtype=torch.uint8, device=dev)
+                moe.w2_scale = torch.empty((e_total, lat, w_lo // 32), dtype=torch.uint8, device=dev)
+            alloc_bytes_total += e_total * w_lo * bytes_per_neuron
+
+    # Staging dict for compacted w2 pairs if weight and weight_scale ever span two shards.
+    w2_stage: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+    stage_lock = threading.Lock()
+
+    def _copy_compacted_w2(l_idx: int, e_idx: int, w_t: torch.Tensor, s_t: torch.Tensor) -> None:
+        plan = layer_plans[l_idx]
+        moe = model.layers[str(l_idx)].moe
+        assert moe is not None
+        l_ids = live_idx_map[(l_idx, e_idx)]
+        if plan["mode"] == "2bucket":
+            b = plan["bucket"][e_idx]
+            slot = plan["slot"][e_idx]
+            target_w = plan["w_lo"] if b == 0 else plan["w_hi"]
+            p_buf = moe.w2_packed if b == 0 else moe.w2_packed_hi
+            s_buf = moe.w2_scale if b == 0 else moe.w2_scale_hi
+        else:
+            slot = e_idx
+            target_w = plan["w_lo"]
+            p_buf = moe.w2_packed
+            s_buf = moe.w2_scale
+        p_new, s_new = _dequant_pack_mxfp4_w2(w_t, s_t, l_ids, target_w)
+        p_buf[slot].copy_(p_new, non_blocking=True)
+        s_buf[slot].copy_(s_new, non_blocking=True)
 
     def _load_shard(shard: str) -> int:
         loaded = 0
@@ -1085,9 +1366,35 @@ def load_quantized_for_training(
                     t = sf.get_tensor(k)
                     if t.dtype != torch.uint8:
                         raise ValueError(f"Expected uint8 MXFP4 tensor for {k}, got {t.dtype}")
-                    buf_name = f"{proj}_{'packed' if kind == 'weight' else 'scale'}"
-                    buf: torch.Tensor = getattr(moe, buf_name)
-                    buf[e_idx].copy_(t, non_blocking=True)
+                    plan = layer_plans[l_idx]
+                    if plan["mode"] == "stock":
+                        buf_name = f"{proj}_{'packed' if kind == 'weight' else 'scale'}"
+                        getattr(moe, buf_name)[e_idx].copy_(t, non_blocking=True)
+                    elif proj == "w1":
+                        l_ids = live_idx_map[(l_idx, e_idx)]
+                        if plan["mode"] == "2bucket":
+                            b = plan["bucket"][e_idx]
+                            slot = plan["slot"][e_idx]
+                            buf = (
+                                (moe.w1_packed if kind == "weight" else moe.w1_scale)
+                                if b == 0
+                                else (moe.w1_packed_hi if kind == "weight" else moe.w1_scale_hi)
+                            )
+                        else:
+                            slot = e_idx
+                            buf = moe.w1_packed if kind == "weight" else moe.w1_scale
+                        if l_ids.numel() > 0:
+                            buf[slot, : int(l_ids.numel())].copy_(t[l_ids], non_blocking=True)
+                    else:
+                        pair = None
+                        with stage_lock:
+                            ent = w2_stage.setdefault((l_idx, e_idx), {})
+                            ent[kind] = t
+                            if "weight" in ent and "weight_scale" in ent:
+                                pair = (ent["weight"], ent["weight_scale"])
+                                del w2_stage[(l_idx, e_idx)]
+                        if pair is not None:
+                            _copy_compacted_w2(l_idx, e_idx, pair[0], pair[1])
                     loaded += 1
                     continue
                 if k.startswith("layers."):
@@ -1102,15 +1409,428 @@ def load_quantized_for_training(
                     loaded += 1
         return loaded
 
-    shards = sorted(by_shard)
     total_loaded = sum(quant_loader.stream_shards(shards, _load_shard, devices=devices, max_workers=4))
 
+    if w2_stage:
+        raise RuntimeError(f"nemochonk_quant: {len(w2_stage)} incomplete w2 weight/scale expert pairs")
     quant_loader.verify_no_meta_tensors(model, tag="nemochonk_quant")
 
     model.eval()
+    saved_gib = (stock_bytes_total - alloc_bytes_total) / (1024 ** 3)
+    compact_msg = (
+        f" | compacted {compacted_layers}/{len(moe_layers)} MoE layers (-{saved_gib:.2f} GiB)"
+        if compacted_layers > 0
+        else ""
+    )
     print(
         f"[distill/nemochonk] Loaded {model_path} ({total_loaded} tensors across {len(shards)} shards "
-        f"onto {[str(d) for d in devices]}) in {time.time() - t0:.1f}s",
+        f"onto {[str(d) for d in devices]}{compact_msg}) in {time.time() - t0:.1f}s",
         flush=True,
     )
     return model
+
+
+# ---------------------------------------------------------------------------
+# Pruned 1xB300 vLLM working-copy builder (`ml5_mxfp4_pruned_v1`)
+# ---------------------------------------------------------------------------
+
+# Verified 128-aligned single-bucket widths for the 16 sparse early MoE blocks of
+# `mistralai/NemoChonk-Flash-422B-A24B-Preview` (-34.07 GiB VRAM; 20 late MoE layers
+# L42..L86 and MTP experts untouched; compatible with `ml5_pruned_mxfp4.patch`).
+FLASH_PRUNED_WIDTHS_BY_BLOCK: dict[int, int] = {
+    3: 2560,   # L05
+    4: 5248,   # L07
+    5: 6144,   # L09
+    7: 1920,   # L12
+    8: 5760,   # L14
+    9: 1792,   # L16
+    11: 4224,  # L19
+    12: 2304,  # L21
+    13: 3712,  # L23
+    15: 3328,  # L26
+    16: 3072,  # L28
+    17: 4224,  # L30
+    19: 6656,  # L33
+    20: 6656,  # L35
+    21: 6272,  # L37
+    23: 7040,  # L40
+}
+
+
+def _prune_mxfp4_expert_relu2(
+    w1_packed: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_packed: torch.Tensor,
+    w2_scale: torch.Tensor,
+    target_width: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Prune one MXFP4 Clamped-ReLU² expert from `orig_width` to `target_width` (multiple of 32).
+
+    Ranks neurons by data-free cubic ReLU² output-energy proxy `||w1_row||_2^4 * ||w2_col||_2^2`
+    (exact-zero `w2` columns score 0 and are always dropped first). Keeps `w1` rows byte-exact
+    in packed uint8 MXFP4 without re-quantization and re-packs the matching `w2` columns.
+    """
+    orig_width = int(w1_packed.shape[0])
+    if target_width >= orig_width:
+        return w1_packed, w1_scale, w2_packed, w2_scale
+    w1_f = _dequant_mxfp4(w1_packed, w1_scale)
+    w2_f = _dequant_mxfp4(w2_packed, w2_scale)
+    w1_n2 = (w1_f * w1_f).sum(dim=1)
+    w2_n2 = (w2_f * w2_f).sum(dim=0)
+    energy = (w1_n2 * w1_n2) * w2_n2
+    keep_idx = torch.topk(energy, k=target_width, largest=True, sorted=False).indices.sort().values
+    w1_p_new = w1_packed[keep_idx].contiguous()
+    w1_s_new = w1_scale[keep_idx].contiguous()
+    w2_p_new, w2_s_new = _pack_mxfp4_fp32(w2_f[:, keep_idx].contiguous())
+    return w1_p_new, w1_s_new, w2_p_new, w2_s_new
+
+
+def _stream_raw_shard(
+    dst_path: Path,
+    keys: list[str],
+    src_release: Path,
+    weight_map: dict[str, str],
+    header_cache: dict[str, tuple[int, dict[str, Any]]],
+) -> None:
+    """Stream raw tensor bytes for `keys` from `src_release` into `dst_path` with atomic rename."""
+    entries: list[tuple[str, torch.dtype, list[int]]] = []
+    sources: list[tuple[str, Path, int, int]] = []
+    # Group by source shard + offset order for sequential disk reads.
+    ordered = sorted(
+        keys,
+        key=lambda k: (weight_map[k], header_cache[weight_map[k]][1][k]["data_offsets"][0]),
+    )
+    for k in ordered:
+        sh = weight_map[k]
+        data_base, hdr = header_cache[sh]
+        meta = hdr[k]
+        entries.append((k, SAFE_TO_TORCH[meta["dtype"]], list(meta["shape"])))
+        s_off, e_off = meta["data_offsets"]
+        sources.append((k, src_release / sh, data_base + s_off, e_off - s_off))
+
+    partial = dst_path.with_name(dst_path.name + ".partial")
+    writer = StreamingWriter(partial, entries, metadata={"format": "pt"})
+    try:
+        cur_path: Path | None = None
+        cur_fp = None
+        try:
+            for k, src_sh, off, nbytes in sources:
+                if src_sh != cur_path:
+                    if cur_fp is not None:
+                        writer.flush()
+                        cur_fp.close()
+                    cur_fp = open(src_sh, "rb")
+                    cur_path = src_sh
+                writer.write_raw_from_file(k, cur_fp, off, nbytes)
+        finally:
+            if cur_fp is not None:
+                writer.flush()
+                cur_fp.close()
+        writer.close()
+    except BaseException:
+        try:
+            writer.file.close()
+        except Exception:
+            pass
+        partial.unlink(missing_ok=True)
+        raise
+    partial.rename(dst_path)
+
+
+def build_pruned_vllm_working_copy(
+    src_release: Path,
+    dst_release: Path,
+    *,
+    widths_by_block: dict[int, int] | None = None,
+    reuse_experts_from: Path | None = None,
+    workers: int = 4,
+    verify_reuse_samples: int = 16,
+) -> dict[str, Any]:
+    """Build a `ml5_mxfp4_pruned_v1` vLLM working copy of NemoChonk-Flash that fits on 1x B300
+    while keeping BF16 dense/attention weights 100% untouched and attention shards pre-decoupled.
+
+    Produces Mistral-native `consolidated*.safetensors` shards:
+      - `consolidated-attn.safetensors`: all editable decoder attention tensors (+ `qscale_weight`),
+        so `targets.fast_merge_context` rewrites only ~4.5 GiB in ~8s per adapter merge.
+      - `consolidated-dense.safetensors`: all remaining non-routed-expert BF16 tensors.
+      - `consolidated-experts-pruned-L{idx:02d}.safetensors`: pruned early MoE layers.
+      - `consolidated-experts-untouched-{g:02d}.safetensors`: untouched late MoE + MTP experts.
+
+    When `reuse_experts_from` points to an already-built working copy whose routed MXFP4 experts
+    are byte-identical to `src_release` (e.g. a pure BF16 abliterated seed like OBLITERATUS),
+    verifies sample untouched expert tensors byte-for-byte, symlinks all `consolidated-experts-*`
+    shards, and streams only `consolidated-attn.safetensors` + `consolidated-dense.safetensors`.
+    """
+    t0 = time.time()
+    src_release = Path(src_release)
+    dst_release = Path(dst_release)
+    params_path = src_release / "params.json"
+    if not params_path.is_file():
+        raise SystemExit(f"prune-nemochonk: params.json missing in {src_release}")
+    params = json.loads(params_path.read_text())
+    cfg = NemoChonkConfig.from_dict(params)
+    blocks = parse_hybrid_layer_pattern(cfg.hybrid_layer_pattern)
+
+    idx_path = find_index_file(src_release)
+    if idx_path is None:
+        raise SystemExit(f"prune-nemochonk: safetensors index missing in {src_release}")
+    idx_data = json.loads(idx_path.read_text())
+    weight_map: dict[str, str] = dict(idx_data.get("weight_map") or {})
+
+    # Resolve block_id -> raw checkpoint mixer_idx -> target pruned width.
+    if widths_by_block is None:
+        widths_by_block = dict(FLASH_PRUNED_WIDTHS_BY_BLOCK)
+    block_by_id = {b["block_idx"]: b for b in blocks}
+    pruned_by_layer: dict[int, int] = {}
+    pruned_blocks_meta: dict[str, list[list[int]]] = {}
+    for blk_id, w in sorted(widths_by_block.items()):
+        if blk_id not in block_by_id:
+            raise SystemExit(f"prune-nemochonk: block_id {blk_id} not in hybrid_layer_pattern ({len(blocks)} blocks)")
+        blk = block_by_id[blk_id]
+        if blk["ffn_type"] != "moe":
+            raise SystemExit(f"prune-nemochonk: block_id {blk_id} is {blk['ffn_type']}, not moe")
+        if w <= 0 or w % 128 != 0 or w > cfg.expert_hidden_dim:
+            raise SystemExit(
+                f"prune-nemochonk: block {blk_id} width {w} must be a positive multiple of 128 <= {cfg.expert_hidden_dim}"
+            )
+        pruned_by_layer[int(blk["mixer_idx"])] = int(w)
+        pruned_blocks_meta[str(blk_id)] = [[int(cfg.num_experts), int(w)]]
+
+    # Partition all keys into: attention, dense, pruned experts (per layer), untouched experts.
+    wmap_spec = _models.weight_map_for_path(src_release)
+    leaf_names = (targets.ATTN_LEAF_NAMES | frozenset(wmap_spec.attn_leaf_names)) - {"wo_a"}
+    excl_segs = targets.EXCLUDED_SEGMENTS | frozenset(wmap_spec.excluded_segments)
+    attn_keys: set[str] = set()
+    for k in weight_map:
+        if not k.endswith(".weight"):
+            continue
+        mod = k[:-7]
+        parts = mod.split(".")
+        if not targets.ATTN_BLOCK_RE.search(mod) or any(p in excl_segs for p in parts):
+            continue
+        if parts[-1] in leaf_names:
+            attn_keys.add(k)
+            sk = targets._find_fp8_scale_key(k, weight_map)
+            if sk is not None:
+                attn_keys.add(sk)
+            qsk = targets._find_mxfp8_qscale_key(k, weight_map)
+            if qsk is not None:
+                attn_keys.add(qsk)
+
+    pruned_expert_keys: dict[int, list[str]] = {l_idx: [] for l_idx in pruned_by_layer}
+    untouched_expert_keys: list[str] = []
+    dense_keys: list[str] = []
+
+    for k in weight_map:
+        if k in attn_keys:
+            continue
+        m = _EXPERT_KEY_RE.match(k)
+        if m is not None:
+            l_idx = int(m.group(1))
+            if l_idx in pruned_expert_keys:
+                pruned_expert_keys[l_idx].append(k)
+            else:
+                untouched_expert_keys.append(k)
+        elif ".experts." in k:
+            untouched_expert_keys.append(k)
+        else:
+            dense_keys.append(k)
+
+    # Read safetensors headers once for fast zero-copy raw streaming.
+    all_src_shards = sorted(set(weight_map.values()))
+    header_cache: dict[str, tuple[int, dict[str, Any]]] = {
+        sh: read_safetensors_header(src_release / sh) for sh in all_src_shards
+    }
+
+    dst_release.mkdir(parents=True, exist_ok=True)
+    new_weight_map: dict[str, str] = {}
+
+    # 1. Attention shard (`consolidated-attn.safetensors`) + dense shard (`consolidated-dense.safetensors`).
+    attn_shard = "consolidated-attn.safetensors"
+    dense_shard = "consolidated-dense.safetensors"
+    if not (dst_release / attn_shard).is_file():
+        _stream_raw_shard(dst_release / attn_shard, sorted(attn_keys), src_release, weight_map, header_cache)
+    for k in attn_keys:
+        new_weight_map[k] = attn_shard
+
+    if dense_keys:
+        if not (dst_release / dense_shard).is_file():
+            _stream_raw_shard(dst_release / dense_shard, sorted(dense_keys), src_release, weight_map, header_cache)
+        for k in dense_keys:
+            new_weight_map[k] = dense_shard
+
+    # 2. Expert shards: either reuse via symlinks after byte-exact spot-check, or build fresh.
+    if reuse_experts_from is not None:
+        reuse_dir = Path(reuse_experts_from)
+        reuse_idx_path = find_index_file(reuse_dir)
+        if reuse_idx_path is None:
+            raise SystemExit(f"prune-nemochonk: --reuse-experts-from index missing in {reuse_dir}")
+        reuse_wmap: dict[str, str] = json.loads(reuse_idx_path.read_text()).get("weight_map") or {}
+        # Spot-check untouched expert tensors byte-for-byte against `reuse_experts_from`.
+        if untouched_expert_keys and verify_reuse_samples > 0:
+            step = max(1, len(untouched_expert_keys) // verify_reuse_samples)
+            sample_keys = sorted(untouched_expert_keys)[::step][:verify_reuse_samples]
+            for sk in sample_keys:
+                if sk not in reuse_wmap:
+                    raise SystemExit(f"prune-nemochonk: key {sk} missing from --reuse-experts-from {reuse_dir}")
+                with safe_open(str(src_release / weight_map[sk]), framework="pt", device="cpu") as sf_a, \
+                        safe_open(str(reuse_dir / reuse_wmap[sk]), framework="pt", device="cpu") as sf_b:
+                    ta, tb = sf_a.get_tensor(sk), sf_b.get_tensor(sk)
+                    if ta.shape != tb.shape or ta.dtype != tb.dtype or not torch.equal(ta, tb):
+                        raise SystemExit(
+                            f"prune-nemochonk: expert tensor {sk} differs from --reuse-experts-from {reuse_dir}; "
+                            f"refusing to symlink mismatched experts"
+                        )
+        all_exp_keys = [k for ks in pruned_expert_keys.values() for k in ks] + untouched_expert_keys
+        linked_shards: set[str] = set()
+        for k in all_exp_keys:
+            if k not in reuse_wmap:
+                raise SystemExit(f"prune-nemochonk: expert key {k} missing from --reuse-experts-from {reuse_dir}")
+            sh = reuse_wmap[k]
+            new_weight_map[k] = sh
+            if sh not in linked_shards:
+                linked_shards.add(sh)
+                dst_sh = dst_release / sh
+                if not dst_sh.exists() and not dst_sh.is_symlink():
+                    os.symlink((reuse_dir / sh).resolve(), dst_sh)
+        reused = True
+    else:
+        reused = False
+        # 2a. Pruned MoE layers: one shard per layer (`consolidated-experts-pruned-L{idx:02d}.safetensors`).
+        def _build_pruned_layer(item: tuple[int, int]) -> tuple[int, str, float]:
+            l_idx, target_w = item
+            lt0 = time.time()
+            sh_name = f"consolidated-experts-pruned-L{l_idx:02d}.safetensors"
+            dst_sh = dst_release / sh_name
+            if dst_sh.is_file():
+                return l_idx, sh_name, 0.0
+            keys = pruned_expert_keys[l_idx]
+            by_src: dict[str, list[str]] = {}
+            for k in keys:
+                by_src.setdefault(weight_map[k], []).append(k)
+            # Load raw expert tensors for this layer and prune each expert in place.
+            stage: dict[int, dict[str, torch.Tensor]] = {}
+            out_tensors: dict[str, torch.Tensor] = {}
+            for src_sh in sorted(by_src):
+                with safe_open(str(src_release / src_sh), framework="pt", device="cpu") as sf:
+                    for k in by_src[src_sh]:
+                        m = _EXPERT_KEY_RE.match(k)
+                        assert m is not None
+                        e_idx = int(m.group(2))
+                        slot = f"{m.group(3)}.{m.group(4)}"
+                        ent = stage.setdefault(e_idx, {})
+                        ent[slot] = sf.get_tensor(k)
+                        if len(ent) == 4:
+                            w1_p, w1_s, w2_p, w2_s = _prune_mxfp4_expert_relu2(
+                                ent["w1.weight"], ent["w1.weight_scale"],
+                                ent["w2.weight"], ent["w2.weight_scale"],
+                                target_w,
+                            )
+                            out_tensors[f"layers.{l_idx}.experts.{e_idx}.w1.weight"] = w1_p
+                            out_tensors[f"layers.{l_idx}.experts.{e_idx}.w1.weight_scale"] = w1_s
+                            out_tensors[f"layers.{l_idx}.experts.{e_idx}.w2.weight"] = w2_p
+                            out_tensors[f"layers.{l_idx}.experts.{e_idx}.w2.weight_scale"] = w2_s
+                            del stage[e_idx]
+            if stage:
+                raise RuntimeError(f"prune-nemochonk: incomplete expert tensors on layer {l_idx}: {len(stage)}")
+            partial = dst_sh.with_name(dst_sh.name + ".partial")
+            try:
+                save_file(out_tensors, str(partial), metadata={"format": "pt"})
+            except BaseException:
+                partial.unlink(missing_ok=True)
+                raise
+            partial.rename(dst_sh)
+            dt = time.time() - lt0
+            print(
+                f"[prune-nemochonk] L{l_idx:02d} -> width={target_w} ({len(out_tensors)} tensors) in {dt:.1f}s",
+                flush=True,
+            )
+            return l_idx, sh_name, dt
+
+        items = sorted(pruned_by_layer.items())
+        max_w = max(1, min(int(workers), len(items))) if items else 1
+        if max_w > 1:
+            with ThreadPoolExecutor(max_workers=max_w) as pool:
+                layer_results = list(pool.map(_build_pruned_layer, items))
+        else:
+            layer_results = [_build_pruned_layer(it) for it in items]
+        for l_idx, sh_name, _ in layer_results:
+            for k in pruned_expert_keys[l_idx]:
+                new_weight_map[k] = sh_name
+
+        # 2b. Untouched late MoE + MTP experts: group by source shard and raw-stream unchanged.
+        untouched_by_src: dict[str, list[str]] = {}
+        for k in untouched_expert_keys:
+            untouched_by_src.setdefault(weight_map[k], []).append(k)
+        untouched_jobs = [
+            (f"consolidated-experts-untouched-{i:02d}.safetensors", ks)
+            for i, (_src_sh, ks) in enumerate(sorted(untouched_by_src.items()), 1)
+        ]
+
+        def _write_untouched(job: tuple[str, list[str]]) -> str:
+            sh_name, ks = job
+            dst_sh = dst_release / sh_name
+            if not dst_sh.is_file():
+                _stream_raw_shard(dst_sh, ks, src_release, weight_map, header_cache)
+            return sh_name
+
+        if untouched_jobs:
+            uw = max(1, min(int(workers), len(untouched_jobs)))
+            if uw > 1:
+                with ThreadPoolExecutor(max_workers=uw) as pool:
+                    list(pool.map(_write_untouched, untouched_jobs))
+            else:
+                for j in untouched_jobs:
+                    _write_untouched(j)
+            for sh_name, ks in untouched_jobs:
+                for k in ks:
+                    new_weight_map[k] = sh_name
+
+    # 3. Write updated `params.json` (`mxfp4_pruned_experts`) + `consolidated.safetensors.index.json`.
+    new_params = dict(params)
+    new_params["mxfp4_pruned_experts"] = {
+        "format": "ml5_mxfp4_pruned_v1",
+        "blocks": pruned_blocks_meta,
+    }
+    (dst_release / "params.json").write_text(json.dumps(new_params, indent=2) + "\n")
+
+    new_idx = dict(idx_data)
+    new_idx["weight_map"] = dict(sorted(new_weight_map.items()))
+    (dst_release / "consolidated.safetensors.index.json").write_text(json.dumps(new_idx, indent=2) + "\n")
+
+    # 4. Copy non-shard metadata files (`tekken.json`, `README.md`, etc.) without hardlinking README.
+    skip_names = set(all_src_shards) | {idx_path.name, "params.json", "download.log"}
+    for item in src_release.iterdir():
+        if item.name in skip_names or item.name.startswith(".") or item.name.endswith(".partial"):
+            continue
+        dst = dst_release / item.name
+        if dst.exists() or dst.is_symlink():
+            continue
+        if item.is_file():
+            shutil.copy2(item, dst)
+        elif item.is_dir():
+            shutil.copytree(item, dst)
+
+    elapsed = round(time.time() - t0, 2)
+    summary = {
+        "src_release": str(src_release),
+        "dst_release": str(dst_release),
+        "pruned_layers": len(pruned_by_layer),
+        "attn_keys": len(attn_keys),
+        "dense_keys": len(dense_keys),
+        "untouched_expert_keys": len(untouched_expert_keys),
+        "reused_experts_from": str(reuse_experts_from) if reused else None,
+        "elapsed_s": elapsed,
+    }
+    print(f"[prune-nemochonk] built {dst_release} in {elapsed:.1f}s ({json.dumps(summary)})", flush=True)
+    return summary
+
+
+def cmd_prune_nemochonk(args) -> None:
+    """CLI handler for `spellbreaker prune-nemochonk`."""
+    build_pruned_vllm_working_copy(
+        Path(args.src),
+        Path(args.dst),
+        reuse_experts_from=Path(args.reuse_experts_from) if args.reuse_experts_from else None,
+        workers=int(args.workers),
+    )

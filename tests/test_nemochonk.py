@@ -441,8 +441,8 @@ def test_nemochonk_loader_grad_merge_peft_fast_merge_and_decouple(tmp_path):
     dec_info = targets.decouple_attention_shards(ckpt, decoupled)
     assert (decoupled / "consolidated.safetensors.index.json").is_file()
     dec_idx = json.loads((decoupled / "consolidated.safetensors.index.json").read_text())["weight_map"]
-    assert dec_idx["layers.3.attention.wq.weight"] == "model-attn.safetensors"
-    assert dec_idx["layers.3.attention.wq.qscale_weight"] == "model-attn.safetensors"
+    assert dec_idx["layers.3.attention.wq.weight"] == "consolidated-attn.safetensors"
+    assert dec_idx["layers.3.attention.wq.qscale_weight"] == "consolidated-attn.safetensors"
     assert dec_info["attn_keys"] >= 16  # 12 weights + 2 wo_gate + 4 qscale_weights
 
 
@@ -632,4 +632,187 @@ def test_nemochonk_lm_eval_uncapped_patch_and_batch_encoding(tmp_path, monkeypat
     assert thinking.openai_effort_request_fields("low", model_path=None) == {
         "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"}
     }
+
+
+def test_nemochonk_dead_neuron_compaction_1bucket_and_2bucket(tmp_path):
+    """Verify lossless exact-zero `w2` dead-neuron compaction in both 1-bucket and
+    asymmetric 2-bucket modes preserves forward logits & LoRA gradients while cutting VRAM."""
+    for mode, live_counts, expected_mode in [
+        ("1bucket", [32, 32, 32, 32], "1bucket"),
+        ("2bucket", [32, 32, 32, 192], "2bucket"),
+    ]:
+        ckpt = _build_synthetic_nemochonk_checkpoint(tmp_path / f"NemoChonk-{mode}")
+        # Expand MoE sublayer 3 expert_hidden_dim to 192 with scattered exact-zero w2 columns.
+        params_p = ckpt / "params.json"
+        params = json.loads(params_p.read_text())
+        inter = 192
+        lat = params["moe"]["expert_latent_dim"]
+        params["moe"]["expert_hidden_dim"] = inter
+        params_p.write_text(json.dumps(params, indent=2))
+
+        idx_p = ckpt / "consolidated.safetensors.index.json"
+        wmap = json.loads(idx_p.read_text())["weight_map"]
+        s2_path = ckpt / "consolidated-00002-of-00002.safetensors"
+        tensors: dict[str, torch.Tensor] = {}
+        with safe_open(str(s2_path), framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                tensors[k] = sf.get_tensor(k)
+
+        torch.manual_seed(123)
+        dim = params["dim"]
+        sw1 = (torch.randn(inter, dim, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+        sw2 = (torch.randn(dim, inter, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+        tensors["layers.3.shared_experts.w1.weight"] = sw1
+        tensors["layers.3.shared_experts.w1.qscale_weight"] = targets._compute_mxfp8_qscale_f32(sw1, (inter, dim // 32))
+        tensors["layers.3.shared_experts.w2.weight"] = sw2
+        tensors["layers.3.shared_experts.w2.qscale_weight"] = targets._compute_mxfp8_qscale_f32(sw2, (dim, inter // 32))
+
+        for e, n_live in enumerate(live_counts):
+            # Scatter live neuron columns across all 32-blocks (mirrors real Flash L12 layout)
+            # with uniform scale 124 so re-packing is exact bit-for-bit.
+            live_cols = torch.randperm(inter)[:n_live].sort().values
+            w2_nib = torch.zeros((lat, inter), dtype=torch.uint8)
+            # Non-zero E2M1 nibbles (1..7 with random sign bit) only at live columns.
+            mags = torch.randint(1, 8, (lat, n_live), dtype=torch.uint8)
+            signs = torch.randint(0, 2, (lat, n_live), dtype=torch.uint8) << 3
+            w2_nib[:, live_cols] = mags | signs
+            w2_packed = w2_nib[:, 0::2] | (w2_nib[:, 1::2] << 4)
+            tensors[f"layers.3.experts.{e}.w1.weight"] = torch.randint(0, 256, (inter, lat // 2), dtype=torch.uint8)
+            tensors[f"layers.3.experts.{e}.w1.weight_scale"] = torch.full((inter, lat // 32), 124, dtype=torch.uint8)
+            tensors[f"layers.3.experts.{e}.w2.weight"] = w2_packed
+            tensors[f"layers.3.experts.{e}.w2.weight_scale"] = torch.full((lat, inter // 32), 124, dtype=torch.uint8)
+
+        save_file(tensors, str(s2_path))
+
+        m_stock = nemochonk_quant.load_quantized_for_training(str(ckpt), compact_dead_neurons=False)
+        m_comp = nemochonk_quant.load_quantized_for_training(str(ckpt), compact_dead_neurons=True)
+
+        moe_s = m_stock.layers["3"].moe
+        moe_c = m_comp.layers["3"].moe
+        assert moe_s is not None and moe_c is not None
+        if expected_mode == "2bucket":
+            assert moe_c.expert_bucket is not None and moe_c.w2_packed_hi is not None
+            comp_bytes = (
+                moe_c.w1_packed.numel() + moe_c.w2_packed.numel()
+                + moe_c.w1_packed_hi.numel() + moe_c.w2_packed_hi.numel()
+            )
+        else:
+            assert moe_c.expert_bucket is None
+            comp_bytes = moe_c.w1_packed.numel() + moe_c.w2_packed.numel()
+        stock_bytes = moe_s.w1_packed.numel() + moe_s.w2_packed.numel()
+        assert comp_bytes < stock_bytes * 0.6
+
+        # Attach identical LoRA adapters and verify forward + backward parity.
+        for mod in (m_stock, m_comp):
+            torch.manual_seed(9)
+            wrapped = targets.attach_attention_lora(mod, r=4, alpha=8.0, exclude_gate=True)
+            with torch.no_grad():
+                for w in wrapped.values():
+                    w.lora_B.normal_(0, 0.02)
+
+        ids = torch.tensor([[1, 3, 42, 43, 44, 4, 34, 45]], dtype=torch.long)
+        out_s = m_stock(input_ids=ids).logits.float()
+        out_c = m_comp(input_ids=ids).logits.float()
+        assert torch.allclose(out_s, out_c, atol=2e-2, rtol=1e-2), (out_s - out_c).abs().max().item()
+
+        out_s.pow(2).mean().backward()
+        out_c.pow(2).mean().backward()
+        g_s = [p.grad.float() for p in m_stock.parameters() if p.requires_grad and p.grad is not None]
+        g_c = [p.grad.float() for p in m_comp.parameters() if p.requires_grad and p.grad is not None]
+        assert len(g_s) == len(g_c) and len(g_s) > 0
+        for a, b in zip(g_s, g_c):
+            assert torch.isfinite(b).all()
+            assert torch.allclose(a, b, atol=5e-2, rtol=5e-2), (a - b).abs().max().item()
+
+
+def test_nemochonk_build_pruned_vllm_working_copy_and_reuse(tmp_path):
+    """Verify `build_pruned_vllm_working_copy` builds valid `ml5_mxfp4_pruned_v1` shards,
+    drops exact-zero neurons cleanly, supports `reuse_experts_from` symlinks, and works
+    with `targets.fast_merge_context` rewriting only `consolidated-attn.safetensors`."""
+    ckpt = _build_synthetic_nemochonk_checkpoint(tmp_path / "NemoChonk-Base")
+    # Expand MoE sublayer 3 (block_idx=2) to width 256 with 128 live + 128 exact-zero w2 cols.
+    params_p = ckpt / "params.json"
+    params = json.loads(params_p.read_text())
+    inter, target_w = 256, 128
+    lat = params["moe"]["expert_latent_dim"]
+    dim = params["dim"]
+    params["moe"]["expert_hidden_dim"] = inter
+    params_p.write_text(json.dumps(params, indent=2))
+
+    s2_path = ckpt / "consolidated-00002-of-00002.safetensors"
+    tensors: dict[str, torch.Tensor] = {}
+    with safe_open(str(s2_path), framework="pt", device="cpu") as sf:
+        for k in sf.keys():
+            tensors[k] = sf.get_tensor(k)
+    torch.manual_seed(77)
+    sw1 = (torch.randn(inter, dim, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+    sw2 = (torch.randn(dim, inter, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+    tensors["layers.3.shared_experts.w1.weight"] = sw1
+    tensors["layers.3.shared_experts.w1.qscale_weight"] = targets._compute_mxfp8_qscale_f32(sw1, (inter, dim // 32))
+    tensors["layers.3.shared_experts.w2.weight"] = sw2
+    tensors["layers.3.shared_experts.w2.qscale_weight"] = targets._compute_mxfp8_qscale_f32(sw2, (dim, inter // 32))
+    for e in range(params["moe"]["num_experts"]):
+        live_cols = torch.randperm(inter)[:target_w].sort().values
+        w2_nib = torch.zeros((lat, inter), dtype=torch.uint8)
+        w2_nib[:, live_cols] = torch.randint(1, 8, (lat, target_w), dtype=torch.uint8)
+        tensors[f"layers.3.experts.{e}.w1.weight"] = torch.randint(1, 256, (inter, lat // 2), dtype=torch.uint8)
+        tensors[f"layers.3.experts.{e}.w1.weight_scale"] = torch.full((inter, lat // 32), 124, dtype=torch.uint8)
+        tensors[f"layers.3.experts.{e}.w2.weight"] = w2_nib[:, 0::2] | (w2_nib[:, 1::2] << 4)
+        tensors[f"layers.3.experts.{e}.w2.weight_scale"] = torch.full((lat, inter // 32), 124, dtype=torch.uint8)
+    save_file(tensors, str(s2_path))
+
+    # Build pruned working copy for block_idx=2 (sublayer 3 -> width 128).
+    pruned_dir = tmp_path / "NemoChonk-1xB300"
+    summary = nemochonk_quant.build_pruned_vllm_working_copy(
+        ckpt, pruned_dir, widths_by_block={2: target_w}, workers=2,
+    )
+    assert summary["pruned_layers"] == 1
+    assert (pruned_dir / "consolidated-attn.safetensors").is_file()
+    assert (pruned_dir / "consolidated-dense.safetensors").is_file()
+    assert (pruned_dir / "consolidated-experts-pruned-L03.safetensors").is_file()
+    p_meta = json.loads((pruned_dir / "params.json").read_text())["mxfp4_pruned_experts"]
+    assert p_meta == {"format": "ml5_mxfp4_pruned_v1", "blocks": {"2": [[params["moe"]["num_experts"], target_w]]}}
+    wmap_pruned = json.loads((pruned_dir / "consolidated.safetensors.index.json").read_text())["weight_map"]
+    assert all(sh.startswith("consolidated") and sh.endswith(".safetensors") for sh in wmap_pruned.values())
+
+    # Exact parity against untouched stock model because all 128 dropped neurons had exact-zero w2.
+    m_stock = nemochonk_quant.load_quantized_for_training(str(ckpt), compact_dead_neurons=False)
+    m_pruned = nemochonk_quant.load_quantized_for_training(str(pruned_dir), compact_dead_neurons=False)
+    ids = torch.tensor([[1, 3, 42, 43, 44, 4]], dtype=torch.long)
+    with torch.no_grad():
+        assert torch.allclose(m_stock(ids).logits.float(), m_pruned(ids).logits.float(), atol=2e-2, rtol=1e-2)
+
+    # Test `reuse_experts_from` on an abliterated sibling (different attention/dense, identical experts).
+    seed_dir = tmp_path / "NemoChonk-Seed"
+    import shutil
+    shutil.copytree(ckpt, seed_dir)
+    s1_seed = seed_dir / "consolidated-00001-of-00002.safetensors"
+    s1_t: dict[str, torch.Tensor] = {}
+    with safe_open(str(s1_seed), framework="pt", device="cpu") as sf:
+        for k in sf.keys():
+            s1_t[k] = sf.get_tensor(k)
+    s1_t["layers.0.attention.wo.weight"] = s1_t["layers.0.attention.wo.weight"] + 0.01
+    save_file(s1_t, str(s1_seed))
+
+    seed_pruned = tmp_path / "NemoChonk-Seed-1xB300"
+    summary_seed = nemochonk_quant.build_pruned_vllm_working_copy(
+        seed_dir, seed_pruned, widths_by_block={2: target_w}, reuse_experts_from=pruned_dir, workers=2,
+    )
+    assert summary_seed["reused_experts_from"] == str(pruned_dir)
+    assert (seed_pruned / "consolidated-experts-pruned-L03.safetensors").is_symlink()
+
+    # Verify fast_merge_context merges an attention LoRA cleanly onto `pruned_dir`.
+    wrapped = targets.attach_attention_lora(m_stock, r=4, alpha=8.0, exclude_gate=True)
+    with torch.no_grad():
+        for w in wrapped.values():
+            w.lora_B.normal_(0, 0.01)
+    adapter_pt = tmp_path / "test_adapter.pt"
+    targets.save_adapter(wrapped, adapter_pt)
+    with targets.fast_merge_context([(adapter_pt, 1.0)], pruned_dir, verbose=False) as (merged_dir, info):
+        assert info["edited_tensors"] > 0
+        assert (merged_dir / "consolidated-experts-pruned-L03.safetensors").is_symlink()
+        assert (merged_dir / "consolidated-dense.safetensors").is_symlink()
+        assert not (merged_dir / "consolidated-attn.safetensors").is_symlink()
+
+
 

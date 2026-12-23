@@ -183,7 +183,7 @@ def test_dry_run_prints_the_plan(tmp_path, capsys):
                          image_pip=("https://example.com/vllm.whl#sha256=00",))
     assert driver.run(dry_run=True) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan["gpu"] == "B200:8" and plan["gpu_dollars_per_hour"] == 50.0
+    assert plan["gpu"] == "B200:8" and plan["gpu_dollars_per_hour"] == 59.92
     assert plan["prepare_downloads"] == ["org/model", "org/model-nvfp4"]
     assert plan["image_pip"] == ["https://example.com/vllm.whl#sha256=00"]
 

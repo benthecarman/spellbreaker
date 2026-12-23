@@ -1,0 +1,43 @@
+diff -ruN a/vllm/models/mistral/mistral_large5/nvidia/moe.py b/vllm/models/mistral/mistral_large5/nvidia/moe.py
+--- a/vllm/models/mistral/mistral_large5/nvidia/moe.py	2026-12-18 20:38:48.375113663 -0500
++++ b/vllm/models/mistral/mistral_large5/nvidia/moe.py	2026-12-18 20:38:48.375113663 -0500
+@@ -349,11 +349,23 @@
+             assert bias_space == "score", f"{bias_space=} needs sigmoid scores"
+             score_bias, routing_function = self.router_biases, None
+ 
++        moe_intermediate_size = config.moe_intermediate_size
++        pruned = getattr(config, "mxfp4_pruned_experts", None)
++        if uses_wide_residual and isinstance(pruned, dict):
++            if pruned.get("format") != "ml5_mxfp4_pruned_v1":
++                raise ValueError(f"Unsupported ML5 pruned MXFP4 metadata: {pruned!r}")
++            block_id = int(prefix.rsplit(".layers.", 1)[1].split(".", 1)[0])
++            buckets = (pruned.get("blocks") or {}).get(str(block_id))
++            if buckets is not None:
++                if len(buckets) != 1 or buckets[0][0] != num_experts or buckets[0][1] % 128 != 0:
++                    raise ValueError(f"Unsupported bucket spec for block {block_id}: {buckets!r}")
++                moe_intermediate_size = int(buckets[0][1])
++
+         self.experts = FusedMoEFactory(
+             num_experts=num_experts,
+             top_k=config.num_experts_per_tok,
+             hidden_size=latent_size,
+-            intermediate_size=config.moe_intermediate_size,
++            intermediate_size=moe_intermediate_size,
+             renormalize=getattr(config, "norm_topk_prob", True),
+             quant_config=quant_config,
+             prefix=f"{prefix}.experts",
+diff -ruN a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py
+--- a/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py	2026-12-18 20:38:48.375113663 -0500
++++ b/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa.py	2026-12-18 20:38:48.375113663 -0500
+@@ -712,7 +712,10 @@
+ 
+ 
+ if "MISTRAL_SPARSE_MQA" not in AttentionBackendEnum._member_map_:
+-    register_backend("MISTRAL_SPARSE_MQA")(MistralSparseMQABackend)
++    register_backend(
++        "MISTRAL_SPARSE_MQA",
++        f"{MistralSparseMQABackend.__module__}.{MistralSparseMQABackend.__qualname__}",
++    )(MistralSparseMQABackend)
+ 
+ 
+ class MistralSparseMQAAttention(nn.Module):
