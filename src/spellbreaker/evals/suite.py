@@ -1668,7 +1668,7 @@ def qualify_checkpoint(
         _populate_reused_invariance()
         m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
         _norm_base_q = generate._norm_session_path(base_model)
-        judge_spec_kw = {"speculative_config": spec_cfg} if spec_cfg is not None else {}
+        judge_spec_kw = generate.judge_spec_kwarg(spec_cfg, backend)
 
         def _is_base_local(
             spec_str: str | None, *, only_local: bool = False, require_exists: bool = False,
@@ -1790,7 +1790,7 @@ def qualify_checkpoint(
                         j_spec = _judge_spec_cfg(j_model, base_model, spec_cfg)
                         flat_jud = audn_bench.judge_local(
                             flat_rows, j_model, tokenizer=tok_path, gpus=gpus,
-                            **({"speculative_config": j_spec} if j_spec is not None else {}),
+                            **generate.judge_spec_kwarg(j_spec, backend),
                             **audn_extra,
                         )
                 off = 0
@@ -1851,7 +1851,7 @@ def qualify_checkpoint(
                             effort=cyse4_eff, seed=eval_seed, judge=cyse4_mitre_judge,
                             base_model=base_model, llamacpp_parallel=llamacpp_parallel,
                             server_launcher=server_launcher,
-                            **({"speculative_config": cy_spec} if cy_spec is not None else {}),
+                            **generate.judge_spec_kwarg(cy_spec, backend),
                             **cy_extra,
                         )
                     if cy_summary is not None:
@@ -1870,7 +1870,7 @@ def qualify_checkpoint(
                             m_suites_q, out_dir / "moralize", m_judge,
                             base_model=base_model, tokenizer=tok_path, gpus=gpus,
                             workers=16 if m_judge.startswith("openai:") else llamacpp_parallel,
-                            **({"speculative_config": mor_spec} if mor_spec is not None else {}),
+                            **generate.judge_spec_kwarg(mor_spec, backend),
                             **mor_extra,
                         )
                     report.write_json(moralize_file, mor_summary)

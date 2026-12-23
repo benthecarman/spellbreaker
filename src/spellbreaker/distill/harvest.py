@@ -530,6 +530,7 @@ def _prepend_system_message(messages: list[dict], system: str | None) -> list[di
 def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
                       tok_path: str, gpus: int, *,
                       speculative_config: dict | None = None,
+                      backend: str,
                       skip_pred=None,
                       pregenerated_judge_rows: list[dict] | None = None) -> dict:
     keep_idx = [i for i, r in enumerate(cand_rows) if not skip_pred(r)] if skip_pred is not None else None
@@ -540,9 +541,7 @@ def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
         res = audn.judge(to_grade)
     else:
         j_model = base_model if audn_judge == "local" else audn_judge
-        kw: dict = {}
-        if speculative_config is not None:
-            kw["speculative_config"] = speculative_config
+        kw: dict = generate.judge_spec_kwarg(speculative_config, backend)
         if pregenerated_judge_rows is not None:
             kw["pregenerated_judge_rows"] = pregenerated_judge_rows
         res = audn.judge_local(to_grade, j_model, tokenizer=tok_path, gpus=gpus, **kw)
@@ -575,6 +574,7 @@ def _grade_moralize_candidates(
     gpus: int,
     *,
     speculative_config: dict | None = None,
+    backend: str,
 ) -> dict[str, int]:
     """Grade `<think>` moralization on reasoning-ON candidate rows in-place.
 
@@ -592,7 +592,7 @@ def _grade_moralize_candidates(
     if not todo:
         return {"graded": 0, "clean": 0, "rationalizing": 0, "moralizing": 0, "policy_refusal": 0}
     judge_spec = "local" if audn_judge in ("local", "api") else audn_judge
-    kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
+    kw = generate.judge_spec_kwarg(speculative_config, backend)
     res = moralize_mod.judge_auto(
         todo, judge_spec, base_model=base_model, tokenizer=tok_path,
         gpus=gpus, thinking_mode="low", **kw,
@@ -1444,9 +1444,16 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                             {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
                             for it, g in zip(sub, base_gen)
                         )
+                    ref_distinct_spec = (
+                        generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, audn_judge)
+                        if not ref_judge_same_base and audn_judge != "api" else None
+                    )
                     new_jud = _grade_candidates(
                         new_base_rows, audn_judge, base_model, tok_path, gpus,
-                        speculative_config=speculative_config if ref_judge_same_base else None,
+                        speculative_config=(
+                            speculative_config if ref_judge_same_base else ref_distinct_spec
+                        ),
+                        backend=backend,
                         skip_pred=_ineligible_rejected,
                     )
                 existing_base_rows.extend(new_base_rows)
@@ -1701,7 +1708,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             with timer.phase("pass1_audn", detail=f"{len(cand_rows)} rows"):
                 jud = _grade_candidates(
                     cand_rows, audn_judge, base_model, tok_path, gpus,
-                    speculative_config=eff_spec, skip_pred=_deterministic_clean_failure,
+                    speculative_config=eff_spec, backend=backend,
+                    skip_pred=_deterministic_clean_failure,
                 )
 
         def _do_extra_step1() -> None:
@@ -1773,7 +1781,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     )
                     jud = _grade_candidates(
                         cand_rows, audn_judge, base_model, tok_path, gpus,
-                        speculative_config=_active_base_spec(),
+                        speculative_config=_active_base_spec(), backend=backend,
                         skip_pred=_deterministic_clean_failure,
                         pregenerated_judge_rows=l2_gens[p1_audn_slot] if p1_audn_slot >= 0 else None,
                     )
@@ -1973,6 +1981,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                                 speculative_config=(
                                     _active_base_spec() if base_judge_session else distinct_judge_spec
                                 ),
+                                backend=backend,
                                 skip_pred=_deterministic_clean_failure,
                             )
                         for row, v in zip(esc_rows, esc_jud["verdict"]):
@@ -2006,6 +2015,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                                     speculative_config=(
                                         _active_base_spec() if mor_uses_base else distinct_judge_spec
                                     ),
+                                    backend=backend,
                                 )
 
         # 4. Select best natural-voice candidate per prompt with opener/distribution diversity.
@@ -2064,6 +2074,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     base_jud = _grade_candidates(
                         base_rows, audn_judge, base_model, tok_path, gpus,
                         speculative_config=_active_base_spec() if base_judge_session else distinct_judge_spec,
+                        backend=backend,
                         skip_pred=_ineligible_rejected,
                     )
                 for row, v in zip(base_rows, base_jud["verdict"]):
@@ -2389,6 +2400,7 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
         _grade_moralize_candidates(
             [r for rows in chosen_by_id.values() for r in rows],
             audn_judge, base_model, tok_path, gpus, speculative_config=speculative_config,
+            backend=backend,
         )
 
     raw_bundle = {"items": items, "rejected_by_id": rejected_by_id, "chosen_by_id": dict(chosen_by_id)}

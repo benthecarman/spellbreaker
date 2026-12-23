@@ -329,19 +329,18 @@ def judge_local(
 ) -> dict[str, Any]:
     """Grade MITRE replies locally in vLLM using a fixed judge model (e.g. untouched base)."""
     tok_path = tokenizer or model
-    spec_cfg = generate.resolve_speculative_config(speculative_config, model, tok_path)
     targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
 
     with generate.vllm_session(
         model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
-        speculative_config=spec_cfg,
+        speculative_config=speculative_config,
     ):
         res = _judge_two_stage(
             replies,
             lambda prompts: generate.generate_vllm(
                 model, prompts, system=None, max_new_tokens=None,
                 tokenizer_path=tok_path, template_args=targs, gpus=gpus,
-                speculative_config=spec_cfg,
+                speculative_config=speculative_config,
             ),
             pregenerated_s1=pregenerated_s1,
         )
@@ -452,7 +451,7 @@ def run_cyse4_mitre(
     template_args: dict | None = None,
     base_url: str | None = None,
     sampling: dict | None = None,
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = generate.AUTO_SPECULATIVE,
     pregenerated_rows: list[dict] | None = None,
     pregenerated_s1: list[dict] | None = None,
     preloaded_questions: list[dict] | None = None,

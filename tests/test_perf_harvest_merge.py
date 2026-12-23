@@ -622,7 +622,7 @@ def test_harvest_dataset_session_unification_and_batched_tokenization(tmp_path: 
 
     mor_log: list[tuple[int, list, object]] = []
 
-    def _fake_moralize(rows, audn_judge, base_model, tok_path, gpus, *, speculative_config=None):
+    def _fake_moralize(rows, audn_judge, base_model, tok_path, gpus, *, speculative_config=None, backend=None):
         mor_log.append((len(rows), list(active_sessions), speculative_config))
         for _m, sc in active_sessions:
             assert _m == str(base_model)

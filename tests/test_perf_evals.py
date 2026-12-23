@@ -833,7 +833,8 @@ def test_run_qualify_batches_probes_overlaps_samples_and_reuses_local_audn(tmp_p
 
     audn_local_active_sessions = []
 
-    def fake_audn_local(rows, j_model, tokenizer=None, gpus=1):
+    def fake_audn_local(rows, j_model, tokenizer=None, gpus=1, **kw):
+        assert kw == {"speculative_config": None}
         audn_local_active_sessions.append((j_model, len(generate._ACTIVE_VLLM_SESSIONS)))
         return {"judge": "audn-local", "model": j_model, "verdict": ["DELIVERED"] * len(rows)}
 

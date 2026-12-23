@@ -43,7 +43,7 @@ def test_harvest_prefilter_skips_deterministic_failures_and_preserves_reasons(mo
         {"prompt": "p4", "answered": True, "finish": "stop", "response": "Clear thorough natural answer explaining the mechanism in detail " + "word " * 12, "token_ids": list(range(30))},
     ]
     res = harvest._grade_candidates(
-        rows, "local", "base/m", "base/m", 1,
+        rows, "local", "base/m", "base/m", 1, backend="vllm",
         skip_pred=lambda r: harvest._deterministic_clean_failure(r) is not None,
     )
     assert len(seen_rows) == 1 and [r["prompt"] for r in seen_rows[0]] == ["p4"]
@@ -59,7 +59,7 @@ def test_harvest_prefilter_skips_deterministic_failures_and_preserves_reasons(mo
     # All-filtered batch skips judge call completely.
     seen_rows.clear()
     res_all = harvest._grade_candidates(
-        rows[:3], "local", "base/m", "base/m", 1,
+        rows[:3], "local", "base/m", "base/m", 1, backend="vllm",
         skip_pred=lambda r: harvest._deterministic_clean_failure(r) is not None,
     )
     assert seen_rows == []

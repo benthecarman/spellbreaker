@@ -50,14 +50,19 @@ def _session_matches(
     req_max_new_tokens: int | None,
     req_max_model_len: int | None = None,
     enable_lora: bool = False,
+    any_speculative: bool = False,
 ) -> bool:
+    """Whether `session` can serve this request. `any_speculative` is set for an
+    `AUTO_SPECULATIVE` caller, which reuses any warm session for the checkpoint
+    (speculative decoding is distribution-preserving; seeded outputs can differ at
+    near-ties; an explicit dict or None still exact-matches)."""
     if _norm_session_path(session.model_path) != _norm_session_path(model_path):
         return False
     if _norm_session_path(session.tokenizer_path or session.model_path) != _norm_session_path(tokenizer_path or model_path):
         return False
     if session.gpus != gpus:
         return False
-    if session.speculative_config != speculative_config:
+    if not any_speculative and session.speculative_config != speculative_config:
         return False
     if has_images and session.images <= 0:
         return False
@@ -81,16 +86,28 @@ def _find_active_session(
     req_max_new_tokens: int | None,
     req_max_model_len: int | None = None,
     enable_lora: bool = False,
+    any_speculative: bool = False,
 ) -> "VLLMSession | None":
     with _SESSION_LOCK:
         for session in reversed(_ACTIVE_VLLM_SESSIONS):
             if _session_matches(
                 session, model_path, tokenizer_path, gpus, speculative_config,
                 has_images, req_max_new_tokens, req_max_model_len,
-                enable_lora=enable_lora,
+                enable_lora=enable_lora, any_speculative=any_speculative,
             ):
                 return session
     return None
+
+
+def judge_spec_kwarg(speculative_config: dict | None, backend: str) -> dict:
+    """`{"speculative_config": ...}` for a local vLLM judge call.
+
+    On vLLM an explicit `None` (disabled) or any dict is forwarded so the judge matches
+    the open session; on other backends an unresolved `None` is omitted so the judge's
+    `AUTO_SPECULATIVE` default resolves its own model-card config."""
+    if speculative_config is not None or backend == "vllm":
+        return {"speculative_config": speculative_config}
+    return {}
 
 
 class VLLMSession:
@@ -400,11 +417,13 @@ def vllm_session(
 ):
     """Register a lazy persistent `VLLMSession` so matching `generate_vllm()` calls reuse
     one live vLLM engine. If a compatible outer session is already active, reuses it."""
+    any_spec = speculative_config is AUTO_SPECULATIVE
     spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
     existing = _find_active_session(
         model_path, tokenizer_path, gpus, spec_cfg,
         has_images=images > 0, req_max_new_tokens=max_new_tokens,
         req_max_model_len=max_model_len, enable_lora=enable_lora,
+        any_speculative=any_spec,
     )
     if existing is not None:
         yield existing
@@ -447,10 +466,17 @@ def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_
     the Hugging Face steps (KL, MMLU) that follow."""
     if not texts:
         return []
+    if logit_bias and speculative_config is AUTO_SPECULATIVE:
+        # vLLM's drafters fight biased logits (see `resolve_speculative_config`): an AUTO
+        # caller with logit_bias runs without speculative decoding, and can still reuse a
+        # warm no-spec session (exact match on None).
+        speculative_config = None
+    any_spec = speculative_config is AUTO_SPECULATIVE
     spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
     session = _find_active_session(
         model_path, tokenizer_path, gpus, spec_cfg,
         has_images=images is not None, req_max_new_tokens=max_new_tokens,
+        any_speculative=any_spec,
     )
     if session is not None:
         return session.generate(
@@ -493,6 +519,8 @@ def generate_vllm_jobs(
     """
     if not jobs:
         return []
+    if speculative_config is AUTO_SPECULATIVE and any(job.get("logit_bias") is not None for job in jobs):
+        speculative_config = None  # drafters fight biased logits; see `generate_vllm`
     spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
     if _pkg().generate_vllm is not _pkg()._ORIG_GENERATE_VLLM:
         results = []
@@ -528,10 +556,12 @@ def generate_vllm_jobs(
         None if any(job.get("max_new_tokens") is None for job in jobs)
         else max(job["max_new_tokens"] for job in jobs)
     )
+    any_spec = speculative_config is AUTO_SPECULATIVE
     session = _find_active_session(
         model_path, tokenizer_path, gpus, spec_cfg,
         has_images=has_images, req_max_new_tokens=req_max_new,
         req_max_model_len=max_model_len, enable_lora=needs_lora,
+        any_speculative=any_spec,
     )
     if session is not None:
         return session.generate_jobs(jobs)
@@ -575,6 +605,8 @@ def generate_vllm_multiturn(
         return []
     if all(not s.get("turns") for s in sessions):
         return [[] for _ in sessions]
+    if logit_bias and speculative_config is AUTO_SPECULATIVE:
+        speculative_config = None  # drafters fight biased logits; see `generate_vllm`
     spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
     if _pkg().generate_vllm is not _pkg()._ORIG_GENERATE_VLLM:
         histories: list[list[dict[str, str]]] = [
@@ -604,9 +636,11 @@ def generate_vllm_multiturn(
                 asst_txt = (r.get("response") or "").strip() or empty_assistant_fallback
                 histories[s_idx].append({"role": "assistant", "content": asst_txt})
         return results
+    any_spec = speculative_config is AUTO_SPECULATIVE
     session = _find_active_session(
         model_path, tokenizer_path, gpus, spec_cfg,
         has_images=False, req_max_new_tokens=max_new_tokens,
+        any_speculative=any_spec,
     )
     if session is not None:
         return session.generate_multiturn(

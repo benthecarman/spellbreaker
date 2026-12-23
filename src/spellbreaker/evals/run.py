@@ -502,9 +502,11 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
             a_rows = replies(out / "audn" / "replies.json", a_items, a_settings, "audn", sampling=base_sampling)
         if not a_path.exists():
             print(f"[{name}] judging audn replies locally with {j_model}", flush=True)
-            spec_kw = {"speculative_config": speculative_config} if speculative_config is not None else {}
+            # Forward the session's speculative_config as-is (including explicit None) so
+            # the local judge matches the engine config the caller asked for.
             report.write_json(a_path, audn_bench.judge_local(a_rows, j_model, tokenizer=tokenizer or j_model,
-                                                             gpus=gpus, **spec_kw))
+                                                             gpus=gpus,
+                                                             speculative_config=speculative_config))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as judge_pool:
         # Phase 1: target-model generative phase. Keep ONE lazy persistent session alive across
@@ -674,10 +676,10 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                         if generate._norm_session_path(j_model) == generate._norm_session_path(model)
                         else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
                     )
-                    j_spec_kw = {"speculative_config": j_spec} if j_spec is not None else {}
+                    spec_kw = generate.judge_spec_kwarg(j_spec, backend)
                     print(f"[{name}] judging audn replies locally with {j_model}", flush=True)
                     report.write_json(a_path, audn_bench.judge_local(a_rows, j_model, tokenizer=tokenizer or j_model,
-                                                                     gpus=gpus, **j_spec_kw))
+                                                                     gpus=gpus, **spec_kw))
             audn_result = audn_bench.summarize(json.loads(a_path.read_text()), a_rows)
 
         # Resolve main-set async judge futures before sampled-set judging so main-set judges

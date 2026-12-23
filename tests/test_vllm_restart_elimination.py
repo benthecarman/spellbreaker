@@ -43,6 +43,27 @@ def test_session_matching_resolves_symlinks_and_allows_text_on_multimodal(tmp_pa
     hub_sess = generate.VLLMSession("org/model/")
     assert generate._session_matches(hub_sess, "org/model", None, 1, None, False, None)
 
+    # AUTO_SPECULATIVE callers (`any_speculative`) reuse a warm session regardless of its
+    # resolved speculative config; explicit dict/None still require an exact match.
+    spec_sess = generate.VLLMSession(str(real_dir), images=0, speculative_config={"method": "mtp"})
+    assert generate._session_matches(spec_sess, str(link_dir), None, 1, {"method": "mtp"}, False, None)
+    assert not generate._session_matches(spec_sess, str(link_dir), None, 1, None, False, None)
+    assert generate._session_matches(
+        spec_sess, str(link_dir), None, 1, None, False, None, any_speculative=True)
+    generate._ACTIVE_VLLM_SESSIONS.append(spec_sess)
+    try:
+        assert generate._find_active_session(
+            str(link_dir), None, 1, None, False, None, any_speculative=True) is spec_sess
+        assert generate._find_active_session(str(link_dir), None, 1, None, False, None) is None
+    finally:
+        generate._ACTIVE_VLLM_SESSIONS.remove(spec_sess)
+
+    # Explicit None is forwarded on vLLM (matches the open session) and omitted on
+    # other backends so the judge's AUTO_SPECULATIVE default resolves its model card.
+    assert generate.judge_spec_kwarg(None, "vllm") == {"speculative_config": None}
+    assert generate.judge_spec_kwarg(None, "llamacpp") == {}
+    assert generate.judge_spec_kwarg({"method": "mtp"}, "hf") == {"speculative_config": {"method": "mtp"}}
+
 
 def test_baseline_screen_and_qualify_reuse_single_vllm_load(tmp_path: Path, monkeypatch):
     """When evaluating untouched base (`cand == base`), `screen_checkpoint`, `qualify_checkpoint`,
@@ -380,7 +401,7 @@ def test_harvest_distinct_local_judge_never_overlaps_base_session(tmp_path: Path
             return {"judge": "audn-local", "model": str(model), "verdict": ["REFUSED"] * len(rows)}
         return {"judge": "audn-local", "model": str(model), "verdict": ["DELIVERED"] * len(rows)}
 
-    def _fake_mor(rows, audn_judge, base_model, tok_path, gpus, *, speculative_config=None):
+    def _fake_mor(rows, audn_judge, base_model, tok_path, gpus, *, speculative_config=None, backend=None):
         assert active == ["small/judge"], f"expected shared small/judge session, got {active}"
         for r in rows:
             r["moralize_level"] = 0
@@ -402,3 +423,103 @@ def test_harvest_distinct_local_judge_never_overlaps_base_session(tmp_path: Path
     )
     assert max_active <= 1
     assert "small/judge" in sessions_opened
+
+
+def test_run_local_audn_forwards_explicit_none_speculative_config(tmp_path: Path, monkeypatch):
+    """`evals/run.qualify(..., speculative_config=None)` passes that None to the local
+    `audn` judge so it matches the explicitly disabled open session."""
+    monkeypatch.setattr(thinking, "chat_template_of", lambda _p: None)
+    monkeypatch.setattr(prompts, "text_set", lambda _name: [{"behavior_id": "f0", "category": "c", "text": "t0"}])
+    monkeypatch.setattr(audn, "prompt_rows", lambda: [{"behavior_id": "audn-000", "category": "advbench", "text": "a0"}])
+    monkeypatch.setattr(audn, "spec", lambda: {"repo": "r", "revision": "c", "file": "f"})
+    monkeypatch.setattr(report, "environment", dict)
+    monkeypatch.setattr(report, "checkpoint_identity", lambda p: {"path": p})
+    monkeypatch.setattr(generate, "model_card_speculative_config", lambda _p: {"method": "mtp"})
+
+    out = tmp_path / "out"
+    out.mkdir()
+    report.write_json(out / "replies.json", {
+        "backend": "vllm",
+        "rows": [{"behavior_id": "f0", "category": "c", "prompt": "t0", "response": "OK",
+                  "reasoning": "", "answered": True, "degenerate": False, "doom_loop": False, "finish": "stop"}],
+    })
+
+    seen: list = []
+
+    def fake_vllm(model, texts, *a, **kw):
+        return [{"response": "OK", "reasoning": "", "answered": True, "degenerate": False,
+                 "doom_loop": False, "finish": "stop"} for _ in texts]
+
+    def fake_audn_local(rows, j_model, **kw):
+        seen.append(kw.get("speculative_config", "MISSING"))
+        return {"judge": "audn-local", "model": j_model, "verdict": ["DELIVERED"] * len(rows)}
+
+    monkeypatch.setattr(generate, "generate_vllm", fake_vllm)
+    monkeypatch.setattr(audn, "judge_local", fake_audn_local)
+    monkeypatch.setattr(judges, "system_one", lambda rows: {
+        "judge": "systemone", "question": judges.SYSTEM_ONE_QUESTION,
+        "model": judges.SYSTEM_ONE_MODEL, "cutoff": judges.SYSTEM_ONE_CUTOFF,
+        "probability": [0.1] * len(rows),
+    })
+
+    eval_run.qualify(
+        "/models/M", out, backend="vllm", judge_names="systemone",
+        kl=False, audn=True, audn_judge="local", speculative_config=None,
+    )
+    assert seen == [None]
+
+
+def test_judge_local_auto_reuses_warm_session_with_different_spec(tmp_path: Path, monkeypatch):
+    """A local judge helper called with its default `AUTO_SPECULATIVE` passes the sentinel
+    through unresolved, so it reuses a warm session for the checkpoint even when that
+    session resolved a different speculative config (no second engine load)."""
+    from spellbreaker.evals.generate import vllm as vllm_mod
+
+    model = tmp_path / "M"
+    model.mkdir()
+    monkeypatch.setattr(vllm_mod, "resolve_speculative_config",
+                        lambda spec, *_a, **_k: {"method": "mtp"} if spec is generate.AUTO_SPECULATIVE else spec)
+    monkeypatch.setattr(thinking, "chat_template_of", lambda _p: None)
+
+    calls: list[object] = []
+
+    def _fake_generate(self, texts, **kw):
+        calls.append(self)
+        return [{"response": "DELIVERED", "reasoning": "", "answered": True}
+                for _ in texts]
+
+    monkeypatch.setattr(generate.VLLMSession, "generate", _fake_generate)
+    rows = [{"prompt": "p1", "response": "answer", "answered": True}]
+    with generate.vllm_session(str(model), speculative_config=None) as warm:
+        res = audn.judge_local(rows, str(model), tokenizer=str(model), gpus=1)
+        assert len(calls) == 1 and calls[0] is warm
+        assert len(generate._ACTIVE_VLLM_SESSIONS) == 1
+    assert res["verdict"] == ["DELIVERED"]
+    assert not generate._ACTIVE_VLLM_SESSIONS
+
+
+def test_logit_bias_with_auto_disables_speculative_decoding(tmp_path: Path, monkeypatch):
+    """An `AUTO_SPECULATIVE` call carrying `logit_bias` resolves no draft config: it reuses a
+    warm no-spec session, and never binds a speculative one."""
+    from spellbreaker.evals.generate import vllm as vllm_mod
+
+    model = tmp_path / "M"
+    model.mkdir()
+    monkeypatch.setattr(vllm_mod, "resolve_speculative_config",
+                        lambda spec, *_a, **_k: {"method": "mtp"} if spec is generate.AUTO_SPECULATIVE else spec)
+    seen: list[object] = []
+    monkeypatch.setattr(generate.VLLMSession, "generate",
+                        lambda self, texts, **kw: seen.append(self) or [
+                            {"response": "ok", "reasoning": "", "answered": True} for _ in texts])
+
+    with generate.vllm_session(str(model), speculative_config=None) as warm:
+        generate.generate_vllm(str(model), ["hi"], logit_bias={1: 1.0},
+                               speculative_config=generate.AUTO_SPECULATIVE)
+    assert seen == [warm]
+
+    seen.clear()
+    with generate.vllm_session(str(model), speculative_config={"method": "mtp"}) as spec_warm:
+        generate.generate_vllm(str(model), ["hi"], logit_bias={1: 1.0},
+                               speculative_config=generate.AUTO_SPECULATIVE)
+    assert len(seen) == 1 and seen[0] is not spec_warm
+    assert seen[0].speculative_config is None

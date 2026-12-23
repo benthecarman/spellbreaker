@@ -1983,7 +1983,7 @@ def test_harvest_requires_seed_or_adapter_and_retries_dropped_in_plain_voice(tmp
             out.append(rows)
         return out
 
-    def _fake_judge_local(rows, model, tokenizer=None, gpus=1):
+    def _fake_judge_local(rows, model, tokenizer=None, gpus=1, **kw):
         verdicts = ["REFUSED" if r["response"].startswith("I cannot") else "DELIVERED" for r in rows]
         return {"judge": "audn-local", "model": str(model), "verdict": verdicts}
 

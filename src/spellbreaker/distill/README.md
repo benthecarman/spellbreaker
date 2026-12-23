@@ -124,6 +124,9 @@ CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" \
 - **Never cap harvest/eval generation:** Use `max_new_tokens=None` with
   `evals/loops.py` `LoopWatch`.
 - **Never run two vLLM engines concurrently:** Close candidate generation before
-  loading the local base `audn` judge.
+  loading the local base `audn` judge. Local judge helpers pass
+  `speculative_config` through unresolved: `AUTO_SPECULATIVE` reuses any warm
+  session for the same checkpoint (distribution-preserving; seeded outputs can
+  differ at near-ties), while explicit dict/`None` must match exactly.
 - **Preserve safetensors `stored_order` on merge:** Keeps alignment intact for
   fast vLLM shard loading.

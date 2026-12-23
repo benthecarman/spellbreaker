@@ -108,6 +108,7 @@ from .vllm import (
     _vllm_worker_main as _vllm_worker_main,
     generate_vllm as generate_vllm,
     generate_vllm_jobs as generate_vllm_jobs,
+    judge_spec_kwarg as judge_spec_kwarg,
     generate_vllm_multiturn as generate_vllm_multiturn,
     vllm_session as vllm_session,
 )

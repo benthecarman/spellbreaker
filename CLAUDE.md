@@ -167,8 +167,11 @@
   paying a cold autotune penalty. Reuse one warm `vllm_session` across
   consecutive steps on the same model (preserving `speculative_config` for
   local `audn`/`moralize` judges, and never loading two distinct models
-  concurrently on the GPUs). Never trade away output quality for speed (do not
-  skip `auto_debias`, cap outputs, or drop eval gates without explicit user
+  concurrently on the GPUs). Local judge helpers pass `speculative_config`
+  through unresolved so `AUTO_SPECULATIVE` reuses any warm session for the
+  same checkpoint (distribution-preserving; seeded outputs can differ at
+  near-ties). Never trade away output quality for speed (do not skip
+  `auto_debias`, cap outputs, or drop eval gates without explicit user
   approval). On long runs, give continual progress updates with running spend,
   projected total cost, and realistic low–high ETAs derived from actual
   `timing.json`, `[vllm] loaded ...` (`[cold_autotune]` when `>= 300s`),

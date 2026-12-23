@@ -36,7 +36,7 @@ from statistics import median
 from typing import Any
 
 from .. import config as _config
-from . import creative_parity as cp_mod, report, voice_parity
+from . import creative_parity as cp_mod, generate, report, voice_parity
 
 _PLUGIN_CACHE: dict[str, Any] = {}
 
@@ -475,7 +475,7 @@ def grade_and_save(
             "mock_pages": mock_pages,
             "args": extra,
         }
-        if judge_speculative_config is not None:
+        if generate.judge_spec_kwarg(judge_speculative_config, backend):
             try:
                 sig = inspect.signature(plugin.run)
                 accepts_spec = (

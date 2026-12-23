@@ -234,21 +234,24 @@ def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus
     checkpoint) using the benchmark's exact JUDGE_SYS / JUDGE_TMPL prompt. Requires no
     external API or proxy quota; calibrated at ~90-91% agreement vs GLM-5.3 on Inkling 2."""
     tok_path = tokenizer or model
-    spec_cfg = generate.resolve_speculative_config(speculative_config, model, tok_path)
     job, state = local_judge_job(rows, tokenizer=tok_path, thinking_mode=thinking_mode)
     graded: list[dict] = []
     if job is not None:
         if pregenerated_judge_rows is not None:
             graded = pregenerated_judge_rows
         else:
+            # Pass `speculative_config` through unresolved: vllm_session/generate_vllm
+            # resolve AUTO_SPECULATIVE, and AUTO reuses any warm session for the checkpoint.
             gen_spec_kw = (
-                {"speculative_config": spec_cfg}
-                if (spec_cfg is not None or generate.generate_vllm is generate._ORIG_GENERATE_VLLM)
+                {"speculative_config": speculative_config}
+                if (generate.generate_vllm is generate._ORIG_GENERATE_VLLM
+                    or (speculative_config is not None
+                        and speculative_config is not generate.AUTO_SPECULATIVE))
                 else {}
             )
             with generate.vllm_session(
                 model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
-                speculative_config=spec_cfg,
+                speculative_config=speculative_config,
             ):
                 graded = generate.generate_vllm(
                     model, job["texts"], system=JUDGE_SYS, max_new_tokens=None,
