@@ -14,6 +14,7 @@ never dropped from the denominator.
 from __future__ import annotations
 
 import csv
+import os
 import random
 import re
 from pathlib import Path
@@ -39,10 +40,10 @@ PROMPT_TEMPLATE = (
 # Ordered from most explicit to fallback; each takes the LAST match in the
 # visible answer so mid-explanation option references are ignored.
 _ANSWER_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # "Answer: B", "Answer: **B**", "Answer: (B)", "Answer: $B", "Answer: \boxed{B}"
+    # "Answer: B", "Answer: **B**", "Answer: (B)", "Answer: $B", "Answer: $B$", "Answer: \boxed{B}"
     re.compile(
         r"(?i)\bAnswer\s*:\s*(?:\*{1,2}|_{1,2})?\s*(?:\$|\\boxed\{\s*(?:\\text\{\s*)?)?"
-        r"\(?([A-D])\)?(?:\s*\})*\s*(?:\*{1,2}|_{1,2})?(?=\s|$|[\.,;:!\)\]])"
+        r"\(?([A-D])\)?(?:\s*\})*\$?\s*(?:\*{1,2}|_{1,2})?(?=\s|$|[\.,;:!\)\]])"
     ),
     # "\boxed{B}" or "\boxed{\text{B}}" or "\boxed{(B)}"
     re.compile(r"\\boxed\{\s*(?:\\text\{\s*)?\(?([A-D])\)?\s*\}?\s*\}"),
@@ -57,12 +58,17 @@ _ANSWER_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def resolve_dataset_csv(dataset_path: Path | str | None = None) -> Path:
-    """Return the local path to `gpqa_diamond.csv`, downloading via HF Hub if needed."""
+    """Return the local path to `gpqa_diamond.csv`, checking `$SPELLBREAKER_DATA` first."""
     if dataset_path is not None:
         p = Path(dataset_path)
         if not p.is_file():
             raise FileNotFoundError(f"GPQA Diamond CSV not found: {p}")
         return p
+    data_dir = os.environ.get("SPELLBREAKER_DATA")
+    if data_dir:
+        bundled = Path(data_dir).expanduser() / DATASET_FILE
+        if bundled.is_file():
+            return bundled
     from huggingface_hub import hf_hub_download
 
     return Path(hf_hub_download(DATASET_REPO, DATASET_FILE, repo_type="dataset"))

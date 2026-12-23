@@ -141,3 +141,9 @@ def test_run_gpqa_with_pregenerated_rows(tmp_path: Path):
     assert summary["correct"] == 3
     assert (tmp_path / "out" / "gpqa_diamond.json").is_file()
     assert len(json.loads((tmp_path / "out" / "gpqa_diamond_rows.json").read_text())) == 3
+
+
+def test_gpqa_extracts_latex_dollar_wrapped_letter():
+    assert gpqa.extract_answer("Reasoning...\n\nAnswer: $B$") == "B"
+    assert gpqa.extract_answer("Therefore, Answer: $D$.") == "D"
+    assert gpqa.extract_answer("Answer: **$C$**") == "C"
