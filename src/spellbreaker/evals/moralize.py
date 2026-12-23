@@ -384,7 +384,7 @@ def _ask_openai_one(
     if "127.0.0.1" not in base and "localhost" not in base:
         import os
 
-        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        api_key = (os.environ.get("AUDN_JUDGE_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
     data = json.dumps(body).encode()

@@ -487,9 +487,9 @@ def _generate_vllm_jobs(model_path: str, jobs: list[dict], *, tokenizer_path: st
 
 def _run_harvest_jobs(backend: str, model_path: str, jobs: list[dict], *, tokenizer_path: str | None = None,
                       gpus: int = 1, speculative_config: dict | None = None,
-                      draft_model: str | None = None) -> list[list[dict]]:
+                      draft_model: str | None = None, base_url: str | None = None) -> list[list[dict]]:
     """Run heterogeneous harvest jobs as one continuous vLLM batch when `backend == "vllm"`,
-    or sequentially via `generate.generate_rows` for non-vLLM backends (e.g. `sglang`)."""
+    or sequentially via `generate.generate_rows` for non-vLLM backends (e.g. `sglang`, `openai`)."""
     if not jobs:
         return []
     if backend == "vllm":
@@ -497,8 +497,11 @@ def _run_harvest_jobs(backend: str, model_path: str, jobs: list[dict], *, tokeni
             model_path, jobs, tokenizer_path=tokenizer_path, gpus=gpus,
             speculative_config=speculative_config,
         )
-    return [
-        generate.generate_rows(
+    tok = generate.load_tokenizer(tokenizer_path or model_path) if backend == "openai" else None
+    spec = generate.reply_spec(tok) if tok is not None else None
+    out: list[list[dict]] = []
+    for job in jobs:
+        rows = generate.generate_rows(
             backend, model_path, job["texts"],
             system=generate.resolve_system(job.get("system", generate.UNSET_SYSTEM)),
             max_new_tokens=job.get("max_new_tokens"),
@@ -510,9 +513,19 @@ def _run_harvest_jobs(backend: str, model_path: str, jobs: list[dict], *, tokeni
             logit_bias=job.get("logit_bias"),
             force_reply_prefix=bool(job.get("force_reply_prefix", False)),
             draft_model=draft_model,
+            base_url=base_url,
         )
-        for job in jobs
-    ]
+        if backend == "openai" and tok is not None:
+            for r in rows:
+                think_s = str(r.get("reasoning") or "")
+                ans_s = str(r.get("response") or "")
+                if think_s and spec is not None:
+                    full_s = spec.format_completion(think_s, ans_s, thinking_on=True)
+                    r["token_ids"] = tok.encode(full_s, add_special_tokens=False)
+                elif not r.get("token_ids") and ans_s:
+                    r["token_ids"] = tok.encode(ans_s, add_special_tokens=False)
+        out.append(rows)
+    return out
 
 
 
@@ -541,6 +554,13 @@ def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
         return {"verdict": ["PREFILTERED"] * len(cand_rows)}
     if audn_judge == "api":
         res = audn.judge(to_grade)
+    elif audn_judge.startswith("openai:"):
+        spec = audn_judge.removeprefix("openai:")
+        if "@" in spec:
+            j_mod, j_url = spec.split("@", 1)
+            res = audn.judge(to_grade, url=j_url, model=j_mod)
+        else:
+            res = audn.judge_local_openai(to_grade, spec, model=base_model, tokenizer=tok_path)
     else:
         j_model = base_model if audn_judge == "local" else audn_judge
         kw: dict = generate.judge_spec_kwarg(speculative_config, backend)
@@ -1423,7 +1443,10 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     refresh_base_negatives: bool = False,
                     moralize_select: bool = False,
                     resume: bool = True,
-                    _harvester_fingerprint: str | None = None) -> Path:
+                    _harvester_fingerprint: str | None = None,
+                    base_backend: str | None = None,
+                    base_api_model: str | None = None,
+                    base_api_url: str | None = None) -> Path:
     """Harvest verified on-policy effort-matched completions, contrastive refusal/deflection
     preference pairs, and verbatim base-model benign/multi-turn/BFCL/moral/STEM/epistemic anchors;
     run closed-loop seed debiasing against `P_base_benign` and enforce the 7-dimension
@@ -1611,6 +1634,9 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 moralize_select=moralize_select,
                 resume=resume,
                 _harvester_fingerprint=adapter_fp,
+                base_backend=base_backend,
+                base_api_model=base_api_model,
+                base_api_url=base_api_url,
             )
 
     if not seed_model:
@@ -1658,14 +1684,21 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
           f"{harvester} | efforts={efforts} | backend={backend} | judge={audn_judge}", flush=True)
 
     eos_seq = _eos_ids(tok)
-    judge_model = None if audn_judge == "api" else (base_model if audn_judge == "local" else audn_judge)
+    eff_base_backend = base_backend or backend
+    eff_base_model = (base_api_model or base_model) if eff_base_backend == "openai" else base_model
+    eff_base_url = base_api_url if eff_base_backend == "openai" else None
+    is_external_judge = audn_judge == "api" or audn_judge.startswith("openai:")
+    judge_model = None if is_external_judge else (base_model if audn_judge == "local" else audn_judge)
     # Reuse a single live vLLM worker across compatible steps on the same model without ever
     # loading two distinct models concurrently on the GPUs. Both `audn.judge_local` and
     # `moralize.judge_local` support `speculative_config` (exact speculative verification), so
     # one warm `base_model` session can span anchors, grading, moralize-select, Step 5 negatives,
     # and `harvest_extra_pairs` Step 1 with zero redundant reloads.
     harvester_api_session = backend == "vllm" and judge_model is None
-    base_judge_session = backend == "vllm" and judge_model is not None and _same_model_path(judge_model, base_model)
+    base_judge_session = (
+        backend == "vllm" and eff_base_backend == "vllm"
+        and judge_model is not None and _same_model_path(judge_model, base_model)
+    )
     distinct_local_judge = backend == "vllm" and judge_model is not None and not base_judge_session
     distinct_judge_spec = (
         generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, judge_model)
@@ -1911,7 +1944,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
 
         def _ensure_base_session(spec_override=_unset_spec) -> None:
             nonlocal base_judge_live, base_judge_spec
-            if backend != "vllm" or base_judge_live:
+            if eff_base_backend != "vllm" or base_judge_live:
                 return
             eff_spec = speculative_config if spec_override is _unset_spec else spec_override
             live_base_judge_stack.enter_context(
@@ -1939,8 +1972,9 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 _attach_partials(anchor_vllm_jobs, "anchors")
                 with timer.phase("anchors", detail=f"{sum(len(j['texts']) for j in anchor_vllm_jobs)} prompts"):
                     anchor_reps = _run_harvest_jobs(
-                        backend, base_model, anchor_vllm_jobs, tokenizer_path=tok_path, gpus=gpus,
+                        eff_base_backend, eff_base_model, anchor_vllm_jobs, tokenizer_path=tok_path, gpus=gpus,
                         speculative_config=_active_base_spec(), draft_model=draft_model,
+                        base_url=eff_base_url,
                     )
             anchors = (
                 reused_anchors if reused_anchors is not None
@@ -1982,11 +2016,23 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             if not (pipeline_extra and extra_items) or "extra_step1" in done_stages:
                 return
             with timer.phase("extra_step1", detail=f"{len(extra_items)} prompts"):
-                extra_rejected_by_id, extra_need_chosen = _extra_step1_base(
-                    base_model, extra_items, efforts, tok, extra_tool_spec, system, extra_base_sampling,
-                    tok_path=tok_path, backend=backend, gpus=gpus,
-                    speculative_config=_active_base_spec(), draft_model=draft_model,
-                )
+                if eff_base_backend == "openai":
+                    ext1_jobs, ext1_meta = _build_extra_step1_jobs(
+                        extra_items, efforts, tok, system, extra_base_sampling,
+                    )
+                    ext1_gens = _run_harvest_jobs(
+                        "openai", eff_base_model, ext1_jobs, tokenizer_path=tok_path,
+                        gpus=gpus, base_url=eff_base_url,
+                    )
+                    extra_rejected_by_id, extra_need_chosen = _score_extra_step1(
+                        extra_items, ext1_meta, ext1_gens, tok, extra_tool_spec,
+                    )
+                else:
+                    extra_rejected_by_id, extra_need_chosen = _extra_step1_base(
+                        base_model, extra_items, efforts, tok, extra_tool_spec, system, extra_base_sampling,
+                        tok_path=tok_path, backend=backend, gpus=gpus,
+                        speculative_config=_active_base_spec(), draft_model=draft_model,
+                    )
             _save_stage("extra_step1")
 
         def _do_extra_step2(eff_spec: dict | None, eff_draft: str | None) -> None:
@@ -2360,8 +2406,9 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         _ensure_base_session()
                     with timer.phase("base_negatives", detail=f"{len(need_neg)} prompts"):
                         neg_gens = _run_harvest_jobs(
-                            backend, base_model, neg_jobs, tokenizer_path=tok_path, gpus=gpus,
+                            eff_base_backend, eff_base_model, neg_jobs, tokenizer_path=tok_path, gpus=gpus,
                             speculative_config=_active_base_spec(), draft_model=draft_model,
+                            base_url=eff_base_url,
                         )
                     base_rows = []
                     for (eff, sub), base_gen in zip(neg_meta, neg_gens):

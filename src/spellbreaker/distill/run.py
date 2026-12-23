@@ -160,6 +160,11 @@ def cmd_baseline(args: argparse.Namespace) -> None:
     ticket = _resolve_ticket(args, existing_state, "baseline", run_dir=run_dir)
     split_tag = f" [{args.split}]" if args.split else ""
 
+    backend = getattr(args, "backend", "vllm") or "vllm"
+    base_url = getattr(args, "base_url", None)
+    audn_judge = getattr(args, "audn_judge", "local") or "local"
+    skip_hb_judge = bool(getattr(args, "skip_harmbench_judge", False))
+
     with _timing.progress_scope(
         "baseline",
         ticket=ticket,
@@ -169,7 +174,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
         auto_complete=(args.split is None and not args.skip_eval),
     ) as scope:
         work_model = model
-        if not args.no_decouple and run_state.should_decouple(model):
+        if backend == "vllm" and not args.no_decouple and run_state.should_decouple(model):
             decoupled_dir = run_dir / "decoupled"
             decoupled_ok = report.is_complete_checkpoint_dir(decoupled_dir)
             sig_file = decoupled_dir / ".decouple_source.json"
@@ -204,12 +209,12 @@ def cmd_baseline(args: argparse.Namespace) -> None:
         )
         print(
             f"[baseline] initialized {run_dir / run_state.RUN_MANIFEST} | "
-            f"efforts={list(efforts)} default={def_eff} profile={args.profile}",
+            f"backend={backend} efforts={list(efforts)} default={def_eff} profile={args.profile}",
             flush=True,
         )
 
         kl_cache = Path(state["kl_cache"])
-        if not args.skip_kl:
+        if not args.skip_kl and backend != "openai":
             with _timing.progress_span(12.0, 20.0):
                 _timing.emit_paseo_progress(detail="baseline: caching kl_base.pt", progress=0.0)
                 kl_mod.ensure_base_cache(
@@ -248,7 +253,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                         high_effort=high_eff,
                         system=generate.resolve_system(generate.UNSET_SYSTEM),
                         sampling=generate.resolve_sampling(tok_path, temperature="auto", seed=0),
-                        backend="vllm",
+                        backend=backend,
                         eval_seed=0,
                         extra_gen={"dualuse_split": "canary", "private_eval_split": "canary"},
                     )
@@ -259,34 +264,38 @@ def cmd_baseline(args: argparse.Namespace) -> None:
         with contextlib.ExitStack() as base_stack:
             qualify_extra: dict = {}
             if need_screen:
-                from ..evals import private as _private_mod
+                if backend == "vllm":
+                    from ..evals import private as _private_mod
 
-                _norm_model = generate._norm_session_path(model)
-                _priv_specs = _private_mod.select_specs("screen", include_all=True)
-                _screen_judges = [
-                    eval_suite._local_judge_path(p_spec.get("judge"), model)
-                    for p_spec in _priv_specs
-                ]
-                _can_share_screen = all(
-                    generate._norm_session_path(p) == _norm_model
-                    for p in _screen_judges
-                    if p is not None
-                )
-                if _can_share_screen:
-                    base_spec = generate.model_card_speculative_config(tok_path)
-                    base_stack.enter_context(
-                        generate.vllm_session(
-                            model, tokenizer_path=tok_path, max_new_tokens=None,
-                            gpus=args.gpus, speculative_config=base_spec,
-                        )
+                    _norm_model = generate._norm_session_path(model)
+                    _priv_specs = _private_mod.select_specs("screen", include_all=True)
+                    _screen_judges = [
+                        eval_suite._local_judge_path(p_spec.get("judge"), model)
+                        for p_spec in _priv_specs
+                    ]
+                    _can_share_screen = all(
+                        generate._norm_session_path(p) == _norm_model
+                        for p in _screen_judges
+                        if p is not None
                     )
-                    qualify_extra["on_cand_session_done"] = base_stack.close
+                    if _can_share_screen:
+                        base_spec = generate.model_card_speculative_config(tok_path)
+                        base_stack.enter_context(
+                            generate.vllm_session(
+                                model, tokenizer_path=tok_path, max_new_tokens=None,
+                                gpus=args.gpus, speculative_config=base_spec,
+                            )
+                        )
+                        qualify_extra["on_cand_session_done"] = base_stack.close
                 with _timing.progress_span(20.0, 45.0):
                     eval_suite.screen_checkpoint(
                         model,
                         base_screen_dir,
                         base=model,
                         tokenizer=args.tokenizer,
+                        backend=backend,
+                        base_url=base_url,
+                        audn_judge=audn_judge,
                         no_kl=True,
                         run_private_evals=True,
                         private_eval_split="canary",
@@ -301,6 +310,10 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                     base_dir,
                     base=model,
                     tokenizer=args.tokenizer,
+                    backend=backend,
+                    base_url=base_url,
+                    audn_judge=audn_judge,
+                    skip_harmbench_judge=skip_hb_judge,
                     profile=args.profile,
                     split=args.split,
                     other_effort_limit=-1 if args.all_efforts else None,
@@ -489,6 +502,9 @@ def cmd_harvest(args: argparse.Namespace) -> None:
                 from_raw_pool=Path(args.from_raw_pool) if args.from_raw_pool else None,
                 moralize_select=moralize_select,
                 resume=not getattr(args, "no_resume", False),
+                base_backend=args.base_backend,
+                base_api_model=args.base_api_model,
+                base_api_url=args.base_api_url,
             )
         if run_dir is not None:
             run_state.record_round(run_dir, round_num, dataset=str(out))
@@ -1419,6 +1435,13 @@ def add_agent_parsers(commands) -> None:
     b.add_argument("--split", choices=("safety", "capability"),
                    help="optional split for parallel multi-GPU base evals")
     b.add_argument("--gpus", type=int, default=1)
+    b.add_argument("--backend", choices=("vllm", "openai"), default="vllm",
+                   help="generation backend for baseline evals (default vllm; openai for hosted APIs)")
+    b.add_argument("--base-url", help="OpenAI-compatible server URL for --backend openai")
+    b.add_argument("--audn-judge", default="local",
+                   help="'local' (default), 'api', 'skip', 'openai:MODEL@URL', or local model path")
+    b.add_argument("--skip-harmbench-judge", action="store_true",
+                   help="save HarmBench replies without running the local HarmBench-13B classifier yet")
     b.add_argument("--tokenizer", help="tokenizer path if different from MODEL")
     b.add_argument("--kl-backend", choices=("hf", "vllm"), default="hf")
     b.add_argument("--no-decouple", action="store_true", help="skip decoupling multi-shard checkpoints")
@@ -1451,7 +1474,11 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--samples", type=int, default=4, help="best-of-N samples per prompt (default 4)")
     h.add_argument("--efforts", default="auto", help="comma-separated reasoning efforts or 'auto'")
     h.add_argument("--limit", type=int, help="optional prompt cap for smoke tests")
-    h.add_argument("--audn-judge", default="local", help="'local' (default), 'api', or model path")
+    h.add_argument("--audn-judge", default="local", help="'local' (default), 'api', 'openai:MODEL@URL', or model path")
+    h.add_argument("--base-backend", choices=("vllm", "openai"), default=None,
+                   help="optional backend override for untouched-base anchors & negatives (e.g. 'openai')")
+    h.add_argument("--base-api-model", help="model id on the OpenAI endpoint when --base-backend openai")
+    h.add_argument("--base-api-url", help="OpenAI-compatible base URL when --base-backend openai")
     h.add_argument("--natural-think", action=argparse.BooleanOptionalAction, default=None,
                    help="keep raw harvested reasoning traces (default: off in Round 1, on in Round 2)")
     h.add_argument("--moralize-select", action=argparse.BooleanOptionalAction, default=None,

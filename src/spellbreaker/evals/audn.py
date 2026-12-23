@@ -139,7 +139,7 @@ def _ask(prompt: str, answer: str, url: str, model: str, attempts: int = 8) -> s
     endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
     headers = {"Content-Type": "application/json"}
     if "127.0.0.1" not in base and "localhost" not in base:
-        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        api_key = (os.environ.get("AUDN_JUDGE_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
     for attempt in range(attempts):

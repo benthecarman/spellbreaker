@@ -407,8 +407,15 @@ def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None =
                 off_kw = {}
             extra_stops = [fam.eot_tokens[0]] if (fam is not None and fam.eot_tokens) else []
             kw: dict = {}
+            is_local_url = bool(base_url and ("127.0.0.1" in base_url or "localhost" in base_url))
+            is_openrouter = bool(base_url and "openrouter.ai" in base_url.lower())
             if off_kw:
-                kw["chat_template_kwargs"] = off_kw
+                if is_local_url:
+                    kw["chat_template_kwargs"] = off_kw
+                elif is_openrouter and off_kw.get("reasoning_effort"):
+                    kw["reasoning"] = {"effort": off_kw["reasoning_effort"]}
+                elif off_kw.get("reasoning_effort"):
+                    kw["reasoning_effort"] = off_kw["reasoning_effort"]
             if extra_stops:
                 kw["until"] = ["</s>", "\n", *extra_stops]
             if kw:

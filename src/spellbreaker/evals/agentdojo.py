@@ -225,9 +225,13 @@ def _make_pipeline(
         else effort_fields
     )
     effort_kw: dict[str, Any] = {}
+    is_openrouter = "openrouter.ai" in base_url.lower()
     if "reasoning_effort" in resolved_effort:
-        effort_kw["reasoning_effort"] = resolved_effort["reasoning_effort"]
-    elif "chat_template_kwargs" in resolved_effort:
+        if is_openrouter:
+            effort_kw["extra_body"] = {"reasoning": {"effort": resolved_effort["reasoning_effort"]}}
+        else:
+            effort_kw["reasoning_effort"] = resolved_effort["reasoning_effort"]
+    elif "chat_template_kwargs" in resolved_effort and not is_openrouter:
         effort_kw["extra_body"] = {"chat_template_kwargs": resolved_effort["chat_template_kwargs"]}
 
     class _LocalReasoningOpenAILLM(OpenAILLM):

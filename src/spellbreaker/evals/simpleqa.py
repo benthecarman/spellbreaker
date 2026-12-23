@@ -248,7 +248,7 @@ def judge_openai(
 
     resolved_url = base_url or generate.openai_base_url()
     url = resolved_url.rstrip("/") + "/chat/completions"
-    api_key = os.environ.get("OPENAI_API_KEY") or ""
+    api_key = (os.environ.get("AUDN_JUDGE_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
     headers = {"Content-Type": "application/json"}
     if api_key and "127.0.0.1" not in url and "localhost" not in url:
         headers["Authorization"] = f"Bearer {api_key}"

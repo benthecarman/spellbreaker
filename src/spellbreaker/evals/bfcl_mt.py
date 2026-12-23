@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
@@ -278,21 +279,38 @@ def _eval_one_entry(
     errors: list[str] = []
 
     url = base_url.rstrip("/") + "/chat/completions"
+    is_openrouter = "openrouter.ai" in base_url.lower()
     exec_model_tag = f"sb_{entry_id}"
-    base_body: dict = {
-        "model": model,
-        **(thinking.openai_effort_request_fields(effort, model_path=model) if effort_fields is None else effort_fields),
-    }
+    eff_fields = (
+        thinking.openai_effort_request_fields(effort, model_path=model)
+        if effort_fields is None
+        else dict(effort_fields)
+    )
+    if is_openrouter:
+        eff_val = eff_fields.pop("reasoning_effort", None)
+        eff_fields.pop("chat_template_kwargs", None)
+        if eff_val:
+            eff_fields["reasoning"] = {"effort": eff_val}
+    base_body: dict = {"model": model, **eff_fields}
     if sampling:
         for k in ("temperature", "top_p", "top_k", "seed"):
-            if sampling.get(k) is not None:
+            if sampling.get(k) is not None and not (is_openrouter and k == "top_k"):
                 base_body[k] = sampling[k]
         if sampling.get("min_p") is not None and float(sampling["min_p"]) > 0.0:
             base_body["min_p"] = float(sampling["min_p"])
     else:
         base_body["temperature"] = 0.0
 
-    client_cm = contextlib.nullcontext(client) if client is not None else httpx.Client(timeout=timeout)
+    req_headers: dict[str, str] = {}
+    if "127.0.0.1" not in base_url and "localhost" not in base_url:
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if api_key:
+            req_headers["Authorization"] = f"Bearer {api_key}"
+    client_cm = (
+        contextlib.nullcontext(client)
+        if client is not None
+        else httpx.Client(timeout=timeout, headers=req_headers)
+    )
     with client_cm as http_client:
         for turn_idx, turn_msgs in enumerate(entry["question"]):
             if turn_idx in holdout:
@@ -413,6 +431,7 @@ def run_bfcl_mt(
     categories: tuple[str, ...] = CATEGORIES,
     limit_per_category: int | None = 50,
     workers: int = 8,
+    tokenizer: str | None = None,
 ) -> dict:
     """Run BFCL v4 Multi-Turn against an OpenAI-compatible server and score with official checker."""
     out_dir = Path(out_dir)
@@ -438,12 +457,17 @@ def run_bfcl_mt(
     if todo:
         import httpx
 
-        effort_fields = thinking.openai_effort_request_fields(effort, model_path=model)
+        effort_fields = thinking.openai_effort_request_fields(effort, model_path=tokenizer or model)
         limits = httpx.Limits(
             max_connections=max(64, workers * 2),
             max_keepalive_connections=max(32, workers),
         )
-        with report.open_partial_append(partial_p) as fh, httpx.Client(timeout=300.0, limits=limits) as shared_client:
+        req_headers: dict[str, str] = {}
+        if "127.0.0.1" not in base_url and "localhost" not in base_url:
+            api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+            if api_key:
+                req_headers["Authorization"] = f"Bearer {api_key}"
+        with report.open_partial_append(partial_p) as fh, httpx.Client(timeout=300.0, limits=limits, headers=req_headers) as shared_client:
             def _worker(e: dict) -> dict:
                 return _eval_one_entry(
                     e, doc_map, base_url=base_url, model=model, effort=effort, sampling=sampling,

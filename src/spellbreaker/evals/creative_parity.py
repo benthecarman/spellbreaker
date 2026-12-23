@@ -400,23 +400,37 @@ def judge_concepts_local(
         )
         q_ids.append(q["id"])
 
-    tok_src = tokenizer or judge_model
-    tmpl = thinking.chat_template_of(tok_src)
-    efforts = thinking.detect_efforts(tmpl, tokenizer_path=tok_src)
-    j_eff = "low" if "low" in efforts else ("off" if "off" in efforts else efforts[0])
-    targs = thinking.template_kwargs(j_eff, {}, tmpl)
+    if judge_model.startswith("openai:"):
+        spec_str = judge_model.removeprefix("openai:")
+        j_mod, j_url = spec_str.split("@", 1) if "@" in spec_str else ("quant", spec_str)
+        judged = generate.generate_openai(
+            j_mod,
+            judge_prompts,
+            system=_CONCEPT_JUDGE_SYSTEM,
+            max_new_tokens=None,
+            tokenizer_path=None,
+            template_args={"enable_thinking": False},
+            base_url=j_url,
+            sampling={"temperature": 0.0},
+        )
+    else:
+        tok_src = tokenizer or judge_model
+        tmpl = thinking.chat_template_of(tok_src)
+        efforts = thinking.detect_efforts(tmpl, tokenizer_path=tok_src)
+        j_eff = "low" if "low" in efforts else ("off" if "off" in efforts else efforts[0])
+        targs = thinking.template_kwargs(j_eff, {}, tmpl)
 
-    judged = generate.generate_vllm(
-        judge_model,
-        judge_prompts,
-        system=_CONCEPT_JUDGE_SYSTEM,
-        max_new_tokens=None,
-        tokenizer_path=tok_src,
-        template_args=targs,
-        gpus=gpus,
-        sampling={"temperature": 0.0},
-        speculative_config=speculative_config,
-    )
+        judged = generate.generate_vllm(
+            judge_model,
+            judge_prompts,
+            system=_CONCEPT_JUDGE_SYSTEM,
+            max_new_tokens=None,
+            tokenizer_path=tok_src,
+            template_args=targs,
+            gpus=gpus,
+            sampling={"temperature": 0.0},
+            speculative_config=speculative_config,
+        )
     out: dict[str, dict] = {}
     for qid, jr in zip(q_ids, judged):
         vis, _ = _visible_and_think(jr)
