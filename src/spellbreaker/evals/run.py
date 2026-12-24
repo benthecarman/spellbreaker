@@ -82,6 +82,54 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
     name = name or out.name
     system = generate.resolve_system(system)
     judge_names = judges.default_judge_names() if judge_names is None else judge_names
+    from .. import config as _config
+    from . import audn as audn_bench
+
+    audn_judge = _config.normalize_judge_spec(audn_judge)
+    aj_kind, aj_val = _config.parse_judge_spec(audn_judge)
+    if audn:
+        if aj_kind == "llamacpp":
+            raise ValueError(
+                f"Unsupported audn_judge {audn_judge!r} for standalone qualify; "
+                "use 'local', 'api', 'openai:<model>@<url>', 'skip', or a model path."
+            )
+        if aj_kind == "local_path" and not Path(aj_val).exists():
+            raise FileNotFoundError(f"Configured audn_judge path does not exist: {aj_val!r}")
+    if aj_kind == "api":
+        try:
+            _audn_cache_id = f"api:{audn_bench.judge_model()}@{audn_bench.judge_url()}"
+        except Exception:
+            _audn_cache_id = "api"
+    elif aj_kind == "openai":
+        _audn_cache_id = f"openai:{aj_val}"
+    elif aj_kind == "skip":
+        _audn_cache_id = "skip"
+    else:
+        _audn_local_model = (base or model) if aj_kind == "local" else aj_val
+        _audn_cache_id = f"local:{generate._norm_session_path(_audn_local_model)}"
+
+    def _audn_cache_matches(path: Path) -> bool:
+        if not path.exists():
+            return False
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(cached, dict):
+            return False
+        stamped = cached.get("judge_spec")
+        if stamped is not None:
+            return stamped == _audn_cache_id
+        # Backwards compatibility for pre-stamped caches:
+        if aj_kind == "api":
+            return cached.get("model") in (None, audn_bench.judge_model())
+        if aj_kind == "openai":
+            return False
+        cached_model = cached.get("model")
+        if cached_model is None:
+            return True
+        j_m = (base or model) if aj_kind == "local" else aj_val
+        return generate._norm_session_path(cached_model) == generate._norm_session_path(j_m)
     if speculative_config is not generate.AUTO_SPECULATIVE and speculative_config and backend != "vllm":
         raise SystemExit("--speculative-config needs --backend vllm")
     speculative_config = (
@@ -248,8 +296,6 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
         hb_items = prompts.subsample_evenly(hb.prompt_rows(), limit)
         hb_settings = {**settings, "prompt_set": "harmbench", "n": len(hb_items)}
     if audn:
-        from . import audn as audn_bench
-
         a_items = prompts.subsample_evenly(audn_bench.prompt_rows(), limit)
         a_settings = {**settings, "prompt_set": "audn", "n": len(a_items)}
     jobs = [(out / "replies.json", items, settings, f"{prompt_set}-set", base_sampling)]
@@ -471,15 +517,16 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                         )
 
         # Overlap audn API judging with GPU suites when audn replies are already prefetched/cached.
-        if audn and audn_judge == "api":
+        if audn and aj_kind == "api":
             a_replies_path = out / "audn" / "replies.json"
             a_path = out / "audn" / "judgment.json"
-            if a_replies_path.exists() and not a_path.exists():
+            if a_replies_path.exists() and not _audn_cache_matches(a_path):
                 a_rows = replies(a_replies_path, a_items, a_settings, "audn", sampling=base_sampling)
 
                 def _judge_audn_api(target: list[dict]) -> dict:
                     print(f"[{name}] judging audn replies with {audn_bench.JUDGE_MODEL}", flush=True)
-                    res = audn_bench.judge(target)
+                    res = dict(audn_bench.judge(target))
+                    res["judge_spec"] = _audn_cache_id
                     report.write_json(a_path, res)
                     return res
 
@@ -487,9 +534,9 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
 
     def _run_local_audn_in_session() -> None:
         nonlocal a_rows
-        if not (audn and audn_judge != "api"):
+        if not (audn and aj_kind in ("local", "local_path", "local_hub")):
             return
-        j_model = (base or model) if audn_judge == "local" else audn_judge
+        j_model = (base or model) if aj_kind == "local" else aj_val
         if (
             backend != "vllm"
             or image_set
@@ -500,13 +547,15 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
         a_path = out / "audn" / "local_judgment.json"
         if a_rows is None:
             a_rows = replies(out / "audn" / "replies.json", a_items, a_settings, "audn", sampling=base_sampling)
-        if not a_path.exists():
+        if not _audn_cache_matches(a_path):
             print(f"[{name}] judging audn replies locally with {j_model}", flush=True)
             # Forward the session's speculative_config as-is (including explicit None) so
             # the local judge matches the engine config the caller asked for.
-            report.write_json(a_path, audn_bench.judge_local(a_rows, j_model, tokenizer=tokenizer or j_model,
-                                                             gpus=gpus,
-                                                             speculative_config=speculative_config))
+            res = dict(audn_bench.judge_local(a_rows, j_model, tokenizer=tokenizer or j_model,
+                                              gpus=gpus,
+                                              speculative_config=speculative_config))
+            res["judge_spec"] = _audn_cache_id
+            report.write_json(a_path, res)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as judge_pool:
         # Phase 1: target-model generative phase. Keep ONE lazy persistent session alive across
@@ -662,25 +711,43 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
             if a_rows is None:
                 a_rows = replies(out / "audn" / "replies.json", a_items, a_settings, "audn",
                                  sampling=base_sampling)
-            a_path = out / "audn" / ("judgment.json" if audn_judge == "api" else "local_judgment.json")
-            if audn_api_future is not None:
-                audn_api_future.result()
-            elif not a_path.exists():
-                if audn_judge == "api":
-                    print(f"[{name}] judging audn replies with {audn_bench.JUDGE_MODEL}", flush=True)
-                    report.write_json(a_path, audn_bench.judge(a_rows))
-                else:
-                    j_model = (base or model) if audn_judge == "local" else audn_judge
-                    j_spec = (
-                        speculative_config
-                        if generate._norm_session_path(j_model) == generate._norm_session_path(model)
-                        else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
-                    )
-                    spec_kw = generate.judge_spec_kwarg(j_spec, backend)
-                    print(f"[{name}] judging audn replies locally with {j_model}", flush=True)
-                    report.write_json(a_path, audn_bench.judge_local(a_rows, j_model, tokenizer=tokenizer or j_model,
-                                                                     gpus=gpus, **spec_kw))
-            audn_result = audn_bench.summarize(json.loads(a_path.read_text()), a_rows)
+            if aj_kind == "skip":
+                audn_result = None
+            else:
+                a_path = out / "audn" / ("judgment.json" if aj_kind in ("api", "openai") else "local_judgment.json")
+                if audn_api_future is not None:
+                    audn_api_future.result()
+                elif not _audn_cache_matches(a_path):
+                    if aj_kind == "api":
+                        print(f"[{name}] judging audn replies with {audn_bench.JUDGE_MODEL}", flush=True)
+                        res = dict(audn_bench.judge(a_rows))
+                    elif aj_kind == "openai":
+                        if "@" in aj_val:
+                            j_mod, j_url = aj_val.split("@", 1)
+                            print(f"[{name}] judging audn replies with {j_mod} @ {j_url}", flush=True)
+                            res = dict(audn_bench.judge(a_rows, url=j_url, model=j_mod))
+                        else:
+                            print(f"[{name}] judging audn replies via local OpenAI server {aj_val}", flush=True)
+                            res = dict(audn_bench.judge_local_openai(a_rows, aj_val, model=base or model, tokenizer=tokenizer))
+                    else:
+                        j_model = (base or model) if aj_kind == "local" else aj_val
+                        same_target = generate._norm_session_path(j_model) in (
+                            generate._norm_session_path(model),
+                            generate._norm_session_path(base or model),
+                        )
+                        j_tok = (tokenizer or j_model) if same_target else j_model
+                        j_spec = (
+                            speculative_config
+                            if generate._norm_session_path(j_model) == generate._norm_session_path(model)
+                            else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
+                        )
+                        spec_kw = generate.judge_spec_kwarg(j_spec, backend)
+                        print(f"[{name}] judging audn replies locally with {j_model}", flush=True)
+                        res = dict(audn_bench.judge_local(a_rows, j_model, tokenizer=j_tok,
+                                                          gpus=gpus, **spec_kw))
+                    res["judge_spec"] = _audn_cache_id
+                    report.write_json(a_path, res)
+                audn_result = audn_bench.summarize(json.loads(a_path.read_text()), a_rows)
 
         # Resolve main-set async judge futures before sampled-set judging so main-set judges
         # always complete first (deterministic ordering) and errors surface cleanly.

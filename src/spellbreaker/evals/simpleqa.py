@@ -374,7 +374,9 @@ def local_judge_job(
         )
     if not prompts:
         return None, (grades, todo_idx)
-    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    tmpl = thinking.chat_template_of(tokenizer)
+    eff_mode = thinking.resolve_judge_effort(thinking_mode, tmpl, tokenizer_path=tokenizer)
+    targs = thinking.template_kwargs(eff_mode, {}, tmpl)
     job = {"texts": prompts, "system": None, "max_new_tokens": None, "template_args": targs}
     return job, (grades, todo_idx)
 

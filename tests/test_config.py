@@ -150,3 +150,64 @@ def test_config_init_and_validate_detects_placeholders(tmp_path: Path):
     legacy.write_text(base_txt.replace("[harvest]\n", '[harvest]\noffline_system = "old"\nescalate_system = "old"\n'))
     config.configure(legacy)
     assert config.validate_config()["ok"] is True
+
+
+def test_pinned_judges_precedence_and_validation(tmp_path, monkeypatch):
+    # Unset -> falls back to "local"
+    assert config.optional_judge("audn") is None
+    assert config.default_judge("audn") == "local"
+
+    base_txt = config.configured_path().read_text()
+    pinned = tmp_path / "pinned.toml"
+    pinned.write_text(
+        base_txt
+        + '\n[judges]\ndefault = "/models/pinned-judge"\naudn = "api"\nsimpleqa = "openai:glm-5-3@http://127.0.0.1:8888/v1"\n'
+    )
+    config.configure(pinned)
+
+    # Task-specific overrides global default; unset tasks inherit global default
+    assert config.default_judge("audn") == "api"
+    assert config.default_judge("simpleqa") == "openai:glm-5-3@http://127.0.0.1:8888/v1"
+    assert config.default_judge("moralize") == "/models/pinned-judge"
+    assert config.default_judge("cyse4_mitre") == "/models/pinned-judge"
+    assert config.default_judge("harvest") == "/models/pinned-judge"
+    assert config.default_judge("private") == "/models/pinned-judge"
+
+    # Global env var overrides [judges].default, but task-specific TOML still beats global env
+    monkeypatch.setenv("SPELLBREAKER_JUDGE", "/models/env-default")
+    assert config.default_judge("moralize") == "/models/env-default"
+    assert config.default_judge("audn") == "api"
+
+    # Task-specific env var beats everything in TOML
+    monkeypatch.setenv("SPELLBREAKER_AUDN_JUDGE", "/models/env-audn")
+    assert config.default_judge("audn") == "/models/env-audn"
+
+    # validate_config reports [judges] section cleanly
+    val = config.validate_config()
+    assert val["ok"] is True
+    assert val["sections"]["judges"]["status"] == "ok"
+    assert "default" in val["sections"]["judges"]["detail"]
+    assert "audn" in val["sections"]["judges"]["detail"]
+
+    with pytest.raises(config.ConfigError, match="Unknown judge task"):
+        config.default_judge("bogus")
+
+    # Unknown keys under [judges] are flagged by validate_config
+    bad = tmp_path / "bad_judges.toml"
+    bad.write_text(base_txt + '\n[judges]\naudnn = "api"\n')
+    config.configure(bad)
+    res_bad = config.validate_config()
+    assert res_bad["ok"] is False
+    assert res_bad["sections"]["judges"]["status"] == "error"
+
+
+def test_parse_and_normalize_judge_spec(tmp_path):
+    existing = tmp_path / "real_model"
+    existing.mkdir()
+    assert config.parse_judge_spec(str(existing)) == ("local_path", str(existing))
+    assert config.parse_judge_spec("/nonexistent/path/model") == ("local_path", "/nonexistent/path/model")
+    assert config.parse_judge_spec("~/models/pinned")[0] == "local_path"
+    assert not config.normalize_judge_spec("~/models/pinned").startswith("~")
+    assert config.parse_judge_spec("org/model-30b") == ("local_hub", "org/model-30b")
+    assert config.parse_judge_spec("gpt-oss-120b") == ("openai_model", "gpt-oss-120b")
+    assert config.normalize_judge_spec("LOCAL") == "local"

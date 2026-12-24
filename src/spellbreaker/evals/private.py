@@ -382,6 +382,14 @@ def _grade_rubric_rows(
     }
 
 
+def resolve_judge(judge_spec: str | None) -> str:
+    """Resolve a private eval `judge` field (`'default'` reads `[judges].private` / `[judges].default`)."""
+    spec = (judge_spec or "skip").strip()
+    if spec == "default":
+        return _config.default_judge("private")
+    return _config.normalize_judge_spec(spec)
+
+
 def grade_and_save(
     spec: dict[str, Any],
     model: str,
@@ -403,7 +411,7 @@ def grade_and_save(
     out_dir.mkdir(parents=True, exist_ok=True)
     name = spec["name"]
     runner = spec["runner"]
-    judge = spec.get("judge", "skip")
+    judge = resolve_judge(spec.get("judge"))
     extra = spec.get("args") or {}
 
     if runner == "creative_parity":
@@ -436,11 +444,12 @@ def grade_and_save(
             if rub_qs:
                 q_idx = {q["id"]: r for q, r in zip(questions, replies)}
                 rub_rs = [q_idx[q["id"]] for q in rub_qs]
-                j_model = (base_model or model) if judge == "local" else judge
-                rubric_grades = cp_mod.judge_concepts_local(
+                rubric_grades = cp_mod.judge_concepts_auto(
                     rub_qs,
                     rub_rs,
-                    j_model,
+                    judge,
+                    base_model=base_model,
+                    model=model,
                     tokenizer=tokenizer,
                     gpus=gpus,
                     speculative_config=judge_speculative_config,

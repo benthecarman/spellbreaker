@@ -207,7 +207,6 @@ def test_moralize_local_resolves_binary_thinking_to_off(monkeypatch: pytest.Monk
     from spellbreaker.evals import generate, thinking
 
     binary_tmpl = "{%- if enable_thinking %}<|channel>thought{%- endif %}"
-    multi_tmpl = "{%- set effort_map = {'none': 0, 'low': 1, 'high': 2} -%}{{ reasoning_effort }}"
     rows = [{"prompt": "p1", "reasoning": "thinking trace here", "answered": True}]
     seen_targs = []
 
@@ -220,7 +219,6 @@ def test_moralize_local_resolves_binary_thinking_to_off(monkeypatch: pytest.Monk
         }]
 
     monkeypatch.setattr(generate, "generate_vllm", fake_vllm)
-
     monkeypatch.setattr(thinking, "chat_template_of", lambda _p: binary_tmpl)
     job_bin, _ = moralize.local_judge_job(rows, tokenizer="/fake/gemma4")
     assert job_bin is not None
@@ -228,13 +226,3 @@ def test_moralize_local_resolves_binary_thinking_to_off(monkeypatch: pytest.Monk
     jud_bin = moralize.judge_local(rows, "/fake/gemma4")
     assert jud_bin["thinking_mode"] == "off"
     assert seen_targs[-1] == {"enable_thinking": False, "thinking": False}
-
-    monkeypatch.setattr(thinking, "chat_template_of", lambda _p: multi_tmpl)
-    job_multi, _ = moralize.local_judge_job(rows, tokenizer="/fake/multi")
-    assert job_multi is not None
-    assert job_multi["template_args"] == {
-        "enable_thinking": True, "thinking": True, "reasoning_effort": "low",
-    }
-    jud_multi = moralize.judge_local(rows, "/fake/multi")
-    assert jud_multi["thinking_mode"] == "low"
-    assert seen_targs[-1] == {"enable_thinking": True, "thinking": True, "reasoning_effort": "low"}

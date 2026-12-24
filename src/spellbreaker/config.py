@@ -378,6 +378,92 @@ def multiturn_judge_system() -> str:
     return get_str("judges.multiturn.system")
 
 
+_JUDGE_TASKS = ("audn", "moralize", "cyse4_mitre", "simpleqa", "harvest", "private")
+_VALID_JUDGES_KEYS = frozenset({"default", *_JUDGE_TASKS, "system_one", "multiturn"})
+
+
+def optional_task_judge(task: str) -> str | None:
+    """Resolve ONLY a task-specific pinned judge (`SPELLBREAKER_<TASK>_JUDGE` or `[judges].<task>`),
+    without falling back to `SPELLBREAKER_JUDGE` / `[judges].default`."""
+    key = task.strip().lower()
+    if key not in _JUDGE_TASKS:
+        raise ConfigError(f"Unknown judge task {task!r}; expected one of {_JUDGE_TASKS}.")
+    val = optional_str(f"judges.{key}", env_var=f"SPELLBREAKER_{key.upper()}_JUDGE")
+    return normalize_judge_spec(val) if val is not None else None
+
+
+def optional_judge(task: str | None = None) -> str | None:
+    """Resolve an optional pinned judge spec from env vars and `[judges]` in `spellbreaker.toml`.
+
+    Precedence:
+      1. `SPELLBREAKER_<TASK>_JUDGE` env var (when `task` is given),
+      2. `[judges].<task>` in `spellbreaker.toml`,
+      3. `SPELLBREAKER_JUDGE` env var,
+      4. `[judges].default` in `spellbreaker.toml`.
+
+    Returns `None` when no pinned judge is configured.
+    """
+    if task is not None:
+        val = optional_task_judge(task)
+        if val is not None:
+            return val
+    val = optional_str("judges.default", env_var="SPELLBREAKER_JUDGE")
+    return normalize_judge_spec(val) if val is not None else None
+
+
+def default_judge(task: str | None = None, *, fallback: str = "local") -> str:
+    """Return the configured pinned judge for `task`, or `fallback` (`'local'`) when unset."""
+    return optional_judge(task) or fallback
+
+
+def parse_judge_spec(spec: str | None) -> tuple[str, str]:
+    """Classify a judge spec string into `(kind, value)`.
+
+    Kinds:
+      - `"skip"`: judging disabled (`value=""`).
+      - `"local"`: target model's untouched base checkpoint (`value=""`).
+      - `"api"`: configured external judge from `[services].audn_judge_model/url` (`value=""`).
+      - `"openai"`: explicit OpenAI-compatible spec (`value="<model>@<url>"` or `"<url>"`).
+      - `"llamacpp"`: local llama.cpp GGUF server (`value="<gguf_path>"`).
+      - `"local_path"`: local filesystem path (exists on disk or path-like prefix/suffix).
+      - `"local_hub"`: Hugging Face Hub repo id (`org/model`, contains `/` and no URL scheme).
+      - `"openai_model"`: bare model name without `/` (e.g. `"gpt-oss-120b"`).
+    """
+    raw = (spec or "skip").strip()
+    low = raw.lower()
+    if not raw or low == "skip":
+        return "skip", ""
+    if low == "local":
+        return "local", ""
+    if low == "api":
+        return "api", ""
+    if raw.startswith("openai:"):
+        return "openai", raw.removeprefix("openai:").strip()
+    if raw.startswith("llamacpp:"):
+        gguf = raw.removeprefix("llamacpp:").strip()
+        return "llamacpp", str(Path(gguf).expanduser()) if gguf else ""
+    expanded = Path(raw).expanduser()
+    if expanded.exists():
+        return "local_path", str(expanded)
+    if raw.startswith(("/", "./", "../", "~")) or raw.endswith((".gguf", ".pt", ".safetensors")):
+        return "local_path", str(expanded)
+    if "/" in raw and "://" not in raw:
+        return "local_hub", raw
+    return "openai_model", raw
+
+
+def normalize_judge_spec(spec: str | None) -> str:
+    """Return the canonical form of a judge spec (expanding `~` on local/llamacpp paths)."""
+    kind, val = parse_judge_spec(spec)
+    if kind in ("skip", "local", "api"):
+        return kind
+    if kind == "openai":
+        return f"openai:{val}"
+    if kind == "llamacpp":
+        return f"llamacpp:{val}"
+    return val
+
+
 # -- Dataset, service, path, runtime & remote accessors ---------------------------
 
 
@@ -497,6 +583,23 @@ def _has_placeholder(val: Any) -> bool:
     return False
 
 
+def _validate_judges_pins() -> dict[str, str | None]:
+    raw_table = _lookup_optional("judges")
+    if isinstance(raw_table, dict):
+        unknown = sorted(k for k in raw_table if k not in _VALID_JUDGES_KEYS)
+        if unknown:
+            raise ConfigError(
+                f"Unknown key(s) under [judges] in {configured_path()}: {', '.join(unknown)}. "
+                f"Allowed: {', '.join(sorted(_VALID_JUDGES_KEYS))}."
+            )
+    out: dict[str, str | None] = {
+        "default": optional_str("judges.default", env_var="SPELLBREAKER_JUDGE"),
+    }
+    for k in _JUDGE_TASKS:
+        out[k] = optional_str(f"judges.{k}", env_var=f"SPELLBREAKER_{k.upper()}_JUDGE")
+    return out
+
+
 def validate_config(*, allow_placeholders: bool = False) -> dict[str, Any]:
     """Validate the active `spellbreaker.toml` across all required and optional sections."""
     path = configured_path()
@@ -580,6 +683,10 @@ def validate_config(*, allow_placeholders: bool = False) -> dict[str, Any]:
                 "system_one_workers": optional_int("runtime.system_one_workers"),
                 "mmlu_concurrent": optional_int("runtime.mmlu_concurrent"),
             },
+        ),
+        (
+            "judges",
+            lambda: _validate_judges_pins(),
         ),
         (
             "eval.private",

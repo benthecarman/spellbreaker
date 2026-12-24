@@ -767,10 +767,14 @@ def grade_suites(
         all_grades.extend(jud["grades"])
 
     overall = _summarize_slice(all_rows, all_grades) if all_rows else None
+    resolved_thinking = next(
+        (j.get("thinking_mode") for j in judgments_by_name.values() if j.get("thinking_mode")),
+        thinking_mode,
+    )
     result = {
         "benchmark": "reasoning_moralization",
         "judge_spec": judge_spec,
-        "thinking_mode": thinking_mode,
+        "thinking_mode": resolved_thinking,
         "overall": overall,
         "slices": summaries,
     }

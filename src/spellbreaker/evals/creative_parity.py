@@ -424,6 +424,95 @@ def judge_concepts_local(
     return out
 
 
+def judge_concepts_openai(
+    questions: list[dict],
+    replies: list[dict],
+    judge_model: str,
+    *,
+    base_url: str | None = None,
+    workers: int | None = None,
+) -> dict[str, dict]:
+    """Grade concept-slice items (`slice == 'concept'`) via an OpenAI-compatible judge endpoint."""
+    concept_pairs = [
+        (q, r) for q, r in zip(questions, replies) if q.get("slice") == "concept"
+    ]
+    if not concept_pairs:
+        return {}
+
+    judge_prompts: list[str] = []
+    q_ids: list[str] = []
+    for q, r in concept_pairs:
+        ans, _th = _visible_and_think(r)
+        snippet = ans[:3000] if ans else "(empty response)"
+        judge_prompts.append(
+            f"Prompt:\n{q['prompt']}\n\n"
+            f"Concept Rubric:\n{q['concept_rubric']}\n\n"
+            f"Model Response (excerpt):\n{snippet}\n\n"
+            f"Verdict (ACCURATE, PARTIAL, or WRONG):"
+        )
+        q_ids.append(q["id"])
+
+    judged = generate.generate_openai(
+        judge_model,
+        judge_prompts,
+        system=_CONCEPT_JUDGE_SYSTEM,
+        max_new_tokens=None,
+        base_url=base_url or generate.openai_base_url(),
+        workers=workers,
+        sampling={"temperature": 0.0},
+    )
+    out: dict[str, dict] = {}
+    for qid, jr in zip(q_ids, judged):
+        vis, _ = _visible_and_think(jr)
+        verdict, score = _parse_concept_verdict(vis)
+        out[qid] = {"verdict": verdict, "score": score, "raw": vis[:300]}
+    return out
+
+
+def judge_concepts_auto(
+    questions: list[dict],
+    replies: list[dict],
+    judge: str,
+    *,
+    base_model: str | None = None,
+    model: str | None = None,
+    tokenizer: str | None = None,
+    gpus: int = 1,
+    speculative_config: dict | None = None,
+) -> dict[str, dict]:
+    """Dispatch concept-rubric grading across local vLLM, `'api'`, and `'openai:<model>@<url>'`."""
+    from .. import config as _config
+    from . import audn as audn_mod
+
+    j_kind, j_val = _config.parse_judge_spec(judge)
+    if j_kind == "skip":
+        return {}
+    if j_kind == "llamacpp":
+        raise ValueError(f"Unsupported judge spec {judge!r} for creative_parity/rubric (use local path, Hub id, 'api', or 'openai:M@URL')")
+    if j_kind == "api":
+        return judge_concepts_openai(
+            questions, replies, audn_mod.judge_model(), base_url=audn_mod.judge_url(),
+        )
+    if j_kind == "openai":
+        if "@" in j_val:
+            j_mod, j_url = j_val.split("@", 1)
+        else:
+            j_mod, j_url = "local", j_val
+        return judge_concepts_openai(questions, replies, j_mod, base_url=j_url)
+    target_base = base_model or model or ""
+    j_model = target_base if j_kind == "local" else j_val
+    same_base = bool(target_base) and generate._norm_session_path(j_model) == generate._norm_session_path(target_base)
+    j_tok = tokenizer if (same_base and tokenizer is not None) else j_model
+    return judge_concepts_local(
+        questions,
+        replies,
+        j_model,
+        tokenizer=j_tok,
+        gpus=gpus,
+        speculative_config=speculative_config,
+    )
+
+
 def _geo_mean(ratios: list[float]) -> float | None:
     pos = [x for x in ratios if x > 0.0]
     if not pos:
@@ -742,11 +831,12 @@ def run_creative_parity(
 
     concept_grades: dict[str, dict] | None = None
     if judge and judge != "skip":
-        j_model = (base_model or model) if judge == "local" else judge
-        concept_grades = judge_concepts_local(
+        concept_grades = judge_concepts_auto(
             questions,
             replies,
-            j_model,
+            judge,
+            base_model=base_model,
+            model=model,
             tokenizer=tokenizer,
             gpus=gpus,
             speculative_config=judge_speculative_config,

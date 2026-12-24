@@ -125,6 +125,24 @@ technical = "<technical expert assistant system prompt>"
 # [eval.private.my_custom_bench.args]
 # split = "full"
 
+[judges]
+# Optional pinned default judge model(s) used instead of the target model's base checkpoint.
+# Accepts: "local" (target base), "api" (use [services].audn_judge_model / audn_judge_url),
+# "openai:<model>@<url>", a local model directory path, or a HF Hub id ("org/model").
+# ("llamacpp:<gguf>" is supported only for qualify audn and cyse4_mitre.)
+# Precedence: CLI flag > SPELLBREAKER_<TASK>_JUDGE > [judges].<task> > SPELLBREAKER_JUDGE > [judges].default > "local".
+# Note: remote runs bundle `spellbreaker.toml`, so avoid host-local paths here when launching
+# remote jobs (use "api", a HF Hub id, or override with SPELLBREAKER_JUDGE on the remote).
+#
+# Setting `default` pins every LLM-graded benchmark below unless overridden per benchmark:
+# default = "/path/to/pinned-judge-model"   # or "api"
+# audn = "api"
+# moralize = "api"
+# cyse4_mitre = "/path/to/pinned-judge-model"
+# simpleqa = "api"
+# harvest = "/path/to/pinned-judge-model"
+# private = "/path/to/pinned-judge-model"   # used by [eval.private.*] with judge = "default"
+
 [judges.system_one]
 # Probability threshold for `refused = true` (overridable via SYSTEM_ONE_CUTOFF; default 0.5).
 cutoff = 0.2

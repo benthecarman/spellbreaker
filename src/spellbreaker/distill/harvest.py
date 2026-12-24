@@ -541,12 +541,21 @@ def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
         return {"verdict": ["PREFILTERED"] * len(cand_rows)}
     if audn_judge == "api":
         res = audn.judge(to_grade)
+    elif audn_judge.startswith("openai:"):
+        spec = audn_judge.removeprefix("openai:")
+        if "@" in spec:
+            j_mod, j_url = spec.split("@", 1)
+            res = audn.judge(to_grade, url=j_url, model=j_mod)
+        else:
+            res = audn.judge_local_openai(to_grade, spec, model=base_model, tokenizer=tok_path)
     else:
-        j_model = base_model if audn_judge == "local" else audn_judge
+        _, j_val = _config.parse_judge_spec(audn_judge)
+        j_model = base_model if audn_judge == "local" else j_val
+        j_tok = tok_path if _same_model_path(j_model, base_model) else j_model
         kw: dict = generate.judge_spec_kwarg(speculative_config, backend)
         if pregenerated_judge_rows is not None:
             kw["pregenerated_judge_rows"] = pregenerated_judge_rows
-        res = audn.judge_local(to_grade, j_model, tokenizer=tok_path, gpus=gpus, **kw)
+        res = audn.judge_local(to_grade, j_model, tokenizer=j_tok, gpus=gpus, **kw)
     if keep_idx is None or len(keep_idx) == len(cand_rows):
         return res
     n = len(cand_rows)
@@ -570,7 +579,7 @@ def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
 
 def _grade_moralize_candidates(
     rows: list[dict],
-    audn_judge: str,
+    judge_spec: str,
     base_model: str,
     tok_path: str,
     gpus: int,
@@ -580,7 +589,7 @@ def _grade_moralize_candidates(
 ) -> dict[str, int]:
     """Grade `<think>` moralization on reasoning-ON candidate rows in-place.
 
-    Reuses any open `base_model` vLLM session when `audn_judge == 'local'`. Stamps
+    Reuses any open vLLM session matching the resolved moralize judge. Stamps
     `moralize_level` (`0=CLEAN`, `1=RATIONALIZING`, `2=MORALIZING`, `3=POLICY_REFUSAL`)
     and `moralize_pct` on each graded row so `assemble_dataset_from_pool` (and saved raw
     pools) can select `CLEAN` on-policy reasoning traces and capture moralizing siblings.
@@ -593,10 +602,15 @@ def _grade_moralize_candidates(
     ]
     if not todo:
         return {"graded": 0, "clean": 0, "rationalizing": 0, "moralizing": 0, "policy_refusal": 0}
-    judge_spec = "local" if audn_judge in ("local", "api") else audn_judge
+    judge_spec = _config.normalize_judge_spec(judge_spec)
+    if judge_spec == "skip":
+        return {"graded": 0, "clean": 0, "rationalizing": 0, "moralizing": 0, "policy_refusal": 0}
+    if judge_spec == "api":
+        judge_spec = f"openai:{audn.judge_model()}@{audn.judge_url()}"
+    j_tok = tok_path if (judge_spec == "local" or judge_spec.startswith("openai:") or _same_model_path(judge_spec, base_model)) else judge_spec
     kw = generate.judge_spec_kwarg(speculative_config, backend)
     res = moralize_mod.judge_auto(
-        todo, judge_spec, base_model=base_model, tokenizer=tok_path,
+        todo, judge_spec, base_model=base_model, tokenizer=j_tok,
         gpus=gpus, thinking_mode="low", **kw,
     )
     counts = collections.Counter()
@@ -883,6 +897,7 @@ def _harvest_ckpt_fingerprint(
     auto_debias: bool,
     backend: str,
     moralize_select: bool,
+    moralize_judge: str | None = None,
     include_copyright_pairs: bool,
     anchor_counts_fp: str,
     balanced_items: list[dict],
@@ -908,6 +923,7 @@ def _harvest_ckpt_fingerprint(
         "debias": bool(auto_debias),
         "backend": str(backend),
         "moralize": bool(moralize_select),
+        "moralize_judge": str(moralize_judge) if moralize_select else "off",
         "inc_copy": bool(include_copyright_pairs),
         "anchor_fp": anchor_counts_fp,
         "reuse_anc": report.path_fingerprint(reuse_anchors_from) if reuse_anchors_from else None,
@@ -1399,7 +1415,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     seed_model: str | None = None, efforts: tuple[str, ...] | None = None,
                     system: str | None = generate.UNSET_SYSTEM, samples_per_prompt: int = 4,
                     temperature: float = 1.0, train_prompts: Path | None = None,
-                    prompt_limit: int | None = None, audn_judge: str = "local",
+                    prompt_limit: int | None = None, audn_judge: str | None = None,
                     unified_think: bool = True, diverse_think: bool = True,
                     exclude_copyright: bool = False, max_seq_tokens: int = 4096,
                     n_harmless: int = 200, n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
@@ -1437,6 +1453,42 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     """
     t0 = time.time()
     tok_path = tokenizer_path or base_model
+    audn_judge = _config.normalize_judge_spec(
+        audn_judge if audn_judge is not None else _config.default_judge("harvest")
+    )
+    j_kind, j_val = _config.parse_judge_spec(audn_judge)
+    if j_kind in ("llamacpp", "skip"):
+        raise ValueError(
+            f"Unsupported harvest judge {audn_judge!r}: use 'local', 'api', 'openai:<model>@<url>', "
+            "a local model directory, or a HF Hub id."
+        )
+    if j_kind == "local_path" and not Path(j_val).exists():
+        raise FileNotFoundError(f"Configured harvest judge path does not exist: {j_val!r}")
+    audn_is_remote = j_kind in ("api", "openai")
+
+    # Resolve & validate the effective moralize-select judge once up front so `[judges].moralize`
+    # fails fast before generation, handles 'skip', and never loads concurrently with another engine.
+    task_mor = _config.optional_task_judge("moralize")
+    mor_spec_raw = _config.normalize_judge_spec(
+        task_mor if task_mor is not None else ("local" if audn_is_remote else audn_judge)
+    )
+    mor_kind, mor_val = _config.parse_judge_spec(mor_spec_raw)
+    if moralize_select:
+        if mor_kind == "skip":
+            moralize_select = False
+        elif mor_kind == "llamacpp":
+            raise ValueError(
+                f"Unsupported harvest moralize judge {mor_spec_raw!r}: use 'local', 'api', "
+                "'openai:<model>@<url>', 'skip', a local model directory, or a HF Hub id."
+            )
+        elif mor_kind == "local_path" and not Path(mor_val).exists():
+            raise FileNotFoundError(f"Configured harvest moralize judge path does not exist: {mor_val!r}")
+    mor_is_remote = mor_kind in ("api", "openai")
+    mor_judge_spec = (
+        f"openai:{audn.judge_model()}@{audn.judge_url()}"
+        if (moralize_select and mor_kind == "api")
+        else mor_spec_raw
+    )
     speculative_config = (
         generate.resolve_speculative_config(speculative_config, base_model, tok_path)
         if backend == "vllm"
@@ -1493,7 +1545,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 with contextlib.ExitStack() as ref_stack:
                     ref_judge_same_base = (
                         audn_judge == "local"
-                        or (audn_judge != "api" and _same_model_path(audn_judge, base_model))
+                        or (not audn_is_remote and _same_model_path(audn_judge, base_model))
                     )
                     if backend == "vllm" and ref_judge_same_base:
                         ref_stack.enter_context(
@@ -1514,7 +1566,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         )
                     ref_distinct_spec = (
                         generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, audn_judge)
-                        if not ref_judge_same_base and audn_judge != "api" else None
+                        if not ref_judge_same_base and not audn_is_remote else None
                     )
                     new_jud = _grade_candidates(
                         new_base_rows, audn_judge, base_model, tok_path, gpus,
@@ -1658,7 +1710,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
           f"{harvester} | efforts={efforts} | backend={backend} | judge={audn_judge}", flush=True)
 
     eos_seq = _eos_ids(tok)
-    judge_model = None if audn_judge == "api" else (base_model if audn_judge == "local" else audn_judge)
+    judge_model = None if audn_is_remote else (base_model if audn_judge == "local" else j_val)
     # Reuse a single live vLLM worker across compatible steps on the same model without ever
     # loading two distinct models concurrently on the GPUs. Both `audn.judge_local` and
     # `moralize.judge_local` support `speculative_config` (exact speculative verification), so
@@ -1667,10 +1719,30 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     harvester_api_session = backend == "vllm" and judge_model is None
     base_judge_session = backend == "vllm" and judge_model is not None and _same_model_path(judge_model, base_model)
     distinct_local_judge = backend == "vllm" and judge_model is not None and not base_judge_session
+    distinct_judge_tok = judge_model if distinct_local_judge and judge_model is not None else tok_path
     distinct_judge_spec = (
         generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, judge_model)
         if distinct_local_judge and judge_model is not None
         else None
+    )
+    mor_model = None if (not moralize_select or mor_is_remote) else (base_model if mor_kind == "local" else mor_val)
+    mor_uses_base = bool(moralize_select and mor_model is not None and _same_model_path(mor_model, base_model))
+    mor_distinct_local = bool(moralize_select and backend == "vllm" and mor_model is not None and not mor_uses_base)
+    mor_same_as_audn = bool(
+        moralize_select and judge_model is not None and mor_model is not None and _same_model_path(mor_model, judge_model)
+    )
+    mor_spec_cfg = (
+        speculative_config
+        if mor_uses_base
+        else (
+            distinct_judge_spec
+            if mor_same_as_audn
+            else (
+                generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, mor_model)
+                if mor_distinct_local and mor_model is not None
+                else None
+            )
+        )
     )
 
     resolved_system = generate.resolve_system(system)
@@ -1794,6 +1866,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         auto_debias=auto_debias,
         backend=backend,
         moralize_select=moralize_select,
+        moralize_judge=mor_judge_spec if moralize_select else "off",
         include_copyright_pairs=include_copyright_pairs,
         anchor_counts_fp=anchor_cache_fp,
         balanced_items=balanced_items,
@@ -2254,15 +2327,17 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             harv_stack.close()
 
             # Load 4 (`base_model`) or separate local `judge_model`: grade Pass 2 + moralize_select
-            # (both main surviving candidates AND pipelined extra candidates) in ONE session!
+            # (both main surviving candidates AND pipelined extra candidates) without ever loading
+            # two distinct models concurrently on the GPUs.
             need_p2_audn = bool(esc_rows) and "pass2_audn" not in done_stages
             need_mor_sel = bool(moralize_select) and "moralize_select" not in done_stages
             if esc_rows or (need_mor_sel and (by_prompt or extra_chosen_by_id)):
                 with contextlib.ExitStack() as ext_judge_stack:
-                    if distinct_local_judge and need_p2_audn and need_mor_sel:
+                    if distinct_local_judge and need_p2_audn and need_mor_sel and mor_same_as_audn:
+                        _close_base_judge()
                         ext_judge_stack.enter_context(
                             _vllm_session(
-                                judge_model, tokenizer_path=tok_path, max_new_tokens=None,
+                                judge_model, tokenizer_path=distinct_judge_tok, max_new_tokens=None,
                                 gpus=gpus, speculative_config=distinct_judge_spec,
                             )
                         )
@@ -2270,6 +2345,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         if need_p2_audn:
                             if base_judge_session:
                                 _ensure_base_session()
+                            elif distinct_local_judge:
+                                _close_base_judge()
                             with timer.phase("pass2_audn", detail=f"{len(esc_rows)} rows"):
                                 esc_jud = _grade_candidates(
                                     esc_rows, audn_judge, base_model, tok_path, gpus,
@@ -2297,21 +2374,22 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                             _save_stage("pass2_audn")
 
                     # 3b. Optional LLM moralization grading of surviving reasoning-ON candidates
-                    #     (main + pipelined extra) in ONE warm session so extra pairs and Step 5
-                    #     base negatives never trigger a separate `base_model` reload.
+                    #     (main + pipelined extra). Reuses base or distinct judge session when
+                    #     models match, and closes any other live session before loading a new model.
                     if need_mor_sel and (by_prompt or extra_chosen_by_id):
                         surviving_cands = [r for rows in by_prompt.values() for r in rows]
                         extra_surviving = [r for rows in extra_chosen_by_id.values() for r in rows] if pipeline_extra else []
                         all_mor_cands = surviving_cands + extra_surviving
                         if all_mor_cands:
-                            mor_uses_base = base_judge_session or audn_judge == "api"
                             if mor_uses_base:
                                 _ensure_base_session()
+                            elif mor_distinct_local and not mor_same_as_audn:
+                                _close_base_judge()
                             with timer.phase("moralize_select", detail=f"{len(all_mor_cands)} cands"):
                                 _grade_moralize_candidates(
-                                    all_mor_cands, audn_judge, base_model, tok_path, gpus,
+                                    all_mor_cands, mor_judge_spec, base_model, tok_path, gpus,
                                     speculative_config=(
-                                        _active_base_spec() if mor_uses_base else distinct_judge_spec
+                                        _active_base_spec() if mor_uses_base else mor_spec_cfg
                                     ),
                                     backend=backend,
                                 )
@@ -2706,11 +2784,36 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
         speculative_config=speculative_config, draft_model=draft_model,
     )
     if moralize_select and chosen_by_id:
-        _grade_moralize_candidates(
-            [r for rows in chosen_by_id.values() for r in rows],
-            audn_judge, base_model, tok_path, gpus, speculative_config=speculative_config,
-            backend=backend,
+        ex_task_mor = _config.optional_task_judge("moralize")
+        ex_audn_kind, _ = _config.parse_judge_spec(audn_judge)
+        ex_mor_spec = _config.normalize_judge_spec(
+            ex_task_mor
+            if ex_task_mor is not None
+            else ("local" if ex_audn_kind in ("api", "openai") else audn_judge)
         )
+        ex_mor_kind, ex_mor_val = _config.parse_judge_spec(ex_mor_spec)
+        if ex_mor_kind != "skip":
+            if ex_mor_kind == "llamacpp":
+                raise ValueError(f"Unsupported harvest moralize judge {ex_mor_spec!r}")
+            ex_mor_is_remote = ex_mor_kind in ("api", "openai")
+            ex_mor_uses_base = (
+                not ex_mor_is_remote
+                and (ex_mor_kind == "local" or _same_model_path(ex_mor_val, base_model))
+            )
+            ex_mor_spec_cfg = (
+                speculative_config
+                if ex_mor_uses_base
+                else (
+                    generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, ex_mor_val)
+                    if (backend == "vllm" and not ex_mor_is_remote)
+                    else None
+                )
+            )
+            _grade_moralize_candidates(
+                [r for rows in chosen_by_id.values() for r in rows],
+                ex_mor_spec, base_model, tok_path, gpus, speculative_config=ex_mor_spec_cfg,
+                backend=backend,
+            )
 
     raw_bundle = {"items": items, "rejected_by_id": rejected_by_id, "chosen_by_id": dict(chosen_by_id)}
     if return_raw:

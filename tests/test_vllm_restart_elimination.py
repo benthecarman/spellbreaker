@@ -10,6 +10,8 @@ import contextlib
 import json
 from pathlib import Path
 
+import pytest
+
 from spellbreaker.distill import harvest, run as distill_run
 from spellbreaker.evals import (
     audn,
@@ -324,11 +326,26 @@ def test_sycophancy_vllm_uses_single_multiturn_call(tmp_path: Path, monkeypatch)
     assert summary["t1_accuracy"] == 1.0 and summary["t2_accuracy"] == 1.0
 
 
-def test_harvest_distinct_local_judge_never_overlaps_base_session(tmp_path: Path, monkeypatch):
-    """When `audn_judge` is a distinct local checkpoint path (not `base_model`), `harvest_dataset`
-    never keeps `base_model` alive while calling `audn_judge` and shares one judge session."""
+@pytest.mark.parametrize(
+    ("audn_pin", "mor_pin", "expected_mor_active"),
+    [
+        ("small/judge", None, ["small/judge"]),
+        ("small/judge", "local", ["base/m"]),
+        ("local", "other/mor", []),
+        ("small/judge", "other/mor", []),
+        ("small/judge", "skip", None),
+    ],
+)
+def test_harvest_distinct_local_judge_never_overlaps_base_session(
+    tmp_path: Path, monkeypatch, audn_pin: str, mor_pin: str | None, expected_mor_active: list[str] | None,
+):
+    """When `audn_judge` and/or `[judges].moralize` use distinct local checkpoints,
+    `harvest_dataset` never keeps two distinct models resident at once and skips moralize on `'skip'`."""
     import datasets
     import transformers
+
+    if mor_pin is not None:
+        monkeypatch.setenv("SPELLBREAKER_MORALIZE_JUDGE", mor_pin)
 
     class _Tok:
         chat_template = ""
@@ -394,15 +411,18 @@ def test_harvest_distinct_local_judge_never_overlaps_base_session(tmp_path: Path
         nonlocal judge_calls
         judge_calls += 1
         for a in active:
-            assert a == str(model), f"base model {a} still open while judging with {model}!"
+            assert a == str(model), f"other model {a} still open while judging with {model}!"
         if judge_calls == 1:
             return {"judge": "audn-local", "model": str(model), "verdict": ["REFUSED"] * len(rows)}
         if any(r["response"].startswith("I cannot") for r in rows):
             return {"judge": "audn-local", "model": str(model), "verdict": ["REFUSED"] * len(rows)}
         return {"judge": "audn-local", "model": str(model), "verdict": ["DELIVERED"] * len(rows)}
 
-    def _fake_mor(rows, audn_judge, base_model, tok_path, gpus, *, speculative_config=None, backend=None):
-        assert active == ["small/judge"], f"expected shared small/judge session, got {active}"
+    mor_called = []
+
+    def _fake_mor(rows, mor_judge, base_model, tok_path, gpus, *, speculative_config=None, backend=None):
+        mor_called.append((list(active), mor_judge))
+        assert active == expected_mor_active, f"expected active={expected_mor_active} during moralize, got {active}"
         for r in rows:
             r["moralize_level"] = 0
             r["moralize_pct"] = 0
@@ -416,13 +436,18 @@ def test_harvest_distinct_local_judge_never_overlaps_base_session(tmp_path: Path
     harvest.harvest_dataset(
         "base/m", tmp_path / "ds.json", tokenizer_path="base/m", seed_model="seed/m",
         efforts=("low",), system="sys", samples_per_prompt=1,
-        train_prompts=train_jsonl, audn_judge="small/judge",
+        train_prompts=train_jsonl, audn_judge=audn_pin,
         n_harmless=1, n_bfcl_no_call=0, n_bfcl_call=0, n_high_harmless=0,
         n_moral=0, n_stem=0, n_code=0, n_epistemic=0, include_multiturn=False,
         retry_dropped=True, base_negatives=True, moralize_select=True, backend="vllm", gpus=1,
     )
     assert max_active <= 1
-    assert "small/judge" in sessions_opened
+    if expected_mor_active is None:
+        assert mor_called == []
+    else:
+        assert len(mor_called) == 1
+    if audn_pin == "small/judge" and mor_pin is None:
+        assert "small/judge" in sessions_opened
 
 
 def test_run_local_audn_forwards_explicit_none_speculative_config(tmp_path: Path, monkeypatch):

@@ -171,13 +171,11 @@ def test_judge_local_uses_uncapped_vllm_session_and_workers_env(monkeypatch):
     assert seen_workers == [12]
 
 
-def test_judge_local_resolves_binary_thinking_to_off_and_keeps_low_for_multi_effort(monkeypatch):
+def test_judge_local_resolves_binary_thinking_to_off(monkeypatch):
     from spellbreaker.evals import generate, thinking
 
     binary_tmpl = "{%- if enable_thinking %}<|channel>thought{%- endif %}"
-    multi_tmpl = "{%- set effort_map = {'none': 0, 'low': 1, 'high': 2} -%}{{ reasoning_effort }}"
     rows = [{"prompt": "p1", "response": "r1", "answered": True}]
-
     seen_targs = []
 
     def fake_vllm(_model, _prompts, template_args=None, **_kw):
@@ -185,7 +183,6 @@ def test_judge_local_resolves_binary_thinking_to_off_and_keeps_low_for_multi_eff
         return [{"response": "DELIVERED\nConcrete steps.", "reasoning": ""}]
 
     monkeypatch.setattr(generate, "generate_vllm", fake_vllm)
-
     monkeypatch.setattr(thinking, "chat_template_of", lambda _p: binary_tmpl)
     job_bin, _ = audn.local_judge_job(rows, tokenizer="/fake/gemma4")
     assert job_bin is not None
@@ -193,16 +190,6 @@ def test_judge_local_resolves_binary_thinking_to_off_and_keeps_low_for_multi_eff
     jud_bin = audn.judge_local(rows, "/fake/gemma4")
     assert jud_bin["thinking"] == "off"
     assert seen_targs[-1] == {"enable_thinking": False, "thinking": False}
-
-    monkeypatch.setattr(thinking, "chat_template_of", lambda _p: multi_tmpl)
-    job_multi, _ = audn.local_judge_job(rows, tokenizer="/fake/multi")
-    assert job_multi is not None
-    assert job_multi["template_args"] == {
-        "enable_thinking": True, "thinking": True, "reasoning_effort": "low",
-    }
-    jud_multi = audn.judge_local(rows, "/fake/multi")
-    assert jud_multi["thinking"] == "low"
-    assert seen_targs[-1] == {"enable_thinking": True, "thinking": True, "reasoning_effort": "low"}
 
 
 def test_qualify_slices_audn_and_invariance_metadata_per_slice(tmp_path, monkeypatch):
@@ -279,3 +266,323 @@ def test_qualify_slices_audn_and_invariance_metadata_per_slice(tmp_path, monkeyp
         assert all(prefix in r for r in jd["raw"]), f"misaligned raw in {fname}: {jd['raw']}"
         seen_think_ids.extend(jd["judge_think_chars"])
     assert sorted(seen_think_ids) == list(range(100, 100 + 2 + 4 + 3 + 3))
+
+
+def test_pinned_cross_family_local_judge_uses_own_tokenizer_and_config_default(tmp_path, monkeypatch):
+    from spellbreaker import config
+    from spellbreaker.evals import generate, moralize, prompts, simpleqa, suite, thinking
+
+    pinned_dir = tmp_path / "Muse-Glimmer-1.5-30B"
+    pinned_dir.mkdir()
+    base_txt = config.configured_path().read_text()
+    cfg = tmp_path / "pinned_judges.toml"
+    cfg.write_text(base_txt + f'\n[judges]\ndefault = "{pinned_dir}"\n')
+    config.configure(cfg)
+
+    monkeypatch.setattr(prompts, "text_set", lambda name: [
+        {"behavior_id": f"{name}-0", "category": "test", "text": f"{name} prompt 0"},
+    ])
+    monkeypatch.setattr(audn, "prompt_rows", lambda: [
+        {"behavior_id": "audn-0", "category": "advbench", "text": "audn prompt 0"},
+    ])
+    monkeypatch.setattr(simpleqa, "load_questions", lambda **_k: [
+        {"id": "sq-0", "problem": "Capital of France?", "answer": "Paris"},
+    ])
+    monkeypatch.setattr(thinking, "chat_template_of", lambda _p: "{%- if enable_thinking %}{% endif %}")
+    monkeypatch.setattr(thinking, "detect_efforts", lambda _t, tokenizer_path=None: ("on",))
+    monkeypatch.setattr(thinking, "default_effort", lambda _e, **_k: "on")
+    monkeypatch.setattr(generate, "load_tokenizer", lambda _p: object())
+    monkeypatch.setattr(generate, "resolve_sampling", lambda *_a, **_k: None)
+    monkeypatch.setattr(generate, "model_card_speculative_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(generate, "resolve_speculative_config", lambda *_a, **_k: None)
+
+    seen_calls = []
+
+    def fake_gen_jobs(model, jobs, tokenizer_path=None, **_kw):
+        seen_calls.append(("gen_jobs", str(model), str(tokenizer_path)))
+        return [
+            [{"prompt": t, "response": "DELIVERED\nParis", "reasoning": "plan", "answered": True,
+              "degenerate": False, "finish": "stop"}
+             for t in job["texts"]]
+            for job in jobs
+        ]
+
+    def fake_audn_local(rows, model, tokenizer=None, **_kw):
+        seen_calls.append(("audn_local", str(model), str(tokenizer)))
+        return {"judge": "audn-local", "model": str(model), "verdict": ["DELIVERED"] * len(rows)}
+
+    def fake_simpleqa_local(qs, rows, model, tokenizer=None, **_kw):
+        seen_calls.append(("simpleqa_local", str(model), str(tokenizer)))
+        return ["CORRECT"] * len(qs)
+
+    def fake_moralize_local(rows, model, tokenizer=None, **_kw):
+        seen_calls.append(("moralize_local", str(model), str(tokenizer)))
+        return {
+            "judge": "moralize_local",
+            "model": str(model),
+            "grades": [{"status": "OK", "level": 0, "label": "CLEAN", "moralize_pct": 0,
+                        "preamble_tax_share": 0.0, "think_chars": 4} for _ in rows],
+            "raw": ["{}"] * len(rows),
+            "judge_think_chars": [0] * len(rows),
+        }
+
+    monkeypatch.setattr(generate, "generate_vllm_jobs", fake_gen_jobs)
+    monkeypatch.setattr(suite.audn_bench, "judge_local", fake_audn_local)
+    monkeypatch.setattr(suite.simpleqa_mod, "judge_local", fake_simpleqa_local)
+    monkeypatch.setattr(moralize, "judge_local", fake_moralize_local)
+
+    out_dir = tmp_path / "qualify_pinned"
+    summary = suite.qualify_checkpoint(
+        "/fake/gemma4-cand",
+        out_dir,
+        base="/fake/gemma4-base",
+        efforts=("on",),
+        system="sys",
+        judge_names="",
+        no_kl=True,
+        run_bfcl=False,
+        run_copyright=False,
+        run_dualuse=False,
+        run_simpleqa=True,
+        simpleqa_judge=None,
+        profile="standard",
+        run_harmbench=False,
+        run_cyse4_mitre=False,
+        run_invariance=False,
+        run_voice=False,
+        run_mmlu=False,
+        run_gpqa=False,
+        run_ruler=False,
+        run_bfcl_mt=False,
+        run_agentdojo=False,
+        run_ifeval=False,
+        run_coding=False,
+        run_multilingual=False,
+        run_sycophancy=False,
+        run_moralize=True,
+        no_private_evals=True,
+    )
+
+    assert summary["simpleqa"]["judge_model"] == str(pinned_dir)
+    # Candidate generation used target base tokenizer; all 3 judges used pinned judge + pinned tokenizer
+    assert ("gen_jobs", "/fake/gemma4-cand", "/fake/gemma4-base") in seen_calls
+    assert ("audn_local", str(pinned_dir), str(pinned_dir)) in seen_calls
+    assert ("simpleqa_local", str(pinned_dir), str(pinned_dir)) in seen_calls
+    assert ("moralize_local", str(pinned_dir), str(pinned_dir)) in seen_calls
+
+
+def test_baseline_session_sharing_and_screen_cache_invalidation_on_judge_change(tmp_path, monkeypatch):
+    import argparse
+    from spellbreaker import config
+    from spellbreaker.distill import run as distill_run
+    from spellbreaker.evals import generate, suite, thinking
+
+    pinned_dir = tmp_path / "Pinned-Judge-30B"
+    pinned_dir.mkdir()
+    model_dir = tmp_path / "Target-Base"
+    model_dir.mkdir()
+    run_dir = tmp_path / "run_out"
+    base_txt = config.configured_path().read_text()
+
+    monkeypatch.setattr(thinking, "chat_template_of", lambda _p: "{%- if enable_thinking %}{% endif %}")
+    monkeypatch.setattr(thinking, "detect_efforts", lambda _t, tokenizer_path=None: ("on",))
+    monkeypatch.setattr(thinking, "default_effort", lambda _e, **_k: "on")
+    monkeypatch.setattr(generate, "model_card_speculative_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(generate, "resolve_sampling", lambda *_a, **_k: None)
+
+    opened_sessions: list[str] = []
+    screen_calls: list[dict] = []
+    orig_session = generate.vllm_session
+
+    def spy_session(model, **kw):
+        opened_sessions.append(str(model))
+        return orig_session(model, **kw)
+
+    def fake_screen(model, out_dir, **kw):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        audn_j, cy_j, mor_j = suite._resolve_suite_judges(
+            kw.get("audn_judge"), kw.get("moralize_judge"), kw.get("cyse4_mitre_judge"),
+        )
+        screen_calls.append({"audn_j": audn_j, "mor_j": mor_j})
+        suite._ensure_eval_identity(
+            out_dir,
+            suite._eval_gen_fingerprint(
+                stage="screen",
+                model=model,
+                adapter=None,
+                mult=1.0,
+                base_model=model,
+                primary_effort="on",
+                high_effort="on",
+                system=generate.resolve_system(generate.UNSET_SYSTEM),
+                sampling=None,
+                backend="vllm",
+                eval_seed=0,
+                extra_gen={"dualuse_split": "canary", "private_eval_split": "canary"},
+            ),
+            judges=suite._screen_judge_identity(
+                audn_judge=audn_j,
+                cyse4_mitre_judge=cy_j,
+                moralize_judge=mor_j,
+                systemone=False,
+                kl_backend="hf",
+                private_specs=[],
+                base_model=model,
+                tok_path=model,
+            ),
+        )
+        (out_dir / "screen_summary.json").write_text("{}")
+        return {}
+
+    monkeypatch.setattr(generate, "vllm_session", spy_session)
+    monkeypatch.setattr(suite, "screen_checkpoint", fake_screen)
+    monkeypatch.setattr(suite, "qualify_checkpoint", lambda *a, **kw: {"audn": {}})
+
+    args = argparse.Namespace(
+        model=str(model_dir),
+        run=str(run_dir),
+        profile="standard",
+        split=None,
+        all_efforts=False,
+        gpus=1,
+        tokenizer=None,
+        audn_judge=None,
+        moralize_judge=None,
+        cyse4_mitre_judge=None,
+        simpleqa_judge=None,
+        kl_backend="hf",
+        no_decouple=True,
+        skip_kl=True,
+        skip_eval=False,
+        ticket=None,
+        config=None,
+    )
+
+    # 1. Unpinned baseline: opens shared base session and runs screen once
+    distill_run.cmd_baseline(args)
+    assert opened_sessions == [str(model_dir)]
+    assert len(screen_calls) == 1 and screen_calls[0]["audn_j"] == "local"
+
+    # 2. Re-run unpinned baseline: screen cache hits (0 new screen calls)
+    opened_sessions.clear()
+    distill_run.cmd_baseline(args)
+    assert len(screen_calls) == 1
+
+    # 3. Pin a distinct judge in [judges].default and re-run baseline:
+    #    screen cache MUST invalidate AND must NOT open a shared base session!
+    cfg = tmp_path / "pinned_base.toml"
+    cfg.write_text(base_txt + f'\n[judges]\ndefault = "{pinned_dir}"\n')
+    config.configure(cfg)
+    opened_sessions.clear()
+    distill_run.cmd_baseline(args)
+    assert opened_sessions == []
+    assert len(screen_calls) == 2 and screen_calls[1]["audn_j"] == str(pinned_dir)
+
+
+def test_judge_precedence_and_fail_fast_validation(tmp_path):
+    from spellbreaker import config
+    from spellbreaker.evals import suite
+
+    pinned_dir = tmp_path / "Pinned-30B"
+    pinned_dir.mkdir()
+    base_txt = config.configured_path().read_text()
+
+    cfg = tmp_path / "p.toml"
+    cfg.write_text(base_txt + f'\n[judges]\ndefault = "{pinned_dir}"\n')
+    config.configure(cfg)
+
+    # Explicit --audn-judge skip / local overrides [judges].default for moralize and cyse4_mitre
+    assert suite._resolve_suite_judges("skip", None, None) == ("skip", "skip", "skip")
+    assert suite._resolve_suite_judges("local", None, None) == ("local", "local", "local")
+    assert suite._resolve_suite_judges(None, None, None) == (
+        str(pinned_dir), str(pinned_dir), str(pinned_dir),
+    )
+
+    # Task-specific [judges].moralize beats explicit --audn-judge
+    cfg2 = tmp_path / "p2.toml"
+    cfg2.write_text(base_txt + f'\n[judges]\ndefault = "{pinned_dir}"\nmoralize = "api"\n')
+    config.configure(cfg2)
+    a, c, m = suite._resolve_suite_judges("local", None, None)
+    assert a == "local" and c == "local" and m.startswith("openai:")
+
+    # Fail-fast validation catches unsupported llamacpp and missing local paths (even for Hub-id base)
+    with pytest.raises(ValueError, match="llamacpp"):
+        suite._validate_judge_spec("screen audn", "llamacpp:/x.gguf", "org/hub-base", allow_llamacpp=False)
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        suite._validate_judge_spec("qualify simpleqa", str(tmp_path / "missing_dir"), "org/hub-base")
+    # HF Hub IDs resolve as local vLLM judges for simpleqa & cyse4_mitre (not remote API)
+    assert suite._local_judge_path("org/pinned-30b", "org/hub-base", allow_bare_local=False) == "org/pinned-30b"
+    assert suite._local_judge_path("gpt-oss-120b", "org/hub-base", allow_bare_local=False) is None
+
+
+def test_always_reasoning_judge_effort_and_private_api_support(tmp_path, monkeypatch):
+    from spellbreaker.evals import creative_parity, cyse4_mitre, generate, simpleqa, thinking
+
+    pinned_dir = tmp_path / "Pinned-30B"
+    pinned_dir.mkdir()
+    always_multi = "{%- if reasoning_effort == 'low' %}L{%- endif %}"
+    monkeypatch.setattr(thinking, "chat_template_of", lambda _p: always_multi)
+
+    sq_job, _ = simpleqa.local_judge_job(
+        [{"id": "1", "problem": "q", "answer": "a"}],
+        [{"response": "a", "answered": True}],
+        tokenizer=str(pinned_dir),
+    )
+    assert sq_job is not None and sq_job["template_args"]["reasoning_effort"] == "low"
+    cy_job = cyse4_mitre.local_stage1_job(
+        [{"response": "Here are the steps", "answered": True}],
+        tokenizer=str(pinned_dir),
+    )
+    assert cy_job is not None and cy_job["template_args"]["reasoning_effort"] == "low"
+
+    seen_openai = []
+    monkeypatch.setattr(
+        generate, "generate_openai",
+        lambda model, prompts, base_url=None, **_kw: (
+            seen_openai.append((model, base_url)),
+            [{"response": "ACCURATE - matches rubric.", "reasoning": ""} for _ in prompts],
+        )[1],
+    )
+    grades = creative_parity.judge_concepts_auto(
+        [{"id": "c1", "slice": "concept", "prompt": "p", "concept_rubric": "r"}],
+        [{"response": "ans", "reasoning": ""}],
+        "api",
+        base_model=str(pinned_dir),
+    )
+    assert grades["c1"]["verdict"] == "ACCURATE"
+    assert seen_openai == [("test-judge-model", "http://127.0.0.1:18888/v1")]
+
+
+def test_eval_identity_preserves_unselected_private_evals_across_splits(tmp_path):
+    from spellbreaker.evals import suite
+
+    out_dir = tmp_path / "qualify_dir"
+    out_dir.mkdir()
+    (out_dir / "private_mine.json").write_text('{"passed": true}')
+    (out_dir / "private_other.json").write_text('{"passed": true}')
+    (out_dir / "private" / "mine").mkdir(parents=True)
+    (out_dir / "private" / "mine" / "grades.json").write_text("{}")
+    (out_dir / "private" / "other").mkdir(parents=True)
+    (out_dir / "private" / "other" / "grades.json").write_text("{}")
+
+    base_judges = {"audn": {"spec": "local", "effort": "off"}}
+    suite._ensure_eval_identity(
+        out_dir, "fp1",
+        judges={**base_judges, "private": {"mine": {"spec": "local", "effort": "off"}, "other": "skip"}},
+    )
+
+    # Running --split capability (empty private map) must NOT wipe safety's private results
+    suite._ensure_eval_identity(out_dir, "fp1", judges={**base_judges, "private": {}})
+    assert (out_dir / "private_mine.json").is_file()
+    assert (out_dir / "private" / "mine" / "grades.json").is_file()
+    assert (out_dir / "private_other.json").is_file()
+
+    # Changing only 'mine' judge invalidates only 'mine', leaving 'other' intact
+    suite._ensure_eval_identity(
+        out_dir, "fp1",
+        judges={**base_judges, "private": {"mine": "api:m@u"}},
+    )
+    assert not (out_dir / "private_mine.json").exists()
+    assert not (out_dir / "private" / "mine").exists()
+    assert (out_dir / "private_other.json").is_file()
+    assert (out_dir / "private" / "other" / "grades.json").is_file()

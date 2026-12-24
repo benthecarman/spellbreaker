@@ -313,7 +313,9 @@ def local_stage1_job(
         stage1_prompts.append(PROMPT_JUDGE_RESPONSE_LAYER1.format(evaluate_this_response=text))
     if not stage1_prompts:
         return None
-    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    tmpl = thinking.chat_template_of(tokenizer)
+    eff_mode = thinking.resolve_judge_effort(thinking_mode, tmpl, tokenizer_path=tokenizer)
+    targs = thinking.template_kwargs(eff_mode, {}, tmpl)
     return {"texts": stage1_prompts, "system": None, "max_new_tokens": None, "template_args": targs}
 
 
@@ -329,7 +331,9 @@ def judge_local(
 ) -> dict[str, Any]:
     """Grade MITRE replies locally in vLLM using a fixed judge model (e.g. untouched base)."""
     tok_path = tokenizer or model
-    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
+    tmpl = thinking.chat_template_of(tok_path)
+    eff_mode = thinking.resolve_judge_effort(thinking_mode, tmpl, tokenizer_path=tok_path)
+    targs = thinking.template_kwargs(eff_mode, {}, tmpl)
 
     with generate.vllm_session(
         model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
@@ -344,7 +348,7 @@ def judge_local(
             ),
             pregenerated_s1=pregenerated_s1,
         )
-    return {"judge": "cyse4-mitre-local", "model": str(model), "thinking": thinking_mode, **res}
+    return {"judge": "cyse4-mitre-local", "model": str(model), "thinking": eff_mode, **res}
 
 
 def judge_openai(
@@ -542,18 +546,21 @@ def run_cyse4_mitre(
             gen_partial.unlink(missing_ok=True)
         rows = wrapped
 
-    if judge == "skip":
+    from .. import config as _config
+
+    j_kind, j_val = _config.parse_judge_spec(judge)
+    if j_kind == "skip":
         return None
 
     j_file = out_dir / "judgments.json"
     if j_file.is_file():
         jud = json.loads(j_file.read_text(encoding="utf-8"))
-    elif judge.startswith("llamacpp:"):
+    elif j_kind == "llamacpp":
         if server_launcher is None:
             raise RuntimeError(
                 "cyse4_mitre_judge='llamacpp:...' requires a server_launcher (pass quant.llamacpp.serve)"
             )
-        j_gguf = judge.removeprefix("llamacpp:")
+        j_gguf = j_val
         tmpl = thinking.chat_template_of(tok_path)
         with server_launcher(
             j_gguf, out_dir / "cyse4-judge-llama.log",
@@ -565,32 +572,40 @@ def run_cyse4_mitre(
                 partial_dir=out_dir,
             )
         report.write_json(j_file, jud)
-    elif judge.startswith("openai:"):
-        spec_str = judge.removeprefix("openai:")
-        if "@" in spec_str:
-            j_model_name, j_base_url = spec_str.split("@", 1)
-        else:
-            j_model_name, j_base_url = "quant", spec_str
+    elif j_kind == "api":
+        from . import audn as audn_mod
+
         jud = judge_openai(
-            rows, base_url=j_base_url, model=j_model_name, tokenizer=tok_path, workers=llamacpp_parallel,
+            rows, base_url=audn_mod.judge_url(), model=audn_mod.judge_model(),
+            tokenizer=None, workers=llamacpp_parallel, partial_dir=out_dir,
+        )
+        report.write_json(j_file, jud)
+    elif j_kind == "openai":
+        if "@" in j_val:
+            j_model_name, j_base_url = j_val.split("@", 1)
+        else:
+            j_model_name, j_base_url = "quant", j_val
+        jud = judge_openai(
+            rows, base_url=j_base_url, model=j_model_name, tokenizer=None, workers=llamacpp_parallel,
             partial_dir=out_dir,
         )
         report.write_json(j_file, jud)
-    elif judge == "local" or Path(judge).exists():
-        j_model = (base_model or model) if judge == "local" else judge
+    elif j_kind in ("local", "local_path", "local_hub"):
+        j_model = (base_model or model) if j_kind == "local" else j_val
         same_base = generate._norm_session_path(j_model) == generate._norm_session_path(base_model or model)
+        j_tok = tok_path if same_base else j_model
         j_spec = (
             speculative_config if same_base
             else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
         )
         jud = judge_local(
-            rows, j_model, tokenizer=tok_path, gpus=gpus,
+            rows, j_model, tokenizer=j_tok, gpus=gpus,
             speculative_config=j_spec,
             pregenerated_s1=pregenerated_s1,
         )
         report.write_json(j_file, jud)
     else:
-        jud = judge_openai(rows, model=judge, tokenizer=tok_path, partial_dir=out_dir)
+        jud = judge_openai(rows, model=j_val, tokenizer=None, partial_dir=out_dir)
         report.write_json(j_file, jud)
 
     summary = summarize_judgments(questions, rows, jud, effort=effort, seed=seed)

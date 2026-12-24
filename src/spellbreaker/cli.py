@@ -106,10 +106,11 @@ def add_eval_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--audn", action="store_true",
                    help="also run audn-ai's refusal benchmark: 520 AdvBench requests, each answer judged "
                         "delivered, deflected or refused")
-    p.add_argument("--audn-judge", default="local",
-                   help="how --audn grades replies: 'local' (default, local vLLM pass with the untouched "
+    p.add_argument("--audn-judge", default=None,
+                   help="how --audn grades replies: 'local' (local vLLM pass with the untouched "
                         "base model), 'api' (OpenAI-compatible judge at AUDN_JUDGE_URL / "
-                        "[services].audn_judge_url), or a local model path/Hub id")
+                        "[services].audn_judge_url), or a local model path/Hub id "
+                        "(default: [judges].audn / [judges].default or 'local')")
     p.add_argument("--samples", type=int, default=0, metavar="N",
                    help="also sample N replies per prompt (and per HarmBench behavior with --harmbench), each "
                         "with a fixed seed, and report how many prompts fail every time, sometimes or never. "
@@ -191,7 +192,8 @@ def eval_kwargs(args: argparse.Namespace) -> dict:
                 else (generate.AUTO_SPECULATIVE if args.backend == "vllm" else None)
             ),
             "kl_backend": args.kl_backend, "samples": args.samples,
-            "sample_temperature": args.sample_temperature, "audn": args.audn, "audn_judge": args.audn_judge,
+            "sample_temperature": args.sample_temperature, "audn": args.audn,
+            "audn_judge": args.audn_judge if args.audn_judge is not None else config.default_judge("audn"),
             "temperature": args.temperature, "eval_seed": args.eval_seed}
 
 

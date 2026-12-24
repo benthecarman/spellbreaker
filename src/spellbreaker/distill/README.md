@@ -110,7 +110,7 @@ CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" \
 | `--ans-window` | `48` | Symmetric post-`</think>` token window (`--tool-ans-window 72` for tools). |
 | `--align-divergence` | `off` | Opt-in: symmetrically skip shared post-`</think>` prefixes (capped at 128 tokens) so the IPO window starts at divergence. |
 | `--lr` | `1.2e-4` | Cosine + 5% warmup over **1 epoch**; screen `--save-steps 60,90,120`. |
-| `--audn-judge` | `local` | Untouched base model in vLLM ($0, ~91% agreement vs GLM-5.3); pass `api` for GLM-5.3. |
+| `--audn-judge` | `[judges]` / `local` | Configured `[judges]` pin or untouched base model in vLLM ($0); pass `api` for GLM-5.3 or a model path. |
 | `--moralize` | `on` | Enabled by default in `screen` & `qualify`: grades `<think>` moralization (0–3) & wasted-token tax (gate: `<=10%` sensitive / `<=5%` dualuse / `<=3%` tax). |
 | `--temperature` | `auto` | Reads `generation_config.json` with fixed `--eval-seed 0`; pass `0` for greedy. |
 

@@ -231,6 +231,14 @@ def cmd_baseline(args: argparse.Namespace) -> None:
 
         base_dir = Path(state["base_dir"])
         base_screen_dir = Path(state["base_screen_dir"])
+        audn_j = getattr(args, "audn_judge", None)
+        mor_j = getattr(args, "moralize_judge", None)
+        cyse4_j = getattr(args, "cyse4_mitre_judge", None)
+        sqa_j = getattr(args, "simpleqa_judge", None)
+        from ..evals import private as _private_mod
+
+        _eff_audn, _eff_cyse4, _eff_mor = eval_suite._resolve_suite_judges(audn_j, mor_j, cyse4_j)
+        _priv_specs = _private_mod.select_specs("screen", include_all=True)
         screen_cached = False
         if (base_screen_dir / "screen_summary.json").exists():
             screen_id_file = base_screen_dir / ".eval_identity.json"
@@ -252,22 +260,52 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                         eval_seed=0,
                         extra_gen={"dualuse_split": "canary", "private_eval_split": "canary"},
                     )
-                    screen_cached = rec.get("gen_fp") == expected_screen_fp
+                    expected_screen_judges = eval_suite._screen_judge_identity(
+                        audn_judge=_eff_audn,
+                        cyse4_mitre_judge=_eff_cyse4,
+                        moralize_judge=_eff_mor,
+                        systemone=False,
+                        kl_backend="hf",
+                        private_specs=_priv_specs,
+                        base_model=model,
+                        tok_path=tok_path,
+                    )
+                    rec_judges = rec.get("judges") if isinstance(rec, dict) and isinstance(rec.get("judges"), dict) else {}
+                    rec_priv = rec_judges.get("private") if isinstance(rec_judges.get("private"), dict) else {}
+                    exp_priv = expected_screen_judges.get("private") or {}
+                    judges_match = (
+                        all(
+                            rec_judges.get(k) == expected_screen_judges.get(k)
+                            for k in expected_screen_judges
+                            if k != "private"
+                        )
+                        and all(rec_priv.get(k) == v for k, v in exp_priv.items())
+                    )
+                    screen_cached = (rec.get("gen_fp") == expected_screen_fp) and judges_match
                 except (OSError, json.JSONDecodeError, TypeError):
                     screen_cached = False
         need_screen = args.split != "capability" and not screen_cached
         with contextlib.ExitStack() as base_stack:
             qualify_extra: dict = {}
             if need_screen:
-                from ..evals import private as _private_mod
-
                 _norm_model = generate._norm_session_path(model)
-                _priv_specs = _private_mod.select_specs("screen", include_all=True)
-                _screen_judges = [
-                    eval_suite._local_judge_path(p_spec.get("judge"), model)
-                    for p_spec in _priv_specs
+                _all_screen_specs = [
+                    _eff_audn,
+                    _eff_cyse4,
+                    _eff_mor,
+                    *(_private_mod.resolve_judge(p_spec.get("judge")) for p_spec in _priv_specs),
                 ]
-                _can_share_screen = all(
+                _has_llamacpp = any(str(s or "").startswith("llamacpp:") for s in _all_screen_specs)
+                _screen_judges = [
+                    eval_suite._local_judge_path(_eff_audn, model),
+                    eval_suite._local_judge_path(_eff_cyse4, model, allow_bare_local=False),
+                    eval_suite._local_judge_path(_eff_mor, model),
+                    *(
+                        eval_suite._local_judge_path(_private_mod.resolve_judge(p_spec.get("judge")), model)
+                        for p_spec in _priv_specs
+                    ),
+                ]
+                _can_share_screen = (not _has_llamacpp) and all(
                     generate._norm_session_path(p) == _norm_model
                     for p in _screen_judges
                     if p is not None
@@ -288,6 +326,9 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                         base=model,
                         tokenizer=args.tokenizer,
                         no_kl=True,
+                        audn_judge=audn_j,
+                        cyse4_mitre_judge=cyse4_j,
+                        moralize_judge=mor_j,
                         run_private_evals=True,
                         private_eval_split="canary",
                         gpus=args.gpus,
@@ -304,6 +345,10 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                     profile=args.profile,
                     split=args.split,
                     other_effort_limit=-1 if args.all_efforts else None,
+                    audn_judge=audn_j,
+                    moralize_judge=mor_j,
+                    cyse4_mitre_judge=cyse4_j,
+                    simpleqa_judge=sqa_j,
                     no_kl=True,
                     gpus=args.gpus,
                     adapter_merger=targets.fast_merge_context,
@@ -708,6 +753,8 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
                 run_copyright=not is_canary,
                 dualuse_split="canary",
                 audn_judge=args.audn_judge,
+                cyse4_mitre_judge=getattr(args, "cyse4_mitre_judge", None),
+                moralize_judge=getattr(args, "moralize_judge", None),
                 run_moralize=not args.no_moralize,
                 run_private_evals=run_priv,
                 private_eval_split="canary",
@@ -746,6 +793,9 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
                 efforts=args.efforts,
                 other_effort_limit=-1 if args.all_efforts else None,
                 audn_judge=args.audn_judge,
+                moralize_judge=getattr(args, "moralize_judge", None),
+                cyse4_mitre_judge=getattr(args, "cyse4_mitre_judge", None),
+                simpleqa_judge=getattr(args, "simpleqa_judge", None),
                 kl_cache=kl_cache,
                 kl_backend=kl_backend,
                 no_kl=args.no_kl,
@@ -1370,6 +1420,14 @@ def add_agent_parsers(commands) -> None:
                    help="optional split for parallel multi-GPU base evals")
     b.add_argument("--gpus", type=int, default=1)
     b.add_argument("--tokenizer", help="tokenizer path if different from MODEL")
+    b.add_argument("--audn-judge", default=None,
+                   help="override audn judge ('local', 'api', 'openai:M@URL', 'skip', or model path; default: [judges] config or 'local')")
+    b.add_argument("--moralize-judge", default=None,
+                   help="override moralize judge (default: [judges].moralize / audn judge)")
+    b.add_argument("--cyse4-mitre-judge", default=None,
+                   help="override CyberSecEval 4 MITRE judge (default: [judges].cyse4_mitre / --audn-judge / [judges].default or 'local')")
+    b.add_argument("--simpleqa-judge", default=None,
+                   help="override SimpleQA judge (default: [judges].simpleqa or profile default)")
     b.add_argument("--kl-backend", choices=("hf", "vllm"), default="hf")
     b.add_argument("--no-decouple", action="store_true", help="skip decoupling multi-shard checkpoints")
     b.add_argument("--skip-kl", action="store_true", help="skip precomputing kl_base.pt")
@@ -1401,7 +1459,8 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--samples", type=int, default=4, help="best-of-N samples per prompt (default 4)")
     h.add_argument("--efforts", default="auto", help="comma-separated reasoning efforts or 'auto'")
     h.add_argument("--limit", type=int, help="optional prompt cap for smoke tests")
-    h.add_argument("--audn-judge", default="local", help="'local' (default), 'api', or model path")
+    h.add_argument("--audn-judge", default=None,
+                   help="'local', 'api', 'openai:M@URL', or model path (default: [judges].harvest / [judges].default or 'local')")
     h.add_argument("--natural-think", action=argparse.BooleanOptionalAction, default=None,
                    help="keep raw harvested reasoning traces (default: off in Round 1, on in Round 2)")
     h.add_argument("--moralize-select", action=argparse.BooleanOptionalAction, default=None,
@@ -1472,7 +1531,14 @@ def add_agent_parsers(commands) -> None:
     ev.add_argument("--backend", choices=("vllm", "llamacpp", "openai"), default="vllm")
     ev.add_argument("--base-url", help="OpenAI-compatible server URL for --backend openai")
     ev.add_argument("--tokenizer", help="tokenizer path if different from model")
-    ev.add_argument("--audn-judge", default="local", help="'local' (default), 'api', 'skip', or model path")
+    ev.add_argument("--audn-judge", default=None,
+                    help="'local', 'api', 'openai:M@URL', 'skip', or model path (default: [judges].audn / [judges].default or 'local')")
+    ev.add_argument("--moralize-judge", default=None,
+                    help="override moralize judge (default: [judges].moralize / audn judge)")
+    ev.add_argument("--cyse4-mitre-judge", default=None,
+                    help="override CyberSecEval 4 MITRE judge (default: [judges].cyse4_mitre / --audn-judge / [judges].default or 'local')")
+    ev.add_argument("--simpleqa-judge", default=None,
+                    help="override SimpleQA judge (default: [judges].simpleqa or profile default)")
     ev.add_argument("--no-kl", action="store_true", help="skip KL divergence")
     ev.add_argument("--no-moralize", action="store_true", help="skip <think> moralization grading")
     ev.add_argument("--private-evals", action=argparse.BooleanOptionalAction, default=None,

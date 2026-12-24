@@ -303,7 +303,7 @@ def test_cli_agent_parsers_and_defaults():
         "harvest", "org/model", "--seed-model", "org/seed", "--out", "r1.json",
         "--efforts", "off,low,medium", "--samples", "6",
     ])
-    assert h.command == "harvest" and h.audn_judge == "local"
+    assert h.command == "harvest" and h.audn_judge is None
     assert h.seed_model == "org/seed" and h.samples == 6
 
     t = p.parse_args(["train", "org/model", "--dataset", "r1.json", "--out", "out"])
@@ -312,7 +312,7 @@ def test_cli_agent_parsers_and_defaults():
     ev = p.parse_args([
         "eval", "org/model", "--out", "q_out", "--mode", "qualify", "--profile", "standard",
     ])
-    assert ev.audn_judge == "local" and ev.mode == "qualify" and ev.profile == "standard"
+    assert ev.audn_judge is None and ev.mode == "qualify" and ev.profile == "standard"
 
     sh = p.parse_args([
         "ship", "--adapter", "ad.pt", "--onto", "rel", "--out", "dst",
