@@ -725,10 +725,24 @@ def _build_vllm_engine(
     if max_num_seqs is not None:
         extra["max_num_seqs"] = max_num_seqs
     else:
-        extra.setdefault("max_num_seqs", 128)
-    extra.setdefault("gpu_memory_utilization", gpu_memory_utilization)
+        env_seqs = os.environ.get("SPELLBREAKER_VLLM_MAX_NUM_SEQS", "").strip()
+        extra.setdefault("max_num_seqs", int(env_seqs) if env_seqs else 128)
+    env_batched = os.environ.get("SPELLBREAKER_VLLM_MAX_NUM_BATCHED_TOKENS", "").strip()
+    if env_batched:
+        extra["max_num_batched_tokens"] = int(env_batched)
+    env_cg = os.environ.get("SPELLBREAKER_VLLM_MAX_CUDAGRAPH_SIZE", "").strip()
+    if env_cg:
+        ccfg = dict(extra.get("compilation_config") or {})
+        ccfg["max_cudagraph_capture_size"] = int(env_cg)
+        extra["compilation_config"] = ccfg
+    if os.environ.get("SPELLBREAKER_VLLM_AUTO_GPU_MEM", "").strip().lower() in ("1", "true", "yes"):
+        extra.pop("gpu_memory_utilization", None)
+    else:
+        extra.setdefault("gpu_memory_utilization", gpu_memory_utilization)
     if os.environ.get("SPELLBREAKER_VLLM_NO_EXTENSIBLE_KV", "").strip().lower() in ("1", "true", "yes"):
         extra["enable_extensible_kv_cache"] = False
+    if os.environ.get("SPELLBREAKER_VLLM_NO_PREFIX_CACHE", "").strip().lower() in ("1", "true", "yes"):
+        extra["enable_prefix_caching"] = False
     if enable_lora:
         extra["enable_lora"] = True
         extra.setdefault("max_lora_rank", int(max_lora_rank))
