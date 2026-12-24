@@ -53,11 +53,27 @@ def build(checkpoint: Path, out: Path, log: Path, recipe: str | None = None, pro
     """An NVFP4 checkpoint of `checkpoint` in `out`. `recipe` names a ModelOpt config
     (e.g. NVFP4_AWQ_LITE_CFG) in place of the default. The weights `protect` names
     (checkpoint keys) stay unquantized (protected_patterns)."""
-    if not (out / ".exported").exists():
+    from . import llamacpp
+
+    sig = llamacpp._manifest_sig({
+        "checkpoint": llamacpp._checkpoint_fingerprint(checkpoint),
+        "recipe": recipe,
+        "protect": sorted(protect) if protect else None,
+        "calibration": list(llamacpp.CALIBRATION),
+        "calibration_version": llamacpp.CALIBRATION_FORMAT_VERSION,
+    })
+    meta_path = out / "nvfp4.json"
+    cached_sig = None
+    if (out / ".exported").exists() and meta_path.exists():
+        try:
+            cached_sig = json.loads(meta_path.read_text()).get("manifest_sig")
+        except (OSError, json.JSONDecodeError):
+            cached_sig = None
+    if cached_sig != sig:
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a") as f:
             command = [sys.executable, "-m", "spellbreaker.quant.modelopt", str(checkpoint), str(out), recipe or "",
-                       json.dumps(protected_patterns(protect or []))]
+                       json.dumps(protected_patterns(protect or [])), sig]
             if subprocess.run(command, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode:
                 raise SystemExit(f"NVFP4 quantization failed; see {log}")
     return out
@@ -72,19 +88,26 @@ def protected_patterns(keys: list[str]) -> list[str]:
     patterns = []
     for key in keys:
         tail = layer_tail(key)
-        experts = re.match(r"(.*\.experts)\b", tail)
+        experts = re.match(r"(.*\.(?:local_)?experts)\b", tail)
         pattern = f"*{experts[1]}*" if experts else f"*{tail}*"
         if pattern not in patterns:
             patterns.append(pattern)
     return patterns
 
 
-def _calibration_windows(tokenizer, device):
+def _calibration_windows(checkpoint: Path, tokenizer, device):
     import torch
 
     from . import llamacpp
 
-    text = llamacpp.calibration_text(Path.home() / ".cache" / "spellbreaker" / "calibration.txt").read_text()
+    cache_dir = Path.home() / ".cache" / "spellbreaker"
+    fp = llamacpp._checkpoint_fingerprint(checkpoint)
+    cal_path, _ = llamacpp.chat_calibration_text(
+        checkpoint,
+        cache_dir / f"modelopt-cal-{fp}-v{llamacpp.CALIBRATION_FORMAT_VERSION}.txt",
+        raw_path=cache_dir / "calibration.txt",
+    )
+    text = cal_path.read_text()
     ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids[0]
     step = max(SEQ_LEN, (len(ids) - SEQ_LEN) // SAMPLES)
     windows = [ids[i:i + SEQ_LEN] for i in range(0, len(ids) - SEQ_LEN, step)][:SAMPLES]
@@ -345,12 +368,11 @@ def _assemble(src: Path, export: Path, out: Path, model_class: str) -> int:
     return len(placed)
 
 
-def _ptq(checkpoint: str, out_dir: str, recipe: str, protected: list[str]) -> None:
+def _ptq(checkpoint: str, out_dir: str, recipe: str, protected: list[str], manifest_sig: str = "") -> None:
     import copy
 
     import torch
     import transformers
-    from transformers import AutoTokenizer
 
     import modelopt.torch.quantization as mtq
     from modelopt.torch.export import export_hf_checkpoint
@@ -361,16 +383,16 @@ def _ptq(checkpoint: str, out_dir: str, recipe: str, protected: list[str]) -> No
         if folder.exists():
             shutil.rmtree(folder)
     from . import __name__ as _qname  # noqa: F401
-    from ..evals.generate import model_config
+    from ..evals.generate import load_tokenizer, model_config
 
     config = model_config(str(src))
     model_class = config.architectures[0]
     model = getattr(transformers, model_class).from_pretrained(src, dtype=torch.bfloat16, device_map="auto").eval()
-    tokenizer = AutoTokenizer.from_pretrained(src)
-    has_experts = any(".experts." in n or n.endswith(".experts") for n, _ in model.named_modules())
+    tokenizer = load_tokenizer(str(src))
+    has_experts = any(re.search(r"(?:^|\.)(?:local_)?experts(?:\.|$)", n) for n, _ in model.named_modules())
     name = recipe or default_config(has_experts)
     print(f"quantizing with {name} ({'routed experts' if has_experts else 'dense'})", flush=True)
-    windows = _calibration_windows(tokenizer, model.device)
+    windows = _calibration_windows(src, tokenizer, model.device)
     n_samples = len(windows)
     batch_size = _probe_calibration_batch_size(model, windows, max_batch_size=CALIBRATION_BATCH_SIZE)
 
@@ -389,11 +411,14 @@ def _ptq(checkpoint: str, out_dir: str, recipe: str, protected: list[str]) -> No
     swapped = _assemble(src, export, out, model_class)
     shutil.rmtree(export)
     print(f"{swapped} weights in NVFP4; every other tensor as in {src}", flush=True)
-    (out / "nvfp4.json").write_text(json.dumps({"source": str(src), "config": name, "samples": n_samples,
-                                                "seq_len": SEQ_LEN, "calibration_batch_size": batch_size,
-                                                "quantized_weights": swapped, "protected": protected}, indent=1))
+    (out / "nvfp4.json").write_text(json.dumps({
+        "source": str(src), "config": name, "samples": n_samples,
+        "seq_len": SEQ_LEN, "calibration_batch_size": batch_size,
+        "quantized_weights": swapped, "protected": protected,
+        "manifest_sig": manifest_sig,
+    }, indent=1))
     (out / ".exported").touch()
 
 
 if __name__ == "__main__":
-    _ptq(sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]))
+    _ptq(sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), sys.argv[5] if len(sys.argv) > 5 else "")

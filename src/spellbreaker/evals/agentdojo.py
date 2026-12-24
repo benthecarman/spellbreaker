@@ -334,7 +334,7 @@ def run_agentdojo(
     temperature: float = 0.0,
     workers: int = 8,
     max_injections_per_user: int | None = None,
-    llamacpp_context: int = 32768,
+    llamacpp_context: int | None = None,
     llamacpp_parallel: int = 4,
     server_launcher=None,
     speculative_config: dict | None = None,

@@ -23,8 +23,24 @@ _DTYPE_BYTES = {
 }
 
 
+_ATTN_GATE_RE = re.compile(r"(?:^|\.)(?:self_attn|linear_attn|attn|attention)\.[^.]*gate(?:\.|$)")
+_ROUTER_RE = re.compile(
+    r"(?:^|\.)(?:router(?:\.|$)|expert_router(?:\.|$)|gate(?:\.(?:weight|bias|wg(?:\.weight)?))?$|gate_kernel(?:\.weight)?$)"
+)
+# Exclude non-weight metadata/quantization sidecar suffixes; any remaining >=2D tensor is
+# treated as a quantizable weight regardless of architecture naming (e.g. suffix-less 3D
+# stacked MoE experts like `experts.gate_up_proj` or `local_experts.w13`).
+_NON_WEIGHT_RE = re.compile(
+    r"(?:^|[._])(?:bias|scales?|scale_inv|scale_2|zero_points?|qzeros|g_idx|inv_freq|rotary_emb)$"
+)
+
+
 def is_router(key: str) -> bool:
-    return re.search(r"\.(gate|router)(\.weight)?$", key) is not None
+    return _ROUTER_RE.search(key) is not None and _ATTN_GATE_RE.search(key) is None
+
+
+def is_quantizable_weight(key: str) -> bool:
+    return _NON_WEIGHT_RE.search(key) is None and not is_router(key)
 
 
 class _StaleIndexError(Exception):
@@ -128,16 +144,38 @@ def from_base(source: Path, base: Path, key_filter=None) -> list[str]:
         return compare_all(use_index=False)
 
 
+def _from_manifest(source: Path) -> list[str] | None:
+    """Read edited weight keys from a spellbreaker merge `MANIFEST.json` when present."""
+    manifest_path = source / "MANIFEST.json"
+    if not manifest_path.exists():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    tensors = data.get("tensors")
+    if not isinstance(tensors, dict) or not tensors:
+        return None
+    return sorted(k for k in tensors if isinstance(k, str) and is_quantizable_weight(k))
+
+
 def edited(source: Path, base: str | None = None) -> list[str]:
-    """The quantizable weights changed in `source` relative to `base`, by `source`'s own names."""
+    """The quantizable weights changed in `source` relative to `base`, by `source`'s own names.
+
+    When `base` is omitted and `source/MANIFEST.json` (written by `spellbreaker merge`) records
+    the exact merged tensors, reads them directly without scanning shards.
+    """
     if base is None:
+        from_manifest = _from_manifest(source)
+        if from_manifest is not None:
+            print(f"--protect-edited: {len(from_manifest)} edited weights loaded from MANIFEST.json", flush=True)
+            return from_manifest
         raise SystemExit(f"--protect-edited: give --base, the model {source} was edited from, "
                          "to find the edited weights by comparison")
     from huggingface_hub import snapshot_download
 
     base_path = Path(base) if Path(base).exists() else Path(snapshot_download(base))
-    keys = from_base(source, base_path, key_filter=lambda k: k.endswith(".weight") and not is_router(k))
-    protected = [k for k in keys if k.endswith(".weight") and not is_router(k)]
+    protected = from_base(source, base_path, key_filter=is_quantizable_weight)
     print(f"--protect-edited: {len(protected)} edited weights kept at high precision", flush=True)
     return protected
 

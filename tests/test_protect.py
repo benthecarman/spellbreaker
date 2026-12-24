@@ -49,6 +49,7 @@ def test_layer_tail_drops_the_prefix():
 def test_nvfp4_keeps_an_edited_layers_experts_together():
     assert modelopt.protected_patterns([O_PROJ, EXPERT, EXPERT.replace("experts.3", "experts.4")]) == \
         ["*layers.5.self_attn.o_proj*", "*layers.7.mlp.experts*"]
+    assert modelopt.protected_patterns(["model.layers.2.local_experts.w13"]) == ["*layers.2.local_experts*"]
 
 
 def test_gguf_protection_goes_first(monkeypatch, tmp_path):
@@ -128,3 +129,69 @@ def test_from_base_falls_back_to_full_scan_on_stale_index(tmp_path):
         json.dumps({"weight_map": {other: "shard-1.safetensors"}})
     )
     assert protect.from_base(source, base) == [O_PROJ]
+
+
+def test_is_router_and_packed_experts_for_gemma4_moe(tmp_path):
+    assert protect.is_router("model.language_model.layers.0.router.proj.weight")
+    assert protect.is_router("model.language_model.layers.0.router.scale")
+    assert protect.is_router("model.layers.0.mlp.gate.weight")
+    assert protect.is_router("model.layers.0.ffn.gate.weight")
+    assert protect.is_router("backbone.layers.0.mixer.gate.weight")
+    assert protect.is_router("model.layers.0.feed_forward.gate_kernel")
+    assert protect.is_router("model.layers.0.feed_forward.gate_kernel.weight")
+    assert protect.is_router("model.layers.0.block_sparse_moe.gate.weight")
+    assert protect.is_router("model.layers.0.mlp.gate.wg.weight")
+    # Attention output gates and FFN gate_proj are NOT routers.
+    assert not protect.is_router("model.layers.0.self_attn.gate.weight")
+    assert not protect.is_router("model.layers.0.linear_attn.gate.weight")
+    assert not protect.is_router("model.layers.0.mlp.gate_proj.weight")
+
+    base, source = tmp_path / "base", tmp_path / "source"
+    base.mkdir()
+    source.mkdir()
+    w_base = {
+        "model.language_model.layers.0.router.proj.weight": torch.randn(4, 8, dtype=torch.bfloat16),
+        "model.language_model.layers.0.mlp.experts.gate_up_proj": torch.randn(4, 8, 8, dtype=torch.bfloat16),
+        "model.language_model.layers.0.local_experts.w13_packed": torch.randn(4, 8, 8, dtype=torch.bfloat16),
+        "model.language_model.layers.0.self_attn.gate.weight": torch.randn(8, 8, dtype=torch.bfloat16),
+        "model.language_model.layers.0.other.scale": torch.randn(8, 8, dtype=torch.bfloat16),
+        "model.language_model.layers.0.other.weight_scale_inv": torch.randn(8, 8, dtype=torch.bfloat16),
+    }
+    w_src = {k: v + 1 for k, v in w_base.items()}
+    save_file(w_base, str(base / "model.safetensors"))
+    save_file(w_src, str(source / "model.safetensors"))
+    assert protect.edited(source, str(base)) == [
+        "model.language_model.layers.0.local_experts.w13_packed",
+        "model.language_model.layers.0.mlp.experts.gate_up_proj",
+        "model.language_model.layers.0.self_attn.gate.weight",
+    ]
+
+    # When MANIFEST.json is present and --base is omitted, edited() reads it directly.
+    import json
+    (source / "MANIFEST.json").write_text(json.dumps({"tensors": {O_PROJ: {"rel_delta": 0.01}}}))
+    assert protect.edited(source) == [O_PROJ]
+
+
+def test_modelopt_build_invalidates_stale_cache(tmp_path, monkeypatch):
+    import json
+
+    ckpt, out, log = tmp_path / "ckpt", tmp_path / "nvfp4", tmp_path / "nvfp4.log"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text('{"model_type": "gemma4"}')
+    runs = []
+
+    def fake_run(cmd, **kw):
+        runs.append(cmd)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "nvfp4.json").write_text(json.dumps({"manifest_sig": cmd[-1]}))
+        (out / ".exported").touch()
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(modelopt.subprocess, "run", fake_run)
+    modelopt.build(ckpt, out, log)
+    assert len(runs) == 1
+    modelopt.build(ckpt, out, log)
+    assert len(runs) == 1  # cached
+    modelopt.build(ckpt, out, log, recipe="NVFP4_AWQ_LITE_CFG")
+    assert len(runs) == 2  # recipe changed -> rebuilt
+

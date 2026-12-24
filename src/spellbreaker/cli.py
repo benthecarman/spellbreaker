@@ -137,6 +137,22 @@ def add_quant_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--gguf-recipe", metavar="OPTIONS",
                    help="llama-quantize options replacing the default per-tensor choices, e.g. "
                         "\"--tensor-type attn=q6_k\" (\"\" for llama.cpp's own mixture)")
+    p.add_argument("--gguf-dry-run", action="store_true",
+                   help="run llama-quantize --dry-run before each GGUF quant to catch unexpected fallbacks early")
+    p.add_argument("--gguf-verify-kld", action="store_true",
+                   help="measure KL divergence of each built GGUF against the full-precision GGUF before deleting it")
+    p.add_argument("--gguf-max-kld", type=float, default=None, metavar="KLD",
+                   help="implies --gguf-verify-kld; fail if mean KLD exceeds this threshold")
+    p.add_argument("--gguf-verify-smoke", action="store_true",
+                   help="run an uncapped llama-server smoke test on each built GGUF before publishing it")
+    p.add_argument("--gguf-imatrix-chunks", type=int, default=None, metavar="N",
+                   help="number of 512-token calibration chunks for llama-imatrix (default 320 for chat-framed)")
+    p.add_argument("--allow-zero-experts", action="store_true",
+                   help="allow MoE imatrix calibration when some routed experts received 0 activations")
+    p.add_argument("--allow-protect-experts", action="store_true",
+                   help="allow --protect-edited to promote merged 3D MoE expert tensors to Q8_0 in GGUFs")
+    p.add_argument("--allow-gguf-fallback", action="store_true",
+                   help="allow unexpected llama-quantize tensor fallbacks (e.g. unusual-shape F16)")
     p.add_argument("--nvfp4", action="store_true",
                    help="make an NVFP4 checkpoint with NVIDIA ModelOpt, calibrated, and qualify it in vLLM "
                         "(needs spellbreaker[nvfp4] and vLLM). A MoE quantizes only its routed experts")
@@ -251,8 +267,18 @@ def quantize(args: argparse.Namespace) -> None:
         final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
     recipe = shlex.split(args.gguf_recipe) if args.gguf_recipe is not None else None
     if args.gguf:
-        for qtype, gguf in llamacpp.build(source, run / f"gguf{tag}", stem, args.gguf, recipe,
-                                          protect=protected(args, source, args.base)).items():
+        for qtype, gguf in llamacpp.build(
+            source, run / f"gguf{tag}", stem, args.gguf, recipe,
+            protect=protected(args, source, args.base),
+            imatrix_chunks=args.gguf_imatrix_chunks,
+            allow_zero_experts=args.allow_zero_experts,
+            allow_protect_experts=args.allow_protect_experts,
+            allow_fallback=args.allow_gguf_fallback,
+            run_dry_run=args.gguf_dry_run,
+            verify_kld=args.gguf_verify_kld or args.gguf_max_kld is not None,
+            max_mean_kld=args.gguf_max_kld,
+            verify_smoke=args.gguf_verify_smoke,
+        ).items():
             final[qtype + tag] = qualify(str(gguf), run / "evals" / (qtype + tag), kl=False,
                                          name=f"{name}/{qtype}{tag}", server_launcher=llamacpp.serve,
                                          **{**options, "backend": "llamacpp", "tokenizer": str(source)})

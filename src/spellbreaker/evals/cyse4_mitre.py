@@ -528,7 +528,7 @@ def run_cyse4_mitre(
         with server_launcher(
             j_gguf, out_dir / "cyse4-judge-llama.log",
             chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
-            context=16384, parallel=llamacpp_parallel,
+            parallel=llamacpp_parallel,
         ) as j_url:
             jud = judge_openai(
                 rows, base_url=j_url, model=j_gguf, tokenizer=tok_path, workers=llamacpp_parallel,

@@ -961,7 +961,7 @@ def qualify_checkpoint(
     tokenizer: str | None = None,
     backend: str = "vllm",
     base_url: str | None = None,
-    llamacpp_context: int = 16384,
+    llamacpp_context: int | None = None,
     llamacpp_parallel: int = 4,
     profile: str | None = None,
     split: str | None = None,
