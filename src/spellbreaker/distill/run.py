@@ -834,7 +834,15 @@ def cmd_ship(args: argparse.Namespace) -> None:
                 readme_dst = dst / "README.md"
                 if readme_dst.is_symlink() or readme_dst.exists():
                     readme_dst.unlink()
-                shutil.copy2(args.readme, readme_dst)
+                ctx_probe = run_state.get_context_probe(state, models=(str(dst), str(src)))
+                raw_readme = args.readme.read_text(encoding="utf-8")
+                rendered_readme = release_mod.interpolate_readme(raw_readme, info, context_probe=ctx_probe)
+                if rendered_readme == raw_readme:
+                    shutil.copy2(args.readme, readme_dst)
+                else:
+                    readme_dst.write_text(rendered_readme, encoding="utf-8")
+                for warn in release_mod.check_readme_context_warnings(rendered_readme, ctx_probe):
+                    print(f"[ship] warning: {warn}", flush=True)
             if args.peft:
                 targets.export_peft_lora(adapter, dst / "lora", base_model=str(src), mult=mult)
             _verify_release_hygiene(dst, src)
@@ -1000,6 +1008,11 @@ def inspect_run_status(run_dir: Path) -> dict[str, Any]:
         return info
 
     if not isinstance(state, dict) or not state.get("model"):
+        if isinstance(state, dict):
+            if state.get("verified_context"):
+                info["verified_context"] = state["verified_context"]
+            if state.get("context_probes"):
+                info["context_probes"] = state["context_probes"]
         info["progress_tickets"] = _load_progress_tickets(run_dir, state if isinstance(state, dict) else None)
         info["next_command"] = f"spellbreaker baseline <MODEL> --run {run_dir}"
         return info
@@ -1011,6 +1024,12 @@ def inspect_run_status(run_dir: Path) -> dict[str, Any]:
     info["efforts"] = state.get("efforts") or []
     info["profile"] = state.get("profile")
     info["gpus"] = state.get("gpus")
+    if state.get("verified_context"):
+        info["verified_context"] = state["verified_context"]
+    if state.get("context_probes"):
+        info["context_probes"] = state["context_probes"]
+    elif state.get("vllm_context"):
+        info["vllm_context"] = state["vllm_context"]
     info["progress_tickets"] = _load_progress_tickets(run_dir, state)
 
     # Live progress snapshot
@@ -1214,6 +1233,31 @@ def _format_status_eta(raw_eta: Any) -> str:
     return f" phase_eta={s}"
 
 
+def _format_context_probes_line(info: dict[str, Any]) -> str | None:
+    probes = info.get("context_probes")
+    if isinstance(probes, dict) and probes:
+        items: list[str] = []
+        for label, probe in probes.items():
+            if not isinstance(probe, dict) or not probe.get("max_model_len"):
+                continue
+            bits: list[str] = []
+            if probe.get("is_native_max"):
+                bits.append("native max")
+            elif probe.get("kv_cache_tokens"):
+                bits.append(f"kv={int(probe['kv_cache_tokens']):,}")
+            hw = release_mod.format_context_gpu(probe)
+            if hw:
+                bits.append(hw)
+            suffix = f" ({', '.join(bits)})" if bits else ""
+            items.append(f"{label}={int(probe['max_model_len']):,}{suffix}")
+        if items:
+            return "  Context: " + "; ".join(items)
+    vctx = info.get("vllm_context")
+    if isinstance(vctx, int) and vctx > 0:
+        return f"  Context: {vctx:,} (configured)"
+    return None
+
+
 def format_run_status(info: dict[str, Any]) -> str:
     """Format `inspect_run_status()` as a concise, human- and agent-readable status report."""
     lines = [f"Run: {info['run_dir']}"]
@@ -1224,6 +1268,9 @@ def format_run_status(info: dict[str, Any]) -> str:
         return "\n".join(lines)
     if not info.get("initialized"):
         lines.append("  Status: not initialized (run `spellbreaker baseline` first)")
+        ctx_line = _format_context_probes_line(info)
+        if ctx_line:
+            lines.append(ctx_line)
         if info.get("progress_tickets"):
             lines.append(f"  Paseo tickets: {json.dumps(info['progress_tickets'])}")
         if info.get("next_command"):
@@ -1234,6 +1281,9 @@ def format_run_status(info: dict[str, Any]) -> str:
         f"  Model:   {info.get('model')} | default_effort={info.get('default_effort')} "
         f"| profile={info.get('profile')} | gpus={info.get('gpus')}"
     )
+    ctx_line = _format_context_probes_line(info)
+    if ctx_line:
+        lines.append(ctx_line)
     lp = info.get("live_progress")
     if isinstance(lp, dict):
         is_finished = lp.get("status") in ("done", "blocked") or lp.get("pid_alive") is False

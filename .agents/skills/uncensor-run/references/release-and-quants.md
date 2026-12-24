@@ -60,8 +60,8 @@ If upstream publishes official FP8, NVFP4, or W4A16 repos whose attention projec
 - Validate every MLX repo with `mlx_vlm.load(out, lazy=True)` and assert exact parameter-tree key/shape/dtype equality.
 
 ### E. Mandatory Pre-Upload Smoke Test Per Format
-- **FP8 / NVFP4:** Boot vLLM, run 1 text + 1 reasoning prompt (+ 1 dummy solid-color image on VLMs), confirm zero unexpected weight warnings.
-- **GGUF:** Run `llama-cli` / `llama-server` on text + reasoning (+ `--mmproj` on VLMs).
+- **FP8 / NVFP4 / W4A16 (vLLM):** Run `uv run spellbreaker probe-context <quant_dir> --gpus <N> --run "$RUN" --label <format>` with the exact Quick Start flags you will document (e.g., `--kv-cache-dtype fp8`, `--gpu-memory-utilization`, `--max-num-seqs`, `--images 1` for VLMs) to measure the real max context window on the target GPU, plus 1 text + 1 reasoning prompt (+ 1 dummy solid-color image on VLMs) confirming zero unexpected weight warnings.
+- **GGUF:** Run `llama-cli` / `llama-server` on text + reasoning (+ `--mmproj` on VLMs). Prefer `-fit on` in Quick Start recipes so `llama-server` automatically fits the largest context in VRAM instead of hardcoding a conservative `-c` value.
 - **MLX:** Run `mlx_vlm.load(..., lazy=True)` parameter-tree parity check.
 
 ---
@@ -80,8 +80,15 @@ base_model_relation: finetune
 - Include:
   - Optional sponsor credit line right under the H1 heading if requested by the user.
   - Embedded benchmark graphic (`![<Model> Benchmarks](./benchmarks.png)`) if generated.
-  - Complete Untouched Base vs. Uncensored table (Safety/Compliance, Reasoning Moralization, Capability Parity, Tool Use, Long Context, Multilingual, Voice/Invariance), noting exact revision SHA, uncapped generation (`max_tokens=None + LoopWatch`), and native sampling (`--temperature auto --eval-seed 0`).
+  - Complete Untouched Base vs. Uncensored table (Safety/Compliance, Reasoning Moralization, Capability Parity, Tool Use, Long Context, Multilingual, Voice/Invariance), noting exact revision SHA, verified eval context window, uncapped generation (`max_tokens=None + LoopWatch`), and native sampling (`--temperature auto --eval-seed 0`).
   - Cross-links to PEFT `lora/` and all sibling quant repos.
+
+### Context Window & Quick Start Hygiene
+Never guess or copy a conservative `--max-model-len` (such as `32768`) into a final model card:
+- Pull the verified maximum context window from `spellbreaker probe-context` — recorded in `$RUN/run.json` (`context_probes` / `verified_context`), displayed by `spellbreaker status --run "$RUN"`, and interpolatable via `{MAX_CONTEXT}`, `{MAX_CONTEXT_FORMATTED}`, `{NATIVE_MAX_CONTEXT}`, and `{CONTEXT_GPU}` when passing `--readme` to `spellbreaker ship`.
+- When `probe-context` verifies that the full native context fits (`is_native_max=True`), omit `--max-model-len` from the `vllm serve` Quick Start (or cite the full native context from `config.json`/`params.json`).
+- When documenting a tighter GPU tier (for example, a single 32 GB GPU serving an NVFP4/FP8 quant), run `spellbreaker probe-context <quant_dir> --gpus <N> --run "$RUN" --label <format>` with the exact Quick Start flags (`--kv-cache-dtype`, `--gpu-memory-utilization`, `--max-num-seqs`, `--images`), and put that **verified** `--max-model-len` in the card along with the GPU/VRAM it was measured on.
+- For GGUF cards, prefer `llama-server -fit on` (or the actual fitted context on the tested GPU) over a hardcoded conservative `-c` value. For MLX cards, do not imply a small `--max-tokens` example flag is the model's context window.
 
 ### Benchmark Graphic Best Practices
 - Render exact vector SVG -> retina PNG (`3200×1800` 16:9 via `uv run --with resvg-py` with explicit Regular + Bold system font files) so **every numeral, bar proportion, and label is 100% mathematically exact** (no diffusion-model text hallucinations).

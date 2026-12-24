@@ -130,14 +130,19 @@
   new model family, read its model card, `generation_config.json`, and official
   vLLM recipe first and encode required engine args in `vllm_engine_args()`.
 - **Set vLLM's context to the largest length that fits on the GPU**, and set it
-  outright. Find it with `spellbreaker probe-context MODEL`, which uses
-  `vllm_engine_args()` and tries lengths from 1M down until one starts, then
-  pass it via `SPELLBREAKER_VLLM_CONTEXT`. A short context is a hidden reply
-  cap and limits concurrency. The length vLLM's error reports as the maximum
-  is checked before CUDA graphs and warmup and can be ~1,000 tokens too long,
-  so start the engine at the target length to verify. Only enable
-  `max_logprobs=-1` for the exact KL pass, not on general generative eval
-  engines (it sharply shrinks available KV cache).
+  outright. Find it with `spellbreaker probe-context MODEL --run "$RUN"`, which
+  uses `vllm_engine_args()`, refines directly against vLLM's reported KV-cache
+  ceiling (rather than dropping nearly 2x to the next power of two), saves the
+  verified context + GPU/flags into `run.json`, and prints the verified length
+  for `SPELLBREAKER_VLLM_CONTEXT`. Always use those empirically verified
+  `probe-context` numbers (for both the main release and vLLM quant cards) in
+  the final `README.md` instead of guessing conservative `--max-model-len`
+  values. A short context is a hidden reply cap and limits concurrency. The
+  length vLLM's error reports as the maximum is checked before CUDA graphs and
+  warmup and can be ~1,000-2,000 tokens too long, so start the engine at the
+  target length to verify. Only enable `max_logprobs=-1` for the exact KL pass,
+  not on general generative eval engines (it sharply shrinks available KV
+  cache).
 - **Follow release merge, quant-update, and Hub upload hygiene.**
   `targets.merge_adapters_to_release(..., resume=True)` verifies existing
   shards bit-for-bit before skipping them, copies `README.md` instead of

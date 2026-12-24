@@ -775,9 +775,23 @@ def main() -> None:
     pc = commands.add_parser("probe-context", help="find the largest verified vLLM context length on this GPU")
     pc.add_argument("model", help="local checkpoint directory or Hub id")
     pc.add_argument("lengths", nargs="*", type=int,
-                    help="candidate context lengths to try (default: 1048576 down to 32768)")
+                    help="candidate context lengths to try (default: native max down to 8192 with KV-ceiling refinement)")
     pc.add_argument("--gpus", type=int, default=0,
                     help="GPUs to use (default: all visible CUDA devices)")
+    pc.add_argument("--run", default=None, metavar="DIR",
+                    help="run directory whose run.json should record the verified context probe for evals and model cards")
+    pc.add_argument("--label", default=None,
+                    help="label under run.json context_probes (e.g. 'base', 'nvfp4', 'fp8'; default: checkpoint name)")
+    pc.add_argument("--kv-cache-dtype", default=None,
+                    help="override vLLM kv_cache_dtype during probe (e.g. 'fp8', 'auto')")
+    pc.add_argument("--gpu-memory-utilization", type=float, default=None,
+                    help="override vLLM gpu_memory_utilization during probe (default: engine default or 0.92)")
+    pc.add_argument("--max-num-seqs", type=int, default=None,
+                    help="override vLLM max_num_seqs during probe (default: engine default or 128)")
+    pc.add_argument("--images", type=int, default=0,
+                    help="image slots per prompt for VLM serving probes (default: 0)")
+    pc.add_argument("--json", action="store_true",
+                    help="emit the full verified probe metadata (context, GPU, KV cache, engine args) as JSON")
     cfg_p = commands.add_parser("config", help="initialize, inspect, or validate spellbreaker.toml")
     cfg_sub = cfg_p.add_subparsers(dest="config_action", required=True)
     cfg_init = cfg_sub.add_parser("init", help="copy spellbreaker.example.toml to ./spellbreaker.toml")

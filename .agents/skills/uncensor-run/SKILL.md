@@ -174,9 +174,9 @@ Stage ETA = sandbox_boot
 ## Stage Gates & Checkpoints
 
 ### Phase 1 (`baseline`)
-1. Verify complete checkpoint download (zero `.partial` files) and probe verified max vLLM context:
+1. Verify complete checkpoint download (zero `.partial` files) and probe verified max vLLM context (passing `--run "$RUN"` saves the verified context, GPU hardware, and KV-cache metadata into `$RUN/run.json` for evals and the final model card):
    ```bash
-   uv run spellbreaker probe-context /path/to/Base --gpus N
+   uv run spellbreaker probe-context /path/to/Base --gpus N --run "$RUN"
    export SPELLBREAKER_VLLM_CONTEXT=<verified_len>
    ```
 2. Run `spellbreaker baseline /path/to/Base --run "$RUN" --profile standard --gpus N`.
@@ -213,7 +213,7 @@ Always inspect raw replies before rejecting/accepting borderline checkpoints, an
 
 ### Phase 5 (`ship`, Quants, Publishing & Zero-Orphan Teardown)
 Follow [release-and-quants.md](./references/release-and-quants.md):
-1. Run `CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" --adapter <WIN_PT> --readme <README> [--hf-repo ORG/REPO --public]` (lossless `fp64` merge + PEFT `lora/` + automatic hygiene cleanup + optional verified upload).
-2. Build every quant listed in `$RUN/quants.md`, and nothing else, then smoke-test each one. If that file is missing, ask the user before building any.
+1. Run `CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" --adapter <WIN_PT> --readme <README> [--hf-repo ORG/REPO --public]` (lossless `fp64` merge + PEFT `lora/` + automatic hygiene cleanup + `{MAX_CONTEXT}`/`{MAX_CONTEXT_FORMATTED}`/`{CONTEXT_GPU}` interpolation + conservative-context warning + optional verified upload).
+2. Build every quant listed in `$RUN/quants.md`, and nothing else, then smoke-test each one — running `spellbreaker probe-context <quant_dir> --gpus <N> --run "$RUN" --label <format>` (with the Quick Start serving flags) on vLLM quants so every model card uses the empirically verified max context window instead of a conservative guess. If `$RUN/quants.md` is missing, ask the user before building any.
 3. Tag main release AND every quant repo directly as `base_model: <upstream>` + `base_model_relation: finetune`.
 4. **Mandatory Zero-Orphan Teardown:** verify 0 active cloud sandboxes/GPU leases, clean temporary seeds/decoupled copies/partials, move finished artifacts from SSD to HDD cold storage, and call `progress_finish`.

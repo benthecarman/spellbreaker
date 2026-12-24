@@ -13,11 +13,12 @@ baseline directory, training cache, and round artifacts wired automatically acro
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from typing import Any
 
-from .. import safetensors_io
+from .. import config as _config, safetensors_io
 from ..evals import report
 
 RUN_MANIFEST = "run.json"
@@ -90,8 +91,88 @@ def init_run(
         "seed_dir": str(run_dir / "seed"),
     }
     data.setdefault("rounds", {})
+    if not data.get("vllm_context"):
+        env_ctx = _config.runtime_int("vllm_context", -1, env_var="SPELLBREAKER_VLLM_CONTEXT")
+        if env_ctx > 0:
+            data["vllm_context"] = int(env_ctx)
     save_run(run_dir, data)
     return data
+
+
+def record_context_probe(
+    run_dir: Path,
+    probe: dict[str, Any],
+    *,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Persist a verified `probe-context` result into `<run_dir>/run.json`.
+
+    Safe to call before `baseline` initializes `run.json` — `init_run()` preserves
+    all recorded `context_probes`, `verified_context`, and `vllm_context` entries.
+    """
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = manifest_path(run_dir)
+    data: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, json.JSONDecodeError):
+            data = {}
+    probes = dict(data.get("context_probes") or {})
+    entry = dict(probe)
+    entry.setdefault("recorded_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    model_str = str(entry.get("model") or "")
+    key = (label or "").strip() or (Path(model_str).name if model_str else "default")
+    probes[key] = entry
+    data["context_probes"] = probes
+    is_primary = (
+        label in (None, "base", "release")
+        or not data.get("verified_context")
+        or (data.get("model") and model_str and str(data["model"]) == model_str)
+    )
+    if is_primary:
+        data["verified_context"] = entry
+        if isinstance(entry.get("max_model_len"), int) and entry["max_model_len"] > 0:
+            data["vllm_context"] = int(entry["max_model_len"])
+    save_run(run_dir, data)
+    return data
+
+
+def get_context_probe(
+    state: dict[str, Any] | None,
+    *,
+    label: str | None = None,
+    model: str | None = None,
+    models: tuple[str, ...] = (),
+) -> dict[str, Any] | None:
+    """Resolve the best matching verified context probe from `run.json`."""
+    if not isinstance(state, dict):
+        return None
+    probes = state.get("context_probes")
+    if isinstance(probes, dict):
+        if label and isinstance(probes.get(label), dict):
+            return probes[label]
+        candidates = [m for m in (model, *models) if m]
+        for cand in candidates:
+            m_name = Path(str(cand)).name
+            if isinstance(probes.get(m_name), dict):
+                return probes[m_name]
+            for v in probes.values():
+                if isinstance(v, dict) and str(v.get("model") or "") == str(cand):
+                    return v
+    vc = state.get("verified_context")
+    if isinstance(vc, dict) and isinstance(vc.get("max_model_len"), int):
+        return vc
+    if isinstance(probes, dict):
+        for v in probes.values():
+            if isinstance(v, dict) and isinstance(v.get("max_model_len"), int):
+                return v
+    if isinstance(state.get("vllm_context"), int) and state["vllm_context"] > 0:
+        return {"max_model_len": int(state["vllm_context"])}
+    return None
 
 
 def update_run(run_dir: Path, **updates: Any) -> dict[str, Any]:

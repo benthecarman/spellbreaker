@@ -30,24 +30,49 @@ _VLLM_KERNEL_RE = re.compile(
 )
 
 _PROBE_TRY = """
+import json
 import sys
 import torch
 from vllm import LLM, SamplingParams
 from spellbreaker.evals.generate import vllm_engine_args
 model, length, gpus = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+overrides = json.loads(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else {}
 if gpus <= 0:
     gpus = max(1, torch.cuda.device_count())
-extra = vllm_engine_args(model, gpus=gpus)
+images = int(overrides.pop("images", 0) or 0)
+try:
+    extra = vllm_engine_args(model, images=images, gpus=gpus)
+except TypeError:
+    extra = vllm_engine_args(model, gpus=gpus)
+for k, v in overrides.items():
+    if v is not None:
+        extra[k] = v
 extra.setdefault("max_num_seqs", 128)
 extra.setdefault("gpu_memory_utilization", 0.92)
 if gpus > 1:
     extra["tensor_parallel_size"] = gpus
 llm = LLM(model=model, dtype="bfloat16", seed=0, max_model_len=length, **extra)
 llm.generate(["Say hello."], SamplingParams(temperature=0, max_tokens=16))
+actual_len = int(getattr(llm.llm_engine.model_config, "max_model_len", length))
+gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+gpu_mem_gib = (
+    round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 1)
+    if torch.cuda.is_available() else None
+)
+print("PROBE_META " + json.dumps({
+    "max_model_len": actual_len,
+    "gpus": gpus,
+    "gpu_name": gpu_name,
+    "gpu_memory_gib": gpu_mem_gib,
+    "images": images,
+    "engine_args": extra,
+}, default=str), flush=True)
 """
 
+_KV_CACHE_SIZE_RE = re.compile(r"GPU KV cache size:\s*([0-9,]+)\s*tokens", re.IGNORECASE)
+
 _KV_CEILING_PATTERNS = (
-    re.compile(r"GPU KV cache size:\s*([0-9,]+)\s*tokens", re.IGNORECASE),
+    _KV_CACHE_SIZE_RE,
     re.compile(r"maximum number of tokens that can be stored in KV cache\s*\(([0-9,]+)\)", re.IGNORECASE),
     re.compile(r"max_model_len\s*\(\d+\)\s*is larger than the maximum number of tokens.*?\(([0-9,]+)\)", re.IGNORECASE),
 )
@@ -217,48 +242,185 @@ def _parse_kv_ceiling(output: str) -> int | None:
     return min(ceilings) if ceilings else None
 
 
-def probe_context(model: str, lengths: list[int] | None = None, *, gpus: int = 0) -> int:
-    """Find the largest verified context length a model's vLLM engine starts and generates with.
+def _parse_kv_cache_tokens(output: str) -> int | None:
+    """Extract the `GPU KV cache size: N tokens` count reported by a started vLLM engine."""
+    matches = [int(m.group(1).replace(",", "")) for m in _KV_CACHE_SIZE_RE.finditer(output)]
+    return matches[-1] if matches else None
+
+
+def _parse_probe_meta(output: str) -> dict:
+    """Parse the structured `PROBE_META {...}` line emitted by `_PROBE_TRY`, if present."""
+    for line in reversed(output.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("PROBE_META "):
+            try:
+                parsed = json.loads(stripped[len("PROBE_META "):])
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+    return {}
+
+
+def _derived_ceiling_candidate(kv_ceiling: int, *, native_max: int | None = None) -> int | None:
+    """Derive a clean candidate right below vLLM's reported KV-cache ceiling.
+
+    vLLM checks KV-cache capacity before CUDA-graph capture and warmup, so its reported
+    ceiling can overshoot by ~1,000-2,000 tokens. Subtracting a 2,048-token margin (for
+    ceilings >= 8,192) and rounding down to a 1,024-token boundary avoids dropping nearly
+    2x to the next power of two while keeping the target verifiable in one extra launch.
+    """
+    if kv_ceiling <= 0:
+        return None
+    if kv_ceiling >= 8192:
+        margin = 2048
+    elif kv_ceiling >= 2048:
+        margin = 1024
+    else:
+        margin = 0
+    raw = kv_ceiling - margin
+    cand = (raw // 1024) * 1024 if raw >= 1024 else raw
+    if native_max is not None and cand > native_max:
+        cand = native_max
+    return cand if cand > 0 else None
+
+
+def probe_context_details(
+    model: str,
+    lengths: list[int] | None = None,
+    *,
+    gpus: int = 0,
+    kv_cache_dtype: str | None = None,
+    gpu_memory_utilization: float | None = None,
+    max_num_seqs: int | None = None,
+    images: int = 0,
+    verbose: bool = True,
+) -> dict:
+    """Find the largest verified context length a model's vLLM engine starts and generates with,
+    returning structured metadata (verified `max_model_len`, native ceiling, KV cache size,
+    GPU hardware, and effective engine args) for evals and model cards.
 
     Tries candidate lengths largest-first in isolated child processes (vLLM holds GPU VRAM until
     process exit), clamping default candidates to native `max_position_embeddings` (when no
-    `rope_scaling` is present) and skipping any candidate above vLLM's reported KV-cache ceiling.
+    `rope_scaling` is present), skipping any candidate above vLLM's reported KV-cache ceiling,
+    and refining directly against that reported ceiling instead of dropping nearly 2x to the
+    next power of two.
     """
+    native_max = _native_max_position(model)
+    auto_mode = not lengths
     if lengths:
         candidates = [int(n) for n in lengths]
     else:
-        candidates = [1 << k for k in range(20, 14, -1)]
-        native_max = _native_max_position(model)
+        candidates = [1 << k for k in range(20, 12, -1)]
         if native_max is not None:
             filtered = [n for n in candidates if n <= native_max]
             if native_max not in filtered:
                 filtered.insert(0, native_max)
             candidates = sorted(set(filtered), reverse=True)
 
+    overrides: dict = {}
+    if kv_cache_dtype is not None:
+        overrides["kv_cache_dtype"] = kv_cache_dtype
+    if gpu_memory_utilization is not None:
+        overrides["gpu_memory_utilization"] = float(gpu_memory_utilization)
+    if max_num_seqs is not None:
+        overrides["max_num_seqs"] = int(max_num_seqs)
+    if images:
+        overrides["images"] = int(images)
+
     kv_ceiling: int | None = None
-    for length in candidates:
-        if kv_ceiling is not None and length > kv_ceiling:
-            print(f"{length}: skipped (> reported KV cache ceiling {kv_ceiling})", flush=True)
+    tried: set[int] = set()
+    idx = 0
+    while idx < len(candidates):
+        length = candidates[idx]
+        idx += 1
+        if length in tried:
             continue
-        run = subprocess.run(
-            [sys.executable, "-c", _PROBE_TRY, model, str(length), str(gpus)],
-            capture_output=True, text=True,
-        )
+        if kv_ceiling is not None and length > kv_ceiling:
+            if verbose:
+                print(f"{length}: skipped (> reported KV cache ceiling {kv_ceiling})", flush=True)
+            continue
+        tried.add(length)
+        cmd = [sys.executable, "-c", _PROBE_TRY, model, str(length), str(gpus)]
+        if overrides:
+            cmd.append(json.dumps(overrides))
+        run = subprocess.run(cmd, capture_output=True, text=True)
         combined = run.stdout + "\n" + run.stderr
         kv = [line for line in combined.splitlines() if "GPU KV cache size" in line]
-        print(
-            f"{length}: {'starts' if run.returncode == 0 else 'does not start'}"
-            + (f" ({kv[-1].split('] ')[-1]})" if kv else ""),
-            flush=True,
-        )
+        if verbose:
+            print(
+                f"{length}: {'starts' if run.returncode == 0 else 'does not start'}"
+                + (f" ({kv[-1].split('] ')[-1]})" if kv else ""),
+                flush=True,
+            )
         if run.returncode == 0:
-            print(length)
-            return length
+            meta = _parse_probe_meta(combined)
+            verified_len = int(meta.get("max_model_len") or length)
+            return {
+                "model": str(model),
+                "max_model_len": verified_len,
+                "native_max_position": native_max,
+                "is_native_max": bool(native_max is not None and verified_len >= native_max),
+                "kv_cache_tokens": _parse_kv_cache_tokens(combined),
+                "gpus": int(meta.get("gpus") or gpus or 1),
+                "gpu_name": meta.get("gpu_name"),
+                "gpu_memory_gib": meta.get("gpu_memory_gib"),
+                "images": int(meta.get("images", images)),
+                "engine_args": meta.get("engine_args") or dict(overrides),
+            }
         reported = _parse_kv_ceiling(combined)
         if reported is not None:
             kv_ceiling = reported if kv_ceiling is None else min(kv_ceiling, reported)
+            if auto_mode:
+                derived = _derived_ceiling_candidate(kv_ceiling, native_max=native_max)
+                if derived is not None and derived < length and derived not in tried and derived not in candidates:
+                    remaining = sorted([*candidates[idx:], derived], reverse=True)
+                    candidates = [*candidates[:idx], *remaining]
     raise SystemExit("no length started")
 
 
+def probe_context(
+    model: str,
+    lengths: list[int] | None = None,
+    *,
+    gpus: int = 0,
+    kv_cache_dtype: str | None = None,
+    gpu_memory_utilization: float | None = None,
+    max_num_seqs: int | None = None,
+    images: int = 0,
+) -> int:
+    """Find the largest verified context length a model's vLLM engine starts and generates with."""
+    details = probe_context_details(
+        model,
+        lengths,
+        gpus=gpus,
+        kv_cache_dtype=kv_cache_dtype,
+        gpu_memory_utilization=gpu_memory_utilization,
+        max_num_seqs=max_num_seqs,
+        images=images,
+    )
+    print(details["max_model_len"])
+    return int(details["max_model_len"])
+
+
 def cmd_probe_context(args: argparse.Namespace) -> None:
-    probe_context(args.model, args.lengths or None, gpus=args.gpus)
+    emit_json = bool(getattr(args, "json", False))
+    details = probe_context_details(
+        args.model,
+        args.lengths or None,
+        gpus=args.gpus,
+        kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
+        gpu_memory_utilization=getattr(args, "gpu_memory_utilization", None),
+        max_num_seqs=getattr(args, "max_num_seqs", None),
+        images=int(getattr(args, "images", 0) or 0),
+        verbose=not emit_json,
+    )
+    run_dir = getattr(args, "run", None)
+    if run_dir:
+        from .distill import run_state
+
+        run_state.record_context_probe(Path(run_dir), details, label=getattr(args, "label", None))
+    if emit_json:
+        print(json.dumps(details, indent=2))
+    else:
+        print(details["max_model_len"])

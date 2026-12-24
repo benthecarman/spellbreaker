@@ -17,11 +17,14 @@ Designed to run either locally or inside a zero-GPU Modal CPU Sandbox (`spellbre
 import hashlib
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import targets
+
+_README_MAX_MODEL_LEN_RE = re.compile(r"(?:--max-model-len\s+|max_model_len\s*=\s*)([0-9,]+)")
 
 
 def sha256_file(path: Path, chunk_bytes: int = 16 * 1024 * 1024) -> str:
@@ -49,16 +52,93 @@ def sha256_file(path: Path, chunk_bytes: int = 16 * 1024 * 1024) -> str:
                     pass
 
 
-def render_readme(template_text: str, summary: dict) -> str:
-    """Interpolate exact `MANIFEST.json` merge stats into a model card and forbid em/en-dashes."""
-    rendered = (
-        template_text
-        .replace("{MEAN_REL_DELTA}", f"{summary['mean_rel_delta'] * 100:.2f}%")
-        .replace("{MAX_REL_DELTA}", f"{summary['max_rel_delta'] * 100:.2f}%")
-        .replace("{UNCHANGED_TENSORS}", f"{summary['unchanged_tensors']:,}")
-        .replace("{EDITED_SHARDS}", str(summary["edited_shards"]))
-        .replace("{TOTAL_SHARDS}", str(summary["total_shards"]))
-    )
+def format_context_gpu(context_probe: dict | None) -> str:
+    """Human-readable GPU label from a `probe_context_details()` record (e.g. `1x RTX 5090 (32.0 GiB)`)."""
+    if not isinstance(context_probe, dict):
+        return ""
+    gpus = context_probe.get("gpus")
+    gpu_name = context_probe.get("gpu_name")
+    mem_gib = context_probe.get("gpu_memory_gib")
+    parts: list[str] = []
+    if isinstance(gpus, int) and gpus > 0 and gpu_name:
+        parts.append(f"{gpus}x {gpu_name}")
+    elif gpu_name:
+        parts.append(str(gpu_name))
+    elif isinstance(gpus, int) and gpus > 0:
+        parts.append(f"{gpus} GPU" + ("s" if gpus != 1 else ""))
+    if isinstance(mem_gib, (int, float)) and mem_gib > 0:
+        parts.append(f"({mem_gib:.1f} GiB)")
+    return " ".join(parts)
+
+
+def interpolate_readme(
+    template_text: str,
+    summary: dict,
+    *,
+    context_probe: dict | None = None,
+) -> str:
+    """Interpolate exact `MANIFEST.json` merge stats and verified `probe-context` fields."""
+    rendered = template_text
+    if "mean_rel_delta" in summary:
+        rendered = rendered.replace("{MEAN_REL_DELTA}", f"{summary['mean_rel_delta'] * 100:.2f}%")
+    if "max_rel_delta" in summary:
+        rendered = rendered.replace("{MAX_REL_DELTA}", f"{summary['max_rel_delta'] * 100:.2f}%")
+    if "unchanged_tensors" in summary:
+        rendered = rendered.replace("{UNCHANGED_TENSORS}", f"{summary['unchanged_tensors']:,}")
+    if "edited_shards" in summary:
+        rendered = rendered.replace("{EDITED_SHARDS}", str(summary["edited_shards"]))
+    if "total_shards" in summary:
+        rendered = rendered.replace("{TOTAL_SHARDS}", str(summary["total_shards"]))
+    if isinstance(context_probe, dict):
+        max_len = context_probe.get("max_model_len")
+        if isinstance(max_len, int) and max_len > 0:
+            rendered = (
+                rendered
+                .replace("{MAX_CONTEXT}", str(max_len))
+                .replace("{VERIFIED_CONTEXT}", str(max_len))
+                .replace("{MAX_CONTEXT_FORMATTED}", f"{max_len:,}")
+            )
+            native_max = context_probe.get("native_max_position")
+            native_val = int(native_max) if isinstance(native_max, int) and native_max > 0 else max_len
+            rendered = rendered.replace("{NATIVE_MAX_CONTEXT}", f"{native_val:,}")
+        gpu_label = format_context_gpu(context_probe)
+        if gpu_label:
+            rendered = rendered.replace("{CONTEXT_GPU}", gpu_label)
+    return rendered
+
+
+def check_readme_context_warnings(readme_text: str, context_probe: dict | None) -> list[str]:
+    """Warn if `readme_text` advertises a `--max-model-len` far below the verified `probe-context` length."""
+    if not isinstance(context_probe, dict):
+        return []
+    verified = context_probe.get("max_model_len")
+    if not isinstance(verified, int) or verified <= 0:
+        return []
+    found = [int(m.group(1).replace(",", "")) for m in _README_MAX_MODEL_LEN_RE.finditer(readme_text)]
+    if not found:
+        return []
+    conservative = [n for n in found if n < int(verified * 0.9)]
+    if not conservative:
+        return []
+    gpu_label = format_context_gpu(context_probe)
+    hw_note = f" on {gpu_label}" if gpu_label else ""
+    uniq = ", ".join(f"{n:,}" for n in sorted(set(conservative)))
+    return [
+        f"README.md specifies conservative max_model_len ({uniq}) below verified probe-context "
+        f"{verified:,}{hw_note}; update the Quick Start or probe the target GPU tier with "
+        f"`spellbreaker probe-context`."
+    ]
+
+
+def render_readme(
+    template_text: str,
+    summary: dict,
+    *,
+    context_probe: dict | None = None,
+) -> str:
+    """Interpolate exact `MANIFEST.json` merge stats (and optional verified context) into a
+    model card and forbid em/en-dashes."""
+    rendered = interpolate_readme(template_text, summary, context_probe=context_probe)
     if "\u2014" in rendered or "\u2013" in rendered:
         raise ValueError("README contains em-dash or en-dash characters; replace with ASCII '-'")
     return rendered
@@ -71,6 +151,7 @@ def merge_and_verify_release(
     base_model_id: str | None = None,
     readme_path: Path | None = None,
     export_lora: bool = True,
+    context_probe: dict | None = None,
 ) -> dict:
     """Merge `adapter_specs` in single-rounding `fp64`, verify `mtp.safetensors` SHA-256,
     export PEFT LoRA (for single-adapter releases), and write `verify.json`."""
@@ -109,7 +190,7 @@ def merge_and_verify_release(
         targets.export_peft_lora(a_path, dst / "lora", base_model=base_model_id or str(src), mult=mult)
 
     if readme_path is not None and readme_path.exists():
-        rendered = render_readme(readme_path.read_text(), summary)
+        rendered = render_readme(readme_path.read_text(), summary, context_probe=context_probe)
         (dst / "README.md").write_text(rendered)
 
     verify = {
