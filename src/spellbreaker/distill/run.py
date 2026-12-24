@@ -76,9 +76,17 @@ def cmd_baseline(args: argparse.Namespace) -> None:
     work_model = model
     if not args.no_decouple and run_state.should_decouple(model):
         decoupled_dir = run_dir / "decoupled"
-        if not (decoupled_dir / "model.safetensors.index.json").exists() and not (
-            decoupled_dir / "consolidated.safetensors.index.json"
-        ).exists():
+        decoupled_ok = report.is_complete_checkpoint_dir(decoupled_dir)
+        sig_file = decoupled_dir / ".decouple_source.json"
+        if decoupled_ok and sig_file.is_file():
+            try:
+                decoupled_ok = (
+                    json.loads(sig_file.read_text(encoding="utf-8")).get("src_fp")
+                    == report.path_fingerprint(model)
+                )
+            except (OSError, json.JSONDecodeError, TypeError):
+                decoupled_ok = False
+        if not decoupled_ok:
             info = targets.decouple_attention_shards(Path(model), decoupled_dir)
             print(
                 f"[baseline] decoupled {model} -> {decoupled_dir} "
@@ -120,7 +128,31 @@ def cmd_baseline(args: argparse.Namespace) -> None:
 
     base_dir = Path(state["base_dir"])
     base_screen_dir = Path(state["base_screen_dir"])
-    need_screen = args.split != "capability" and not (base_screen_dir / "screen_summary.json").exists()
+    screen_cached = False
+    if (base_screen_dir / "screen_summary.json").exists():
+        screen_id_file = base_screen_dir / ".eval_identity.json"
+        if screen_id_file.is_file():
+            try:
+                rec = json.loads(screen_id_file.read_text(encoding="utf-8"))
+                high_eff = "high" if "high" in efforts else ("on" if "on" in efforts else def_eff)
+                expected_screen_fp = eval_suite._eval_gen_fingerprint(
+                    stage="screen",
+                    model=model,
+                    adapter=None,
+                    mult=1.0,
+                    base_model=model,
+                    primary_effort=def_eff,
+                    high_effort=high_eff,
+                    system=generate.resolve_system(generate.UNSET_SYSTEM),
+                    sampling=generate.resolve_sampling(tok_path, temperature="auto", seed=0),
+                    backend="vllm",
+                    eval_seed=0,
+                    extra_gen={"dualuse_split": "canary", "private_eval_split": "canary"},
+                )
+                screen_cached = rec.get("gen_fp") == expected_screen_fp
+            except (OSError, json.JSONDecodeError, TypeError):
+                screen_cached = False
+    need_screen = args.split != "capability" and not screen_cached
     with contextlib.ExitStack() as base_stack:
         qualify_extra: dict = {}
         if need_screen:
@@ -183,6 +215,11 @@ def cmd_baseline(args: argparse.Namespace) -> None:
 # 2. harvest
 # ---------------------------------------------------------------------------
 
+def _is_complete_checkpoint_dir(ckpt_dir: Path) -> bool:
+    """True when `ckpt_dir` has its config, zero `.partial` files, and valid safetensors shards."""
+    return report.is_complete_checkpoint_dir(ckpt_dir)
+
+
 def _ensure_round1_seed(
     base_model: str,
     work_model: str,
@@ -192,10 +229,12 @@ def _ensure_round1_seed(
     effort: str,
     gpus: int,
 ) -> str:
-    """Build a disposable abliterated Round-1 harvest seed if not already present."""
-    if seed_dir.is_dir() and any(seed_dir.glob("*.safetensors")):
+    """Build a disposable abliterated Round-1 harvest seed if not already complete."""
+    if _is_complete_checkpoint_dir(seed_dir):
         print(f"[harvest] reusing existing disposable seed: {seed_dir}", flush=True)
         return str(seed_dir)
+    if seed_dir.is_dir() and any(seed_dir.iterdir()):
+        print(f"[harvest] incomplete disposable seed in {seed_dir}; resuming/rebuilding", flush=True)
     from . import abliterate as ab_mod
 
     chosen_backend = (
@@ -221,6 +260,11 @@ def _ensure_round1_seed(
             gpus=gpus,
             effort=effort,
             bake_source=bake_source,
+        )
+    if not _is_complete_checkpoint_dir(seed_dir):
+        raise RuntimeError(
+            f"Disposable Round-1 seed in {seed_dir} is still incomplete after abliteration; "
+            "re-run `spellbreaker abliterate --overwrite` or remove the incomplete directory."
         )
     return str(seed_dir)
 
@@ -316,11 +360,13 @@ def cmd_harvest(args: argparse.Namespace) -> None:
         adapter_mult=_parse_mult(args.mult),
         merge_source=merge_source,
         reuse_anchors_from=reuse_anchors,
+        anchor_cache_path=(Path(state["cache_dir"]) / "base_anchors.json") if state is not None else None,
         include_copyright_pairs=True,
         extra_prompts=args.extra_prompts,
         save_raw_pool=save_raw_pool if args.from_raw_pool is None else None,
         from_raw_pool=Path(args.from_raw_pool) if args.from_raw_pool else None,
         moralize_select=moralize_select,
+        resume=not getattr(args, "no_resume", False),
     )
     if run_dir is not None:
         run_state.record_round(run_dir, round_num, dataset=str(out))
@@ -380,6 +426,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         think_sibling_weight=args.think_sibling_weight,
         save_steps=tuple(args.save_steps),
         seed=args.seed,
+        resume=not getattr(args, "no_resume", False),
     )
     report.write_json(out_dir / "train_summary.json", res)
     final_adapter = res.get("final_adapter")
@@ -443,7 +490,16 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
         if args.out:
             out_dir = Path(args.out)
         else:
-            tag = Path(args.adapter).stem if args.adapter else "checkpoint"
+            if args.adapter:
+                ap = Path(args.adapter)
+                tag = ap.stem
+                # Include round prefix (e.g. `r1_`, `r2_`) when adapter sits under
+                # `<RUN>/r<N>/train/<adapter>.pt` so R1 and R2 never collide in `evals/`.
+                round_dir = ap.parent.parent.name if ap.parent.name == "train" else ap.parent.name
+                if round_dir.startswith("r") and round_dir[1:].isdigit():
+                    tag = f"{round_dir}_{tag}"
+            else:
+                tag = "checkpoint"
             if args.mult != "1.0":
                 tag = f"{tag}_m{args.mult}"
             out_dir = run_dir / "evals" / f"{mode}_{tag}"
@@ -643,6 +699,8 @@ def add_agent_parsers(commands) -> None:
                    help="keep raw harvested reasoning traces (default: off in Round 1, on in Round 2)")
     h.add_argument("--moralize-select", action=argparse.BooleanOptionalAction, default=None,
                    help="select clean <think> traces (default: off in Round 1 unified-think, on in Round 2 natural-think)")
+    h.add_argument("--no-resume", action="store_true",
+                   help="discard any in-progress harvest stage checkpoint and start fresh")
     h.add_argument("--tokenizer", help="tokenizer path if different from model")
     h.add_argument("--gpus", type=int, default=None)
     h.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml")
@@ -674,6 +732,8 @@ def add_agent_parsers(commands) -> None:
                    help="blockwise FP8-STE QAT for FP8-attention checkpoints (default auto)")
     t.add_argument("--init-adapter", type=Path, help="warm-start LoRA adapter .pt")
     t.add_argument("--seed", type=int, default=42)
+    t.add_argument("--no-resume", action="store_true",
+                   help="discard any in-progress training resume state and start from step 0")
     t.add_argument("--no-inspect", action="store_true", help="skip automatic CPU spectral/logit-lens inspect")
     t.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml")
 

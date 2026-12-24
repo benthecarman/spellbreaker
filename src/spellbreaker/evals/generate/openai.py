@@ -367,7 +367,18 @@ def generate_openai(model: str, texts: list[str], system: str | None = UNSET_SYS
     elif "reasoning_effort" in template_args:
         effort = template_args["reasoning_effort"]
 
-    partial_fh = open(partial, "a", encoding="utf-8") if partial is not None else None
+    partial_fh = None
+    if partial is not None:
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        needs_nl = False
+        if partial.is_file() and partial.stat().st_size > 0:
+            with open(partial, "rb") as rf:
+                rf.seek(-1, os.SEEK_END)
+                needs_nl = rf.read(1) != b"\n"
+        partial_fh = open(partial, "a", encoding="utf-8")
+        if needs_nl:
+            partial_fh.write("\n")
+            partial_fh.flush()
     t_start = time.monotonic()
     total_n = len(texts)
     progress = {"done": 0, "cached": 0, "tokens": 0, "last_log": t_start}

@@ -490,7 +490,9 @@ class Driver:
 
     def push_cached_steps(self) -> None:
         """Resuming on a new machine: the run's cached steps, as last copied back."""
-        if any((self.local / step).exists() for step in ("search", "corpus", "evals")):
+        if any((self.local / step).exists() for step in (
+            "run.json", "base", "cache", "r1", "r2", "kl_base.pt", "search", "corpus", "evals",
+        )):
             self.rsync(f"{self.local}/", f"root@{self.host}:/workspace/runs/{self.name}/", *RUN_FILTER,
                        "--exclude", "remote.log")
 
@@ -551,7 +553,7 @@ class Driver:
 
     def start(self) -> None:
         command = list(self.command)
-        if "--backend" not in command and command[0] in ("evals", "distill", "harvest"):
+        if "--backend" not in command and command[0] in ("evals", "distill"):
             command += ["--backend", "vllm"]
         if command[0] in ("evals", "distill", "drafting"):
             command += ["--runs", "/workspace/runs", "--name", self.name]

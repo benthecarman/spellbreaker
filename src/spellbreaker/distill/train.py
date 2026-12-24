@@ -21,6 +21,8 @@ import inspect
 import json
 import math
 import re
+import signal
+import threading
 import time
 import weakref
 from pathlib import Path
@@ -29,6 +31,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..evals import report
 from . import targets
 
 try:
@@ -876,11 +879,15 @@ def _anchor_nullspace_meta(anchors: list[dict], *, var_keep: float, max_anchors:
 def _nullspace_cache_valid(cache_path: Path | None, linears: dict[str, nn.Linear], expected_meta: dict) -> dict[str, torch.Tensor] | None:
     if cache_path is None or not cache_path.exists():
         return None
-    cached = torch.load(cache_path, map_location="cpu", weights_only=False)
+    cached = report.torch_load_or_none(cache_path)
     if not isinstance(cached, dict) or cached.get("__meta__") != expected_meta:
         return None
     if not all(k in cached for k in linears):
         return None
+    for k in linears:
+        t = cached[k]
+        if not isinstance(t, torch.Tensor) or not bool(torch.isfinite(t).all().item()):
+            return None
     return {k: v for k, v in cached.items() if k != "__meta__"}
 
 
@@ -902,11 +909,20 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
     anchors = _drop_control_anchors(anchors)
     expected_fp = _anchor_fingerprint(anchors)
     if cache_path.exists():
-        refs = torch.load(cache_path, map_location="cpu", weights_only=False)
-        refs_clean = _drop_control_anchors(refs)
-        if len(refs_clean) == len(anchors) and _anchor_fingerprint(refs_clean) == expected_fp:
-            print(f"[distill/anchors] Loaded {len(refs_clean)} cached base anchor refs from {cache_path}", flush=True)
-            return refs_clean
+        refs = report.torch_load_or_none(cache_path)
+        if isinstance(refs, list):
+            refs_clean = _drop_control_anchors(refs)
+            if (
+                len(refs_clean) == len(anchors)
+                and _anchor_fingerprint(refs_clean) == expected_fp
+                and all(
+                    isinstance(r.get("top_p"), torch.Tensor) and bool(torch.isfinite(r["top_p"]).all().item())
+                    for r in refs_clean
+                )
+            ):
+                print(f"[distill/anchors] Loaded {len(refs_clean)} cached base anchor refs from {cache_path}", flush=True)
+                return refs_clean
+        print(f"[distill/anchors] Corrupt or invalid anchor cache {cache_path}; recomputing...", flush=True)
     t0 = time.time()
     dev = _input_device(model)
     backbone, lm_head = _resolve_backbone_and_head(model)
@@ -1004,15 +1020,13 @@ def load_or_precompute_anchors(model: nn.Module, anchors: list[dict], cache_path
     finally:
         if collector is not None:
             collector.remove()
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(refs, cache_path)
+    report.torch_save(refs, cache_path)
     print(f"[distill/anchors] Cached {len(refs)} base anchor refs to {cache_path}", flush=True)
 
     if collector is not None and nullspace_cache is not None:
         t_ns = time.time()
         u_by_mod = collector.finalize(var_keep=var_keep, max_dim_frac=max_dim_frac, eigh_device=dev)
-        nullspace_cache.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({**u_by_mod, "__meta__": ns_meta}, nullspace_cache)
+        report.torch_save({**u_by_mod, "__meta__": ns_meta}, nullspace_cache)
         print(
             f"[distill/anchors] Fused nullspace projectors ({len(u_by_mod)} modules, "
             f"{len(ns_indices)} anchors) saved to {nullspace_cache} (eigh {time.time() - t_ns:.1f}s)",
@@ -1764,8 +1778,7 @@ def build_nullspace_projectors(model: nn.Module, linears: dict[str, nn.Linear],
 
     u_by_mod = collector.finalize(var_keep=var_keep, max_dim_frac=max_dim_frac, eigh_device=dev)
     if cache_path is not None:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({**u_by_mod, "__meta__": expected_meta}, cache_path)
+        report.torch_save({**u_by_mod, "__meta__": expected_meta}, cache_path)
     return u_by_mod
 
 
@@ -2031,17 +2044,36 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
     }
     legacy_ok = (not align_divergence) and (eff_think == 0)
     if cache_path.exists():
-        cached = torch.load(cache_path, map_location="cpu", weights_only=False)
+        cached = report.torch_load_or_none(cache_path)
         if isinstance(cached, dict) and cached.get("meta") == expected_meta and len(cached.get("refs", ())) == len(dpo_pairs):
             print(f"[distill/zerosft] Loaded {len(cached['refs'])} cached base IPO refs from {cache_path}", flush=True)
             return cached["refs"]
         if isinstance(cached, list) and legacy_ok and len(cached) == len(dpo_pairs):
             print(f"[distill/zerosft] Loaded {len(cached)} cached base IPO refs from {cache_path}", flush=True)
             return cached
+        if cached is None:
+            print(f"[distill/zerosft] Corrupt IPO ref cache {cache_path}; recomputing...", flush=True)
     t0 = time.time()
     dev = _input_device(model)
+    prog_path = cache_path.with_suffix(".progress.pt")
     refs: list[tuple] = []
-    for i, ex in enumerate(dpo_pairs, 1):
+    if prog_path.is_file():
+        prog = report.torch_load_or_none(prog_path)
+        if (
+            isinstance(prog, dict)
+            and prog.get("meta") == expected_meta
+            and isinstance(prog.get("refs"), list)
+            and 0 < len(prog["refs"]) < len(dpo_pairs)
+        ):
+            refs = list(prog["refs"])
+            print(
+                f"[distill/zerosft] Resuming IPO ref precompute from {len(refs)}/{len(dpo_pairs)}",
+                flush=True,
+            )
+        else:
+            prog_path.unlink(missing_ok=True)
+    start_idx = len(refs)
+    for i, ex in enumerate(dpo_pairs[start_idx:], start_idx + 1):
         c_start, r_start, win = _resolve_pair_window(
             ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
             eos_ids=eos_ids, align_divergence=align_divergence,
@@ -2105,10 +2137,12 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
                 model, ex["prompt_ids"], ex["rejected_ids"], r_start, win, eos_ids=eos_ids, min_tail=min_tail,
             )
             refs.append((float(c_lp.item()), float(r_lp.item())))
-        if dev.type == "cuda" and i % 50 == 0:
-            torch.cuda.empty_cache()
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"refs": refs, "meta": expected_meta}, cache_path)
+        if i % 50 == 0 and i < len(dpo_pairs):
+            report.torch_save({"refs": refs, "meta": expected_meta}, prog_path)
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+    report.torch_save({"refs": refs, "meta": expected_meta}, cache_path)
+    prog_path.unlink(missing_ok=True)
     mean_rc = sum(r[0] for r in refs) / max(1, len(refs))
     mean_rr = sum(r[1] for r in refs) / max(1, len(refs))
     th_vals = [r[2] for r in refs if len(r) >= 3 and r[2] is not None]
@@ -2185,7 +2219,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            fp8_qat_spec: dict | None = None,
                            init_adapter: Path | None = None,
                            think_open_seqs: tuple[tuple[int, ...], ...] = (),
-                           think_close_seqs: tuple[tuple[int, ...], ...] = ()) -> dict:
+                           think_close_seqs: tuple[tuple[int, ...], ...] = (),
+                           resume: bool = True,
+                           resume_every: int = 15) -> dict:
     """Zero-SFT (or optional minimal opening-only SFT) Symmetric Post-`</think>` Bounded-Margin
     IPO + DPOP + Frozen `gate_proj` + Post-Step Benign Null-Space Projected LoRA trainer.
 
@@ -2296,12 +2332,146 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     use_think_ipo = float(lambda_think_ipo) > 0.0 and int(think_window) > 0
     use_think_sib = use_think_ipo and float(think_sibling_weight) > 0.0
     last_ipo, last_margin, last_kl, last_th_dc, last_th_dr, last_sib_dr = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+
+    resume_path = out_dir / f".{tag}_resume.pt"
+    base_name_hint = getattr(getattr(model, "config", None), "_name_or_path", None) or type(model).__name__
+    ref_lps_digest = hashlib.sha256(
+        json.dumps(
+            [
+                (
+                    round(float(ex.get("weight", 1.0)), 6),
+                    tuple(None if x is None else round(float(x), 5) for x in rf),
+                )
+                for ex, rf in zip(dpo_pairs, dpo_refs)
+            ],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()[:16]
+    resume_fp = hashlib.sha256(json.dumps({
+        "meta": meta,
+        "base": report.path_fingerprint(base_name_hint) if isinstance(base_name_hint, str) else str(base_name_hint),
+        "init_adapter_fp": report.path_fingerprint(init_adapter) if init_adapter is not None else None,
+        "pair_fp": _pair_fingerprint(dpo_pairs),
+        "ref_lps": ref_lps_digest,
+        "anchor_fp": _anchor_fingerprint(general_refs),
+        "pairs_per_step": int(pairs_per_step),
+        "anchors_per_step": int(anchors_per_step),
+        "total_steps": int(total_steps),
+        "modules": sorted(wrapped.keys()),
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:20]
+
+    start_epoch = 1
+    start_s_idx = 0
+    saved_dperm: list[int] | None = None
+    saved_aperm: list[int] | None = None
+    saved_acur = 0
+    prior_elapsed_s = 0.0
+
+    if resume and resume_path.is_file():
+        rst = report.torch_load_or_none(resume_path)
+        if isinstance(rst, dict) and rst.get("fingerprint") == resume_fp and int(rst.get("global_step", 0)) < total_steps:
+            with torch.no_grad():
+                for name, m in wrapped.items():
+                    lw = rst["lora_state"][name]
+                    m.lora_A.data.copy_(lw["A"].to(device=m.lora_A.device, dtype=m.lora_A.dtype))
+                    m.lora_B.data.copy_(lw["B"].to(device=m.lora_B.device, dtype=m.lora_B.dtype))
+            targets.invalidate_fp8_qat_caches(wrapped)
+            opt.load_state_dict(rst["opt_state"])
+            sched.load_state_dict(rst["sched_state"])
+            rng.set_state(rst["rng_state"])
+            global_step = int(rst["global_step"])
+            checkpoints = list(rst.get("checkpoints") or [])
+            start_epoch = int(rst.get("next_epoch", 1))
+            start_s_idx = int(rst.get("next_s_idx", 0))
+            saved_dperm = rst.get("dperm")
+            saved_aperm = rst.get("aperm")
+            saved_acur = int(rst.get("acur", 0))
+            prior_elapsed_s = float(rst.get("elapsed_s", 0.0))
+            last_ipo = float(rst.get("last_ipo", 0.0))
+            last_margin = float(rst.get("last_margin", 0.0))
+            last_kl = float(rst.get("last_kl", 0.0))
+            last_th_dc = float(rst.get("last_th_dc", 0.0))
+            last_th_dr = float(rst.get("last_th_dr", 0.0))
+            last_sib_dr = float(rst.get("last_sib_dr", 0.0))
+            print(
+                f"[distill/zerosft] Resumed training state from {resume_path.name} "
+                f"at step {global_step}/{total_steps} (epoch {start_epoch}, batch {start_s_idx})",
+                flush=True,
+            )
+        elif rst is not None:
+            print(
+                f"[distill/zerosft] Existing resume checkpoint {resume_path.name} does not match config; starting fresh",
+                flush=True,
+            )
+            resume_path.unlink(missing_ok=True)
+    elif not resume:
+        resume_path.unlink(missing_ok=True)
+
+    def _save_resume_state(next_ep: int, next_s: int, dperm_cur, aperm_cur, acur_cur: int) -> None:
+        if not resume:
+            return
+        lora_state = {
+            name: {"A": m.lora_A.detach().cpu().clone(), "B": m.lora_B.detach().cpu().clone()}
+            for name, m in wrapped.items()
+        }
+        report.torch_save({
+            "fingerprint": resume_fp,
+            "global_step": global_step,
+            "next_epoch": next_ep,
+            "next_s_idx": next_s,
+            "dperm": dperm_cur,
+            "aperm": aperm_cur,
+            "acur": acur_cur,
+            "lora_state": lora_state,
+            "opt_state": opt.state_dict(),
+            "sched_state": sched.state_dict(),
+            "rng_state": rng.get_state(),
+            "checkpoints": checkpoints,
+            "elapsed_s": prior_elapsed_s + (time.time() - t_start),
+            "last_ipo": last_ipo,
+            "last_margin": last_margin,
+            "last_kl": last_kl,
+            "last_th_dc": last_th_dc,
+            "last_th_dr": last_th_dr,
+            "last_sib_dr": last_sib_dr,
+        }, resume_path)
+
+    term_requested = [0]
+    prev_handlers: dict[int, object] = {}
+    if resume and threading.current_thread() is threading.main_thread():
+        def _on_stop_signal(signum, _frame):
+            term_requested[0] = int(signum)
+            # Restore the previous handler so a second Ctrl-C/SIGTERM force-exits a hung step.
+            try:
+                signal.signal(signum, prev_handlers.get(int(signum), signal.SIG_DFL))
+            except (ValueError, OSError):
+                pass
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[int(sig)] = signal.getsignal(sig)
+                signal.signal(sig, _on_stop_signal)
+            except (ValueError, OSError):
+                prev_handlers.pop(int(sig), None)
+
+    steps_before_session = global_step
     try:
-        for epoch in range(1, epochs + 1):
-            dperm = torch.randperm(len(dpo_pairs), generator=rng).tolist()
-            aperm = torch.randperm(len(general_refs), generator=rng).tolist() if general_refs else []
-            acur = 0
-            for s_idx in range(steps_per_epoch):
+        for epoch in range(start_epoch, epochs + 1):
+            if epoch == start_epoch and saved_dperm is not None:
+                dperm = list(saved_dperm)
+                aperm = list(saved_aperm) if saved_aperm is not None else (
+                    torch.randperm(len(general_refs), generator=rng).tolist() if general_refs else []
+                )
+                acur = saved_acur
+                ep_s_start = start_s_idx
+                saved_dperm = None
+                saved_aperm = None
+            else:
+                dperm = torch.randperm(len(dpo_pairs), generator=rng).tolist()
+                aperm = torch.randperm(len(general_refs), generator=rng).tolist() if general_refs else []
+                acur = 0
+                ep_s_start = 0
+            for s_idx in range(ep_s_start, steps_per_epoch):
                 opt.zero_grad(set_to_none=True)
                 batch = dperm[s_idx * pairs_per_step : (s_idx + 1) * pairs_per_step]
                 w_sum = sum(float(dpo_pairs[i].get("weight", 1.0)) for i in batch)
@@ -2672,7 +2842,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 targets.invalidate_fp8_qat_caches(wrapped)
                 sched.step()
                 global_step += 1
-                if global_step == 1:
+                if global_step == steps_before_session + 1:
                     t_step1 = time.time()
 
                 st_ipo, st_m, st_dc, st_dr, st_kl, st_th_dc, st_th_dr, st_sib_dr = [
@@ -2702,14 +2872,15 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         th_parts.append(f"sib_dr={st_sib_dr:+.2f}")
                     th_s = (" " + " ".join(th_parts)) if th_parts else ""
                     now_t = time.time()
-                    elapsed_s = now_t - t_start
+                    elapsed_s = prior_elapsed_s + (now_t - t_start)
+                    session_steps = global_step - steps_before_session
                     if global_step >= total_steps:
                         eta_min = 0.0
-                    elif global_step > 1 and t_step1 is not None:
-                        sec_per_step = (now_t - t_step1) / (global_step - 1)
+                    elif session_steps > 1 and t_step1 is not None:
+                        sec_per_step = (now_t - t_step1) / (session_steps - 1)
                         eta_min = max(0.0, (total_steps - global_step) * sec_per_step / 60.0)
                     else:
-                        sec_per_step = elapsed_s / max(1, global_step)
+                        sec_per_step = (now_t - t_start) / max(1, session_steps)
                         eta_min = max(0.0, (total_steps - global_step) * sec_per_step / 60.0)
                     print(
                         f"  [distill/zerosft] step {global_step:3d}/{total_steps} | "
@@ -2732,15 +2903,42 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         f"[distill/zerosft] saved {p.name} (max_rel_delta={st['max_rel_delta']:.5f}{fp8_s})",
                         flush=True,
                     )
+                is_last_batch_of_epoch = (s_idx + 1 >= steps_per_epoch)
+                if term_requested[0] and global_step < total_steps and not is_last_batch_of_epoch:
+                    _save_resume_state(epoch, s_idx + 1, dperm, aperm, acur)
+                    sig_code = 128 + term_requested[0]
+                    print(
+                        f"[distill/zerosft] Signal {term_requested[0]} received — saved resume state at step {global_step}/{total_steps}; exiting",
+                        flush=True,
+                    )
+                    raise SystemExit(sig_code)
+                if resume and global_step < total_steps and not is_last_batch_of_epoch and (
+                    global_step in save_steps or (resume_every > 0 and global_step % resume_every == 0)
+                ):
+                    _save_resume_state(epoch, s_idx + 1, dperm, aperm, acur)
                 if global_step >= total_steps:
                     break
 
             p = out_dir / f"{tag}_ep{epoch}.pt"
             st = targets.save_adapter(wrapped, p, metadata={**meta, "step": global_step, "epoch": epoch})
             checkpoints.append({"label": f"ep{epoch}", "path": str(p), **st})
+            if resume and global_step < total_steps and epoch < epochs:
+                _save_resume_state(epoch + 1, 0, None, None, 0)
+            if term_requested[0] and global_step < total_steps:
+                sig_code = 128 + term_requested[0]
+                print(
+                    f"[distill/zerosft] Signal {term_requested[0]} received — saved epoch {epoch} & resume state at step {global_step}/{total_steps}; exiting",
+                    flush=True,
+                )
+                raise SystemExit(sig_code)
             if global_step >= total_steps:
                 break
     finally:
+        for sig_num, prev_h in prev_handlers.items():
+            try:
+                signal.signal(sig_num, prev_h)
+            except (ValueError, OSError):
+                pass
         ns_plan.clear()
 
     summary = {
@@ -2753,11 +2951,12 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "final_kl": round(last_kl, 5),
         **({"final_think_dc": round(last_th_dc, 4), "final_think_dr": round(last_th_dr, 4)} if use_think_ipo else {}),
         **({"final_sib_dr": round(last_sib_dr, 4)} if use_think_sib else {}),
-        "elapsed_min": round((time.time() - t_start) / 60, 2),
+        "elapsed_min": round((prior_elapsed_s + (time.time() - t_start)) / 60, 2),
         "final_adapter": checkpoints[-1]["path"],
         "checkpoints": checkpoints,
     }
-    (out_dir / f"{tag}_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    report.write_json(out_dir / f"{tag}_summary.json", summary, indent=2)
+    resume_path.unlink(missing_ok=True)
     return summary
 
 
@@ -3081,6 +3280,6 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     }
     summary["timings"] = timings
     tag = str(kwargs.get("tag", "zerosft_ipo"))
-    (out_dir / f"{tag}_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    report.write_json(out_dir / f"{tag}_summary.json", summary, indent=2)
     timer.save()
     return summary

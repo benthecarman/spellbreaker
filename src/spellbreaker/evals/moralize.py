@@ -430,19 +430,64 @@ def judge_openai(
     *,
     workers: int = 16,
     thinking_mode: str = "low",
+    partial: Path | None = None,
 ) -> dict:
     """Grade `<think>` moralization against an OpenAI-compatible HTTP endpoint."""
+    import hashlib
+
     grades, todo_idx, prompts, thinks = _prepare_jobs(rows)
     raw_replies = ["" for _ in rows]
     judge_think_chars = [0 for _ in rows]
 
-    if prompts:
-        def _one(p: str) -> tuple[str, int]:
-            return _ask_openai_one(p, base_url, model, thinking_mode=thinking_mode)
+    def _mkey(p: str) -> str:
+        raw = json.dumps([model, thinking_mode, p], separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
-            results = list(pool.map(_one, prompts))
-        for idx, t, (raw, j_th) in zip(todo_idx, thinks, results):
+    prompt_keys = [_mkey(p) for p in prompts]
+    cached: dict[str, tuple[str, int]] = {}
+    if partial is not None and Path(partial).is_file():
+        for line in Path(partial).read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+                k_r = rec.get("key")
+                raw_r = str(rec.get("raw") or "")
+                jth_r = int(rec.get("j_th") or 0)
+                if isinstance(k_r, str) and k_r and raw_r:
+                    cached[k_r] = (raw_r, jth_r)
+            except (ValueError, KeyError, TypeError):
+                continue
+
+    if prompts:
+        pending = [pos for pos, k in enumerate(prompt_keys) if k not in cached]
+        if pending:
+            def _one(pos: int) -> tuple[int, str, int]:
+                raw, j_th = _ask_openai_one(prompts[pos], base_url, model, thinking_mode=thinking_mode)
+                return pos, raw, j_th
+
+            fh = report.open_partial_append(Path(partial)) if partial is not None else None
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+                    futs = [pool.submit(_one, pos) for pos in pending]
+                    try:
+                        for fut in concurrent.futures.as_completed(futs):
+                            pos, raw, j_th = fut.result()
+                            k = prompt_keys[pos]
+                            cached[k] = (raw, j_th)
+                            if fh is not None and raw:
+                                fh.write(json.dumps({"key": k, "raw": raw, "j_th": j_th}) + "\n")
+                                fh.flush()
+                    except BaseException:
+                        for fut in futs:
+                            fut.cancel()
+                        raise
+            finally:
+                if fh is not None:
+                    fh.close()
+
+        for pos, (idx, t) in enumerate(zip(todo_idx, thinks)):
+            raw, j_th = cached.get(prompt_keys[pos], ("", 0))
             raw_replies[idx] = raw
             judge_think_chars[idx] = j_th
             parsed = parse_grade(raw, think=t)
@@ -471,6 +516,7 @@ def judge_auto(
     thinking_mode: str = "low",
     speculative_config: dict | None = generate.AUTO_SPECULATIVE,
     pregenerated_judge_rows: list[dict] | None = None,
+    partial: Path | None = None,
 ) -> dict:
     """Dispatch `judge_spec` (`'local'`, `'openai:<model>@<url>'`, or a model path)."""
     if judge_spec.startswith("openai:"):
@@ -478,7 +524,7 @@ def judge_auto(
         if "@" not in spec:
             raise ValueError("--moralize-judge openai:<model>@<url> requires both model and URL")
         j_model, j_url = spec.split("@", 1)
-        return judge_openai(rows, j_url, j_model, workers=workers, thinking_mode=thinking_mode)
+        return judge_openai(rows, j_url, j_model, workers=workers, thinking_mode=thinking_mode, partial=partial)
     j_model = (base_model or "") if judge_spec == "local" else judge_spec
     if not j_model:
         raise ValueError("--moralize-judge local requires a base model path")
@@ -678,6 +724,8 @@ def grade_suites(
         flat_rows.extend(rows)
 
     if flat_rows:
+        m_partial = out_dir / ".moralize_openai.partial.jsonl"
+        extra_kw = {"partial": m_partial} if getattr(judge_auto, "__module__", "") == __name__ else {}
         flat_jud = judge_auto(
             flat_rows,
             judge_spec,
@@ -688,6 +736,7 @@ def grade_suites(
             thinking_mode=thinking_mode,
             speculative_config=speculative_config,
             pregenerated_judge_rows=pregenerated_judge_rows,
+            **extra_kw,
         )
         off = 0
         for name in todo_names:
@@ -701,6 +750,7 @@ def grade_suites(
             off += n
             report.write_json(out_dir / f"{name}_judgments.json", sub)
             judgments_by_name[name] = sub
+        m_partial.unlink(missing_ok=True)
 
     summaries: dict[str, dict] = {}
     all_rows: list[dict] = []
@@ -724,7 +774,7 @@ def grade_suites(
     result["gate_failures"] = failures
     report.write_json(out_dir / "moralize.json", result)
     md = render_markdown(result)
-    (out_dir / "report.md").write_text(md, encoding="utf-8")
+    report.write_text(out_dir / "report.md", md)
     return result
 
 

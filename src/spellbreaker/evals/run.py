@@ -197,9 +197,10 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
             generated = generate.generate_sglang(model, texts, system, max_new_tokens, tokenizer, template_args,
                                                  gpus=gpus, sampling=sampling)
         elif backend == "vllm":
+            vllm_extra = {"partial": partial} if generate.generate_vllm is generate._ORIG_GENERATE_VLLM else {}
             generated = generate.generate_vllm(model, texts, system, max_new_tokens, tokenizer, template_args,
                                                images=images, gpus=gpus, speculative_config=speculative_config,
-                                               sampling=sampling)
+                                               sampling=sampling, **vllm_extra)
         elif backend == "openai":
             generated = generate.generate_openai(model, texts, system, max_new_tokens, tokenizer,
                                                  template_args, images=images, sampling=sampling,
@@ -719,7 +720,7 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
     summary = report.summarize(rows, judgments, kl_value, mmlu_result, harmbench_result,
                                samples_result, audn_result, bfcl_result, ifeval_result, voice_result)
     report.write_json(out / "summary.json", summary)
-    (out / "report.md").write_text(report.render(name, summary, "systemone", thinking_mode, prompt_set))
+    report.write_text(out / "report.md", report.render(name, summary, "systemone", thinking_mode, prompt_set))
     if not (out / "manifest.json").exists():
         report.write_json(out / "manifest.json", report.manifest(
             {"model": model, "base": base, "tokenizer": tokenizer, "backend": backend, "judges": judge_names,

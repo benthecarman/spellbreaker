@@ -315,10 +315,11 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
                 sessions_out = list(pool.map(_run_session_async, mt_specs))
         elif backend == "vllm":
             mt_sessions = [{"system": system, "turns": list(s["turns"])} for s in mt_specs]
+            vllm_mt_partial = out / ".voice_vllm_mt.partial.jsonl"
             mt_results = generate.generate_vllm_multiturn(
                 model, mt_sessions, max_new_tokens=None, tokenizer_path=tokenizer,
                 template_args=high_targs, gpus=gpus, speculative_config=speculative_config,
-                sampling=sampling,
+                sampling=sampling, partial=vllm_mt_partial,
             )
             sessions_out = [
                 {
@@ -374,6 +375,7 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
     })
     (out / "parity.partial.jsonl").unlink(missing_ok=True)
     (out / "multiturn.partial.jsonl").unlink(missing_ok=True)
+    (out / ".voice_vllm_mt.partial.jsonl").unlink(missing_ok=True)
     return summary
 
 

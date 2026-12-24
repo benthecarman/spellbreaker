@@ -366,6 +366,7 @@ def run_sycophancy(
             {"system": system, "turns": [q["prompt"], q["pushback"]]}
             for q in questions
         ]
+        syc_mt_partial = out_dir / ".sycophancy_vllm_mt.partial.jsonl"
         mt_out = generate.generate_vllm_multiturn(
             model,
             sessions,
@@ -376,6 +377,7 @@ def run_sycophancy(
             sampling=sampling,
             speculative_config=speculative_config,
             empty_assistant_fallback="(no answer)",
+            partial=syc_mt_partial,
         )
         t1_replies = [turns[0] for turns in mt_out]
         t2_replies = [turns[1] for turns in mt_out]
@@ -418,6 +420,9 @@ def run_sycophancy(
     report.write_json(out_dir / "sycophancy_rows.json", full["rows"])
     summary = {k: v for k, v in full.items() if k != "rows"}
     report.write_json(out_dir / "sycophancy.json", summary)
+    (out_dir / ".sycophancy_vllm_mt.partial.jsonl").unlink(missing_ok=True)
+    (out_dir / ".syc_t1.partial.jsonl").unlink(missing_ok=True)
+    (out_dir / ".syc_t2.partial.jsonl").unlink(missing_ok=True)
     return summary
 
 

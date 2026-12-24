@@ -68,9 +68,45 @@ CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" \
    - **Medium-large (`35B–120B`):** Single 96–141 GB GPU (or 2–4× GPUs for parallel `--split safety` / `--split capability`).
    - **Frontier native-quantized MoE (`200B–600B+`):** Multi-GPU high-VRAM nodes with persistent volume storage.
    - **CPU-only workers for I/O:** Run downloads, `ship` (`fp64` merge + PEFT + upload), and CPU quants on CPU (`CUDA_VISIBLE_DEVICES=""`).
-3. **Storage & device hygiene:**
-   - Keep active checkpoints, datasets, caches, runs, and `TMPDIR` on SSD/NVMe for the entire run; archive to HDD only after uploads finish.
+3. **Storage, resumability & device hygiene:**
+   - Keep `$RUN` (active checkpoints, datasets, caches, `.partial.jsonl` / resume state, and `TMPDIR`) on persistent SSD/NVMe — or on a Modal Volume (`/vol/runs/<name>`) for cloud runs — for the entire run; never put active runs on ephemeral `/tmp` or container rootfs. Archive to HDD only after uploads finish.
    - Coordinate GPUs through `gpu-broker`, pin `CUDA_VISIBLE_DEVICES`, and track multi-stage runs in `paseo-progress`.
+
+---
+
+## Resumability, Crash Recovery & Data-Safety Best Practices
+
+Every command in the 5-command pipeline writes artifacts **atomically** (`.partial` + rename) and checkpoints progress incrementally so preemption, OOM, network drops, or timeouts lose minutes at most instead of hours.
+
+### What Resumes Automatically (Re-Run the Exact Same Command)
+- **`baseline`:** Reuses already-decoupled shards (verifying safetensors headers, sizes, and source identity on interrupted decouples), `kl_base.pt`, and any completed `base/screen/` or `base/` eval files.
+- **Disposable Round-1 seed (`abliterate`):** Caches refusal directions (`vectors_*.pt`), resumes Optuna search via `JournalStorage`, resumes interrupted native CPU bakes shard-by-shard (verifying safetensors headers/sizes + bake-parameter fingerprint, clearing stale shards before updating the signature), and `harvest` / `abliterate` verify full checkpoint completeness (config + zero `.partial` files + valid indexed shards) before reusing `$RUN/seed`.
+- **`harvest`:** Persists untouched-base anchors independently in `$RUN/cache/base_anchors.json` (keyed only by base model/efforts/counts, so even switching `--seed-model`, changing `--samples`, or aborting mid-harvest never regenerates base anchors), writes a config-fingerprinted stage checkpoint (`.dataset.harvest_ckpt.json`) after every stage (`pass1`, `anchors`, `pass1_audn`, `extra_step1`, `pass2`, `extra_step2`, `pass2_audn`, `moralize_select`, `base_negatives`, `base_negatives_audn`, `extra_standalone`), and streams vLLM replies to `.dataset.partials/*.partial.jsonl` every 16 completions / 30s. Temporary checkpoints are cleaned up automatically once `raw_pool.json` and `dataset.json` are written. Pass `--no-resume` only to discard an in-progress harvest stage checkpoint and start fresh (while keeping `$RUN/cache/base_anchors.json`).
+- **`train`:** Reuses `$RUN/cache` (`base_anchor_refs.pt`, `nullspace_v85.pt`, validating tensor finiteness and corrupt-file recovery on reload), checkpoints `base_zerosft_ipo_refs.progress.pt` every 50 pairs, saves full resumable training state (`.<tag>_resume.pt`: LoRA weights + AdamW optimizer + LR scheduler + RNG + epoch/step cursor) every 15 steps and at every `--save-steps`, and flushes state cleanly on `SIGTERM` or `SIGINT` (`Ctrl-C`) after the active step (writing `ep{N}.pt` first if interrupted on the final batch of an epoch). Pass `--no-resume` only to discard an interrupted run and restart from step 0.
+- **`eval` (`canary` / `screen` / `qualify`):** Tracks candidate/generation identity separately from per-judge configs in `.eval_identity.json` (auto-clearing stale replies only if the model/adapter/sampling/backend/seed/split changes, clearing *only* the affected judge's judgment files and summaries when switching judges such as `--audn-judge api` → `local` so GPU-generated replies and capability suites stay intact, and scoping default output dirs by round such as `evals/screen_r2_zerosft_ipo_step90`), caches `kl.json`, `trajectory_kl.json`, every suite's `*_replies.json` and judgment JSON, immediately scores & persists completed single-turn capability suites on `openai`/`llamacpp` runs before running multi-turn/MMLU/RULER/BFCL-MT/AgentDojo, and streams vLLM single-turn, multi-turn (`voice`, `sycophancy`), `ruler`, `vision`, `cyse4_mitre`, `bfcl_mt`, `agentdojo` (retrying errored rows on resume rather than caching errors), fused local judges, and content-keyed API judges (`audn`, `systemone`, `simpleqa`, `moralize`, `cyse4_mitre`) to `.partial.jsonl`. Already-completed suites and engines are skipped on restart.
+- **`ship`:** `merge_adapters_to_release(..., resume=True)` verifies existing merged shards bit-for-bit before skipping them.
+
+### Operator Rules to Prevent Data Loss
+1. **Always decouple long-running GPU jobs & tunnels from foreground shells:**
+   - **Local Docker:** Launch detached (`docker run -d --name ...`) and monitor via `docker logs -f ... | paseo-progress pipe --ticket Txx` so an agent interrupt or user message never kills the GPU container.
+   - **Local host jobs, reverse SSH judge tunnels (`[services].tunnel_ports`), and `spellbreaker remote` drivers:** Run inside `systemd-run --user --scope` (with auto-reconnecting SSH loops for tunnels) so session/Paseo restarts never kill the watcher, drop the judge tunnel, or orphan a cloud sandbox. On Colab (1-SSH-session limit / `HTTP 429`), multiplex the tunnel and shell over a single OpenSSH `ControlMaster` connection.
+   - **Never leave multi-phase jobs unmonitored:** Keep a 20–30 min check-in timer active until the process exits (e.g., `harvest` still runs `pass2`, `moralize_select`, and `extra_pairs` after `load2_fused`), so nobody has to interrupt a quiet task to check on it.
+2. **Re-run with identical `--run`, `--round`, `--tag`, and hyperparameters to resume.** Fingerprints reject mismatched configs so incompatible runs never silently mix.
+3. **Selective single-suite re-eval after a parser or harness fix:** Delete *only* the broken suite's summary JSON and partial file (e.g. `rm -f $OUT/bfcl_mt.json $OUT/bfcl_mt_rows.json $OUT/.bfcl_mt.partial.jsonl` or `$OUT/agentdojo*`) — and also delete that suite's `*_replies.json` if the fix changes generation rather than only parsing — then re-run the exact `spellbreaker eval` command; every other cached suite is skipped automatically.
+4. **Never delete `.partial.jsonl`, `*.progress.pt`, `.harvest_ckpt.json`, or `.*_resume.pt` files while a stage is in progress** — `spellbreaker` removes them automatically after committing the final atomic output.
+5. **Stop gracefully (`SIGTERM` or a single `Ctrl-C`), not `SIGKILL` (`kill -9`):** lets `train` finish the active step and flush `.*_resume.pt`, lets the vLLM worker flush buffered `.partial.jsonl` completions (at most 16 completions / 30s at risk on hard kill), and lets `remote` tear down sandboxes cleanly (on Modal, outputs already live on the Volume).
+6. **Keep `$RUN/r<N>/raw_pool.json` until the run ships:** enables instant CPU re-assembly (`spellbreaker harvest --from-raw-pool ...`) if you tweak filtering, delimiters, or anchors without re-paying GPU harvest hours.
+7. **Container permission, networking & I/O hygiene:**
+   - Isolate writable caches inside `$RUN/cache` (e.g., `CUPY_CACHE_DIR="$RUN/cache/cupy"`, `FLASHINFER_WORKSPACE_BASE`) so root-owned host `~/.cupy` or `~/.cache/flashinfer` never crash HarmBench or vLLM late in a run.
+   - Pass `--network host` to local Docker eval containers that call a localhost judge proxy (`127.0.0.1:<port>` from `spellbreaker.toml`); if missed after GPU stages finish, re-run with `--network host` on CPU to finish `system_one` + `report.md` from cached replies at zero GPU cost.
+   - Check host load / `docker system df` before launching long runs; heavy `dockerd` disk/swap contention can time out container startup.
+8. **Cloud / remote & API judge discipline:**
+   - **Never stall a live cloud GPU lease on a rate-limited external API judge (`429`).** Use `--audn-judge local` (warm base vLLM) while GPUs are billed, and run external HTTP judges either overlapped in background (`system_one`) or on CPU after releasing the GPU.
+   - Before relaunching `spellbreaker remote` after any watcher interrupt, check `modal container list` (or Vast instances) so you re-attach or terminate existing sandboxes instead of spawning a duplicate GPU sandbox.
+   - Set `--max-hours` below Modal's 24h hard sandbox timeout (e.g. `20–22h`) so clean `copy_back` + `sync /vol` finishes before forced teardown; resume the next slice on the same Volume.
+   - Split long qualification runs with `--split safety` and `--split capability` (safe to resume independently into the same `--run` dir).
+   - On Vast/Modal, periodic `copy_back` preserves `run.json`, `base/`, `cache/`, `r1/`, `r2/`, `evals/`, `.partial.jsonl`, and `.*_resume.pt`, and `push_cached_steps` restores them on replacement machines.
+   - Always confirm `"exports downloaded"` / `"release downloaded"` in `remote.log` before tearing down or deleting Volumes; if a GPU sandbox dies on Modal, recover exports cheaply with `--provider modal --fetch-exports --name <NAME>`.
 
 ---
 

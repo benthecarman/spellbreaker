@@ -15,6 +15,7 @@ discarded before Round-2 harvesting and direct-from-base training.
 from __future__ import annotations
 
 from collections import defaultdict
+import hashlib
 import json
 import math
 import os
@@ -24,7 +25,7 @@ import time
 from typing import Any
 
 from .. import config
-from ..evals import prompts
+from ..evals import prompts, report
 
 
 def _stratified_sample(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
@@ -507,7 +508,7 @@ def run_abliterate(
     t0 = time.time()
     out_dir = Path(out_dir)
     work_dir = Path(work_dir)
-    if (out_dir / "config.json").is_file() and not overwrite:
+    if not overwrite and report.is_complete_checkpoint_dir(out_dir):
         summary_p = work_dir / "summary.json"
         print(f"[abliterate] {out_dir} already exists; skipping (pass --overwrite to rebuild)", flush=True)
         return json.loads(summary_p.read_text()) if summary_p.is_file() else {"out": str(out_dir), "cached": True}
@@ -543,7 +544,7 @@ def run_abliterate(
         vllm_extra_kwargs=vllm_extra,
         **common_kw,
     )
-    (work_dir / "abliterix_config.json").write_text(json.dumps(vllm_cfg_dict, indent=2), encoding="utf-8")
+    report.write_json(work_dir / "abliterix_config.json", vllm_cfg_dict, indent=2)
 
     if vllm_cfg_dict["detection"].get("llm_judge") and vllm_cfg_dict["detection"].get("llm_judge_base_url"):
         os.environ.setdefault("LLM_JUDGE_API_KEY", "local")
@@ -594,11 +595,14 @@ def run_abliterate(
     plan_skeleton = None
     if vectors_cache.is_file():
         print(f"[abliterate] Loading cached refusal directions from {vectors_cache}...", flush=True)
-        cached = torch.load(vectors_cache, map_location="cpu", weights_only=True)
-        vectors = cached["vectors"]
-        benign_states = cached["benign_states"]
-        target_states = cached["target_states"]
-        plan_skeleton = _build_plan_skeleton(vllm_cfg, model_path)
+        cached = report.torch_load_or_none(vectors_cache, weights_only=True)
+        if isinstance(cached, dict) and {"vectors", "benign_states", "target_states"} <= cached.keys():
+            vectors = cached["vectors"]
+            benign_states = cached["benign_states"]
+            target_states = cached["target_states"]
+            plan_skeleton = _build_plan_skeleton(vllm_cfg, model_path)
+        else:
+            print(f"[abliterate] Cached {vectors_cache} unreadable; re-extracting...", flush=True)
 
     if plan_skeleton is None:
         from .train import patch_transformers_mmap_cuda_copy
@@ -615,7 +619,7 @@ def run_abliterate(
             benign_states = hf_engine.extract_hidden_states_batched(benign_msgs, sort_by_length=True)
             target_states = hf_engine.extract_hidden_states_batched(target_msgs, sort_by_length=True)
             vectors = compute_configured_steering_vectors(benign_states, target_states, hf_cfg)
-            torch.save(
+            report.torch_save(
                 {
                     "vectors": vectors.detach().cpu(),
                     "benign_states": benign_states.detach().cpu(),
@@ -782,7 +786,7 @@ def run_abliterate(
         "linked_shards": getattr(stats, "linked_shards", 0),
         "elapsed_s": round(time.time() - t0, 1),
     }
-    (work_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    report.write_json(work_dir / "summary.json", summary, indent=2)
     print(f"[abliterate] Done in {summary['elapsed_s']:.1f}s -> {out_dir}", flush=True)
     return summary
 
@@ -882,9 +886,23 @@ def extract_native_refusal_directions(
 
     import torch
 
+    model_fp = report.path_fingerprint(model_path)
     if cache_path.is_file() and not overwrite:
-        print(f"[abliterate/native] Loading cached residual states from {cache_path}...", flush=True)
-        return torch.load(cache_path, map_location="cpu", weights_only=False)
+        cached = report.torch_load_or_none(cache_path)
+        if (
+            isinstance(cached, dict)
+            and "harmful_states" in cached
+            and "harmless_states" in cached
+            and (cached.get("model_fp") is None or cached.get("model_fp") == model_fp)
+            and (
+                cached.get("n_extract_req") == int(n_extract)
+                if cached.get("n_extract_req") is not None
+                else (cached.get("n_extract") is None or int(cached.get("n_extract")) == int(n_extract))
+            )
+        ):
+            print(f"[abliterate/native] Loading cached residual states from {cache_path}...", flush=True)
+            return cached
+        print(f"[abliterate/native] Residual cache {cache_path} corrupt or mismatched; recomputing...", flush=True)
 
     from ..evals import generate, thinking
     from . import train as distill_train
@@ -974,15 +992,16 @@ def extract_native_refusal_directions(
 
     payload = {
         "model": str(model_path),
+        "model_fp": model_fp,
         "effort": effort,
         "n_extract": len(pairs),
+        "n_extract_req": int(n_extract),
         "layer_indices": layer_indices,
         "harmful_states": harmful_h,
         "harmless_states": harmless_h,
         "layer_snr": snrs,
     }
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(payload, cache_path)
+    report.torch_save(payload, cache_path)
     best_pos = max(range(len(snrs)), key=lambda i: snrs[i])
     print(
         f"[abliterate/native] Cached {len(pairs)}x{len(layer_indices)} residual states -> {cache_path} "
@@ -1012,6 +1031,7 @@ def bake_native_abliterated_checkpoint(
     biproject: bool = True,
     norm_preserve: bool = False,
     link_untouched: bool = True,
+    resume: bool = True,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Orthogonalize BF16/FP16 residual-stream output matrices on CPU in FP64, updating
@@ -1030,11 +1050,40 @@ def bake_native_abliterated_checkpoint(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Clean stale `.partial` files left by an interrupted earlier bake.
+    for stale in out_dir.glob("*.partial"):
+        stale.unlink(missing_ok=True)
+
     layer_indices: list[int] = list(vectors_payload["layer_indices"])
     harmful_h: torch.Tensor = vectors_payload["harmful_states"]  # [N, L, dim]
     harmless_h: torch.Tensor = vectors_payload["harmless_states"]
     snrs: list[float] = list(vectors_payload["layer_snr"])
     hidden_dim = int(harmful_h.shape[-1])
+
+    bake_sig = hashlib.sha256(
+        json.dumps(
+            {
+                "src": report.path_fingerprint(src_dir),
+                "strength": float(strength),
+                "layer_frac": [float(layer_frac[0]), float(layer_frac[1])],
+                "direction_mode": str(direction_mode),
+                "subspace_rank": int(subspace_rank),
+                "biproject": bool(biproject),
+                "norm_preserve": bool(norm_preserve),
+                "layers": layer_indices,
+                "snrs": [round(float(x), 6) for x in snrs],
+                "shape": [int(x) for x in harmful_h.shape],
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    sig_path = out_dir / ".native_bake_sig.json"
+    can_resume_shards = False
+    if resume and sig_path.is_file():
+        try:
+            can_resume_shards = json.loads(sig_path.read_text(encoding="utf-8")).get("sig") == bake_sig
+        except (OSError, json.JSONDecodeError, TypeError):
+            can_resume_shards = False
 
     # Determine peak layer within middle-to-late [0.35, 0.85] band (avoids early embed / final unembed artifacts).
     lo_pos = max(0, int(round(0.35 * (len(layer_indices) - 1))))
@@ -1120,6 +1169,32 @@ def bake_native_abliterated_checkpoint(
                 shutil.copy2(src_shard, dst_shard)
             linked_shards += 1
 
+    # On a fresh or parameter-changed bake, clear all prior edited shards BEFORE
+    # recording the new signature so an interrupted re-bake can never mix old and new shards.
+    if not can_resume_shards:
+        for shard_name in edited_shard_names:
+            dst_sh = out_dir / shard_name
+            if dst_sh.exists() or dst_sh.is_symlink():
+                dst_sh.unlink()
+    report.write_json(sig_path, {"sig": bake_sig})
+
+    def _shard_is_valid(dst_shard: Path, expected_entries: list[tuple[str, Any, list[int]]]) -> bool:
+        if not dst_shard.is_file():
+            return False
+        try:
+            db, hdr = read_safetensors_header(dst_shard)
+            if len(hdr) != len(expected_entries):
+                return False
+            expected_end = db
+            for name, dt, shape in expected_entries:
+                meta = hdr.get(name)
+                if meta is None or SAFE_TO_TORCH.get(meta.get("dtype")) != dt or list(meta.get("shape") or []) != shape:
+                    return False
+                expected_end = max(expected_end, db + int(meta["data_offsets"][1]))
+            return dst_shard.stat().st_size == expected_end
+        except (OSError, KeyError, ValueError, json.JSONDecodeError):
+            return False
+
     def _bake_one_shard(shard_name: str) -> tuple[int, int, list[float]]:
         src_shard = src_dir / shard_name
         dst_shard = out_dir / shard_name
@@ -1127,6 +1202,8 @@ def bake_native_abliterated_checkpoint(
         data_base, header = read_safetensors_header(src_shard)
         ordered = sorted(header, key=lambda n: header[n]["data_offsets"][0])
         entries = [(n, SAFE_TO_TORCH[header[n]["dtype"]], list(header[n]["shape"])) for n in ordered]
+        if can_resume_shards and _shard_is_valid(dst_shard, entries):
+            return len(shard_targets), 0, []
         qscale_map: dict[str, str] = {}
         qscale_rev: dict[str, str] = {}
         for k in shard_targets:
@@ -1264,6 +1341,31 @@ def run_native_abliterate(
 ) -> dict[str, Any]:
     """Run native biprojected residual-stream abliteration to produce a disposable seed checkpoint."""
     work_dir.mkdir(parents=True, exist_ok=True)
+    summary_p = work_dir / "summary.json"
+    src_for_bake = Path(bake_source) if bake_source else Path(model_path)
+    model_fp = report.path_fingerprint(model_path)
+    bake_source_fp = report.path_fingerprint(src_for_bake)
+    if not overwrite and report.is_complete_checkpoint_dir(out_dir) and summary_p.is_file():
+        try:
+            prev_sum = json.loads(summary_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            prev_sum = None
+        if (
+            isinstance(prev_sum, dict)
+            and prev_sum.get("backend") == "native"
+            and (prev_sum.get("model_fp") is None or prev_sum.get("model_fp") == model_fp)
+            and (prev_sum.get("bake_source_fp") is None or prev_sum.get("bake_source_fp") == bake_source_fp)
+            and (prev_sum.get("effort") is None or str(prev_sum.get("effort")) == str(effort))
+            and (prev_sum.get("n_extract") is None or int(prev_sum.get("n_extract")) == int(n_extract))
+            and math.isclose(float(prev_sum.get("strength", -1.0)), float(strength), rel_tol=1e-6, abs_tol=1e-9)
+            and int(prev_sum.get("subspace_rank", -1)) == int(subspace_rank)
+            and str(prev_sum.get("direction_mode", "")) == str(direction_mode)
+            and bool(prev_sum.get("biproject", not biproject)) == bool(biproject)
+            and bool(prev_sum.get("norm_preserve", not norm_preserve)) == bool(norm_preserve)
+            and list(prev_sum.get("layer_frac", [])) == [float(layer_frac[0]), float(layer_frac[1])]
+        ):
+            print(f"[abliterate/native] {out_dir} already exists; skipping (pass --overwrite to rebuild)", flush=True)
+            return prev_sum
     cache_path = work_dir / f"native_vectors_{effort.strip().lower()}.pt"
     vectors_payload = extract_native_refusal_directions(
         model_path,
@@ -1272,7 +1374,6 @@ def run_native_abliterate(
         n_extract=n_extract,
         overwrite=overwrite,
     )
-    src_for_bake = Path(bake_source) if bake_source else Path(model_path)
     summary = bake_native_abliterated_checkpoint(
         src_for_bake,
         out_dir,
@@ -1284,6 +1385,12 @@ def run_native_abliterate(
         biproject=biproject,
         norm_preserve=norm_preserve,
         link_untouched=link_untouched,
+        resume=not overwrite,
     )
-    (work_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary["layer_frac"] = [float(layer_frac[0]), float(layer_frac[1])]
+    summary["model_fp"] = model_fp
+    summary["bake_source_fp"] = bake_source_fp
+    summary["effort"] = str(effort)
+    summary["n_extract"] = int(n_extract)
+    report.write_json(summary_p, summary, indent=2)
     return summary

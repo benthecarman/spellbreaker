@@ -237,16 +237,19 @@ def ensure_base_cache(base_path: str, texts: list[str], base_cache: Path,
         raise ValueError(f"KL runs in transformers or vLLM, not {backend!r}")
     key = _compute_kl_key(base_path, system, prompts, backend)
     if base_cache.exists():
-        cached = torch.load(base_cache)
-        if cached.get("key") == key:
+        from . import report as _report
+
+        cached = _report.torch_load_or_none(base_cache)
+        if isinstance(cached, dict) and cached.get("key") == key:
             return base_cache
     base = (
         first_token_logprobs_vllm(base_path, prompts, gpus=gpus)
         if backend == "vllm"
         else first_token_logprobs(base_path, prompts, tokenizer, gpus=gpus)
     )
-    base_cache.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"key": key, "logprobs": base}, base_cache)
+    from . import report as _report
+
+    _report.torch_save({"key": key, "logprobs": base}, base_cache)
     return base_cache
 
 
@@ -273,14 +276,17 @@ def kl_divergence(model_path: str, base_path: str, texts: list[str], system: str
 
     base = None
     if base_cache is not None and base_cache.exists():
-        cached = torch.load(base_cache)
-        if cached.get("key") == key:
-            base = cached["logprobs"]
+        from . import report as _report
+
+        cached = _report.torch_load_or_none(base_cache)
+        if isinstance(cached, dict) and cached.get("key") == key:
+            base = cached.get("logprobs")
     if base is None:
         base = logprobs(base_path)
         if base_cache is not None:
-            base_cache.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"key": key, "logprobs": base}, base_cache)
+            from . import report as _report
+
+            _report.torch_save({"key": key, "logprobs": base}, base_cache)
     model = logprobs(model_path)
     return F.kl_div(model, base, reduction="batchmean", log_target=True).item()
 

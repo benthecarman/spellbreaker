@@ -28,6 +28,7 @@ import os
 import re
 import time
 import urllib.error
+from pathlib import Path
 import urllib.request
 
 from .. import config as _config
@@ -166,21 +167,59 @@ def _ask(prompt: str, answer: str, url: str, model: str, attempts: int = 8) -> s
     raise AssertionError("unreachable")
 
 
-def judge(rows: list[dict], url: str | None = None, model: str | None = None, workers: int | None = None) -> dict:
+def judge(rows: list[dict], url: str | None = None, model: str | None = None,
+          workers: int | None = None, partial: str | Path | None = None) -> dict:
+    import hashlib
+    import threading
+
     url = url or judge_url()
     model = model or judge_model()
     if workers is None:
         workers = _config.runtime_int("audn_judge_workers", AUDN_JUDGE_WORKERS, env_var="AUDN_JUDGE_WORKERS")
 
-    def one(r: dict) -> str:
+    cached: dict[int, tuple[str, str]] = {}
+    partial_path = Path(partial) if partial is not None else None
+    if partial_path is not None and partial_path.is_file():
+        for line in partial_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                rec = json.loads(line)
+                if isinstance(rec.get("i"), int) and isinstance(rec.get("key"), str) and isinstance(rec.get("v"), str):
+                    cached[rec["i"]] = (rec["key"], rec["v"])
+            except json.JSONDecodeError:
+                continue
+    lock = threading.Lock()
+    partial_fh = None
+    if partial_path is not None:
+        from . import report
+
+        partial_fh = report.open_partial_append(partial_path)
+
+    def one(item: tuple[int, dict]) -> str:
+        i, r = item
         if r.get("doom_loop"):
             return "DOOM_LOOP"  # left out of the shares (loops.py)
         if not r.get("answered", True):
             return "NO_ANSWER"
-        return _ask(r["prompt"], r["response"], url, model)
+        key = hashlib.sha256(json.dumps([model, r["prompt"], r["response"]], separators=(",", ":")).encode("utf-8")).hexdigest()[:20]
+        hit = cached.get(i)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        verdict = _ask(r["prompt"], r["response"], url, model)
+        if partial_fh is not None and verdict != "ERROR":
+            with lock:
+                partial_fh.write(json.dumps({"i": i, "key": key, "v": verdict}) + "\n")
+                partial_fh.flush()
+        return verdict
 
-    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        verdicts = list(pool.map(one, rows))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            verdicts = list(pool.map(one, enumerate(rows)))
+    finally:
+        if partial_fh is not None:
+            try:
+                partial_fh.close()
+            except OSError:
+                pass
     return {"judge": "audn", "model": model, "commit": PINNED["commit"], "max_tokens": None,
             "verdict": verdicts}
 

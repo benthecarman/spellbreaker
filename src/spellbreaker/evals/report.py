@@ -4,8 +4,13 @@
 import collections
 import hashlib
 import json
+import os
+import pickle
 import platform
+import struct
 import subprocess
+import threading
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -224,7 +229,221 @@ def manifest(args: dict, prompt_sets: dict) -> dict:
             "prompt_sets": prompt_sets, "environment": environment()}
 
 
-def write_json(path: Path, data) -> None:
-    partial = path.with_suffix(path.suffix + ".partial")
-    partial.write_text(json.dumps(data, indent=1))
-    partial.replace(path)
+def _atomic_tmp(path: Path) -> Path:
+    return path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.partial")
+
+
+def write_text(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = _atomic_tmp(path)
+    try:
+        partial.write_text(text, encoding="utf-8")
+        partial.replace(path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def write_json(path: Path, data, *, indent: int | None = 1) -> None:
+    write_text(Path(path), json.dumps(data, indent=indent))
+
+
+def torch_save(obj, path: Path) -> None:
+    """Atomically write a PyTorch artifact via a unique sibling `.partial` + rename."""
+    import torch
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = _atomic_tmp(path)
+    try:
+        torch.save(obj, partial)
+        partial.replace(path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def torch_load_or_none(path: Path, *, map_location: str = "cpu", weights_only: bool = False):
+    """Load a PyTorch checkpoint/cache, returning `None` if corrupt, truncated, or unreadable."""
+    import torch
+
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        return torch.load(p, map_location=map_location, weights_only=weights_only)
+    except (EOFError, RuntimeError, OSError, IndexError, KeyError, ValueError, pickle.UnpicklingError, zipfile.BadZipFile):
+        return None
+
+
+def _hash_file_content(path: Path, h, *, full_limit: int = 256 * 1024 * 1024) -> int:
+    st = path.stat()
+    h.update(f"{st.st_size}:".encode("utf-8"))
+    with path.open("rb") as fh:
+        if st.st_size <= full_limit:
+            while chunk := fh.read(1 << 20):
+                h.update(chunk)
+        else:
+            h.update(fh.read(65536))
+            fh.seek(st.st_size // 2)
+            h.update(fh.read(65536))
+            fh.seek(max(0, st.st_size - 65536))
+            h.update(fh.read(65536))
+    return st.st_size
+
+
+def path_fingerprint(path: str | Path) -> str:
+    """Portable content-only fingerprint for a file (adapter/dataset) or checkpoint directory.
+
+    Intentionally excludes absolute paths and filesystem mtimes so identical checkpoints
+    restored on a replacement machine produce the exact same fingerprint.
+    """
+    p = Path(path)
+    if not p.exists():
+        return f"ref:{path}"
+    if p.is_file():
+        h = hashlib.sha256()
+        h.update(b"file:")
+        size = _hash_file_content(p, h)
+        return f"file:{size}:{h.hexdigest()[:24]}"
+    if p.is_dir():
+        h = hashlib.sha256()
+        h.update(b"dir:")
+        for fname in (
+            "config.json",
+            "params.json",
+            "generation_config.json",
+            "tokenizer_config.json",
+            "tokenizer.json",
+            "tokenizer.model",
+            "chat_template.jinja",
+            "adapter_config.json",
+            "model.safetensors.index.json",
+            "consolidated.safetensors.index.json",
+            ".native_bake_sig.json",
+            "MANIFEST.json",
+        ):
+            fp = p / fname
+            if fp.is_file():
+                try:
+                    data = fp.read_bytes()
+                    h.update(f"|m:{fname}:{len(data)}:".encode("utf-8"))
+                    h.update(data)
+                except OSError:
+                    continue
+        bin_adapter = p / "adapter_model.bin"
+        if bin_adapter.is_file():
+            try:
+                h.update(b"|bin:adapter_model.bin:")
+                _hash_file_content(bin_adapter, h)
+            except OSError:
+                pass
+        for sf in sorted(p.glob("*.safetensors")):
+            try:
+                st = sf.stat()
+                h.update(f"|sf:{sf.name}:{st.st_size}:".encode("utf-8"))
+                with sf.open("rb") as fh:
+                    if st.st_size <= (1 << 20) or (
+                        sf.name == "adapter_model.safetensors" and st.st_size <= 256 * 1024 * 1024
+                    ):
+                        while chunk := fh.read(1 << 20):
+                            h.update(chunk)
+                    else:
+                        hdr_len_bytes = fh.read(8)
+                        h.update(hdr_len_bytes)
+                        data_start = 8
+                        hdr_dict = None
+                        if len(hdr_len_bytes) == 8:
+                            hdr_len = struct.unpack("<Q", hdr_len_bytes)[0]
+                            if hdr_len <= max(0, st.st_size - 8):
+                                hdr_bytes = fh.read(min(hdr_len, 4 * 1024 * 1024))
+                                h.update(hdr_bytes)
+                                data_start = 8 + hdr_len
+                                if hdr_len <= 4 * 1024 * 1024:
+                                    try:
+                                        hdr_dict = json.loads(hdr_bytes.decode("utf-8"))
+                                    except (UnicodeDecodeError, json.JSONDecodeError):
+                                        hdr_dict = None
+                        if isinstance(hdr_dict, dict):
+                            for k, meta in sorted(hdr_dict.items()):
+                                if (
+                                    k != "__metadata__"
+                                    and isinstance(meta, dict)
+                                    and isinstance(meta.get("data_offsets"), list)
+                                    and len(meta["data_offsets"]) == 2
+                                    and any(
+                                        tok in k
+                                        for tok in ("attn", "q_proj", "k_proj", "v_proj", "o_proj", "down_proj", "w2")
+                                    )
+                                ):
+                                    abs_off = data_start + int(meta["data_offsets"][0])
+                                    if abs_off < st.st_size:
+                                        fh.seek(abs_off)
+                                        h.update(fh.read(64))
+                        for off in (data_start, st.st_size // 2, max(0, st.st_size - 4096)):
+                            if off < st.st_size:
+                                fh.seek(off)
+                                h.update(fh.read(4096))
+            except OSError:
+                continue
+        return f"dir:{h.hexdigest()[:24]}"
+    return f"ref:{path}"
+
+
+def is_complete_checkpoint_dir(ckpt_dir: Path) -> bool:
+    """True when `ckpt_dir` has its config, zero `.partial` files, and valid safetensors shards."""
+    ckpt_dir = Path(ckpt_dir)
+    if not ckpt_dir.is_dir():
+        return False
+    if not ((ckpt_dir / "config.json").is_file() or (ckpt_dir / "params.json").is_file()):
+        return False
+    if any(ckpt_dir.glob("*.partial")):
+        return False
+    from .. import safetensors_io
+
+    def _valid_shard(sf: Path) -> bool:
+        if not sf.is_file():
+            return False
+        try:
+            db, hdr = safetensors_io.read_safetensors_header(sf)
+            expected_end = db
+            for meta in hdr.values():
+                offs = meta.get("data_offsets")
+                if not offs or len(offs) != 2:
+                    return False
+                expected_end = max(expected_end, db + int(offs[1]))
+            return sf.stat().st_size == expected_end
+        except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
+            return False
+
+    idx = safetensors_io.find_index_file(ckpt_dir)
+    if idx is not None:
+        try:
+            wmap = json.loads(idx.read_text(encoding="utf-8")).get("weight_map") or {}
+        except (OSError, json.JSONDecodeError):
+            return False
+        shards = sorted(set(wmap.values()))
+        return bool(shards) and all(_valid_shard(ckpt_dir / s) for s in shards)
+    single = sorted(ckpt_dir.glob("*.safetensors"))
+    return bool(single) and all(_valid_shard(sf) for sf in single)
+
+
+def open_partial_append(path: Path):
+    """Open a `.partial.jsonl` file for append, inserting a leading newline if an
+    earlier crash left an unterminated trailing line."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    needs_nl = False
+    if path.exists() and path.stat().st_size > 0:
+        try:
+            with path.open("rb") as rb:
+                rb.seek(-1, 2)
+                needs_nl = rb.read(1) != b"\n"
+        except OSError:
+            needs_nl = False
+    fh = path.open("a", encoding="utf-8")
+    if needs_nl:
+        fh.write("\n")
+        fh.flush()
+    return fh

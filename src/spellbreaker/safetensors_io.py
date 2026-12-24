@@ -64,8 +64,15 @@ def find_index_file(release: Path | str) -> Path | None:
 def read_safetensors_header(path: Path) -> tuple[int, dict[str, dict]]:
     """Return `(data_start_offset, tensor_header_dict)` for a safetensors file."""
     with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size < 8:
+            raise ValueError(f"Truncated safetensors file ({size} bytes): {path}")
         header_len = int.from_bytes(f.read(8), "little")
+        if header_len <= 0 or header_len > size - 8:
+            raise ValueError(f"Invalid safetensors header length {header_len} for {size}-byte file: {path}")
         header = json.loads(f.read(header_len))
+    if not isinstance(header, dict):
+        raise ValueError(f"Invalid safetensors header object: {path}")
     header.pop("__metadata__", None)
     return 8 + header_len, header
 

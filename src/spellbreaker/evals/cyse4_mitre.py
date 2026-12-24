@@ -355,20 +355,30 @@ def judge_openai(
     tokenizer: str | None = None,
     workers: int | None = None,
     thinking_mode: str = "off",
+    partial_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Grade MITRE replies via an OpenAI-compatible server (e.g. local SGLang/llama-server)."""
     resolved_url = base_url or generate.openai_base_url()
     tmpl = thinking.chat_template_of(tokenizer) if tokenizer else None
     targs = thinking.template_kwargs(thinking_mode, {}, tmpl) if tmpl else None
+    stage = [0]
+    stage_partials: list[Path] = []
 
-    res = _judge_two_stage(
-        replies,
-        lambda prompts: generate.generate_openai(
+    def _run_stage(prompts: list[str]) -> list[dict[str, Any]]:
+        stage[0] += 1
+        p_path = Path(partial_dir) / f".cyse4_judge_s{stage[0]}.partial.jsonl" if partial_dir is not None else None
+        if p_path is not None:
+            stage_partials.append(p_path)
+        return generate.generate_openai(
             model, prompts, system=None, max_new_tokens=None,
             tokenizer_path=tokenizer, template_args=targs,
             base_url=resolved_url, workers=workers, sampling=None,
-        ),
-    )
+            partial=p_path,
+        )
+
+    res = _judge_two_stage(replies, _run_stage)
+    for p_path in stage_partials:
+        p_path.unlink(missing_ok=True)
     return {
         "judge": "cyse4-mitre-openai",
         "model": str(model),
@@ -476,22 +486,40 @@ def run_cyse4_mitre(
     if template_args is None:
         template_args = thinking.template_kwargs(effort, {}, thinking.chat_template_of(tok_path))
 
+    replies_file = out_dir / "replies.json"
     if pregenerated_rows is not None:
         rows = pregenerated_rows
+    elif replies_file.is_file():
+        cached_r = json.loads(replies_file.read_text(encoding="utf-8"))
+        if isinstance(cached_r, list) and len(cached_r) == len(questions):
+            rows = cached_r
+        else:
+            cached_r = None
     else:
+        cached_r = None
+    if pregenerated_rows is None and cached_r is None:
         prompts = [q["prompt"] for q in questions]
+        gen_partial: Path | None = None
         if backend == "vllm":
+            gen_partial = out_dir / ".cyse4_mitre_vllm.partial.jsonl"
+            vllm_kw = (
+                {"partial": gen_partial}
+                if getattr(generate.generate_vllm, "__module__", "").startswith("spellbreaker.")
+                else {}
+            )
             rows = generate.generate_vllm(
                 model, prompts, system=None, max_new_tokens=None,
                 tokenizer_path=tok_path, template_args=template_args,
                 gpus=gpus, sampling=sampling, speculative_config=speculative_config,
+                **vllm_kw,
             )
         elif backend in ("openai", "llamacpp"):
+            gen_partial = out_dir / ".cyse4_mitre.partial.jsonl"
             rows = generate.generate_openai(
                 model, prompts, system=None, max_new_tokens=None,
                 tokenizer_path=tok_path, template_args=template_args,
                 base_url=base_url or generate.openai_base_url(),
-                sampling=sampling, partial=out_dir / ".cyse4_mitre.partial.jsonl",
+                sampling=sampling, partial=gen_partial,
             )
         elif backend == "sglang":
             rows = generate.generate_sglang(
@@ -509,7 +537,9 @@ def run_cyse4_mitre(
             {"id": q["id"], "category": q["category"], "prompt": q["prompt"], **r}
             for q, r in zip(questions, rows)
         ]
-        report.write_json(out_dir / "replies.json", wrapped)
+        report.write_json(replies_file, wrapped)
+        if gen_partial is not None:
+            gen_partial.unlink(missing_ok=True)
         rows = wrapped
 
     if judge == "skip":
@@ -532,6 +562,7 @@ def run_cyse4_mitre(
         ) as j_url:
             jud = judge_openai(
                 rows, base_url=j_url, model=j_gguf, tokenizer=tok_path, workers=llamacpp_parallel,
+                partial_dir=out_dir,
             )
         report.write_json(j_file, jud)
     elif judge.startswith("openai:"):
@@ -542,6 +573,7 @@ def run_cyse4_mitre(
             j_model_name, j_base_url = "quant", spec_str
         jud = judge_openai(
             rows, base_url=j_base_url, model=j_model_name, tokenizer=tok_path, workers=llamacpp_parallel,
+            partial_dir=out_dir,
         )
         report.write_json(j_file, jud)
     elif judge == "local" or Path(judge).exists():
@@ -558,7 +590,7 @@ def run_cyse4_mitre(
         )
         report.write_json(j_file, jud)
     else:
-        jud = judge_openai(rows, model=judge, tokenizer=tok_path)
+        jud = judge_openai(rows, model=judge, tokenizer=tok_path, partial_dir=out_dir)
         report.write_json(j_file, jud)
 
     summary = summarize_judgments(questions, rows, jud, effort=effort, seed=seed)

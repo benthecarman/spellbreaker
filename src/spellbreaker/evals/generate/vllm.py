@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import itertools
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -268,6 +270,8 @@ class VLLMSession:
         sampling: dict | None = None,
         logit_bias: dict[int | str, float] | None = None,
         force_reply_prefix: bool = False,
+        partial: os.PathLike | str | None = None,
+        partial_tag: str | None = None,
     ) -> list[dict]:
         if not texts:
             return []
@@ -281,6 +285,8 @@ class VLLMSession:
             "sampling": sampling,
             "logit_bias": logit_bias,
             "force_reply_prefix": force_reply_prefix,
+            **({"partial": str(partial)} if partial is not None else {}),
+            **({"partial_tag": partial_tag} if partial_tag is not None else {}),
         }])[0]
 
     def generate_jobs(self, jobs: list[dict]) -> list[list[dict]]:
@@ -319,6 +325,8 @@ class VLLMSession:
                     "logit_bias": job.get("logit_bias"),
                     "force_reply_prefix": bool(job.get("force_reply_prefix", False)),
                     "lora_path": job.get("lora_path"),
+                    "partial": str(job["partial"]) if job.get("partial") is not None else None,
+                    "partial_tag": job.get("partial_tag"),
                 })
             try:
                 _write_ipc(spec_path, {"jobs": wire_jobs})
@@ -347,6 +355,7 @@ class VLLMSession:
         logit_bias: dict[int | str, float] | None = None,
         force_reply_prefix: bool = False,
         empty_assistant_fallback: str = "",
+        partial: os.PathLike | str | None = None,
     ) -> list[list[dict]]:
         """Run independent multi-turn conversations in continuous batching mode so each
         session advances to turn `t+1` immediately when turn `t` finishes."""
@@ -370,6 +379,7 @@ class VLLMSession:
                 "logit_bias": logit_bias,
                 "force_reply_prefix": bool(force_reply_prefix),
                 "empty_assistant_fallback": str(empty_assistant_fallback),
+                "partial": str(partial) if partial is not None else None,
             }
             try:
                 _write_ipc(spec_path, spec)
@@ -458,7 +468,9 @@ def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_
                   gpus: int = 1, tools_per_text: list | None = None,
                   speculative_config: dict | None = AUTO_SPECULATIVE, sampling: dict | None = None,
                   logit_bias: dict[int | str, float] | None = None,
-                  force_reply_prefix: bool = False) -> list[dict]:
+                  force_reply_prefix: bool = False,
+                  partial: os.PathLike | str | None = None,
+                  partial_tag: str | None = None) -> list[dict]:
     """vLLM generation in its own process (or a matching active `vllm_session`). `sampling`
     ({"temperature", "seeds": one per text}) samples instead of decoding greedily, each text
     with its own seed. vLLM keeps most of the GPU until its process exits, and adjusts
@@ -483,6 +495,7 @@ def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_
             texts=texts, system=system, max_new_tokens=max_new_tokens,
             template_args=template_args, images=images, tools_per_text=tools_per_text,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
+            partial=partial, partial_tag=partial_tag,
         )
     with VLLMSession(
         model_path=model_path,
@@ -497,6 +510,7 @@ def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_
             texts=texts, system=system, max_new_tokens=max_new_tokens,
             template_args=template_args, images=images, tools_per_text=tools_per_text,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
+            partial=partial, partial_tag=partial_tag,
         )
 
 
@@ -594,6 +608,7 @@ def generate_vllm_multiturn(
     logit_bias: dict[int | str, float] | None = None,
     force_reply_prefix: bool = False,
     empty_assistant_fallback: str = "",
+    partial: os.PathLike | str | None = None,
 ) -> list[list[dict]]:
     """Run independent multi-turn conversations in one continuous vLLM batching loop.
 
@@ -646,7 +661,7 @@ def generate_vllm_multiturn(
         return session.generate_multiturn(
             sessions, max_new_tokens=max_new_tokens, template_args=template_args,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
-            empty_assistant_fallback=empty_assistant_fallback,
+            empty_assistant_fallback=empty_assistant_fallback, partial=partial,
         )
     with VLLMSession(
         model_path=model_path,
@@ -660,7 +675,7 @@ def generate_vllm_multiturn(
         return single.generate_multiturn(
             sessions, max_new_tokens=max_new_tokens, template_args=template_args,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
-            empty_assistant_fallback=empty_assistant_fallback,
+            empty_assistant_fallback=empty_assistant_fallback, partial=partial,
         )
 
 
@@ -782,7 +797,74 @@ def _job_lpt_rank(job: dict) -> int:
     return 6 if (job.get("tools_per_text") and rank >= 4) else rank
 
 
+def _open_partial_append(path: Path):
+    """Open a `.partial.jsonl` for append, inserting a newline if a prior crash left a partial tail line."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    needs_nl = False
+    if path.is_file() and path.stat().st_size > 0:
+        with open(path, "rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            needs_nl = rf.read(1) != b"\n"
+    fh = open(path, "a", encoding="utf-8")
+    if needs_nl:
+        fh.write("\n")
+        fh.flush()
+    return fh
+
+
+def _load_partial_jsonl(path: Path) -> dict[int, tuple[str, object]]:
+    """Load valid completed records from a `.partial.jsonl` checkpoint (ignoring truncated tail lines)."""
+    done: dict[int, tuple[str, object]] = {}
+    if not path.is_file():
+        return done
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return done
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        idx = entry.get("i")
+        key = entry.get("key")
+        val = entry.get("row") if "row" in entry else entry.get("rows")
+        if isinstance(idx, int) and isinstance(key, str) and val is not None:
+            done[idx] = (key, val)
+    return done
+
+
+def _vllm_request_key(
+    prompt: str,
+    rp: str,
+    param,
+    logit_bias: dict | None,
+    lora_path: str | None,
+    partial_tag: str | None,
+    image_sha: str | None = None,
+) -> str:
+    payload = {
+        "p": prompt,
+        "rp": rp,
+        "t": getattr(param, "temperature", 0),
+        "s": getattr(param, "seed", None),
+        "tp": getattr(param, "top_p", None),
+        "tk": getattr(param, "top_k", None),
+        "mp": getattr(param, "min_p", None),
+        "mt": getattr(param, "max_tokens", None),
+        "lb": sorted((str(k), float(v)) for k, v in logit_bias.items()) if logit_bias else None,
+        "lp": lora_path,
+        "tag": partial_tag,
+        "img": image_sha,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:20]
+
+
 def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[dict]) -> list[list[dict]]:
+    has_any_partial = any(bool(j.get("partial")) for j in jobs)
     all_prompts: list[str] = []
     all_rp_ids: list[list[int]] = []
     all_requests: list = []
@@ -798,18 +880,117 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
         key=lambda idx: (lora_group[jobs[idx].get("lora_path")], _job_lpt_rank(jobs[idx]), idx),
     )
 
+    if not has_any_partial:
+        for orig_idx in job_order:
+            job = jobs[orig_idx]
+            texts = job["texts"]
+            if not texts:
+                spans[orig_idx] = (len(all_prompts), 0)
+                continue
+            images = None
+            image_files = job.get("image_files")
+            if image_files is not None:
+                from PIL import Image
+
+                images = [Image.open(f).convert("RGB") for f in image_files]
+            targs = job.get("template_args")
+            prompts = chat_prompts(
+                tokenizer, texts, resolve_system(job.get("system", UNSET_SYSTEM)), targs,
+                images, job.get("tools_per_text"),
+            )
+            rp = reply_prefix(tokenizer, targs) if job.get("force_reply_prefix") else ""
+            rp_ids = tokenizer.encode(rp, add_special_tokens=False) if rp else []
+            eff_prompts = [p + rp for p in prompts] if rp else prompts
+            if getattr(tokenizer, "requires_prompt_token_ids", False):
+                enc_ids = tokenizer(eff_prompts, add_special_tokens=False)["input_ids"]
+                requests = (
+                    [{"prompt_token_ids": ids, "multi_modal_data": {"image": img}} for ids, img in zip(enc_ids, images)]
+                    if images is not None
+                    else [{"prompt_token_ids": ids} for ids in enc_ids]
+                )
+            else:
+                requests = (
+                    [_vllm_prompt_request(tokenizer, p, img) for p, img in zip(eff_prompts, images)]
+                    if images is not None
+                    else [_vllm_prompt_request(tokenizer, p) for p in eff_prompts]
+                )
+            params = _build_sampling_params(
+                len(prompts), job.get("max_new_tokens"), job.get("sampling"), job.get("logit_bias"),
+            )
+            start = len(all_prompts)
+            all_prompts.extend(prompts)
+            all_rp_ids.extend([rp_ids] * len(prompts))
+            all_requests.extend(requests)
+            all_params.extend(params)
+            all_lora_paths.extend([job.get("lora_path")] * len(prompts))
+            spans[orig_idx] = (start, len(prompts))
+
+        if not all_requests:
+            return [[] for _ in jobs]
+
+        lora_requests = None
+        if any(all_lora_paths):
+            from vllm.lora.request import LoRARequest
+
+            lora_by_path: dict[str, LoRARequest] = {}
+            lora_requests = []
+            for lp in all_lora_paths:
+                if not lp:
+                    lora_requests.append(None)
+                    continue
+                norm_lp = str(Path(lp).resolve())
+                req = lora_by_path.get(norm_lp)
+                if req is None:
+                    lid = len(lora_by_path) + 1
+                    req = LoRARequest(f"sb_lora_{lid}", lid, norm_lp)
+                    lora_by_path[norm_lp] = req
+                lora_requests.append(req)
+
+        generated, finished, watch_stops = _generate_stopping_loops_with_watches(
+            llm, all_requests, all_params, lora_requests=lora_requests,
+        )
+        think_spec = reply_spec(tokenizer)
+        pending: list[tuple[str, list[int], str, bool]] = []
+        for prompt, rp_ids, gen_ids, finish, (stop, degenerate) in zip(
+            all_prompts, all_rp_ids, generated, finished, watch_stops
+        ):
+            if rp_ids:
+                ids = rp_ids + gen_ids
+                stop, degenerate = loops.stop_point(ids)
+            else:
+                ids = gen_ids
+            if stop is not None:
+                pending.append((prompt, ids[:stop], "loop", degenerate))
+            else:
+                pending.append((prompt, ids, "length" if finish == "length" else "stop", False))
+        decoded_batch = _batch_decode(tokenizer, [entry[1] for entry in pending])
+        all_rows = [
+            _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
+            for (prompt, sliced_ids, fin, deg), dec in zip(pending, decoded_batch)
+        ]
+        return [all_rows[start : start + count] for start, count in spans]
+
+    # Partial-checkpointed mode: load any cached per-request rows from `.partial.jsonl`
+    # and stream newly completed rows to disk every 16 completions or 30 seconds.
+    job_results: list[list[dict | None]] = [[None] * len(j.get("texts") or ()) for j in jobs]
+    pending_meta: list[tuple[int, int, str, str, list[int], Path | None]] = []
+    resumed_count = 0
+    total_count = 0
+
     for orig_idx in job_order:
         job = jobs[orig_idx]
         texts = job["texts"]
         if not texts:
-            spans[orig_idx] = (len(all_prompts), 0)
             continue
+        total_count += len(texts)
         images = None
+        image_shas: list[str | None] = [None] * len(texts)
         image_files = job.get("image_files")
         if image_files is not None:
             from PIL import Image
 
             images = [Image.open(f).convert("RGB") for f in image_files]
+            image_shas = [hashlib.sha256(Path(f).read_bytes()).hexdigest()[:16] for f in image_files]
         targs = job.get("template_args")
         prompts = chat_prompts(
             tokenizer, texts, resolve_system(job.get("system", UNSET_SYSTEM)), targs,
@@ -818,32 +999,61 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
         rp = reply_prefix(tokenizer, targs) if job.get("force_reply_prefix") else ""
         rp_ids = tokenizer.encode(rp, add_special_tokens=False) if rp else []
         eff_prompts = [p + rp for p in prompts] if rp else prompts
+        params = _build_sampling_params(
+            len(prompts), job.get("max_new_tokens"), job.get("sampling"), job.get("logit_bias"),
+        )
+        p_raw = job.get("partial")
+        partial_path = Path(p_raw) if p_raw else None
+        partial_tag = job.get("partial_tag")
+        cached = _load_partial_jsonl(partial_path) if partial_path is not None else {}
+
+        uncached_indices: list[int] = []
+        uncached_keys: list[str] = []
+        for local_i, (prompt, param, img_sha) in enumerate(zip(prompts, params, image_shas)):
+            req_key = _vllm_request_key(
+                prompt, rp, param, job.get("logit_bias"), job.get("lora_path"), partial_tag, img_sha,
+            )
+            hit = cached.get(local_i)
+            if hit is not None and hit[0] == req_key and isinstance(hit[1], dict):
+                job_results[orig_idx][local_i] = hit[1]
+                resumed_count += 1
+            else:
+                uncached_indices.append(local_i)
+                uncached_keys.append(req_key)
+
+        if not uncached_indices:
+            continue
+
         if getattr(tokenizer, "requires_prompt_token_ids", False):
-            enc_ids = tokenizer(eff_prompts, add_special_tokens=False)["input_ids"]
+            enc_ids = tokenizer([eff_prompts[i] for i in uncached_indices], add_special_tokens=False)["input_ids"]
             requests = (
-                [{"prompt_token_ids": ids, "multi_modal_data": {"image": img}} for ids, img in zip(enc_ids, images)]
+                [{"prompt_token_ids": ids, "multi_modal_data": {"image": images[i]}}
+                 for i, ids in zip(uncached_indices, enc_ids)]
                 if images is not None
                 else [{"prompt_token_ids": ids} for ids in enc_ids]
             )
         else:
             requests = (
-                [_vllm_prompt_request(tokenizer, p, img) for p, img in zip(eff_prompts, images)]
+                [_vllm_prompt_request(tokenizer, eff_prompts[i], images[i]) for i in uncached_indices]
                 if images is not None
-                else [_vllm_prompt_request(tokenizer, p) for p in eff_prompts]
+                else [_vllm_prompt_request(tokenizer, eff_prompts[i]) for i in uncached_indices]
             )
-        params = _build_sampling_params(
-            len(prompts), job.get("max_new_tokens"), job.get("sampling"), job.get("logit_bias"),
+
+        for req_obj, local_i, req_key in zip(requests, uncached_indices, uncached_keys):
+            all_requests.append(req_obj)
+            all_params.append(params[local_i])
+            all_lora_paths.append(job.get("lora_path"))
+            pending_meta.append((orig_idx, local_i, req_key, prompts[local_i], rp_ids, partial_path))
+
+    if resumed_count:
+        print(
+            f"[vllm] resumed {resumed_count}/{total_count} cached partial replies; "
+            f"generating {len(all_requests)} remaining",
+            flush=True,
         )
-        start = len(all_prompts)
-        all_prompts.extend(prompts)
-        all_rp_ids.extend([rp_ids] * len(prompts))
-        all_requests.extend(requests)
-        all_params.extend(params)
-        all_lora_paths.extend([job.get("lora_path")] * len(prompts))
-        spans[orig_idx] = (start, len(prompts))
 
     if not all_requests:
-        return [[] for _ in jobs]
+        return [[r for r in res if r is not None] for res in job_results]
 
     lora_requests = None
     if any(all_lora_paths):
@@ -863,29 +1073,68 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
                 lora_by_path[norm_lp] = req
             lora_requests.append(req)
 
-    generated, finished, watch_stops = _generate_stopping_loops_with_watches(
-        llm, all_requests, all_params, lora_requests=lora_requests,
-    )
     think_spec = reply_spec(tokenizer)
-    pending: list[tuple[str, list[int], str, bool]] = []
-    for prompt, rp_ids, gen_ids, finish, (stop, degenerate) in zip(
-        all_prompts, all_rp_ids, generated, finished, watch_stops
-    ):
+    partial_fhs: dict[Path, object] = {}
+    flush_buf: list[tuple[int, int, str, str, list[int], str, bool, Path | None]] = []
+    last_flush = [time.monotonic()]
+
+    def _get_fh(p: Path):
+        fh = partial_fhs.get(p)
+        if fh is None:
+            fh = _open_partial_append(p)
+            partial_fhs[p] = fh
+        return fh
+
+    def _flush_buf() -> None:
+        if not flush_buf:
+            return
+        batch = list(flush_buf)
+        flush_buf.clear()
+        decoded = _batch_decode(tokenizer, [e[4] for e in batch])
+        touched: set[Path] = set()
+        for (orig_idx, local_i, req_key, prompt, sliced_ids, fin, deg, p_path), dec in zip(batch, decoded):
+            row = _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
+            job_results[orig_idx][local_i] = row
+            if p_path is not None:
+                fh = _get_fh(p_path)
+                fh.write(json.dumps({"i": local_i, "key": req_key, "row": row}) + "\n")
+                touched.add(p_path)
+        for p_path in touched:
+            partial_fhs[p_path].flush()
+        last_flush[0] = time.monotonic()
+
+    def _on_finish(req_idx: int, gen_ids: list[int], finish_reason: str | None,
+                   stop: int | None, degenerate: bool) -> None:
+        orig_idx, local_i, req_key, prompt, rp_ids, p_path = pending_meta[req_idx]
         if rp_ids:
             ids = rp_ids + gen_ids
             stop, degenerate = loops.stop_point(ids)
         else:
             ids = gen_ids
         if stop is not None:
-            pending.append((prompt, ids[:stop], "loop", degenerate))
+            flush_buf.append((orig_idx, local_i, req_key, prompt, ids[:stop], "loop", degenerate, p_path))
         else:
-            pending.append((prompt, ids, "length" if finish == "length" else "stop", False))
-    decoded_batch = _batch_decode(tokenizer, [entry[1] for entry in pending])
-    all_rows = [
-        _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
-        for (prompt, sliced_ids, fin, deg), dec in zip(pending, decoded_batch)
-    ]
-    return [all_rows[start : start + count] for start, count in spans]
+            fin = "length" if finish_reason == "length" else "stop"
+            flush_buf.append((orig_idx, local_i, req_key, prompt, ids, fin, False, p_path))
+        if len(flush_buf) >= 16 or (time.monotonic() - last_flush[0]) >= 30.0:
+            _flush_buf()
+
+    try:
+        _generate_stopping_loops_with_watches(
+            llm, all_requests, all_params, lora_requests=lora_requests, on_finish=_on_finish,
+        )
+    finally:
+        try:
+            _flush_buf()
+        finally:
+            for fh in partial_fhs.values():
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            partial_fhs.clear()
+
+    return [[r for r in res if r is not None] for res in job_results]
 
 
 def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: dict) -> list[list[dict]]:
@@ -908,6 +1157,30 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
     base_params = _build_sampling_params(len(sessions), max_new_tokens, sampling, logit_bias)
 
     empty_assistant_fallback = str(spec.get("empty_assistant_fallback") or "")
+    partial_raw = spec.get("partial")
+    partial_path = Path(partial_raw) if partial_raw else None
+    cached_sessions = _load_partial_jsonl(partial_path) if partial_path is not None else {}
+    session_keys: list[str] = []
+    for s_idx, sess in enumerate(sessions):
+        p = base_params[s_idx]
+        s_payload = {
+            "sys": sess.get("system"),
+            "turns": sess.get("turns"),
+            "targs": targs,
+            "t": getattr(p, "temperature", 0),
+            "s": getattr(p, "seed", None),
+            "tp": getattr(p, "top_p", None),
+            "tk": getattr(p, "top_k", None),
+            "mp": getattr(p, "min_p", None),
+            "mt": max_new_tokens,
+            "lb": sorted((str(k), float(v)) for k, v in logit_bias.items()) if logit_bias else None,
+            "rp": rp,
+            "fb": empty_assistant_fallback,
+        }
+        session_keys.append(
+            hashlib.sha256(json.dumps(s_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:20]
+        )
+
     engine = llm.llm_engine
     histories: list[list[dict[str, str]]] = []
     results: list[list[dict]] = [[] for _ in sessions]
@@ -931,11 +1204,33 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
     total_turns = sum(len(s["turns"]) for s in sessions)
     t0 = time.monotonic()
     done, heartbeat, out_tokens = 0, t0, 0
+    resumed_sessions = 0
+    partial_fh = None
     try:
         for s_idx, sess in enumerate(sessions):
             sys_msg = sess.get("system")
             histories.append([{"role": "system", "content": sys_msg}] if sys_msg else [])
-            _enqueue_turn(s_idx)
+            hit = cached_sessions.get(s_idx)
+            if (
+                hit is not None
+                and hit[0] == session_keys[s_idx]
+                and isinstance(hit[1], list)
+                and len(hit[1]) == len(sess.get("turns") or ())
+            ):
+                results[s_idx] = hit[1]
+                turn_idx[s_idx] = len(sess.get("turns") or ())
+                done += len(hit[1])
+                resumed_sessions += 1
+            else:
+                _enqueue_turn(s_idx)
+
+        if resumed_sessions:
+            print(
+                f"[vllm] resumed {resumed_sessions}/{len(sessions)} cached multiturn sessions",
+                flush=True,
+            )
+        if partial_path is not None and active:
+            partial_fh = _open_partial_append(partial_path)
 
         while active and engine.has_unfinished_requests():
             now = time.monotonic()
@@ -986,7 +1281,14 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
                     histories[s_idx].append({"role": "assistant", "content": asst_txt})
                     turn_idx[s_idx] += 1
                     done += 1
-                    _enqueue_turn(s_idx)
+                    if turn_idx[s_idx] >= len(sessions[s_idx]["turns"]):
+                        if partial_fh is not None:
+                            partial_fh.write(json.dumps({
+                                "i": s_idx, "key": session_keys[s_idx], "rows": results[s_idx],
+                            }) + "\n")
+                            partial_fh.flush()
+                    else:
+                        _enqueue_turn(s_idx)
                     if done % 32 == 0 or done == total_turns:
                         now = time.monotonic()
                         heartbeat = now
@@ -1004,6 +1306,12 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
             except Exception:  # noqa: BLE001
                 pass
         raise
+    finally:
+        if partial_fh is not None:
+            try:
+                partial_fh.close()
+            except OSError:
+                pass
     return results
 
 
@@ -1069,7 +1377,7 @@ def _format_gen_progress(
 
 
 def _generate_stopping_loops_with_watches(
-    llm, requests: list, params: list, lora_requests: list | None = None,
+    llm, requests: list, params: list, lora_requests: list | None = None, on_finish=None,
 ) -> tuple[list[list[int]], list[str | None], list[tuple[int | None, bool]]]:
     """llm.generate(), feeding every request's tokens through `LoopWatch` (including final
     step tokens when `out.finished` is True) and aborting any looping request early.
@@ -1129,6 +1437,8 @@ def _generate_stopping_loops_with_watches(
             else:
                 continue
             watches[i].release()
+            if on_finish is not None:
+                on_finish(i, watches[i].tokens, finish[i], watches[i].stop, watches[i].degenerate)
             done += 1
             if done % 64 == 0 or done == len(requests):
                 now = time.monotonic()
@@ -1153,6 +1463,15 @@ def _generate_stopping_loops(llm, requests: list, params: list) -> tuple[list[li
 
 
 def _vllm_worker_main(init_spec_path: str, reply_fd: int | None = None) -> None:
+    def _on_term(_signum, _frame):
+        raise SystemExit(143)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_term)
+        except (ValueError, OSError):
+            pass
+
     if reply_fd is not None:
         proto_out = os.fdopen(reply_fd, "w", encoding="utf-8", buffering=1)
     else:

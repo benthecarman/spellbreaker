@@ -291,6 +291,7 @@ def run_vision(
     questions = preloaded_questions if preloaded_questions is not None else load_questions(
         limit=limit, seed=seed, dataset_path=dataset_path,
     )
+    partial_p: Path | None = None
     if pregenerated_rows is not None:
         replies = pregenerated_rows
     else:
@@ -311,8 +312,12 @@ def run_vision(
                 sampling=sampling,
                 partial=partial_p,
             )
-            partial_p.unlink(missing_ok=True)
         else:
+            vllm_kw = (
+                {"partial": partial_p}
+                if getattr(generate.generate_vllm, "__module__", "").startswith("spellbreaker.")
+                else {}
+            )
             replies = generate.generate_vllm(
                 model,
                 texts,
@@ -324,12 +329,15 @@ def run_vision(
                 images=images,
                 sampling=sampling,
                 speculative_config=speculative_config,
+                **vllm_kw,
             )
 
     full = grade_rows(questions, replies, effort=effort, seed=seed)
     report.write_json(out_dir / "vision_rows.json", full["rows"])
     summary = {k: v for k, v in full.items() if k != "rows"}
     report.write_json(out_dir / "vision.json", summary)
+    if partial_p is not None:
+        partial_p.unlink(missing_ok=True)
     return summary
 
 

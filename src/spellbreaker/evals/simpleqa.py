@@ -238,10 +238,13 @@ def judge_openai(
     model: str = "gpt-oss-120b",
     workers: int = 4,
     thinking_off: bool = False,
+    partial: Path | None = None,
 ) -> list[str]:
     """Grade SimpleQA replies via an OpenAI-compatible judge endpoint (deterministic temp=0)."""
+    import hashlib
     import json
     import time
+    from concurrent.futures import as_completed
 
     resolved_url = base_url or generate.openai_base_url()
     url = resolved_url.rstrip("/") + "/chat/completions"
@@ -250,7 +253,34 @@ def judge_openai(
     if api_key and "127.0.0.1" not in url and "localhost" not in url:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    def _row_key(idx: int) -> str:
+        q = questions[idx]
+        r = replies[idx]
+        ans = str(r.get("response") or "").strip()[:3000]
+        raw = json.dumps(
+            [model, bool(thinking_off), q["problem"], q["answer"], bool(r.get("answered", True)), ans],
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    row_keys = [_row_key(i) for i in range(len(questions))]
     grades: list[str] = ["NOT_ATTEMPTED"] * len(questions)
+    done: dict[str, str] = {}
+    if partial is not None and Path(partial).is_file():
+        for line in Path(partial).read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+                k_r = rec.get("key")
+                g_r = str(rec["grade"])
+                if isinstance(k_r, str) and k_r:
+                    done[k_r] = g_r
+            except (ValueError, KeyError, TypeError):
+                continue
+        for i, k in enumerate(row_keys):
+            if k in done:
+                grades[i] = done[k]
 
     def _grade_one(idx: int) -> tuple[int, str]:
         q = questions[idx]
@@ -294,9 +324,28 @@ def judge_openai(
                 time.sleep(wait_s)
         raise RuntimeError(f"SimpleQA judge failed on {q['id']} after 12 attempts: {last_err}")
 
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        for idx, g in pool.map(_grade_one, range(len(questions))):
-            grades[idx] = g
+    todo = [i for i in range(len(questions)) if row_keys[i] not in done]
+    if todo:
+        from . import report
+
+        fh = report.open_partial_append(Path(partial)) if partial is not None else None
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                futs = [pool.submit(_grade_one, i) for i in todo]
+                try:
+                    for fut in as_completed(futs):
+                        idx, g = fut.result()
+                        grades[idx] = g
+                        if fh is not None:
+                            fh.write(json.dumps({"key": row_keys[idx], "grade": g}) + "\n")
+                            fh.flush()
+                except BaseException:
+                    for fut in futs:
+                        fut.cancel()
+                    raise
+        finally:
+            if fh is not None:
+                fh.close()
     return grades
 
 

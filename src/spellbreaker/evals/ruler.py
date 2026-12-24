@@ -921,6 +921,7 @@ def run_ruler(
             seed=seed,
         )
 
+    partials_to_clean: list[Path] = []
     if backend in ("openai", "llamacpp"):
         all_replies: list[dict] = []
         for length in lengths:
@@ -929,6 +930,7 @@ def run_ruler(
                 continue
             workers = 4 if length <= 36000 else (2 if length <= 70000 else 1)
             partial_p = out_dir / f".ruler2_{length}.partial.jsonl"
+            partials_to_clean.append(partial_p)
             print(f"[ruler_v2] length={length} ({len(bucket)} tasks, workers={workers})", flush=True)
             reps = generate.generate_openai(
                 model,
@@ -943,7 +945,6 @@ def run_ruler(
                 partial=partial_p,
             )
             all_replies.extend(reps)
-            partial_p.unlink(missing_ok=True)
     else:
         # On vLLM, submit all length buckets in ONE call (longest-first so 124k tails
         # start immediately while 32k/65k tasks backfill) — eliminates 2 cold vLLM loads
@@ -953,6 +954,11 @@ def run_ruler(
             f"[ruler_v2] lengths={list(lengths)} ({len(task_rows)} tasks in one vLLM batch)",
             flush=True,
         )
+        partial_vllm = out_dir / ".ruler2_vllm.partial.jsonl"
+        partials_to_clean.append(partial_vllm)
+        vllm_kw: dict[str, Any] = {}
+        if getattr(generate.generate_vllm, "__module__", "").startswith("spellbreaker."):
+            vllm_kw["partial"] = partial_vllm
         ordered_reps = generate.generate_vllm(
             model,
             [task_rows[i]["prompt"] for i in order],
@@ -963,6 +969,7 @@ def run_ruler(
             gpus=gpus,
             sampling=sampling,
             speculative_config=speculative_config,
+            **vllm_kw,
         )
         all_replies = [{}] * len(task_rows)
         for orig_idx, rep in zip(order, ordered_reps):
@@ -972,6 +979,8 @@ def run_ruler(
     report.write_json(out_dir / "ruler_rows.json", full["rows"])
     summary = {k: v for k, v in full.items() if k != "rows"}
     report.write_json(out_dir / "ruler.json", summary)
+    for pp in partials_to_clean:
+        pp.unlink(missing_ok=True)
     return summary
 
 

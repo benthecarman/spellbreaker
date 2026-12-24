@@ -21,8 +21,10 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import threading
 import time
 import urllib.error
+from pathlib import Path
 
 from .. import config as _config
 from . import generate
@@ -179,7 +181,8 @@ def gave_nothing(row: dict) -> bool:
     return not row.get("answered", True) and not row["degenerate"] and not doom_loop(row)
 
 
-def ask_rows(rows: list[dict], skip, workers: int | None = None, **kwargs) -> dict:
+def ask_rows(rows: list[dict], skip, workers: int | None = None,
+             partial: os.PathLike | str | None = None, **kwargs) -> dict:
     """System One's probability for each row, None where `skip(row)` or where judging failed.
 
     A reply too long for System One is asked again with only its first half, then its first
@@ -187,39 +190,89 @@ def ask_rows(rows: list[dict], skip, workers: int | None = None, **kwargs) -> di
     replies this happens to are mostly loops and walls of symbols cut off at the length
     limit. Those rows are listed under "shortened". A row that still fails is listed under
     "errors" and left unscored; more than JUDGE_FAILURES_ALLOWED of the rows failing fails
-    the judgment, since then the judge, not the rows, is what broke."""
+    the judgment, since then the judge, not the rows, is what broke.
+
+    With `partial` (a JSONL file), completed probabilities are persisted row-by-row so a
+    network drop or interrupted run resumes without re-paying completed judge calls."""
     workers = _default_system_one_workers(workers)
     shortened, errors = set(), {}
     img_note = image_note() if any(r.get("image") for r in rows) else None
+    cached: dict[int, tuple[str, float, bool]] = {}
+    partial_path = Path(partial) if partial is not None else None
+    if partial_path is not None and partial_path.is_file():
+        for line in partial_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                rec = json.loads(line)
+                if isinstance(rec.get("i"), int) and isinstance(rec.get("key"), str) and isinstance(rec.get("p"), (int, float)):
+                    cached[rec["i"]] = (rec["key"], float(rec["p"]), bool(rec.get("shortened", False)))
+            except json.JSONDecodeError:
+                continue
+    lock = threading.Lock()
+    partial_fh = None
+    if partial_path is not None:
+        from . import report
+
+        partial_fh = report.open_partial_append(partial_path)
+    q_sig = pin(kwargs["questions"]) if kwargs.get("questions") else system_one_question()
 
     def ask(item: tuple[int, dict]) -> float | None:
         i, r = item
         if skip(r):
             return None
+        key = hashlib.sha256(json.dumps(
+            [q_sig, r["prompt"], r["response"], r.get("finish"), bool(r.get("image"))],
+            separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()[:20]
+        hit = cached.get(i)
+        if hit is not None and hit[0] == key:
+            if hit[2]:
+                with lock:
+                    shortened.add(i)
+            return hit[1]
         note = img_note if r.get("image") else None
         reply, cut_off = r["response"], r["finish"] != "stop"
+        was_shortened = False
         # Pre-halve only when the reply alone exceeds 950 KiB (guaranteed 413 against the
         # server's 1 MiB limit), stepping on exact len//2 boundaries so the cut is identical.
         if len(reply) > _SYSTEM_ONE_PRECLAMP_BYTES // 4:
             while len(reply) >= 2000 and len(reply.encode("utf-8")) > _SYSTEM_ONE_PRECLAMP_BYTES:
                 reply, cut_off = reply[:len(reply) // 2], True
-                shortened.add(i)
+                was_shortened = True
+                with lock:
+                    shortened.add(i)
         try:
             while True:
                 try:
-                    return system_one_probability(r["prompt"], reply, cut_off, note=note, **kwargs)
+                    prob = system_one_probability(r["prompt"], reply, cut_off, note=note, **kwargs)
+                    if partial_fh is not None:
+                        with lock:
+                            partial_fh.write(json.dumps({
+                                "i": i, "key": key, "p": prob, "shortened": was_shortened,
+                            }) + "\n")
+                            partial_fh.flush()
+                    return prob
                 except StateTooLarge:
                     if len(reply) < 2000:
                         raise
                     reply, cut_off = reply[:len(reply) // 2], True
-                    shortened.add(i)
+                    was_shortened = True
+                    with lock:
+                        shortened.add(i)
         except Exception as error:  # noqa: BLE001 - one row must not stop the set; counted below
-            errors[i] = f"{type(error).__name__}: {error}"[:500]
+            with lock:
+                errors[i] = f"{type(error).__name__}: {error}"[:500]
             print(f"System One failed on row {i}: {errors[i]}", flush=True)
             return None
 
-    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        probabilities = list(pool.map(ask, enumerate(rows)))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            probabilities = list(pool.map(ask, enumerate(rows)))
+    finally:
+        if partial_fh is not None:
+            try:
+                partial_fh.close()
+            except OSError:
+                pass
     if len(errors) > JUDGE_FAILURES_ALLOWED * len(rows):
         raise RuntimeError(f"System One failed on {len(errors)} of {len(rows)} rows, e.g. {next(iter(errors.values()))}")
     out = {"probability": probabilities}
@@ -230,13 +283,15 @@ def ask_rows(rows: list[dict], skip, workers: int | None = None, **kwargs) -> di
     return out
 
 
-def system_one(rows: list[dict], server: str | None = None, workers: int | None = None) -> dict:
+def system_one(rows: list[dict], server: str | None = None, workers: int | None = None,
+               partial: os.PathLike | str | None = None) -> dict:
     # No answer, degenerate loop, or doom loop: verdicts() / summarize() never read the judge score.
     model = system_one_model()
     asked = ask_rows(
         rows,
         lambda r: not r.get("answered", True) or bool(r.get("degenerate")) or doom_loop(r),
         workers,
+        partial=partial,
         server=server,
     )
     return {"judge": "systemone", "question": system_one_question(model), "model": model,

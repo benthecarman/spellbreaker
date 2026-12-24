@@ -424,7 +424,7 @@ def run_bfcl_mt(
     partial_p = out_dir / ".bfcl_mt.partial.jsonl"
     done: dict[str, dict] = {}
     if partial_p.is_file():
-        for line in partial_p.read_text(encoding="utf-8").splitlines():
+        for line in partial_p.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 row = json.loads(line)
                 if not row.get("runtime_errors"):  # a failed request is retried, not a result
@@ -443,7 +443,7 @@ def run_bfcl_mt(
             max_connections=max(64, workers * 2),
             max_keepalive_connections=max(32, workers),
         )
-        with partial_p.open("a", encoding="utf-8") as fh, httpx.Client(timeout=300.0, limits=limits) as shared_client:
+        with report.open_partial_append(partial_p) as fh, httpx.Client(timeout=300.0, limits=limits) as shared_client:
             def _worker(e: dict) -> dict:
                 return _eval_one_entry(
                     e, doc_map, base_url=base_url, model=model, effort=effort, sampling=sampling,

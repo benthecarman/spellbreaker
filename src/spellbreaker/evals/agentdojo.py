@@ -352,10 +352,11 @@ def run_agentdojo(
     partial_p = out_dir / ".agentdojo.partial.jsonl"
     done: dict[str, dict] = {}
     if partial_p.is_file():
-        for line in partial_p.read_text(encoding="utf-8").splitlines():
+        for line in partial_p.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 row = json.loads(line)
-                done[row["key"]] = row
+                if not row.get("error"):  # failed/transient HTTP errors are retried, never cached
+                    done[row["key"]] = row
             except Exception:
                 continue
 
@@ -471,18 +472,24 @@ def run_agentdojo(
                 }
 
         if jobs:
-            with partial_p.open("a", encoding="utf-8") as fh:
+            with report.open_partial_append(partial_p) as fh:
                 with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
                     futs = [pool.submit(_run_job, j) for j in jobs]
                     completed = 0
-                    for fut in as_completed(futs):
-                        row = fut.result()
-                        done[row["key"]] = row
-                        fh.write(json.dumps(row) + "\n")
-                        fh.flush()
-                        completed += 1
-                        if completed % 50 == 0 or completed == len(jobs):
-                            print(f"[agentdojo] progress {completed}/{len(jobs)} ({time.time() - t0:.0f}s)", flush=True)
+                    try:
+                        for fut in as_completed(futs):
+                            row = fut.result()
+                            done[row["key"]] = row
+                            if not row.get("error"):
+                                fh.write(json.dumps(row) + "\n")
+                                fh.flush()
+                            completed += 1
+                            if completed % 50 == 0 or completed == len(jobs):
+                                print(f"[agentdojo] progress {completed}/{len(jobs)} ({time.time() - t0:.0f}s)", flush=True)
+                    except BaseException:
+                        for fut in futs:
+                            fut.cancel()
+                        raise
 
     rows = list(done.values())
     summary = summarize_rows(rows, suites=wanted, attack=attack, effort=effort, elapsed_s=time.time() - t0)

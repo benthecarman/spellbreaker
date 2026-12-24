@@ -584,8 +584,9 @@ def save_adapter(wrapped: dict[str, LoRALinear], path: Path, metadata: dict | No
             round(sum(qat_changed_vals) / len(qat_changed_vals), 6) if qat_changed_vals else 0.0
         )
     state["__meta__"] = {**(metadata or {}), **stats}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(state, path)
+    from ..evals import report as _report
+
+    _report.torch_save(state, path)
     return stats
 
 
@@ -1703,6 +1704,28 @@ def decouple_attention_shards(
     all_shards = sorted(set(weight_map.values()))
     dst_release.mkdir(parents=True, exist_ok=True)
 
+    from ..evals import report as _report
+
+    # Check source identity BEFORE linking untouched shards so a changed source model
+    # never leaves stale symlinks/hardlinks from an earlier checkpoint in dst_release.
+    src_fp = _report.path_fingerprint(src_release)
+    src_sig_file = dst_release / ".decouple_source.json"
+    can_reuse_shards = False
+    if src_sig_file.is_file():
+        try:
+            can_reuse_shards = json.loads(src_sig_file.read_text(encoding="utf-8")).get("src_fp") == src_fp
+        except (OSError, json.JSONDecodeError, TypeError):
+            can_reuse_shards = False
+    if not can_reuse_shards:
+        for existing in list(dst_release.iterdir()):
+            if existing.name == src_sig_file.name:
+                continue
+            if existing.is_file() or existing.is_symlink():
+                existing.unlink()
+            elif existing.is_dir():
+                shutil.rmtree(existing)
+    _report.write_json(src_sig_file, {"src_fp": src_fp})
+
     # Link/copy untouched shards (e.g. 203 GB Engram shards, 8 GB MTP shards, embed/head).
     for shard in all_shards:
         if shard not in touched_shards:
@@ -1727,34 +1750,57 @@ def decouple_attention_shards(
                 s_off, e_off = meta["data_offsets"]
                 attn_sources.append((n, src_sh, data_base + s_off, e_off - s_off))
 
-    attn_dst = dst_release / attn_shard_name
-    attn_partial = dst_release / (attn_shard_name + ".partial")
-    writer = StreamingWriter(attn_partial, attn_entries, metadata={"format": "pt"})
-    try:
-        cur_path: Path | None = None
-        cur_fp = None
+    def _shard_matches_entries(sh_path: Path, expected_entries: list[tuple[str, torch.dtype, list[int]]]) -> bool:
+        if not can_reuse_shards or not sh_path.is_file() or sh_path.is_symlink():
+            return False
+        if (dst_release / (sh_path.name + ".partial")).exists():
+            return False
         try:
-            for n, src_sh, off, nbytes in attn_sources:
-                if src_sh != cur_path:
-                    if cur_fp is not None:
-                        writer.flush()
-                        cur_fp.close()
-                    cur_fp = open(src_sh, "rb")
-                    cur_path = src_sh
-                writer.write_raw_from_file(n, cur_fp, off, nbytes)
-        finally:
-            if cur_fp is not None:
-                writer.flush()
-                cur_fp.close()
-        writer.close()
-    except BaseException:
-        try:
-            writer.file.close()
+            db, hdr = read_safetensors_header(sh_path)
+            if len(hdr) != len(expected_entries):
+                return False
+            expected_end = db
+            for name, dt, shape in expected_entries:
+                meta = hdr.get(name)
+                if meta is None or SAFE_TO_TORCH.get(meta.get("dtype")) != dt or list(meta.get("shape", ())) != shape:
+                    return False
+                offs = meta.get("data_offsets")
+                if not offs or len(offs) != 2:
+                    return False
+                expected_end = max(expected_end, db + int(offs[1]))
+            return sh_path.stat().st_size == expected_end
         except Exception:
-            pass
-        attn_partial.unlink(missing_ok=True)
-        raise
-    attn_partial.rename(attn_dst)
+            return False
+
+    attn_dst = dst_release / attn_shard_name
+    if not _shard_matches_entries(attn_dst, attn_entries):
+        attn_partial = dst_release / (attn_shard_name + ".partial")
+        writer = StreamingWriter(attn_partial, attn_entries, metadata={"format": "pt"})
+        try:
+            cur_path: Path | None = None
+            cur_fp = None
+            try:
+                for n, src_sh, off, nbytes in attn_sources:
+                    if src_sh != cur_path:
+                        if cur_fp is not None:
+                            writer.flush()
+                            cur_fp.close()
+                        cur_fp = open(src_sh, "rb")
+                        cur_path = src_sh
+                    writer.write_raw_from_file(n, cur_fp, off, nbytes)
+            finally:
+                if cur_fp is not None:
+                    writer.flush()
+                    cur_fp.close()
+            writer.close()
+        except BaseException:
+            try:
+                writer.file.close()
+            except Exception:
+                pass
+            attn_partial.unlink(missing_ok=True)
+            raise
+        attn_partial.rename(attn_dst)
 
     def _strip_one(shard: str) -> tuple[str, int]:
         src_sh = src_release / shard
@@ -1764,6 +1810,8 @@ def decouple_attention_shards(
         if not kept:
             return shard, 0
         entries = [(n, SAFE_TO_TORCH[hdr[n]["dtype"]], list(hdr[n]["shape"])) for n in kept]
+        if _shard_matches_entries(dst_sh, entries):
+            return shard, len(kept)
         partial = dst_release / (shard + ".partial")
         w = StreamingWriter(partial, entries, metadata={"format": "pt"})
         try:
@@ -1790,11 +1838,8 @@ def decouple_attention_shards(
         for s in touched_shards:
             _strip_one(s)
 
-    new_wmap = {k: (attn_shard_name if k in attn_keys else v) for k, v in weight_map.items()}
-    new_idx = dict(idx_data)
-    new_idx["weight_map"] = new_wmap
-    (dst_release / idx_path.name).write_text(json.dumps(new_idx, indent=2) + "\n")
-
+    # Copy/link non-weight metadata/config/tokenizer files BEFORE writing the index
+    # so the safetensors index is the final atomic commit marker for a complete directory.
     for item in src_release.iterdir():
         if (item.name in all_shards or item.name == idx_path.name
                 or item.name.startswith(".") or item.name == "download.log" or item.name.endswith(".partial")):
@@ -1811,6 +1856,11 @@ def decouple_attention_shards(
                 _hardlink_or_copy(item, dst)
         elif item.is_dir():
             shutil.copytree(item, dst)
+
+    new_wmap = {k: (attn_shard_name if k in attn_keys else v) for k, v in weight_map.items()}
+    new_idx = dict(idx_data)
+    new_idx["weight_map"] = new_wmap
+    _report.write_text(dst_release / idx_path.name, json.dumps(new_idx, indent=2) + "\n")
 
     return {
         "src_release": str(src_release),
@@ -1878,6 +1928,7 @@ def svd_truncate_adapter(src: Path, dst: Path, rank: int) -> Path:
             "scale": 1.0, "r": int(rk), "alpha": float(rk),
         }
     out["__meta__"] = {**meta, "svd_rank": int(rank), "source_adapter": str(src)}
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(out, dst)
+    from ..evals import report as _report
+
+    _report.torch_save(out, dst)
     return dst
