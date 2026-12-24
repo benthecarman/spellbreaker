@@ -13,8 +13,8 @@ DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, 552B backbone + 196
 Design for maximum speed on multi-GPU Modal nodes (e.g. 4x B200 / 4x B300 / 8x H200) while
 remaining runnable on tighter nodes (2x B200 / 4x H100):
   - Routed experts stay frozen in native OCP MXFP4 on GPU, stacked `[E, N, K//2]` + `[E, N, K//32]`
-    and executed via `ergo_quant`'s fused Triton MXFP4 grouped-GEMM forward/backward kernels with
-    exact analytical backward through clamped SwiGLU (`swiglu_limit=10.0`).
+    and executed via `quant_kernels` / `quant_moe`'s fused Triton MXFP4 grouped-GEMM forward/backward
+    kernels with exact analytical backward through clamped SwiGLU (`swiglu_limit=10.0`).
   - Dense 32x32 block-FP8 weights (attention `wq_a/wq_b/wkv/wo_a/wo_b`, shared experts, `engram.wkv`,
     `indexer.wq_b`) total only ~6.8 GB FP8 (~13.6 GB BF16) and are dequantized once on load to BF16
     so they run native cuBLAS GEMMs and expose standard BF16 `nn.Linear` attention targets to LoRA.
@@ -27,7 +27,6 @@ remaining runnable on tighter nodes (2x B200 / 4x H100):
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -45,7 +44,12 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from transformers import AutoTokenizer
 
-from . import ergo_quant, quant_experts, targets
+from . import quant_loader, quant_moe, targets
+from .quant_kernels import (
+    dequant_block_fp8_e8m0 as dequant_block_fp8_e8m0,
+    e8m0_to_float as e8m0_to_float,
+    scale_to_uint8 as scale_to_uint8,
+)
 
 _EXPERT_KEY_RE = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.(w[123])\.(weight|scale)$")
 _BLOCK_FP8_SIZE = 32
@@ -89,47 +93,6 @@ def find_next_prime(start: int, seen_primes: set[int]) -> int:
     while not _is_prime(candidate) or candidate in seen_primes:
         candidate += 1
     return candidate
-
-
-# ---------------------------------------------------------------------------
-# Quantization helpers (E8M0, 32x32 block-FP8, MXFP4 chunk fallback)
-# ---------------------------------------------------------------------------
-
-def e8m0_to_float(scale: torch.Tensor) -> torch.Tensor:
-    """Convert `uint8` or `float8_e8m0fnu` E8M0 scale tensor to exact FP32 powers of two."""
-    if scale.dtype == torch.uint8:
-        s_i32 = scale.to(torch.int32)
-        exp_bits = torch.where(s_i32 == 0, torch.full_like(s_i32, 0x00400000), s_i32 << 23)
-        return exp_bits.view(torch.float32)
-    return scale.float()
-
-
-def scale_to_uint8(scale: torch.Tensor) -> torch.Tensor:
-    """View `float8_e8m0fnu` or `uint8` E8M0 scale tensor as raw `uint8` without copy."""
-    if scale.dtype == torch.uint8:
-        return scale
-    if scale.element_size() != 1:
-        raise ValueError(f"Expected 1-byte E8M0 scale tensor, got dtype={scale.dtype}")
-    return scale.contiguous().view(torch.uint8)
-
-
-def dequant_block_fp8_e8m0(
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    *,
-    block_size: int = _BLOCK_FP8_SIZE,
-    out_dtype: torch.dtype = torch.bfloat16,
-) -> torch.Tensor:
-    """Dequantize 2D block-FP8 (`F8_E4M3` `[N, K]` + `F8_E8M0` `[ceil(N/B), ceil(K/B)]`)."""
-    n, k = int(weight.shape[0]), int(weight.shape[1])
-    s_f = e8m0_to_float(scale)
-    s_full = s_f.repeat_interleave(block_size, dim=0)[:n].repeat_interleave(block_size, dim=1)[:, :k]
-    return (weight.float() * s_full).to(out_dtype)
-
-
-def dequant_mxfp4_slice(packed: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
-    """Dequantize a slice `[..., N, K//2]` uint8 packed E2M1 + `[..., N, K//32]` uint8 E8M0."""
-    return quant_experts.dequant_mxfp4(packed, scale, out_dtype=out_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -992,12 +955,19 @@ def _clamped_swiglu_bwd(
     return dg, du
 
 
-class _FrozenDSV41ExpertsFn(torch.autograd.Function):
+def _make_dsv41_spec(swiglu_limit: float) -> quant_moe.GatedMoESpec:
+    lim = float(swiglu_limit)
+    return quant_moe.GatedMoESpec(
+        act_fwd=lambda g, u: _clamped_swiglu_fwd(g, u, lim),
+        act_bwd=lambda dact, g, u: _clamped_swiglu_bwd(dact, g, u, lim),
+    )
+
+
+class _FrozenDSV41ExpertsFn:
     """Exact differentiable forward/backward through frozen OCP MXFP4 SwiGLU experts."""
 
     @staticmethod
-    def forward(
-        ctx,
+    def apply(
         x: torch.Tensor,
         top_idx: torch.Tensor,
         top_w: torch.Tensor,
@@ -1009,123 +979,9 @@ class _FrozenDSV41ExpertsFn(torch.autograd.Function):
         w2_s: torch.Tensor,
         swiglu_limit: float,
     ) -> torch.Tensor:
-        # x: [T, H], top_idx: [T, K], top_w: [T, K]
-        n_tok, hidden = x.shape
-        k_act = top_idx.shape[1]
-        in_dtype = x.dtype
-        flat_e = top_idx.reshape(-1)
-        flat_t = torch.arange(n_tok, device=x.device).unsqueeze(1).expand(n_tok, k_act).reshape(-1)
-        flat_w = top_w.reshape(-1).float()
-
-        order = torch.argsort(flat_e, stable=True)
-        e_sorted = flat_e[order]
-        t_sorted = flat_t[order]
-        w_sorted = flat_w[order]
-
-        uniq_e, counts = torch.unique_consecutive(e_sorted, return_counts=True)
-        ends = torch.cumsum(counts, dim=0)
-        starts = ends - counts
-        max_m = int(counts.max().item()) if counts.numel() > 0 else 0
-        x_sorted = x[t_sorted]
-
-        use_fused = (
-            ergo_quant._can_use_fused_grouped_mm(x_sorted, w1_p, w1_s, uniq_e)
-            and ergo_quant._can_use_fused_grouped_mm(x_sorted, w3_p, w3_s, uniq_e)
-            and ergo_quant._can_use_fused_grouped_mm(x_sorted, w2_p, w2_s, uniq_e)
-        )
-        if use_fused:
-            e_i64 = uniq_e.to(torch.int64)
-            s_i64 = starts.to(torch.int64)
-            en_i64 = ends.to(torch.int64)
-            g_raw = ergo_quant._fused_grouped_linear_ergo(x_sorted, w1_p, w1_s, e_i64, s_i64, en_i64, max_m)
-            u_raw = ergo_quant._fused_grouped_linear_ergo(x_sorted, w3_p, w3_s, e_i64, s_i64, en_i64, max_m)
-            act = _clamped_swiglu_fwd(g_raw, u_raw, swiglu_limit)
-            h_in = (act * w_sorted.unsqueeze(-1)).to(in_dtype)
-            out_sorted = ergo_quant._fused_grouped_linear_ergo(h_in, w2_p, w2_s, e_i64, s_i64, en_i64, max_m)
-        else:
-            inter = w1_p.shape[1]
-            g_raw = torch.empty((x_sorted.shape[0], inter), dtype=in_dtype, device=x.device)
-            u_raw = torch.empty((x_sorted.shape[0], inter), dtype=in_dtype, device=x.device)
-            out_sorted = torch.empty((x_sorted.shape[0], hidden), dtype=in_dtype, device=x.device)
-            starts_l = starts.tolist()
-            ends_l = ends.tolist()
-            for e_id, s0, s1 in zip(uniq_e.tolist(), starts_l, ends_l):
-                xe = x_sorted[s0:s1]
-                w1 = dequant_mxfp4_slice(w1_p[e_id], w1_s[e_id], in_dtype)
-                w3 = dequant_mxfp4_slice(w3_p[e_id], w3_s[e_id], in_dtype)
-                w2 = dequant_mxfp4_slice(w2_p[e_id], w2_s[e_id], in_dtype)
-                ge = F.linear(xe, w1)
-                ue = F.linear(xe, w3)
-                g_raw[s0:s1] = ge
-                u_raw[s0:s1] = ue
-                ae = _clamped_swiglu_fwd(ge, ue, swiglu_limit)
-                he = (ae * w_sorted[s0:s1].unsqueeze(-1)).to(in_dtype)
-                out_sorted[s0:s1] = F.linear(he, w2)
-
-        y = torch.zeros((n_tok, hidden), dtype=torch.float32, device=x.device)
-        y.index_add_(0, t_sorted, out_sorted.float())
-
-        ctx.swiglu_limit = swiglu_limit
-        ctx.k_act = k_act
-        ctx.n_tok = n_tok
-        ctx.max_m = max_m
-        ctx.use_fused = use_fused
-        ctx.in_dtype = in_dtype
-        if ctx.needs_input_grad[0] or ctx.needs_input_grad[2]:
-            ctx.save_for_backward(
-                order, t_sorted, w_sorted, uniq_e, starts, ends, g_raw, u_raw,
-                w1_p, w1_s, w3_p, w3_s, w2_p, w2_s,
-            )
-        return y.to(in_dtype)
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        (
-            order, t_sorted, w_sorted, uniq_e, starts, ends, g_raw, u_raw,
-            w1_p, w1_s, w3_p, w3_s, w2_p, w2_s,
-        ) = ctx.saved_tensors
-        in_dtype = ctx.in_dtype
-        dy_sorted = grad_out[t_sorted].to(in_dtype)
-        limit = ctx.swiglu_limit
-
-        if ctx.use_fused:
-            e_i64 = uniq_e.to(torch.int64)
-            s_i64 = starts.to(torch.int64)
-            en_i64 = ends.to(torch.int64)
-            dh = ergo_quant._fused_grouped_matmul_ergo(dy_sorted, w2_p, w2_s, e_i64, s_i64, en_i64, ctx.max_m).float()
-            act = _clamped_swiglu_fwd(g_raw, u_raw, limit)
-            dw_sorted = (dh * act).sum(dim=-1)
-            dact = dh * w_sorted.unsqueeze(-1)
-            dg, du = _clamped_swiglu_bwd(dact, g_raw, u_raw, limit)
-            dx1 = ergo_quant._fused_grouped_matmul_ergo(dg.to(in_dtype), w1_p, w1_s, e_i64, s_i64, en_i64, ctx.max_m)
-            dx3 = ergo_quant._fused_grouped_matmul_ergo(du.to(in_dtype), w3_p, w3_s, e_i64, s_i64, en_i64, ctx.max_m)
-            dx_sorted = dx1.float() + dx3.float()
-        else:
-            dx_sorted = torch.empty((dy_sorted.shape[0], grad_out.shape[1]), dtype=torch.float32, device=grad_out.device)
-            dw_sorted = torch.empty((dy_sorted.shape[0],), dtype=torch.float32, device=grad_out.device)
-            for e_id, s0, s1 in zip(uniq_e.tolist(), starts.tolist(), ends.tolist()):
-                dye = dy_sorted[s0:s1]
-                w2 = dequant_mxfp4_slice(w2_p[e_id], w2_s[e_id], in_dtype)
-                dh = (dye @ w2).float()
-                ge = g_raw[s0:s1]
-                ue = u_raw[s0:s1]
-                ae = _clamped_swiglu_fwd(ge, ue, limit)
-                dw_sorted[s0:s1] = (dh * ae).sum(dim=-1)
-                dact = dh * w_sorted[s0:s1].unsqueeze(-1)
-                dg, du = _clamped_swiglu_bwd(dact, ge, ue, limit)
-                w1 = dequant_mxfp4_slice(w1_p[e_id], w1_s[e_id], in_dtype)
-                w3 = dequant_mxfp4_slice(w3_p[e_id], w3_s[e_id], in_dtype)
-                dx_sorted[s0:s1] = (dg.to(in_dtype) @ w1).float() + (du.to(in_dtype) @ w3).float()
-
-        dx = torch.zeros((ctx.n_tok, grad_out.shape[1]), dtype=torch.float32, device=grad_out.device)
-        dx.index_add_(0, t_sorted, dx_sorted)
-        dtop_w = torch.empty_like(dw_sorted)
-        dtop_w.scatter_(0, order, dw_sorted)
-        return (
-            dx.to(in_dtype),
-            None,
-            dtop_w.view(ctx.n_tok, ctx.k_act),
-            None, None, None, None, None, None, None,
+        return quant_moe.run_frozen_gated_moe(
+            x, top_idx, top_w, w1_p, w1_s, w3_p, w3_s, w2_p, w2_s,
+            w1_p.shape[0], _make_dsv41_spec(swiglu_limit),
         )
 
 
@@ -1176,6 +1032,7 @@ class FrozenQuantizedDSV41MoE(nn.Module):
         self.n_experts = cfg.n_routed_experts
         self.inter_dim = cfg.moe_intermediate_size
         self.swiglu_limit = cfg.swiglu_limit
+        self._moe_spec = _make_dsv41_spec(cfg.swiglu_limit)
         self.gate = DeepseekV41Gate(cfg, dtype=dtype)
         self.shared_experts = DeepseekV41SharedExpert(cfg, dtype=dtype)
         self.register_buffer("w1_packed", None, persistent=False)
@@ -1189,12 +1046,12 @@ class FrozenQuantizedDSV41MoE(nn.Module):
         shape = x.shape
         x_flat = x.reshape(-1, self.dim)
         weights, indices = self.gate(x_flat)
-        y_routed = _FrozenDSV41ExpertsFn.apply(
+        y_routed = quant_moe.run_frozen_gated_moe(
             x_flat, indices, weights,
             self.w1_packed, self.w1_scale,
             self.w3_packed, self.w3_scale,
             self.w2_packed, self.w2_scale,
-            self.swiglu_limit,
+            self.n_experts, self._moe_spec,
         )
         y = y_routed.float() + self.shared_experts(x_flat).float()
         return y.to(x.dtype).view(shape)
@@ -1464,8 +1321,7 @@ def load_quantized_for_training(
         token_map, comp_vocab = build_compressed_token_map(tok)
         hasher = NgramHashComputer(cfg, layout, token_map, comp_vocab)
 
-    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    devices = [torch.device(f"cuda:{i}") for i in range(n_gpus)] if n_gpus > 0 else [torch.device("cpu")]
+    devices = quant_loader.resolve_devices()
     use_engram_hbm = _should_use_engram_hbm(devices)
     if hasher is not None and use_engram_hbm and devices[0].type == "cuda":
         hasher = hasher.to(devices[0])
@@ -1538,17 +1394,6 @@ def load_quantized_for_training(
         if k.startswith("layers."):
             return dev_for_layer(int(k.split(".", 2)[1]))
         return devices[0]
-
-    def _drop_page_cache(path: Path) -> None:
-        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-            try:
-                fd = os.open(str(path), os.O_RDONLY)
-                try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                finally:
-                    os.close(fd)
-            except OSError:
-                pass
 
     def _load_one_shard(item: tuple[str, list[str]]) -> None:
         shard, keys = item
@@ -1625,33 +1470,15 @@ def load_quantized_for_training(
                     _assign_param(k, t, dev)
         # Drop page cache for shards copied to GPU so 475 GiB doesn't pressure 256 GiB host RAM.
         if not (is_engram_shard and not use_engram_hbm):
-            _drop_page_cache(shard_path)
+            quant_loader.drop_page_cache(shard_path)
 
-    shard_items = sorted(by_shard.items())
-    max_workers = max(1, min(4, len(shard_items)))
-    if max_workers > 1:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            list(pool.map(_load_one_shard, shard_items))
-    else:
-        for item in shard_items:
-            _load_one_shard(item)
-
-    if devices[0].type == "cuda":
-        for d in devices:
-            torch.cuda.synchronize(d)
+    quant_loader.stream_shards(sorted(by_shard.items()), _load_one_shard, devices=devices, max_workers=4)
 
     if pending_fp8:
         raise RuntimeError(f"deepseek_v41_quant: incomplete block-FP8 pairs: {sorted(pending_fp8)[:5]}")
     if pending_engram:
         raise RuntimeError(f"deepseek_v41_quant: incomplete engram tables: {sorted(pending_engram)}")
-    meta_left = [
-        name for name, p in list(model.named_parameters()) + list(model.named_buffers())
-        if p.device.type == "meta"
-    ]
-    if meta_left:
-        raise RuntimeError(
-            f"deepseek_v41_quant: {len(meta_left)} tensor(s) still on meta after load (first 5: {meta_left[:5]})"
-        )
+    quant_loader.verify_no_meta_tensors(model, tag="deepseek_v41_quant", check_buffers=True)
 
     # Auto-enable selective activation checkpointing only when free VRAM per GPU < 64 GiB.
     if devices[0].type == "cuda":

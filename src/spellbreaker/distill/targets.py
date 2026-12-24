@@ -9,6 +9,7 @@ LM heads, and speculative drafters remain byte-for-byte untouched.
 
 import collections
 import contextlib
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 import torch
 import torch.nn as nn
@@ -28,6 +30,7 @@ from safetensors.torch import save_file
 
 from .. import models as _models
 from ..safetensors_io import SAFE_TO_TORCH, StreamingWriter, find_index_file, read_safetensors_header
+from . import quant_kernels
 
 FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -275,14 +278,74 @@ def discover_attention_linears(model: nn.Module, include_regex: str | None = Non
     return found
 
 
+@runtime_checkable
+class QATQuantizer(Protocol):
+    """Pluggable fake-quantization hook for STE QAT inside `LoRALinear`."""
+
+    changed_frac_key: str
+
+    def quantize_dequant(self, weight: torch.Tensor) -> torch.Tensor: ...
+    def changed_fraction(self, w0: torch.Tensor, w1: torch.Tensor) -> torch.Tensor: ...
+    def to_meta(self) -> dict: ...
+
+
+@dataclass(frozen=True)
+class BlockFP8Quantizer:
+    """Bit-exact 2D blockwise FP8 (`float8_e4m3fn` + `ue8m0` / `float32` scale) QAT hook."""
+
+    block_size: tuple[int, int] = (32, 32)
+    scale_fmt: str = "ue8m0"
+    changed_frac_key: str = "fp8_changed_frac"
+
+    def quantize_dequant(self, weight: torch.Tensor) -> torch.Tensor:
+        _, _, w_q = quantize_block_fp8(weight, block_size=self.block_size, scale_fmt=self.scale_fmt)
+        assert w_q is not None
+        return w_q
+
+    def changed_fraction(self, w0: torch.Tensor, w1: torch.Tensor) -> torch.Tensor:
+        q0, _, _ = quantize_block_fp8(
+            w0, block_size=self.block_size, scale_fmt=self.scale_fmt, return_dequant=False,
+        )
+        q1, _, _ = quantize_block_fp8(
+            w1, block_size=self.block_size, scale_fmt=self.scale_fmt, return_dequant=False,
+        )
+        return (q1.view(torch.uint8) != q0.view(torch.uint8)).float().mean()
+
+    def to_spec_dict(self) -> dict:
+        return {"block_size": self.block_size, "scale_fmt": self.scale_fmt}
+
+    def to_meta(self) -> dict:
+        return {"fp8_qat": {"block_size": list(self.block_size), "scale_fmt": self.scale_fmt}}
+
+
+def resolve_qat_quantizer(
+    qat: QATQuantizer | dict | None = None,
+    fp8_qat: dict | None = None,
+) -> QATQuantizer | None:
+    """Normalize a `QATQuantizer` instance or legacy `fp8_qat` spec dict into a `QATQuantizer`."""
+    if qat is not None and fp8_qat is not None:
+        raise ValueError("Pass only one of `qat` or `fp8_qat`, not both")
+    spec = qat if qat is not None else fp8_qat
+    if spec is None:
+        return None
+    if isinstance(spec, dict):
+        return BlockFP8Quantizer(
+            block_size=(int(spec["block_size"][0]), int(spec["block_size"][1])),
+            scale_fmt=str(spec.get("scale_fmt", "ue8m0")),
+        )
+    if not isinstance(spec, QATQuantizer):
+        raise TypeError(f"Expected QATQuantizer or fp8_qat dict, got {type(spec).__name__}")
+    return spec
+
+
 class LoRALinear(nn.Module):
     """Low-rank adapter around a frozen nn.Linear with FP32 trainable master weights.
 
     Keeping `lora_A`/`lora_B` in `float32` prevents BF16 ULP truncation from swallowing
-    small KL-anchored AdamW updates while adding negligible VRAM overhead. When
-    `fp8_qat` is set (`{"block_size": (br, bc), "scale_fmt": "ue8m0" | "float32"}`),
-    forward runs through bit-exact blockwise FP8 quantization with a straight-through
-    estimator (STE) so the exported native FP8 weights match training identically.
+    small KL-anchored AdamW updates while adding negligible VRAM overhead. When `qat`
+    (or legacy `fp8_qat`) is set, forward runs through the quantizer's bit-exact
+    quantize/dequantize with a straight-through estimator (STE) and version-keyed
+    weight caching so exported native quantized weights match training identically.
     """
 
     def __init__(
@@ -291,6 +354,7 @@ class LoRALinear(nn.Module):
         r: int = 16,
         alpha: float = 32.0,
         *,
+        qat: QATQuantizer | dict | None = None,
         fp8_qat: dict | None = None,
     ):
         super().__init__()
@@ -301,14 +365,7 @@ class LoRALinear(nn.Module):
         self.r = r
         self.alpha = float(alpha)
         self.scale = float(alpha) / r
-        self.fp8_qat = (
-            {
-                "block_size": (int(fp8_qat["block_size"][0]), int(fp8_qat["block_size"][1])),
-                "scale_fmt": str(fp8_qat.get("scale_fmt", "ue8m0")),
-            }
-            if fp8_qat is not None
-            else None
-        )
+        self.qat: QATQuantizer | None = resolve_qat_quantizer(qat=qat, fp8_qat=fp8_qat)
         out_f, in_f = base.weight.shape
         dev = base.weight.device
         self.lora_A = nn.Parameter(torch.empty((r, in_f), device=dev, dtype=torch.float32))
@@ -318,12 +375,18 @@ class LoRALinear(nn.Module):
         self._cached_w_q: torch.Tensor | None = None
         self._cached_w_q_ver: tuple[int, int, int] | None = None
 
-    def invalidate_fp8_cache(self) -> None:
+    @property
+    def fp8_qat(self) -> dict | None:
+        return self.qat.to_spec_dict() if isinstance(self.qat, BlockFP8Quantizer) else None
+
+    def invalidate_qat_cache(self) -> None:
         self._cached_w_q = None
         self._cached_w_q_ver = None
 
+    invalidate_fp8_cache = invalidate_qat_cache
+
     def _apply(self, fn):
-        self.invalidate_fp8_cache()
+        self.invalidate_qat_cache()
         self._base_weight_norm = None
         return super()._apply(fn)
 
@@ -347,7 +410,7 @@ class LoRALinear(nn.Module):
         return self._base_weight_norm
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.fp8_qat is None:
+        if self.qat is None:
             delta = F.linear(F.linear(x.float(), self.lora_A) * self.scale, self.lora_B)
             return self.base(x) + delta.to(x.dtype)
         ver = (self.base.weight._version, self.lora_A._version, self.lora_B._version)
@@ -359,11 +422,7 @@ class LoRALinear(nn.Module):
         ):
             with torch.no_grad():
                 w_eff = self.base.weight.detach().float() + (self.lora_B.detach() @ self.lora_A.detach()) * self.scale
-                _, _, w_q = quantize_block_fp8(
-                    w_eff,
-                    block_size=self.fp8_qat["block_size"],
-                    scale_fmt=self.fp8_qat["scale_fmt"],
-                )
+                w_q = self.qat.quantize_dequant(w_eff)
                 self._cached_w_q = w_q.to(x.dtype)
                 self._cached_w_q_ver = ver
         y_q = F.linear(x, self._cached_w_q, self.base.bias)
@@ -371,11 +430,14 @@ class LoRALinear(nn.Module):
         return y_q + (delta - delta.detach()).to(x.dtype)
 
 
-def invalidate_fp8_qat_caches(wrapped: dict[str, LoRALinear]) -> None:
-    """Drop cached block-FP8 quantized weights on every `fp8_qat` LoRA module after weight mutation."""
+def invalidate_qat_caches(wrapped: dict[str, LoRALinear]) -> None:
+    """Drop cached quantized weights on every QAT LoRA module after weight mutation."""
     for m in wrapped.values():
-        if m.fp8_qat is not None:
-            m.invalidate_fp8_cache()
+        if m.qat is not None:
+            m.invalidate_qat_cache()
+
+
+invalidate_fp8_qat_caches = invalidate_qat_caches
 
 
 def _parent_and_attr(root: nn.Module, dotted: str) -> tuple[nn.Module, str]:
@@ -390,7 +452,9 @@ def attach_attention_lora(model: nn.Module, r: int = 16, alpha: float | None = N
                           include_regex: str | None = None,
                           include_shared_mlp: bool = False,
                           exclude_gate: bool = False,
-                          fp8_qat: dict | None = None) -> dict[str, LoRALinear]:
+                          fp8_qat: dict | None = None,
+                          *,
+                          qat: QATQuantizer | dict | None = None) -> dict[str, LoRALinear]:
     """Freeze `model` and wrap every discovered attention Linear with a rank-`r` FP32 LoRA."""
     alpha = float(r * 2) if alpha is None else float(alpha)
     for p in model.parameters():
@@ -398,10 +462,11 @@ def attach_attention_lora(model: nn.Module, r: int = 16, alpha: float | None = N
     targets = discover_attention_linears(model, include_regex=include_regex,
                                          include_shared_mlp=include_shared_mlp,
                                          exclude_gate=exclude_gate)
+    qat_quantizer = resolve_qat_quantizer(qat=qat, fp8_qat=fp8_qat)
     wrapped: dict[str, LoRALinear] = {}
     for name, orig in targets.items():
         parent, attr = _parent_and_attr(model, name)
-        lora = LoRALinear(orig, r=r, alpha=alpha, fp8_qat=fp8_qat)
+        lora = LoRALinear(orig, r=r, alpha=alpha, qat=qat_quantizer)
         setattr(parent, attr, lora)
         wrapped[name] = lora
     return wrapped
@@ -431,7 +496,7 @@ def load_adapter_into_lora(wrapped: dict[str, LoRALinear], adapter_path: Path, m
             ratio = (src_scale * float(mult)) / float(lora.scale)
             lora.lora_A.copy_(a_src)
             lora.lora_B.copy_(b_src * ratio)
-            lora.invalidate_fp8_cache()
+            lora.invalidate_qat_cache()
             loaded += 1
     if missing:
         raise SystemExit(
@@ -492,40 +557,31 @@ def save_adapter(wrapped: dict[str, LoRALinear], path: Path, metadata: dict | No
             rels.append(dw_norm / max(w_norm, 1e-8))
             a, b = cpu_pairs[name]
             state[name] = {"A": a, "B": b, "scale": float(m.scale), "r": int(m.r), "alpha": float(m.alpha)}
-        fp8_qat_spec = next((m.fp8_qat for m in wrapped.values() if m.fp8_qat is not None), None)
-        fp8_changed_vals: list[float] = []
-        if fp8_qat_spec is not None:
+        qat_quantizer = next((m.qat for m in wrapped.values() if m.qat is not None), None)
+        qat_changed_vals: list[float] = []
+        if qat_quantizer is not None:
             changed_by_dev: dict[torch.device, list[torch.Tensor]] = {}
             for m in wrapped.values():
-                if m.fp8_qat is None:
+                if m.qat is None:
                     continue
                 w0 = m.base.weight.detach().float()
-                q0, _, _ = quantize_block_fp8(
-                    w0, block_size=m.fp8_qat["block_size"], scale_fmt=m.fp8_qat["scale_fmt"],
-                    return_dequant=False,
-                )
                 w1 = w0 + (m.lora_B.detach() @ m.lora_A.detach()) * float(m.scale)
-                q1, _, _ = quantize_block_fp8(
-                    w1, block_size=m.fp8_qat["block_size"], scale_fmt=m.fp8_qat["scale_fmt"],
-                    return_dequant=False,
-                )
-                frac_t = (q1.view(torch.uint8) != q0.view(torch.uint8)).float().mean()
+                frac_t = m.qat.changed_fraction(w0, w1)
                 changed_by_dev.setdefault(frac_t.device, []).append(frac_t)
             for ts in changed_by_dev.values():
-                fp8_changed_vals.extend(float(v) for v in torch.stack(ts).cpu().tolist())
+                qat_changed_vals.extend(float(v) for v in torch.stack(ts).cpu().tolist())
     has_nan = any(math.isnan(r) for r in rels)
     stats = {
         "n_modules": len(wrapped),
         "max_rel_delta": float("nan") if has_nan else (max(rels) if rels else 0.0),
         "mean_rel_delta": float("nan") if has_nan else (sum(rels) / len(rels) if rels else 0.0),
     }
-    if fp8_qat_spec is not None:
-        stats["fp8_qat"] = {
-            "block_size": list(fp8_qat_spec["block_size"]),
-            "scale_fmt": fp8_qat_spec["scale_fmt"],
-        }
-        stats["fp8_changed_frac"] = (
-            round(sum(fp8_changed_vals) / len(fp8_changed_vals), 6) if fp8_changed_vals else 0.0
+    if qat_quantizer is not None:
+        stats.update(qat_quantizer.to_meta())
+        if not stats.get("fp8_qat"):
+            stats.setdefault("qat", type(qat_quantizer).__name__)
+        stats[qat_quantizer.changed_frac_key] = (
+            round(sum(qat_changed_vals) / len(qat_changed_vals), 6) if qat_changed_vals else 0.0
         )
     state["__meta__"] = {**(metadata or {}), **stats}
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -873,8 +929,7 @@ def _dequant_fp8_to_f64(weight: torch.Tensor, scale: torch.Tensor, block_size: t
     br, bc = int(block_size[0]), int(block_size[1])
     e8m0_dt = getattr(torch, "float8_e8m0fnu", None)
     if scale.dtype == torch.uint8 or (e8m0_dt is not None and scale.dtype == e8m0_dt):
-        s_i32 = scale.view(torch.uint8).to(torch.int32)
-        s_f = torch.where(s_i32 == 0, torch.full_like(s_i32, 0x00400000), s_i32 << 23).view(torch.float32).to(torch.float64)
+        s_f = quant_kernels.e8m0_to_float(scale).to(torch.float64)
     else:
         s_f = scale.to(torch.float64)
     s_full = s_f.repeat_interleave(br, dim=0)[:n].repeat_interleave(bc, dim=1)[:, :k]
@@ -1002,6 +1057,11 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
         tensors, meta = load_adapter(adapter_path)
         if meta.get("fp8_qat"):
             any_fp8_qat = True
+        elif meta.get("qat"):
+            raise SystemExit(
+                f"distill: adapter {adapter_path} was trained with unsupported QAT metadata {meta['qat']!r}; "
+                f"add merge support before shipping"
+            )
         key_map = map_to_release_keys(list(tensors), release_keys, release=src_release)
         for orig_k, rel_k in key_map.items():
             eff_mult = resolve_tensor_mult(

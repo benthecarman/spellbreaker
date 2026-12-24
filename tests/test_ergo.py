@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Unit and synthetic end-to-end tests for Amazon Ergo (`Amazon-FMR/Ergo`) support."""
 
-import inspect
 import json
 import types
 from pathlib import Path
@@ -354,9 +353,93 @@ def test_frozen_quantized_ergo_experts_mxfp4_and_mxfp8_fwd_bwd_parity():
         ergo_quant._dequant_gather(up_q, up_s.to(torch.float32), torch.tensor([0], dtype=torch.int32), torch.float32)
 
 
-def test_ergo_triton_dequant_guards_cuda_device_context():
-    src = inspect.getsource(ergo_quant._dequant_gather_mxfp4)
-    assert "with torch.cuda.device(" in src
+def test_triton_quant_kernels_compile_offline():
+    """Compile all unified NVFP4/MXFP4/MXFP8 Triton kernels to PTX without requiring a GPU."""
+    from spellbreaker.distill import quant_kernels
+
+    if not quant_kernels._HAS_TRITON:
+        pytest.skip("triton not installed")
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    target = GPUTarget("cuda", 90, 32)
+    # 1. Unified fused grouped GEMM fwd & bwd across all 3 formats (NVFP4, MXFP4, MXFP8).
+    for fmt, w_ty, s_ty, f_ty, gb in (
+        (0, "*u8", "*fp8e4nv", "*fp32", 8),
+        (1, "*u8", "*u8", "*u8", 16),
+        (2, "*fp8e4nv", "*u8", "*u8", 32),
+    ):
+        for fn, base_sig in (
+            (
+                quant_kernels._quant_grouped_mm_fwd_kernel,
+                {
+                    "x_ptr": "*bf16", "weight_ptr": w_ty, "scale_ptr": s_ty, "factor_ptr": f_ty,
+                    "e_ids_ptr": "*i32", "starts_ptr": "*i32", "ends_ptr": "*i32", "out_ptr": "*bf16",
+                    "N": "i32", "K": "i32", "K_packed": "i32", "K_scale": "i32",
+                    "stride_xm": "i32", "stride_xk": "i32", "stride_om": "i32", "stride_on": "i32",
+                },
+            ),
+            (
+                quant_kernels._quant_grouped_mm_bwd_kernel,
+                {
+                    "dy_ptr": "*bf16", "weight_ptr": w_ty, "scale_ptr": s_ty, "factor_ptr": f_ty,
+                    "e_ids_ptr": "*i32", "starts_ptr": "*i32", "ends_ptr": "*i32", "dx_ptr": "*bf16",
+                    "N": "i32", "K": "i32", "K_packed": "i32", "K_scale": "i32",
+                    "stride_dym": "i32", "stride_dyn": "i32", "stride_dxm": "i32", "stride_dxk": "i32",
+                },
+            ),
+        ):
+            src = ASTSource(
+                fn=fn,
+                signature=base_sig,
+                constexprs={"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64, "FMT": fmt, "GROUP_BYTES": gb},
+            )
+            assert triton.compile(src, target=target) is not None
+
+    # 2. Unified FP4 gather (NVFP4 + MXFP4 dedup/non-dedup) and MXFP8 gather kernels.
+    for is_nvfp4, dedup, s_ty, f_ty, gb, bb in (
+        (True, True, "*fp8e4nv", "*fp32", 8, 512),
+        (False, True, "*u8", "*u8", 16, 512),
+        (False, False, "*u8", "*u8", 12, 128),
+    ):
+        src = ASTSource(
+            fn=quant_kernels._fp4_dequant_gather_kernel,
+            signature={
+                "packed_ptr": "*u8", "scale_ptr": s_ty, "factor_ptr": f_ty,
+                "e_ids_ptr": "*i32", "out_ptr": "*bf16",
+                "N": "i32", "K_half": "i32", "K_scale": "i32",
+            },
+            constexprs={
+                "BLOCK_ROWS": 8, "BLOCK_BYTES": bb, "GROUP_BYTES": gb,
+                "IS_NVFP4": is_nvfp4, "DEDUP_SCALE": dedup,
+            },
+        )
+        assert triton.compile(src, target=target) is not None
+
+    assert triton.compile(
+        ASTSource(
+            fn=quant_kernels._mxfp8_dequant_gather_kernel,
+            signature={
+                "weight_ptr": "*fp8e4nv", "scale_ptr": "*u8", "e_ids_ptr": "*i32",
+                "out_ptr": "*bf16", "N": "i32", "K": "i32", "K_scale": "i32",
+            },
+            constexprs={"BLOCK_ROWS": 8, "BLOCK_K": 512},
+        ),
+        target=target,
+    ) is not None
+
+    assert triton.compile(
+        ASTSource(
+            fn=quant_experts._mxfp4_dequant_kernel,
+            signature={
+                "blocks_ptr": "*u8", "scales_ptr": "*u8", "out_ptr": "*bf16",
+                "M": "i32", "K_half": "i32", "n_groups": "i32",
+            },
+            constexprs={"GROUP_BYTES": 16, "BLOCK_ROWS": 8, "BLOCK_BYTES": 512, "DEDUP_SCALE": True},
+        ),
+        target=target,
+    ) is not None
 
 
 def _write_synthetic_ergo_checkpoint(out_dir: Path, mode: str) -> tuple[ErgoConfig, ErgoForCausalLM]:
@@ -993,8 +1076,10 @@ def test_cross_gpu_hooks_move_inputs_to_a_first_layer_off_the_embedding_device(t
     assert not any(layer._forward_pre_hooks for layer in model_layers)
 
     # The Ergo loader says where it put the embeddings.
+    from spellbreaker.distill import quant_loader
+
     calls = []
-    monkeypatch.setattr(quant_experts, "_install_cross_gpu_hooks",
+    monkeypatch.setattr(quant_loader, "install_cross_gpu_hooks",
                         lambda model, layers, layer_devices, head_device, **kw: calls.append(
                             (list(layer_devices), head_device, kw)))
     rel_dir = tmp_path / "ergo"

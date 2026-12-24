@@ -82,13 +82,16 @@ def test_strict_layer_dag():
 
 
 def test_quant_trainers_are_decoupled():
-    """Model-specific frozen-quantized trainers share `quant_kernels` and never import each other."""
-    ergo = SRC_ROOT / "distill" / "ergo_quant.py"
-    inkling = SRC_ROOT / "distill" / "inkling2_quant.py"
-    ergo_imports = {t for _, t in _internal_imports(ergo)}
-    inkling_imports = {t for _, t in _internal_imports(inkling)}
-    assert not any("inkling2_quant" in t for t in ergo_imports), f"ergo_quant imports inkling2_quant: {ergo_imports}"
-    assert not any("ergo_quant" in t for t in inkling_imports), f"inkling2_quant imports ergo_quant: {inkling_imports}"
+    """Model-specific frozen-quantized trainers share `quant_kernels`/`quant_moe`/`quant_loader`
+    and never import each other."""
+    trainers = ("ergo_quant", "inkling2_quant", "deepseek_v41_quant", "nemochonk_quant")
+    violations: list[str] = []
+    for name in trainers:
+        imports = {t for _, t in _internal_imports(SRC_ROOT / "distill" / f"{name}.py")}
+        for other in trainers:
+            if other != name and any(other in t for t in imports):
+                violations.append(f"{name}.py imports {other}: {imports}")
+    assert not violations, "\n".join(violations)
 
 
 def _docstring_node_ids(tree: ast.AST) -> set[int]:

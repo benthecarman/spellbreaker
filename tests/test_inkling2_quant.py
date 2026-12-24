@@ -235,12 +235,14 @@ def test_frozen_quantized_experts_skips_third_forward_and_cuda_grouped_mm_parity
                 (y_ref * target).sum().backward()
 
                 # Verify both direct and gradient-checkpointed paths skip redundant 3rd forward pass
+                from spellbreaker.distill import quant_kernels
+
                 for use_ckpt in (False, True):
                     counts = {"lin": 0, "mm": 0}
-                    orig_lin = inkling2_quant._grouped_linear
-                    orig_mm = inkling2_quant._grouped_matmul
-                    orig_flin = inkling2_quant._fused_grouped_linear_quant
-                    orig_fmm = inkling2_quant._fused_grouped_matmul_quant
+                    orig_lin = quant_kernels._grouped_linear
+                    orig_mm = quant_kernels._grouped_matmul
+                    orig_flin = quant_kernels._fused_grouped_linear_quant
+                    orig_fmm = quant_kernels._fused_grouped_matmul_quant
 
                     def _count_lin(*a, **kw):
                         counts["lin"] += 1
@@ -258,10 +260,10 @@ def test_frozen_quantized_experts_skips_third_forward_and_cuda_grouped_mm_parity
                         counts["mm"] += 1
                         return orig_fmm(*a, **kw)
 
-                    monkeypatch.setattr(inkling2_quant, "_grouped_linear", _count_lin)
-                    monkeypatch.setattr(inkling2_quant, "_grouped_matmul", _count_mm)
-                    monkeypatch.setattr(inkling2_quant, "_fused_grouped_linear_quant", _count_flin)
-                    monkeypatch.setattr(inkling2_quant, "_fused_grouped_matmul_quant", _count_fmm)
+                    monkeypatch.setattr(quant_kernels, "_grouped_linear", _count_lin)
+                    monkeypatch.setattr(quant_kernels, "_grouped_matmul", _count_mm)
+                    monkeypatch.setattr(quant_kernels, "_fused_grouped_linear_quant", _count_flin)
+                    monkeypatch.setattr(quant_kernels, "_fused_grouped_matmul_quant", _count_fmm)
 
                     x1, rw1 = x_base.clone().requires_grad_(True), rw_base.clone().requires_grad_(True)
                     if use_ckpt:
@@ -280,10 +282,10 @@ def test_frozen_quantized_experts_skips_third_forward_and_cuda_grouped_mm_parity
                     assert torch.allclose(x1.grad, x_ref.grad, atol=1e-2, rtol=1e-2)
                     assert torch.allclose(rw1.grad, rw_ref.grad, atol=1e-2, rtol=1e-2)
 
-                    monkeypatch.setattr(inkling2_quant, "_grouped_linear", orig_lin)
-                    monkeypatch.setattr(inkling2_quant, "_grouped_matmul", orig_mm)
-                    monkeypatch.setattr(inkling2_quant, "_fused_grouped_linear_quant", orig_flin)
-                    monkeypatch.setattr(inkling2_quant, "_fused_grouped_matmul_quant", orig_fmm)
+                    monkeypatch.setattr(quant_kernels, "_grouped_linear", orig_lin)
+                    monkeypatch.setattr(quant_kernels, "_grouped_matmul", orig_mm)
+                    monkeypatch.setattr(quant_kernels, "_fused_grouped_linear_quant", orig_flin)
+                    monkeypatch.setattr(quant_kernels, "_fused_grouped_matmul_quant", orig_fmm)
 
 
 def test_frozen_quant_linear_backward_skips_dequant_when_no_input_grad(monkeypatch):

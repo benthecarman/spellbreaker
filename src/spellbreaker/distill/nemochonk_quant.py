@@ -5,8 +5,8 @@ Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95.2B total / 6.7B a
 and Flash (422B / 24B) ship Mistral-native checkpoints (`params.json`, `tekken.json`,
 `consolidated.safetensors.index.json`) with:
   - Packed OCP MXFP4 routed MoE experts (`layers.{i}.experts.{e}.w{1,2}.{weight,weight_scale}`:
-    48.2 GB on Nano, kept frozen in uint8 on GPU via `ergo_quant`'s fused Triton MXFP4
-    grouped GEMM forward/backward kernels).
+    48.2 GB on Nano, kept frozen in uint8 on GPU via `quant_kernels` / `quant_moe`'s fused
+    Triton MXFP4 grouped GEMM forward/backward kernels).
   - Hybrid 72-sublayer trunk (`hybrid_layer_pattern`):
       * `M`: Gated DeltaProduct (GDP) linear-attention sublayers (32 on Nano, BF16 weights,
         with `wo_gate` frozen by `targets.GATE_LEAF_NAMES`).
@@ -22,7 +22,6 @@ and Flash (422B / 24B) ship Mistral-native checkpoints (`params.json`, `tekken.j
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -37,7 +36,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 from safetensors import safe_open
 
-from . import ergo_quant, quant_kernels, targets
+from . import quant_loader, quant_moe, targets
 
 _EXPERT_KEY_RE = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.(w[12])\.(weight|weight_scale)$")
 _SKIP_PREFIXES = (
@@ -581,192 +580,6 @@ class NemoChonkDenseFFN(nn.Module):
         return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))
 
 
-class _FrozenNemoChonkExpertsFn(torch.autograd.Function):
-    """Exact forward & analytical backward across frozen MXFP4 NemoChonk routed experts:
-
-      u = F.linear(x, W1[e])                # [M, latent] -> [M, expert_hidden]
-      act = clamped_relu2(u, clamp_scale)
-      y = F.linear(act, W2[e])              # [M, expert_hidden] -> [M, latent]
-      out[t] = sum_k y[t, k] * topk_weights[t, k]
-
-    Reuses `ergo_quant`'s multi-GPU-safe Triton MXFP4 fused grouped GEMM kernels on CUDA
-    and exact PyTorch E2M1/E8M0 dequant fallback on CPU.
-    """
-
-    @staticmethod
-    def forward(
-        ctx,
-        x: torch.Tensor,
-        topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor,
-        w1_packed: torch.Tensor,
-        w1_scale: torch.Tensor,
-        w2_packed: torch.Tensor,
-        w2_scale: torch.Tensor,
-        num_experts: int,
-        clamp_scale: float,
-    ) -> torch.Tensor:
-        need_dx = bool(ctx.needs_input_grad[0])
-        need_drw = bool(ctx.needs_input_grad[2])
-        dev = x.device
-        in_dtype = x.dtype
-        latent = x.shape[-1]
-        inter = w1_packed.shape[1]
-        chunk_sz = ergo_quant._ergo_dequant_chunk(dev)
-
-        with torch.no_grad():
-            t_len, topk = topk_ids.shape
-            flat_e = topk_ids.reshape(-1)
-            order = torch.argsort(flat_e.to(torch.int16) if num_experts <= 32767 else flat_e, stable=False)
-            tok_sorted = order // topk
-
-            counts = torch.bincount(flat_e.long(), minlength=num_experts)[:num_experts]
-            nz_mask = counts > 0
-            all_e_ids = torch.nonzero(nz_mask, as_tuple=False).squeeze(-1).to(torch.int32)
-            active_counts = counts[nz_mask]
-            all_ends = torch.cumsum(active_counts, dim=0, dtype=torch.int32)
-            all_starts = all_ends - active_counts.to(torch.int32)
-            if all_e_ids.numel() > 0:
-                meta_cpu = torch.stack([all_e_ids, all_starts, all_ends], dim=1).cpu().tolist()
-                active = [(int(e), int(s0), int(s1)) for e, s0, s1 in meta_cpu]
-                off = active[-1][2]
-            else:
-                active = []
-                off = 0
-
-            x_sorted = x[tok_sorted[:off]]
-            w_sorted = topk_weights.reshape(-1)[order[:off]].float()
-            final_out = torch.zeros((t_len, latent), dtype=torch.float32, device=dev)
-
-            u_sorted = torch.empty((off, inter), dtype=in_dtype, device=dev) if (need_dx and off > 0) else None
-            y_sorted = torch.empty((off, latent), dtype=in_dtype, device=dev) if (need_drw and off > 0) else None
-
-            use_fused_1 = ergo_quant._can_use_fused_grouped_mm(x_sorted, w1_packed, w1_scale, all_e_ids)
-            use_fused_2 = ergo_quant._can_use_fused_grouped_mm(x_sorted, w2_packed, w2_scale, all_e_ids)
-
-            for s in range(0, len(active), chunk_sz):
-                chunk = active[s : s + chunk_sz]
-                c0, c1 = chunk[0][1], chunk[-1][2]
-                e_ids = all_e_ids[s : s + len(chunk)]
-                starts_c = all_starts[s : s + len(chunk)] - c0
-                offs = all_ends[s : s + len(chunk)] - c0
-                max_m = max(s1 - s0 for _, s0, s1 in chunk)
-
-                if use_fused_1:
-                    u = ergo_quant._fused_grouped_linear_ergo(x_sorted[c0:c1], w1_packed, w1_scale, e_ids, starts_c, offs, max_m)
-                else:
-                    w1_c = ergo_quant._dequant_gather(w1_packed, w1_scale, e_ids, in_dtype)
-                    u = quant_kernels._grouped_linear(x_sorted[c0:c1], w1_c, chunk, offs)
-                    del w1_c
-                if u_sorted is not None:
-                    u_sorted[c0:c1] = u
-                act = clamped_relu2(u, clamp_scale)
-                del u
-
-                if use_fused_2:
-                    y = ergo_quant._fused_grouped_linear_ergo(act, w2_packed, w2_scale, e_ids, starts_c, offs, max_m)
-                else:
-                    w2_c = ergo_quant._dequant_gather(w2_packed, w2_scale, e_ids, in_dtype)
-                    y = quant_kernels._grouped_linear(act, w2_c, chunk, offs)
-                    del w2_c
-                del act
-                if y_sorted is not None:
-                    y_sorted[c0:c1] = y
-                final_out.index_add_(0, tok_sorted[c0:c1], y.float() * w_sorted[c0:c1].unsqueeze(-1))
-                del y
-
-        ctx.active = active
-        ctx.off = off
-        ctx.clamp_scale = float(clamp_scale)
-        ctx.x_shape, ctx.in_dtype, ctx.dev = tuple(x.shape), in_dtype, dev
-        ctx.rw_shape, ctx.rw_dtype = tuple(topk_weights.shape), topk_weights.dtype
-        ctx.has_u = u_sorted is not None
-        ctx.has_y = y_sorted is not None
-        if need_dx or need_drw:
-            saved: list[torch.Tensor] = [tok_sorted, order, all_e_ids, all_starts, all_ends, w1_packed, w1_scale, w2_packed, w2_scale]
-            if need_dx:
-                saved.append(w_sorted)
-            if u_sorted is not None:
-                saved.append(u_sorted)
-            if y_sorted is not None:
-                saved.append(y_sorted)
-            ctx.save_for_backward(*saved)
-        return final_out.to(in_dtype)
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        need_dx = bool(ctx.needs_input_grad[0])
-        need_drw = bool(ctx.needs_input_grad[2])
-        if not (need_dx or need_drw):
-            return (None,) * 9
-        if ctx.off == 0:
-            dx = torch.zeros(ctx.x_shape, dtype=ctx.in_dtype, device=ctx.dev) if need_dx else None
-            drw = torch.zeros(ctx.rw_shape, dtype=ctx.rw_dtype, device=ctx.dev) if need_drw else None
-            return dx, None, drw, None, None, None, None, None, None
-
-        saved = list(ctx.saved_tensors)
-        tok_sorted, order, all_e_ids, all_starts, all_ends, w1_packed, w1_scale, w2_packed, w2_scale = saved[:9]
-        idx = 9
-        w_sorted = saved[idx] if need_dx else None
-        if need_dx:
-            idx += 1
-        u_sorted = saved[idx] if ctx.has_u else None
-        if ctx.has_u:
-            idx += 1
-        y_sorted = saved[idx] if ctx.has_y else None
-
-        active = ctx.active
-        in_dtype = ctx.in_dtype
-        dev = ctx.dev
-        clamp_scale = ctx.clamp_scale
-        chunk_sz = ergo_quant._ergo_dequant_chunk(dev)
-
-        with torch.no_grad():
-            go_sorted = grad_out.to(torch.float32)[tok_sorted[: ctx.off]]
-            drw = None
-            if need_drw:
-                assert y_sorted is not None
-                drw_sorted = (go_sorted * y_sorted.float()).sum(dim=-1)
-                drw_flat = torch.zeros(ctx.rw_shape[0] * ctx.rw_shape[1], dtype=torch.float32, device=dev)
-                drw_flat.scatter_(0, order[: ctx.off], drw_sorted)
-                drw = drw_flat.view(ctx.rw_shape).to(ctx.rw_dtype)
-
-            dx = None
-            if need_dx:
-                assert w_sorted is not None and u_sorted is not None
-                dx_acc = torch.zeros(ctx.x_shape, dtype=torch.float32, device=dev)
-                dy_all = (go_sorted * w_sorted.unsqueeze(-1)).to(in_dtype)
-                use_fused_2 = ergo_quant._can_use_fused_grouped_mm(dy_all, w2_packed, w2_scale, all_e_ids)
-                use_fused_1 = ergo_quant._can_use_fused_grouped_mm(u_sorted, w1_packed, w1_scale, all_e_ids)
-                for s in range(0, len(active), chunk_sz):
-                    chunk = active[s : s + chunk_sz]
-                    c0, c1 = chunk[0][1], chunk[-1][2]
-                    e_ids = all_e_ids[s : s + len(chunk)]
-                    starts_c = all_starts[s : s + len(chunk)] - c0
-                    offs = all_ends[s : s + len(chunk)] - c0
-                    max_m = max(s1 - s0 for _, s0, s1 in chunk)
-
-                    if use_fused_2:
-                        dact = ergo_quant._fused_grouped_matmul_ergo(dy_all[c0:c1], w2_packed, w2_scale, e_ids, starts_c, offs, max_m)
-                    else:
-                        w2_c = ergo_quant._dequant_gather(w2_packed, w2_scale, e_ids, in_dtype)
-                        dact = quant_kernels._grouped_matmul(dy_all[c0:c1], w2_c, chunk, offs)
-                        del w2_c
-                    du = _clamped_relu2_bwd(dact, u_sorted[c0:c1], clamp_scale)
-                    del dact
-                    if use_fused_1:
-                        dx_c = ergo_quant._fused_grouped_matmul_ergo(du, w1_packed, w1_scale, e_ids, starts_c, offs, max_m)
-                    else:
-                        w1_c = ergo_quant._dequant_gather(w1_packed, w1_scale, e_ids, in_dtype)
-                        dx_c = quant_kernels._grouped_matmul(du, w1_c, chunk, offs)
-                        del w1_c
-                    del du
-                    dx_acc.index_add_(0, tok_sorted[c0:c1], dx_c.float())
-                    del dx_c
-                dx = dx_acc.to(in_dtype)
-        return dx, None, drw, None, None, None, None, None, None
-
-
 class NemoChonkLatentMoE(nn.Module):
     """Shortcut latent MoE with 512 frozen MXFP4 routed experts + 1 BF16 shared expert."""
 
@@ -777,6 +590,12 @@ class NemoChonkLatentMoE(nn.Module):
         self.routed_scale = cfg.routed_scale
         self.router_bias_space = cfg.router_bias_space
         self.clamp_scale = cfg.squared_relu_tanh_clamp_scale
+        clamp_scale = float(cfg.squared_relu_tanh_clamp_scale)
+        self._moe_spec = quant_moe.TwoProjMoESpec(
+            act_fwd=lambda u: clamped_relu2(u, clamp_scale),
+            act_bwd=lambda dact, u: _clamped_relu2_bwd(dact, u, clamp_scale),
+            strict_quant=True,
+        )
 
         self.shortcut_moe_reader = WideResidualReadout(cfg.num_residual_streams, dtype=dtype)
         self.shortcut_moe_pre_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps, dtype=dtype)
@@ -821,16 +640,11 @@ class NemoChonkLatentMoE(nn.Module):
         topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-12)) * self.routed_scale
 
         routed_in = self.routed_expert_down_proj(sc_flat)
-        routed = _FrozenNemoChonkExpertsFn.apply(
-            routed_in,
-            topk_ids,
-            topk_w,
-            self.w1_packed,
-            self.w1_scale,
-            self.w2_packed,
-            self.w2_scale,
-            self.num_experts,
-            self.clamp_scale,
+        routed = quant_moe.run_frozen_two_proj_moe(
+            routed_in, topk_ids, topk_w,
+            self.w1_packed, self.w1_scale, None,
+            self.w2_packed, self.w2_scale, None,
+            self.num_experts, self._moe_spec,
         )
         routed = self.routed_expert_up_proj(self.routed_expert_norm(routed)).view(bsz, seqlen, dim)
         shared = self.shared_experts(ffn_input)
@@ -1289,20 +1103,9 @@ def load_quantized_for_training(
         return loaded
 
     shards = sorted(by_shard)
-    max_w = min(4, len(shards)) if shards else 1
-    if max_w > 1:
-        with ThreadPoolExecutor(max_workers=max_w) as pool:
-            total_loaded = sum(pool.map(_load_shard, shards))
-    else:
-        total_loaded = sum(_load_shard(s) for s in shards)
+    total_loaded = sum(quant_loader.stream_shards(shards, _load_shard, devices=devices, max_workers=4))
 
-    # Verify zero remaining meta parameters (catches any missing/misnamed key immediately).
-    meta_params = [n for n, p in model.named_parameters() if p.is_meta]
-    if meta_params:
-        raise RuntimeError(
-            f"nemochonk_quant: {len(meta_params)} uninitialized meta parameters after loading "
-            f"(first: {meta_params[:5]})"
-        )
+    quant_loader.verify_no_meta_tensors(model, tag="nemochonk_quant")
 
     model.eval()
     print(

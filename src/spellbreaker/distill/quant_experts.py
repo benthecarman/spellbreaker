@@ -15,13 +15,12 @@ can train BF16 attention-only LoRA adapters without dequantizing routed experts 
     projections remain normal `nn.Linear` modules ready for `targets.attach_attention_lora`.
 """
 
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import math
 import os
 import threading
 import time
-import weakref
 from pathlib import Path
 
 import torch
@@ -29,22 +28,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from . import targets
-
-E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-NVFP4_BLOCK = 16
-MXFP8_BLOCK = 32
-_E2M1_CACHE: dict[torch.device, torch.Tensor] = {}
-
-try:
-    import triton
-    import triton.language as tl
-
-    _HAS_TRITON = True
-except ImportError:
-    triton = None
-    tl = None
-    _HAS_TRITON = False
+from . import quant_kernels, quant_loader, targets
+from .quant_kernels import (
+    E2M1 as E2M1,
+    MXFP8_BLOCK as MXFP8_BLOCK,
+    NVFP4_BLOCK as NVFP4_BLOCK,
+    _HAS_TRITON,
+    _e2m1_table as _e2m1_table,
+    e8m0_to_float,
+    tl,
+    triton,
+)
 
 
 if _HAS_TRITON:
@@ -107,31 +101,15 @@ if _HAS_TRITON:
         b_mask = row_mask[:, None] & (byte_offs[None, :] < K_half)
 
         b = tl.load(blocks_ptr + rows[:, None] * K_half + byte_offs[None, :], mask=b_mask, other=0).to(tl.int32)
-        lo = b & 0xF
-        hi = b >> 4
-
-        lo_e = (lo >> 1) & 3
-        lo_m = lo & 1
-        lo_bits = ((lo & 8) << 28) | tl.where(
-            lo_e != 0, ((lo_e + 126) << 23) | (lo_m << 22), tl.where(lo_m != 0, 0x3F000000, 0)
-        )
-        lo_f = lo_bits.to(tl.float32, bitcast=True)
-
-        hi_e = (hi >> 1) & 3
-        hi_m = hi & 1
-        hi_bits = ((hi & 8) << 28) | tl.where(
-            hi_e != 0, ((hi_e + 126) << 23) | (hi_m << 22), tl.where(hi_m != 0, 0x3F000000, 0)
-        )
-        hi_f = hi_bits.to(tl.float32, bitcast=True)
+        lo_f = quant_kernels._unpack_e2m1_nibble(b & 0xF)
+        hi_f = quant_kernels._unpack_e2m1_nibble(b >> 4)
 
         if DEDUP_SCALE:
             N_GROUPS_TILE: tl.constexpr = BLOCK_BYTES // GROUP_BYTES
             g_offs = kb * N_GROUPS_TILE + tl.arange(0, N_GROUPS_TILE)
             g_mask = row_mask[:, None] & (g_offs[None, :] < n_groups)
             s_i32 = tl.load(scales_ptr + rows[:, None] * n_groups + g_offs[None, :], mask=g_mask, other=127).to(tl.int32)
-            # Exact IEEE-754 FP32 2^(s - 127): s=0 -> subnormal 2^-127 (0x00400000); s=1..254 -> s << 23.
-            exp_bits = tl.where(s_i32 == 0, 0x00400000, s_i32 << 23)
-            exp_f = exp_bits.to(tl.float32, bitcast=True)
+            exp_f = quant_kernels._e8m0_to_fp32(s_i32)
             lo_scaled = tl.reshape(
                 tl.reshape(lo_f, [BLOCK_ROWS, N_GROUPS_TILE, GROUP_BYTES]) * exp_f[:, :, None],
                 [BLOCK_ROWS, BLOCK_BYTES],
@@ -143,8 +121,7 @@ if _HAS_TRITON:
         else:
             g_idx = byte_offs // GROUP_BYTES
             s_i32 = tl.load(scales_ptr + rows[:, None] * n_groups + g_idx[None, :], mask=b_mask, other=127).to(tl.int32)
-            exp_bits = tl.where(s_i32 == 0, 0x00400000, s_i32 << 23)
-            exp_f = exp_bits.to(tl.float32, bitcast=True)
+            exp_f = quant_kernels._e8m0_to_fp32(s_i32)
             lo_scaled = lo_f * exp_f
             hi_scaled = hi_f * exp_f
 
@@ -293,20 +270,11 @@ if _HAS_TRITON:
         )
 
 
-def _e2m1_table(device: torch.device) -> torch.Tensor:
-    tbl = _E2M1_CACHE.get(device)
-    if tbl is None:
-        mag = torch.tensor(E2M1, dtype=torch.float32, device=device)
-        tbl = torch.cat([mag, -mag])
-        _E2M1_CACHE[device] = tbl
-    return tbl
-
-
 def dequant_block_fp8(weight: torch.Tensor, scale_inv: torch.Tensor,
                       block_size: tuple[int, int] = (128, 128),
                       out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
     """Dequantize a 2D block-wise FP8 weight `[out_f, in_f]` using `weight_scale_inv`."""
-    ctx = torch.cuda.device(weight.device) if weight.is_cuda else _nullcontext()
+    ctx = torch.cuda.device(weight.device) if weight.is_cuda else nullcontext()
     with ctx:
         out_f, in_f = weight.shape
         bh, bw = block_size
@@ -347,24 +315,16 @@ def dequant_block_fp8(weight: torch.Tensor, scale_inv: torch.Tensor,
 def quantize_block_fp8(weight: torch.Tensor,
                        block_size: tuple[int, int] = (128, 128)) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a 2D float tensor `[out_f, in_f]` to block-wise `float8_e4m3fn` + `scale_inv`."""
-    out_f, in_f = weight.shape
-    bh, bw = block_size
-    pad_h = (bh - out_f % bh) % bh
-    pad_w = (bw - in_f % bw) % bw
-    w = F.pad(weight.float(), (0, pad_w, 0, pad_h))
-    gh, gw = w.shape[0] // bh, w.shape[1] // bw
-    blocks = w.view(gh, bh, gw, bw).permute(0, 2, 1, 3)  # [gh, gw, bh, bw]
-    amax = blocks.abs().amax(dim=(-2, -1)).clamp_min(1e-12)
-    scale_inv = amax / 448.0
-    q_blocks = (blocks / scale_inv.unsqueeze(-1).unsqueeze(-1)).clamp(-448.0, 448.0)
-    q = q_blocks.permute(0, 2, 1, 3).reshape(gh * bh, gw * bw)[:out_f, :in_f].to(torch.float8_e4m3fn)
-    return q.contiguous(), scale_inv.to(torch.float32).contiguous()
+    q, s_inv, _ = targets.quantize_block_fp8(
+        weight, block_size=block_size, scale_fmt="float32", return_dequant=False,
+    )
+    return q, s_inv
 
 
 def dequant_mxfp4(blocks: torch.Tensor, scales: torch.Tensor,
                   out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
     """Dequantize OCP MXFP4 `[..., K // 2]` packed E2M1 `uint8` + E8M0 `uint8` scales (group 32)."""
-    ctx = torch.cuda.device(blocks.device) if blocks.is_cuda else _nullcontext()
+    ctx = torch.cuda.device(blocks.device) if blocks.is_cuda else nullcontext()
     with ctx:
         if blocks.ndim < 1 or scales.ndim != blocks.ndim or blocks.shape[:-1] != scales.shape[:-1]:
             raise ValueError(
@@ -402,7 +362,7 @@ def dequant_mxfp4(blocks: torch.Tensor, scales: torch.Tensor,
         codes = torch.stack([blocks & 0xF, blocks >> 4], dim=-1).flatten(-2).long()
         vals = _e2m1_table(blocks.device)[codes]
         group_sz = vals.shape[-1] // n_groups
-        exp = torch.exp2(scales.to(torch.float32) - 127.0)
+        exp = e8m0_to_float(scales)
         return (vals.unflatten(-1, (n_groups, group_sz)) * exp.unsqueeze(-1)).flatten(-2).to(out_dtype)
 
 
@@ -433,14 +393,6 @@ def quantize_mxfp4(weight: torch.Tensor, group_size: int = 32) -> tuple[torch.Te
     idx = (mag | ((scaled < -0.25).to(torch.uint8) << 3)).flatten(-2)
     packed = (idx[..., 0::2] | (idx[..., 1::2] << 4)).contiguous()
     return packed, scales.contiguous()
-
-
-class _nullcontext:
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *exc):
-        return False
 
 
 def _can_use_fused_block_fp8_mm(x: torch.Tensor, weight: torch.Tensor,
@@ -668,8 +620,7 @@ def load_quantized_moe_for_training(model_path: str, dtype: torch.dtype = torch.
             setattr(parent, attr, rep)
             quant_mods[mod_name] = ("mxfp4", rep)
 
-    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    devices = [torch.device(f"cuda:{i}") for i in range(n_gpus)] if n_gpus > 0 else [torch.device("cpu")]
+    devices = quant_loader.resolve_devices()
     layers = getattr(getattr(model, "model", model), "layers", None)
     n_layers = len(layers) if layers is not None else 1
 
@@ -718,26 +669,22 @@ def load_quantized_moe_for_training(model_path: str, dtype: torch.dtype = torch.
                     return base, suf.lstrip(".")
         return None
 
-    def _shard_open_dev(keys: list[str]) -> str:
-        if len(devices) == 1:
-            return str(devices[0])
-        target_devs: set[torch.device] = set()
-        for k in keys:
-            mq = _match_quant_key(k)
-            if mq is not None:
-                target_devs.add(dev_for(mq[0]))
-            elif k in param_meta:
-                target_devs.add(param_meta[k][3])
-            elif k in buf_meta:
-                target_devs.add(buf_meta[k][3])
-        return str(next(iter(target_devs))) if len(target_devs) == 1 else "cpu"
+    def _key_dev(k: str) -> torch.device | None:
+        mq = _match_quant_key(k)
+        if mq is not None:
+            return dev_for(mq[0])
+        if k in param_meta:
+            return param_meta[k][3]
+        if k in buf_meta:
+            return buf_meta[k][3]
+        return None
 
     pending_q: dict[str, dict[str, torch.Tensor]] = {}
     state_lock = threading.Lock()
 
     def _load_one_shard(item: tuple[str, list[str]]) -> None:
         shard, keys = item
-        open_dev = _shard_open_dev(keys)
+        open_dev = quant_loader.shard_open_device(keys, devices, _key_dev)
         with safe_open(str(rel / shard), framework="pt", device=open_dev) as f:
             for k in keys:
                 matched_q = _match_quant_key(k)
@@ -777,18 +724,7 @@ def load_quantized_moe_for_training(model_path: str, dtype: torch.dtype = torch.
                     with state_lock:
                         parent._buffers[attr] = buf
 
-    shard_items = sorted(by_shard.items())
-    if len(shard_items) > 1:
-        max_workers = min(max(4, len(devices) * 2), len(shard_items), 16)
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            list(pool.map(_load_one_shard, shard_items))
-    else:
-        for item in shard_items:
-            _load_one_shard(item)
-
-    for dev in devices:
-        if dev.type == "cuda":
-            torch.cuda.synchronize(dev)
+    quant_loader.stream_shards(sorted(by_shard.items()), _load_one_shard, devices=devices)
 
     # Materialize any non-checkpoint meta buffers/params (e.g. rotary inv_freq, tied embeddings).
     if getattr(config, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
@@ -823,95 +759,6 @@ def load_quantized_moe_for_training(model_path: str, dtype: torch.dtype = torch.
     return model
 
 
-def _tensor_version(t: torch.Tensor) -> int | None:
-    if t.is_inference():
-        return None
-    try:
-        return int(t._version)
-    except RuntimeError:
-        return None
-
-
-def _mv_tree(v, dev: torch.device,
-             cache: dict[int, tuple[weakref.ref, int, torch.Tensor]] | None = None):
-    """Recursively move tensors inside tuples, lists, and dicts to `dev`, short-circuiting
-    tensors already on `dev` and caching non-grad broadcast tensors per target GPU."""
-    if isinstance(v, torch.Tensor):
-        if v.device == dev:
-            return v
-        if cache is not None and not v.requires_grad:
-            ver = _tensor_version(v)
-            if ver is not None:
-                oid = id(v)
-                hit = cache.get(oid)
-                if hit is not None and hit[0]() is v and hit[1] == ver:
-                    return hit[2]
-                moved = v.to(dev)
-                cache[oid] = (weakref.ref(v), ver, moved)
-                return moved
-        return v.to(dev)
-    if isinstance(v, tuple):
-        return tuple(_mv_tree(x, dev, cache) for x in v)
-    if isinstance(v, list):
-        return [_mv_tree(x, dev, cache) for x in v]
-    if isinstance(v, dict):
-        return {k: _mv_tree(val, dev, cache) for k, val in v.items()}
-    return v
-
-
-def _install_cross_gpu_hooks(model: nn.Module, layers: nn.ModuleList,
-                             layer_devices: list[torch.device],
-                             head_device: torch.device,
-                             embed_device: torch.device | None = None) -> None:
-    """Install multi-GPU transfer pre-hooks skipping the embedding device's prefix layers and
-    caching non-grad broadcast kwargs (`position_embeddings`, `attention_mask`) per target GPU.
-
-    `embed_device` is where the embeddings (and so the first layer's inputs) live; it defaults
-    to the first layer's device. A loader that places layers by weight (Ergo's) can put the
-    first layer on another device than the embeddings, and that layer then needs a hook too.
-    """
-    if not layer_devices:
-        return
-    embed_dev = layer_devices[0] if embed_device is None else embed_device
-    if len(set(layer_devices) | {embed_dev, head_device}) <= 1:
-        return
-    caches: dict[torch.device, dict[int, tuple[weakref.ref, int, torch.Tensor]]] = {}
-
-    def _dev_cache(dev: torch.device) -> dict[int, tuple[weakref.ref, int, torch.Tensor]]:
-        c = caches.get(dev)
-        if c is None:
-            c = {}
-            caches[dev] = c
-        return c
-
-    def _make_hook(dev: torch.device, *, is_boundary: bool = False):
-        dev_cache = _dev_cache(dev)
-
-        def _hook(_mod, args, kwargs):
-            if is_boundary and len(dev_cache) > 32:
-                for k_id in [k_id for k_id, (ref, _, _) in dev_cache.items() if ref() is None]:
-                    dev_cache.pop(k_id, None)
-            if is_boundary:
-                return _mv_tree(args, dev, dev_cache), _mv_tree(kwargs, dev, dev_cache)
-            new_args = (
-                args if (len(args) == 1 and isinstance(args[0], torch.Tensor) and args[0].device == dev)
-                else _mv_tree(args, dev, dev_cache)
-            )
-            new_kwargs = _mv_tree(kwargs, dev, dev_cache) if kwargs else kwargs
-            return new_args, new_kwargs
-
-        return _hook
-
-    for i, (layer, target_dev) in enumerate(zip(layers, layer_devices)):
-        prev_dev = embed_dev if i == 0 else layer_devices[i - 1]
-        is_boundary = target_dev != prev_dev
-        if not is_boundary and target_dev == embed_dev:
-            continue
-        layer.register_forward_pre_hook(_make_hook(target_dev, is_boundary=is_boundary), with_kwargs=True)
-
-    if head_device != layer_devices[-1]:
-        backbone = getattr(model, "model", model)
-        if hasattr(backbone, "norm") and backbone.norm is not None:
-            backbone.norm.register_forward_pre_hook(_make_hook(head_device, is_boundary=True), with_kwargs=True)
-        if hasattr(model, "lm_head") and model.lm_head is not None:
-            model.lm_head.register_forward_pre_hook(_make_hook(head_device, is_boundary=True), with_kwargs=True)
+_tensor_version = quant_loader.tensor_version
+_mv_tree = quant_loader.mv_tree
+_install_cross_gpu_hooks = quant_loader.install_cross_gpu_hooks
