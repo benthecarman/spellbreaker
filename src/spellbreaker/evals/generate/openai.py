@@ -341,7 +341,7 @@ def generate_openai(model: str, texts: list[str], system: str | None = UNSET_SYS
                 done[entry["i"]] = entry
 
     # Requests in flight: 8 suits hosted APIs/proxies; a direct local
-    # vLLM/llama-server/TabbyAPI server batches many more (default 32, or SPELLBREAKER_OPENAI_WORKERS).
+    # vLLM/llama-server batches many more (default 32, or SPELLBREAKER_OPENAI_WORKERS).
     if workers is None:
         cfg_workers = _config.optional_int("runtime.openai_workers", env_var="SPELLBREAKER_OPENAI_WORKERS")
         if cfg_workers is not None:

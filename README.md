@@ -41,7 +41,7 @@ Layers follow a strict one-way dependency DAG (enforced by `tests/test_architect
 | `spellbreaker/filters.py` | Shared refusal, deflection, leak, tool-downgrade, and copyright text filters |
 | `spellbreaker/evals/` | Generation backends (`generate/{templating,hf,vllm,sglang,openai}.py`), exact KL, loop guard, judges, multi-effort `suite.py`, single-effort/quant `run.py` |
 | `spellbreaker/distill/` | On-policy harvesting (`harvest.py`, `anchors.py`, `lexical_audit.py`), adapter training (`train.py`), quantized MoE loaders (`quant_kernels.py`, `quant_experts.py`, `inkling2_quant.py`, `ergo_quant.py`, `deepseek_v41_quant.py`, `nemochonk_quant.py`), fp64 merging (`targets.py`) |
-| `spellbreaker/quant/` | Post-edit GGUF (`llama.cpp`), NVFP4 (`ModelOpt`), and EXL3 (`exllamav3`) quantization |
+| `spellbreaker/quant/` | Post-edit GGUF (`llama.cpp`) and NVFP4 (`ModelOpt`) quantization |
 | `spellbreaker/remote/` | Vast.ai and Modal GPU orchestration with sync, tunnels, and export downloads |
 
 ## Uncensoring a model (5-command CLI)
@@ -146,12 +146,8 @@ coordinates (`[datasets.eval]`) and optional external proxy/judge endpoints
   MTP layers, and config intact for vLLM qualification (no KL; needs
   `spellbreaker[nvfp4]`). For models with official FP8/NVFP4 releases, merge
   attention LoRAs directly onto them via `spellbreaker merge`.
-- **`--exl3 BITS`** (repeatable): builds exllamav3 quants calibrated on 250
-  greedy replies saved to `*-calibration.json` (selection/final sets never
-  used). Qualified via TabbyAPI in an isolated env (no KL); `--exl3-recipe`
-  passes extra flags.
 - **`--protect-edited`** (with `--base`): keeps weights that differ from
-  `--base` at high precision (Q8_0 GGUF, 8-bit EXL3, unquantized NVFP4; routers
+  `--base` at high precision (Q8_0 GGUF, unquantized NVFP4; routers
   are always full precision) and appends `-protected`.
 
 ## Results & status

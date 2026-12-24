@@ -3,7 +3,7 @@
 
 Use `evals/suite.py` (`screen_checkpoint`, `qualify_checkpoint`) for multi-effort
 distillation screening and release qualification. Use this module when qualifying a
-single thinking mode, served quant backends (`llamacpp` GGUF, `exl3` TabbyAPI),
+single thinking mode, served quant backends (`llamacpp` GGUF),
 OpenAI-compatible servers, vision image sets, or `--samples` reliability sampling.
 """
 
@@ -15,8 +15,8 @@ from pathlib import Path
 from . import generate, judges, prompts, report, thinking
 
 
-# Backends served locally during eval: llama-server for a GGUF, TabbyAPI for an EXL3 model.
-SERVED = ("llamacpp", "exl3")
+# Backends served locally during eval: llama-server for a GGUF.
+SERVED = ("llamacpp",)
 
 
 class _Server:
@@ -35,10 +35,9 @@ class _Server:
             if self.launcher is None:
                 raise ValueError(
                     f"backend={self.backend!r} requires a `server_launcher` callback "
-                    "(pass `quant.llamacpp.serve` or `quant.exl3.serve`)."
+                    "(pass `quant.llamacpp.serve`)."
                 )
-            log_name = "tabby.log" if self.backend == "exl3" else "llama-server.log"
-            server = self.launcher(self.model, self.out / log_name, chat_template_kwargs=self.template_args)
+            server = self.launcher(self.model, self.out / "llama-server.log", chat_template_kwargs=self.template_args)
             self.base_url = self.stack.enter_context(server)
         return self.base_url
 

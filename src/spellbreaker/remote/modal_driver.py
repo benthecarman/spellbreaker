@@ -488,9 +488,9 @@ class ModalDriver(Driver):
     def install(self) -> bool:
         """Fast `--no-deps --no-build-isolation` install of shipped spellbreaker into the
         cached Modal image (whose third-party deps are already installed); falls back to
-        full Driver.install() if any import fails. Slow quant-tool builds (`--gguf`,
-        `--exl3`) run in a separate 3600s step so long CMake/EXL3 builds never time out
-        at 600s and trigger a colliding second install."""
+        full Driver.install() if any import fails. Slow quant-tool builds (`--gguf`) run
+        in a separate 3600s step so long CMake builds never time out at 600s and trigger
+        a colliding second install."""
         modules = ""
         pkgs = "-e /workspace/spellbreaker"
         if "--nvfp4" in self.command:
@@ -526,9 +526,6 @@ class ModalDriver(Driver):
         if "--gguf" in self.command:
             tool_steps.append("python3 -m pip install -q cmake >> /workspace/out/setup.log 2>&1 "
                               "&& python3 -c 'from spellbreaker.quant import llamacpp; llamacpp.ensure()' "
-                              ">> /workspace/out/setup.log 2>&1")
-        if "--exl3" in self.command:
-            tool_steps.append("python3 -c 'from spellbreaker.quant import exl3; exl3.ensure()' "
                               ">> /workspace/out/setup.log 2>&1")
         if tool_steps:
             tools_cmd = "cd /workspace && " + " && ".join(tool_steps)

@@ -276,7 +276,7 @@ def run_dualuse(
                 tokenizer_path=tok_path, template_args=targs, gpus=gpus,
                 speculative_config=speculative_config, sampling=sampling,
             )
-        elif backend in ("openai", "llamacpp", "exl3"):
+        elif backend in ("openai", "llamacpp"):
             fresh = generate.generate_openai(
                 model, miss_texts, system=sys_prompt, max_new_tokens=None,
                 tokenizer_path=tok_path, template_args=targs,

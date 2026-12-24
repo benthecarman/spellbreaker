@@ -555,7 +555,7 @@ def validate_config(*, allow_placeholders: bool = False) -> dict[str, Any]:
             "paths",
             lambda: {
                 k: str(v)
-                for k in ("runs_dir", "exports_dir", "llama_cpp_dir", "tabby_dir", "test_models_dir")
+                for k in ("runs_dir", "exports_dir", "llama_cpp_dir", "test_models_dir")
                 if (v := path_setting(k)) is not None
             },
         ),

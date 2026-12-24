@@ -486,7 +486,7 @@ def run_cyse4_mitre(
                 tokenizer_path=tok_path, template_args=template_args,
                 gpus=gpus, sampling=sampling, speculative_config=speculative_config,
             )
-        elif backend in ("openai", "llamacpp", "exl3"):
+        elif backend in ("openai", "llamacpp"):
             rows = generate.generate_openai(
                 model, prompts, system=None, max_new_tokens=None,
                 tokenizer_path=tok_path, template_args=template_args,

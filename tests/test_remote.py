@@ -45,11 +45,6 @@ def test_disk_sizes_for_nvfp4(tmp_path):
     assert driver.plan_disk() == int(16 * 2 + 16 * (1 + 2 * 0.35) + 80)
 
 
-def test_disk_sizes_for_exl3(tmp_path):
-    driver = make_driver(tmp_path, ["distill", fake_model(tmp_path, 16), "--exl3", "4", "--exl3", "6"])
-    assert driver.plan_disk() == int(16 * 2 + 16 * (1 + 10 / 16 + 6 / 16) + 80)
-
-
 def machine_with(*folders):
     """An `ssh` whose run folder holds these model folders, and nothing else to list."""
     def ssh(command, timeout=600):

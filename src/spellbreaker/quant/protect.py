@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """--protect-edited: which of a checkpoint's weights differ from its base, so each quant
-format can keep them at high precision (GGUF Q8_0, EXL3 8 bits, NVFP4 unquantized)
-instead of letting quantization noise wash the edit out.
+format can keep them at high precision (GGUF Q8_0, NVFP4 unquantized) instead of letting
+quantization noise wash the edit out.
 
 Compares the checkpoint with its base, tensor by tensor. Routers are left out: every
 format already keeps them at full precision.

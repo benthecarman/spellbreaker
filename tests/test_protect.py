@@ -7,7 +7,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from spellbreaker.quant import exl3, llamacpp, modelopt, protect
+from spellbreaker.quant import llamacpp, modelopt, protect
 
 O_PROJ = "model.language_model.layers.5.self_attn.o_proj.weight"
 EXPERT = "model.language_model.layers.7.mlp.experts.3.down_proj.weight"
@@ -49,12 +49,6 @@ def test_layer_tail_drops_the_prefix():
 def test_nvfp4_keeps_an_edited_layers_experts_together():
     assert modelopt.protected_patterns([O_PROJ, EXPERT, EXPERT.replace("experts.3", "experts.4")]) == \
         ["*layers.5.self_attn.o_proj*", "*layers.7.mlp.experts*"]
-
-
-def test_exl3_recipe_keeps_edits_at_8_bits():
-    recipe = exl3.protect_recipe(4.25, [O_PROJ])
-    assert recipe["tensors"] == {"*": 4, O_PROJ.removesuffix(".weight"): 8}  # later entries win
-    assert exl3.base_rate(3.7) == 3.5 and exl3.base_rate(2) == 2
 
 
 def test_gguf_protection_goes_first(monkeypatch, tmp_path):

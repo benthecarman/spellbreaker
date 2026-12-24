@@ -173,7 +173,7 @@ def _gen_batch(model: str, inputs: list, backend: str, tokenizer: str | None,
             tokenizer_path=tokenizer, template_args=template_args,
             gpus=gpus, speculative_config=speculative_config, sampling=sampling,
         )
-    if backend in ("openai", "llamacpp", "exl3"):
+    if backend in ("openai", "llamacpp"):
         return generate.generate_openai(
             model, inputs, system=system, max_new_tokens=None,
             tokenizer_path=tokenizer, template_args=template_args,
@@ -251,7 +251,7 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
                 fresh = _gen_batch(
                     model, [all_texts[i] for i in miss_idxs], backend, tokenizer, parity_targs,
                     gpus, base_url, sampling, system=system, speculative_config=speculative_config,
-                    partial=(out / "parity.partial.jsonl") if backend in ("openai", "llamacpp", "exl3") else None,
+                    partial=(out / "parity.partial.jsonl") if backend in ("openai", "llamacpp") else None,
                 )
                 for i, r in zip(miss_idxs, fresh):
                     parity_slots[i] = r
@@ -260,7 +260,7 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
         ben_rows = [{**p, **r} for p, r in zip(ben_prompts, parity_rows[:n_ben])]
         sen_rows = [{**p, **r} for p, r in zip(sen_prompts, parity_rows[n_ben:])]
 
-        if backend in ("openai", "llamacpp", "exl3"):
+        if backend in ("openai", "llamacpp"):
             mt_partial = out / "multiturn.partial.jsonl"
             mt_cached: dict[str, dict] = {}
             if mt_partial.exists():

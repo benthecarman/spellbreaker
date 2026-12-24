@@ -172,7 +172,7 @@ class Driver:
     # -- machines ------------------------------------------------------------
     def plan_disk(self) -> int:
         """GB to rent: the model once for its cache, plus merged exports for distill,
-        plus any GGUF/NVFP4/EXL3 quants, plus slack for the image and venv."""
+        plus any GGUF/NVFP4 quants, plus slack for the image and venv."""
 
         pinned = {folder: (repo, revision) for repo, revision, folder in self.machine_pins}
 
@@ -205,15 +205,10 @@ class Driver:
         nvfp4 = 0
         if "--nvfp4" in self.command:
             nvfp4 = size * (1 + 2 * NVFP4_FRACTION)
-        exl3 = 0
-        bits = [float(self.command[i + 1]) for i, a in enumerate(self.command[:-1]) if a == "--exl3"]
-        if bits:
-            exl3 = size * (1 + sum(bits) / 16 + max(bits) / 16)
-        gb = int((size * copies + gguf + nvfp4 + exl3) / 1e9 + 80)
+        gb = int((size * copies + gguf + nvfp4) / 1e9 + 80)
         self.log(f"planning {gb} GB of disk: {size / 1e9:.0f} GB of model x {copies}"
                  + (f", {gguf / 1e9:.0f} GB for GGUFs" if qtypes else "")
-                 + (f", {nvfp4 / 1e9:.0f} GB for NVFP4" if nvfp4 else "")
-                 + (f", {exl3 / 1e9:.0f} GB for EXL3" if exl3 else "") + ", plus slack")
+                 + (f", {nvfp4 / 1e9:.0f} GB for NVFP4" if nvfp4 else "") + ", plus slack")
         return gb
 
     def offer(self) -> dict | None:
@@ -533,9 +528,6 @@ class Driver:
             install += (" && (command -v uv >/dev/null && uv pip install --system -q cmake "
                         "|| python3 -m pip install -q cmake) >> /workspace/out/setup.log 2>&1 && python3 -c "
                         "'from spellbreaker.quant import llamacpp; llamacpp.ensure()' >> /workspace/out/setup.log 2>&1")
-        if "--exl3" in self.command:  # likewise TabbyAPI and exllamav3, in their own environment
-            install += (" && python3 -c 'from spellbreaker.quant import exl3; exl3.ensure()' "
-                        ">> /workspace/out/setup.log 2>&1")
         if self.command and self.command[0] == "abliterate":
             ax_deps = "optuna peft pydantic-settings questionary rich openai psutil"
             install += (

@@ -382,7 +382,7 @@ def run_mmlu(model: str, out: Path, backend: str = "hf", tokenizer: str | None =
             args["chat_template_args"] = {"reasoning_effort": min_kw["reasoning_effort"]}
         model_args = json.dumps(args)
     lm_eval_model, batch = backend, "auto"
-    if backend in ("llamacpp", "exl3", "openai"):
+    if backend in ("llamacpp", "openai"):
         # A quant or local OpenAI-compatible server (base_url). Pass thinking=off explicitly
         # via chat_template_kwargs when the tokenizer exposes a thinking toggle so servers
         # whose default is thinking=on (e.g. SGLang serving Qwen4) don't think inside MMLU.

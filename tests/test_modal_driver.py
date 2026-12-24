@@ -358,7 +358,7 @@ def test_modal_install_uses_no_deps_for_shipped_spellbreaker(tmp_path):
 
 
 def test_modal_install_separates_quant_tool_builds_from_fast_pip(tmp_path):
-    driver = make_driver(tmp_path, command=("distill", "org/model", "--gguf", "Q4_K_M", "--exl3", "4"), gpus=1)
+    driver = make_driver(tmp_path, command=("distill", "org/model", "--gguf", "Q4_K_M"), gpus=1)
     calls = []
     driver.ssh = lambda command, timeout=0: (calls.append((command, timeout)), types.SimpleNamespace(returncode=0))[1]
     assert driver.install()
@@ -367,7 +367,7 @@ def test_modal_install_separates_quant_tool_builds_from_fast_pip(tmp_path):
     tool_cmd, tool_timeout = calls[1]
     assert "--no-deps --no-build-isolation" in fast_cmd and "llamacpp.ensure" not in fast_cmd
     assert fast_timeout == 600
-    assert "llamacpp.ensure" in tool_cmd and "exl3.ensure" in tool_cmd
+    assert "llamacpp.ensure" in tool_cmd
     assert tool_timeout == 3600
 
 

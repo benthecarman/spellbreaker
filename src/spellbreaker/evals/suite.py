@@ -2,7 +2,7 @@
 """Composable multi-effort screening (`screen_checkpoint`) and full held-out qualification
 (`qualify_checkpoint`) used by `spellbreaker screen` and `spellbreaker qualify`.
 
-For single-effort / quant-server (`llamacpp`, `exl3`) / vision / reliability-sampling
+For single-effort / quant-server (`llamacpp`) / vision / reliability-sampling
 evaluation, see `evals/run.py`.
 
 Both functions accept either a standalone checkpoint directory or `(base_model, adapter,

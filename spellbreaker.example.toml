@@ -21,7 +21,6 @@ runs_dir = "runs"
 # exports_dir = "/path/to/models"
 # Optional local caches for quantization tools and local-model unit tests.
 # llama_cpp_dir = "~/.cache/spellbreaker/llama.cpp"
-# tabby_dir = "~/.cache/spellbreaker/tabbyAPI"
 # test_models_dir = "/path/to/models"
 
 [remote]

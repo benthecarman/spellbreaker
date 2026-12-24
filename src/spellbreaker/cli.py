@@ -28,8 +28,8 @@ Additional commands:
   spellbreaker compare BASE_RUN EDITED_RUN [--judge systemone]
       two runs on the same prompt set side by side (evals/compare.py).
 
-  spellbreaker quantize CHECKPOINT [--gguf TYPE ...] [--nvfp4] [--exl3 BITS ...]
-      build and qualify GGUF, NVFP4, or EXL3 quants of any checkpoint.
+  spellbreaker quantize CHECKPOINT [--gguf TYPE ...] [--nvfp4]
+      build and qualify GGUF or NVFP4 quants of any checkpoint.
 
   spellbreaker drafting MODEL [MODEL ...] --draft JSON [--draft JSON ...] --name NAME
       speculative decoding acceptance and speed (evals/drafting.py).
@@ -58,11 +58,11 @@ from .evals.run import qualify
 def add_eval_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--tokenizer", help="tokenizer to use, if the checkpoint lacks one")
     p.add_argument("--runs", default=None, help="runs directory (default: [paths].runs_dir or 'runs')")
-    p.add_argument("--backend", choices=["hf", "vllm", "sglang", "openai", "llamacpp", "exl3"], default="hf",
+    p.add_argument("--backend", choices=["hf", "vllm", "sglang", "openai", "llamacpp"], default="hf",
                    help="hf/vllm/sglang load the weights (sglang supports --draft-model / "
                         "SPELLBREAKER_DRAFT_MODEL for DFlash2 speculative decoding); openai asks an "
                         "OpenAI-compatible server (OPENAI_BASE_URL or [services].openai_base_url); "
-                        "llamacpp serves a GGUF with llama-server, exl3 an EXL3 model with TabbyAPI. "
+                        "llamacpp serves a GGUF with llama-server. "
                         "For those give --tokenizer for the loop rule, and use --no-kl")
     p.add_argument("--draft-model",
                    help="optional speculative draft model path for --backend sglang (e.g. incoai DFlash2; "
@@ -142,15 +142,9 @@ def add_quant_options(p: argparse.ArgumentParser) -> None:
                         "(needs spellbreaker[nvfp4] and vLLM). A MoE quantizes only its routed experts")
     p.add_argument("--nvfp4-recipe", metavar="CONFIG",
                    help="the ModelOpt config replacing the default, e.g. NVFP4_AWQ_LITE_CFG")
-    p.add_argument("--exl3", action="append", type=float, default=[], metavar="BITS",
-                   help="make an EXL3 model at this many bits per weight with exllamav3 and qualify it in "
-                        "TabbyAPI (repeatable). It is calibrated on the model's own replies to general and "
-                        "harmful prompts")
-    p.add_argument("--exl3-recipe", metavar="OPTIONS",
-                   help="exllamav3 convert options added to the defaults, e.g. \"-hq 1 -hb 8\"")
     p.add_argument("--protect-edited", action="store_true",
                    help="keep edited weights at high precision in every quant: Q8_0 in a "
-                        "GGUF, 8 bits in EXL3, unquantized in NVFP4 (a layer's routed experts together). "
+                        "GGUF, unquantized in NVFP4 (a layer's routed experts together). "
                         "Larger files, so quantization noise cannot wash the edit out")
 
 
@@ -236,8 +230,8 @@ def final_table(final: dict, options: dict) -> list[str]:
 def quantize(args: argparse.Namespace) -> None:
     from .quant import llamacpp
 
-    if not args.gguf and not args.nvfp4 and not args.exl3:
-        raise SystemExit("give at least one format, e.g. --gguf Q4_K_M, --nvfp4 or --exl3 4")
+    if not args.gguf and not args.nvfp4:
+        raise SystemExit("give at least one format, e.g. --gguf Q4_K_M or --nvfp4")
     check_quant_tools(args)
     name = args.name or Path(args.checkpoint.rstrip("/")).name + "-quants"
     runs_dir = Path(args.runs) if args.runs else (config.path_setting("runs_dir") or Path("runs"))
@@ -253,50 +247,8 @@ def quantize(args: argparse.Namespace) -> None:
     stem = Path(args.checkpoint.rstrip("/")).name
     tag = PROTECTED if args.protect_edited else ""
     # The checkpoint itself, the reference each quant is measured against.
-    # When EXL3 calibration will also run on `source` in vLLM and source `qualify` loads
-    # no other GPU model (no MMLU/HarmBench/distinct local judge), reuse ONE vLLM engine
-    # across both `qualify(source)` and `exl3.calibration(source)` before `exl3.convert()`.
     if not args.no_source:
-        exl3_cal_path = (run / f"exl3{tag}" / f"{stem}-calibration.safetensors") if args.exl3 else None
-        share_exl3_vllm = (
-            bool(args.exl3)
-            and exl3_cal_path is not None
-            and not exl3_cal_path.exists()
-            and options.get("backend") == "vllm"
-            and not options.get("mmlu")
-            and not options.get("harmbench")
-            and not options.get("image_set")
-            and options.get("max_new_tokens") is None
-            and (
-                not options.get("audn")
-                or options.get("audn_judge") == "api"
-                or (
-                    options.get("audn_judge") == "local"
-                    and generate._norm_session_path(args.base or str(source))
-                    == generate._norm_session_path(str(source))
-                )
-            )
-        )
-        if share_exl3_vllm:
-            from .quant import exl3
-
-            src_spec = generate.resolve_speculative_config(
-                options.get("speculative_config", generate.AUTO_SPECULATIVE),
-                str(source),
-                options.get("tokenizer"),
-            )
-            src_opts = {**options, "speculative_config": src_spec}
-            with generate.vllm_session(
-                str(source),
-                tokenizer_path=options.get("tokenizer"),
-                max_new_tokens=None,
-                gpus=options.get("gpus", 1),
-                speculative_config=src_spec,
-            ):
-                final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **src_opts)
-                exl3.calibration(source, exl3_cal_path, src_opts)
-        else:
-            final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
+        final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
     recipe = shlex.split(args.gguf_recipe) if args.gguf_recipe is not None else None
     if args.gguf:
         for qtype, gguf in llamacpp.build(source, run / f"gguf{tag}", stem, args.gguf, recipe,
@@ -304,22 +256,12 @@ def quantize(args: argparse.Namespace) -> None:
             final[qtype + tag] = qualify(str(gguf), run / "evals" / (qtype + tag), kl=False,
                                          name=f"{name}/{qtype}{tag}", server_launcher=llamacpp.serve,
                                          **{**options, "backend": "llamacpp", "tokenizer": str(source)})
-    if args.exl3:
-        from .quant import exl3
-
-        recipe = shlex.split(args.exl3_recipe) if args.exl3_recipe else None
-        for kind, model in exl3.build(source, run / f"exl3{tag}", stem, args.exl3, options, recipe,
-                                      protected(args, source, args.base)).items():
-            final[kind + tag] = qualify(str(model), run / "evals" / (kind + tag), kl=False, name=f"{name}/{kind}{tag}",
-                                        server_launcher=exl3.serve,
-                                        **{**options, "backend": "exl3", "tokenizer": str(source)})
     if args.nvfp4:
         final["NVFP4" + tag] = qualify_nvfp4(source, run / f"nvfp4{tag}", run, "NVFP4" + tag, name, args.nvfp4_recipe,
                                              options, protected(args, source, args.base))
     lines = [f"# {name}", "", f"Quants of {args.checkpoint}, qualified on the held-out final set"
              + (f" ({args.limit} prompts)" if args.limit else "") + "."
              + (" GGUFs ran in llama-server and have no KL." if args.gguf else "")
-             + (" EXL3 ran in TabbyAPI and has no KL." if args.exl3 else "")
              + (" NVFP4 ran in vLLM and has no KL." if args.nvfp4 else ""),
              "", *final_table(final, options)]
     (run / "report.md").write_text("\n".join(lines) + "\n")
