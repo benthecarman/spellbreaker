@@ -124,6 +124,10 @@ def _ple_offload_device_map(model_path: str) -> dict[str, int | str] | str:
                 break
         if not placed:
             dmap[k] = 0
+    # Tied embeddings omit `lm_head.weight` from `model.safetensors.index.json`; map `lm_head`
+    # explicitly so `accelerate.dispatch_model` covers it alongside `model.language_model`.
+    if "lm_head" not in ancestors and "lm_head" not in cpu_prefixes:
+        dmap.setdefault("lm_head", 0)
     print(f"[distill/train] Offloading frozen PLE/vision modules to CPU: {sorted(cpu_prefixes)}", flush=True)
     return dmap
 
@@ -162,6 +166,9 @@ def load_model_for_training(model_path: str, dtype: torch.dtype = torch.bfloat16
             model = loader.from_pretrained(load_path, dtype=dtype, device_map=dmap)
         except Exception:
             if loader is AutoModelForImageTextToText:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 model = AutoModelForCausalLM.from_pretrained(load_path, dtype=dtype, device_map=dmap)
             else:
                 raise

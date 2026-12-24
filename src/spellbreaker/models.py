@@ -1693,7 +1693,11 @@ MODEL_FAMILIES: list[ModelFamily] = [
             "gemma4", "gemma4_text", "gemma4_assistant",
             "gemma4_unified", "gemma4_unified_text", "gemma4_unified_assistant",
         ),
-        serving=VLLMServingProfile(attention_config={"backend": "TRITON_ATTN"}),
+        serving=VLLMServingProfile(
+            attention_config={"backend": "TRITON_ATTN"},
+            tool_call_parser="gemma4",
+            reasoning_parser="gemma4",
+        ),
         # The assistant (draft) models have no 512-wide full-attention heads to work around.
         serving_overrides={
             "gemma4_assistant": DEFAULT_SERVING_PROFILE,

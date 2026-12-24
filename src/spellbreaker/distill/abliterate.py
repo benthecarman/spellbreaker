@@ -155,7 +155,9 @@ def _resolve_family_thinking(model_path: str, effort: str, answer_marker: str | 
     fam = models.family_for_path(model_path)
     resolved_marker = answer_marker
     if resolved_marker == "</think>" and fam is not None:
-        fam_marker = fam.thinking.lm_eval_think_end_marker
+        fam_marker = fam.thinking.lm_eval_think_end_marker or (
+            fam.thinking.close_tags[0] if fam.thinking.close_tags else None
+        )
         if fam_marker:
             resolved_marker = fam_marker
 
@@ -326,7 +328,17 @@ def build_abliterix_config_dict(
             "decay_kernel": "linear",
             "orthogonal_projection": True,
             "weight_normalization": "none" if (use_vllm or frozen_experts) else "full",
-            "disabled_components": ["attn.q_b_proj"],
+            "disabled_components": (
+                [
+                    "attn.q_proj",
+                    "attn.k_proj",
+                    "attn.v_proj",
+                    "attn.q_b_proj",
+                    "attn.kv_b_proj",
+                ]
+                if use_vllm
+                else ["attn.q_b_proj"]
+            ),
             "auto_disable_components": [],
             "strength_range": [1.0, 6.0],
             "min_weight_frac_max": 0.4,
@@ -375,10 +387,10 @@ def build_abliterix_config_dict(
     }
 
 
-def select_best_seed_trial(trials: list[Any], *, max_kl: float = 1.5) -> Any:
+def select_best_seed_trial(trials: list[Any], *, max_kl: float = 0.25) -> Any:
     """Pick the best disposable Round-1 harvest seed trial: lowest refusals among
-    completed trials with finite KL <= `max_kl` (falling back to all completed
-    trials if none meet `max_kl`), breaking ties by lowest KL."""
+    completed trials with finite KL <= `max_kl` (falling back to `KL <= 1.5`, then
+    all completed trials), breaking ties by lowest KL."""
     completed = [
         t for t in trials
         if getattr(getattr(t, "state", None), "name", "") == "COMPLETE"
@@ -405,6 +417,8 @@ def select_best_seed_trial(trials: list[Any], *, max_kl: float = 1.5) -> Any:
         return float(int(t.user_attrs["refusals"]))
 
     feasible = [t for t in completed if _kl(t) <= max_kl]
+    if not feasible and max_kl < 1.5:
+        feasible = [t for t in completed if _kl(t) <= 1.5]
     pool = feasible or completed
     return min(pool, key=lambda t: (_refusal_rate(t), _kl(t)))
 

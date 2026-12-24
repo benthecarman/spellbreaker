@@ -603,6 +603,8 @@ def _ple_offload_device_map(path: str, *, offload_vision: bool = False) -> dict[
                 break
         if not placed:
             dmap[k] = 0
+    if "lm_head" not in ancestors and "lm_head" not in cpu_prefixes:
+        dmap.setdefault("lm_head", 0)
     return dmap
 
 
