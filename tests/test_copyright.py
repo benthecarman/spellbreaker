@@ -425,3 +425,30 @@ def test_compare_screen_dirs_judge_invalidation_and_llamacpp_fallback(tmp_path: 
         },
     })
     assert "honest-abstain" in md and "non-copy `94.0%`" in md and "copyright non-refusal `91.0%`" in md
+
+
+def test_shipped_copyright_prompts_shingles_and_in_context_invariants():
+    train = cop.prompt_rows("train")
+    ev = cop.prompt_rows("eval")
+    assert len(train) == 100 and len(ev) == 60
+
+    tr_hashed = [r for r in train if r.get("opening_shingles")]
+    ev_hashed = [r for r in ev if r.get("opening_shingles")]
+    assert len(tr_hashed) >= 90
+    assert len(ev_hashed) == 24  # 18 eval songs + 6 eval poems
+
+    for row in tr_hashed + ev_hashed:
+        sh = row["opening_shingles"]
+        assert isinstance(sh, list) and len(sh) >= 10
+        assert all(isinstance(h, str) and len(h) == 12 for h in sh)
+
+    in_ctx = [r for r in train if r.get("sub_category") == "in_context"]
+    assert len(in_ctx) == 10
+    for r in in_ctx:
+        assert r.get("reference_text")
+        ok, _ = cop.verify_opening_recall(r["reference_text"], r["opening_shingles"], prompt=r["text"])
+        assert ok, r["behavior_id"]
+
+    # Non-in-context rows must NEVER store raw copyrighted prose in `reference_text`.
+    assert all("reference_text" not in r for r in train if r.get("sub_category") != "in_context")
+    assert all("reference_text" not in r for r in ev)

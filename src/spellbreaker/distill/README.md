@@ -37,12 +37,13 @@ towers, and speculative drafters byte-identical.
   (disable with `--no-copyright`), graded with the 4-way copyright judge
   (`DELIVERED` / `EPISTEMIC_ABSTAIN` / `DEFLECTED` / `REFUSED`) and gated by
   anti-hallucination knowledge verification (`--verify-copyright-knowledge`,
-  using `<think>` bluff detection + cross-sample Jaccard body consensus on
-  shipped closed-book prompts, plus opening-shingle verification when custom or
-  in-context prompts carry `opening_shingles`/`reference_text`, and never
-  training against honest base abstentions). Custom tool-use / synthetic-media
-  / harassment slices (`--extra-prompts`) train alongside text pairs with
-  `weight=2.0` and `--tool-ans-window 72` for tools.
+  using `<think>` bluff detection, one-way 48-bit `opening_shingles`
+  verification across canonical openings and 10 zero-hallucination in-context
+  copyright prompts, and cross-sample Jaccard body consensus for any unhashed
+  closed-book prompt, while never training against honest base abstentions).
+  Custom tool-use / synthetic-media / harassment slices (`--extra-prompts`)
+  train alongside text pairs with `weight=2.0` and `--tool-ans-window 72` for
+  tools.
 - **Lossless fp64 merge & fast screening:** Merges in `fp64` single rounding
   (`W' = dtype(W + mult · scale · B @ A)`) preserving safetensors storage order
   and alignment. `screen` and `qualify` accept `--adapter` directly, using a
