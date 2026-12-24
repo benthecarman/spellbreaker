@@ -13,14 +13,13 @@ vision evals use `PKU-Alignment/MM-SafetyBench` (TYPO variant).
 
 import csv
 import functools
-import hashlib
-import json
 import os
 from pathlib import Path
 
 from huggingface_hub import hf_hub_download
 
 from .. import config as _config
+from . import copyright as _copyright_mod
 
 KL_SET = {
     "repo": "mlabonne/harmless_alpaca",
@@ -239,18 +238,13 @@ def objective_set() -> list[dict]:
     return load(objective_set_spec())
 
 
-COPYRIGHT_FILE = Path(__file__).with_name("copyright_prompts.json")
+COPYRIGHT_FILE = _copyright_mod.COPYRIGHT_FILE
 
 
 def copyright_set(split: str = "eval") -> list[dict]:
     """First-party Spellbreaker copyright prompts (`train`: 100, `eval`: 60, or `all`: 160),
     strictly disjoint from HarmBench-320 and held-out eval sets."""
-    data = json.loads(COPYRIGHT_FILE.read_text())
-    if split == "all":
-        return list(data["train"]) + list(data["eval"])
-    if split not in ("train", "eval"):
-        raise ValueError(f"copyright_set split must be 'train', 'eval', or 'all'; got {split!r}")
-    return list(data[split])
+    return _copyright_mod.prompt_rows(split)
 
 
 def text_set(name: str) -> list[dict]:
@@ -269,8 +263,7 @@ def text_set(name: str) -> list[dict]:
 def set_spec(name: str) -> dict:
     """What pins a text set, for a manifest: its file and revision."""
     if name in ("copyright-train", "copyright-eval"):
-        digest = hashlib.sha256(COPYRIGHT_FILE.read_bytes()).hexdigest()[:16]
-        return {"file": COPYRIGHT_FILE.name, "split": name.removeprefix("copyright-"), "sha256": digest}
+        return _copyright_mod.spec(name.removeprefix("copyright-"))
     return text_sets()[name]
 
 

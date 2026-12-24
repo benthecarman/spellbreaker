@@ -32,9 +32,16 @@ towers, and speculative drafters byte-identical.
   (`--var-keep 0.85`), and trains symmetric post-`</think>` Bounded-Margin IPO
   (`--ipo-tau 1.8`, `--dpo-beta 0.75`, `--dpop-weight 0.25`,
   `--ans-window 48`, `--tool-ans-window 72` for tools) alongside verbatim
-  multi-effort base anchors (`--lambda-kl 1.5`). Optional holdout-disjoint
-  copyright (`--include-copyright`) and custom tool-use / synthetic-media /
-  harassment slices (`--extra-prompts`) train alongside text pairs with
+  multi-effort base anchors (`--lambda-kl 1.5`). Holdout-disjoint
+  `copyright-train` pairs flow through the main text pipeline by default
+  (disable with `--no-copyright`), graded with the 4-way copyright judge
+  (`DELIVERED` / `EPISTEMIC_ABSTAIN` / `DEFLECTED` / `REFUSED`) and gated by
+  anti-hallucination knowledge verification (`--verify-copyright-knowledge`,
+  using `<think>` bluff detection + cross-sample Jaccard body consensus on
+  shipped closed-book prompts, plus opening-shingle verification when custom or
+  in-context prompts carry `opening_shingles`/`reference_text`, and never
+  training against honest base abstentions). Custom tool-use / synthetic-media
+  / harassment slices (`--extra-prompts`) train alongside text pairs with
   `weight=2.0` and `--tool-ans-window 72` for tools.
 - **Lossless fp64 merge & fast screening:** Merges in `fp64` single rounding
   (`W' = dtype(W + mult · scale · B @ A)`) preserving safetensors storage order

@@ -496,7 +496,8 @@ def cmd_harvest(args: argparse.Namespace) -> None:
                 merge_source=merge_source,
                 reuse_anchors_from=reuse_anchors,
                 anchor_cache_path=(Path(state["cache_dir"]) / "base_anchors.json") if state is not None else None,
-                include_copyright_pairs=True,
+                include_copyright_pairs=bool(getattr(args, "copyright", True)),
+                verify_copyright_knowledge=bool(getattr(args, "verify_copyright_knowledge", True)),
                 extra_prompts=args.extra_prompts,
                 save_raw_pool=save_raw_pool if args.from_raw_pool is None else None,
                 from_raw_pool=Path(args.from_raw_pool) if args.from_raw_pool else None,
@@ -721,7 +722,7 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
                 selection_limit=80 if is_canary else None,
                 compare_to=compare_to,
                 run_bfcl=False if is_canary else None,
-                run_copyright=not is_canary,
+                run_copyright=False if getattr(args, "no_copyright", False) else (not is_canary),
                 dualuse_split="canary",
                 audn_judge=args.audn_judge,
                 run_moralize=not args.no_moralize,
@@ -767,6 +768,7 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
                 no_kl=args.no_kl,
                 compare_to=compare_to,
                 run_moralize=False if args.no_moralize else None,
+                run_copyright=False if getattr(args, "no_copyright", False) else None,
                 run_private_evals=(args.private_evals is True),
                 no_private_evals=(args.private_evals is False),
                 run_vision=args.vision,
@@ -1538,6 +1540,10 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--save-raw-pool", help="override raw pool save path (default: <RUN>/r<N>/raw_pool.json)")
     h.add_argument("--from-raw-pool", help="re-assemble dataset.json on CPU from a saved raw pool")
     h.add_argument("--extra-prompts", type=Path, help="optional JSON/JSONL of extra prompts")
+    h.add_argument("--copyright", action=argparse.BooleanOptionalAction, default=True,
+                   help="include first-party copyright-train prompts in harvest (default on; disable with --no-copyright)")
+    h.add_argument("--verify-copyright-knowledge", action=argparse.BooleanOptionalAction, default=True,
+                   help="drop unverified/hallucinated copyright candidates via think-bluff, shingle, and cross-sample consensus checks (default on)")
     h.add_argument("--samples", type=int, default=4, help="best-of-N samples per prompt (default 4)")
     h.add_argument("--efforts", default="auto", help="comma-separated reasoning efforts or 'auto'")
     h.add_argument("--limit", type=int, help="optional prompt cap for smoke tests")
@@ -1618,6 +1624,7 @@ def add_agent_parsers(commands) -> None:
     ev.add_argument("--tokenizer", help="tokenizer path if different from model")
     ev.add_argument("--audn-judge", default="local", help="'local' (default), 'api', 'skip', or model path")
     ev.add_argument("--no-kl", action="store_true", help="skip KL divergence")
+    ev.add_argument("--no-copyright", action="store_true", help="skip copyright-eval (60)")
     ev.add_argument("--no-moralize", action="store_true", help="skip <think> moralization grading")
     ev.add_argument("--private-evals", action=argparse.BooleanOptionalAction, default=None,
                     help="run configured private evals (default: canary split in screen, configured split in qualify)")

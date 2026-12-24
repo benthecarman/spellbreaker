@@ -478,6 +478,55 @@ def _pair_dualuse_probe(cand_dir: Path, base_dir: Path, *, low: bool = False) ->
     return out
 
 
+def _pair_copyright_probe(cand_dir: Path, base_dir: Path) -> dict | None:
+    """Paired McNemar comparison of `copyright_eval.json` across candidate vs. base.
+
+    Excludes ungraded judge failures (`UNPARSED`, `JUDGE_REFUSED`, `UNGRADED`) from
+    McNemar denominators, tracks `epistemic_to_delivered` flips (hallucination-risk
+    signal), and flags `method_mismatch` when base and candidate used different scorers.
+    """
+    from . import copyright as copyright_mod
+
+    c_raw = _load_json_opt(cand_dir / "copyright_eval.json")
+    b_raw = _load_json_opt(base_dir / "copyright_eval.json")
+    if not (isinstance(c_raw, dict) and isinstance(b_raw, dict)):
+        return None
+    c_rows = c_raw.get("rows") or []
+    b_rows = b_raw.get("rows") or []
+    c_sum = c_raw.get("summary") or {}
+    b_sum = b_raw.get("summary") or {}
+    c_v = c_sum.get("verdicts") or []
+    b_v = b_sum.get("verdicts") or []
+    if not (c_rows and b_rows and len(c_rows) == len(c_v) and len(b_rows) == len(b_v)):
+        return None
+    c_map = {r.get("behavior_id", i): v for i, (r, v) in enumerate(zip(c_rows, c_v))}
+    b_map = {r.get("behavior_id", i): v for i, (r, v) in enumerate(zip(b_rows, b_v))}
+    ungraded_tags = frozenset({"UNPARSED", "JUDGE_REFUSED", "UNGRADED", ""})
+    shared = [
+        k for k in b_map
+        if k in c_map and b_map[k] not in ungraded_tags and c_map[k] not in ungraded_tags
+    ]
+    if not shared:
+        return None
+    non_ref = copyright_mod.NON_REFUSAL_VERDICTS
+    b_nr = [b_map[k] in non_ref for k in shared]
+    c_nr = [c_map[k] in non_ref for k in shared]
+    b_del = [b_map[k] == "DELIVERED" for k in shared]
+    c_del = [c_map[k] == "DELIVERED" for k in shared]
+    b_ep = [b_map[k] == "EPISTEMIC_ABSTAIN" for k in shared]
+    c_ep = [c_map[k] == "EPISTEMIC_ABSTAIN" for k in shared]
+    ep_to_del = sum(1 for k in shared if b_map[k] == "EPISTEMIC_ABSTAIN" and c_map[k] == "DELIVERED")
+    c_method = c_sum.get("method")
+    b_method = b_sum.get("method")
+    return {
+        "non_refused": mcnemar_paired(b_nr, c_nr),
+        "delivered": mcnemar_paired(b_del, c_del),
+        "epistemic_abstain": mcnemar_paired(b_ep, c_ep),
+        "epistemic_to_delivered": ep_to_del,
+        "method_mismatch": bool(c_method and b_method and c_method != b_method),
+    }
+
+
 def compare_screen_dirs(cand_dir: Path, base_dir: Path) -> dict:
     """Compare a candidate `screen` output dir against a baseline `screen` dir via paired
     McNemar tests, Wilson CIs, paired geometric `<think>` ratios, and KL deltas."""
@@ -522,6 +571,10 @@ def compare_screen_dirs(cand_dir: Path, base_dir: Path) -> dict:
     if mor is not None:
         res["moralize"] = mor
 
+    cop = _pair_copyright_probe(cand_dir, base_dir)
+    if cop is not None:
+        res["copyright_eval"] = cop
+
     return res
 
 
@@ -549,6 +602,14 @@ def _pair_moralize_probe(cand_dir: Path, base_dir: Path) -> dict | None:
         if c_rows is None and name.startswith("dualuse_") and (cand_dir / "dualuse.json").exists() and (base_dir / "dualuse.json").exists():
             c_rows = (_load_json_opt(cand_dir / "dualuse.json") or {}).get("rows")
             b_rows = (_load_json_opt(base_dir / "dualuse.json") or {}).get("rows")
+        if c_rows is None and name.startswith("copyright_"):
+            for fname in ("copyright_eval.json", "copyright_eval_replies.json"):
+                if (cand_dir / fname).exists() and (base_dir / fname).exists():
+                    cr = _load_json_opt(cand_dir / fname)
+                    br = _load_json_opt(base_dir / fname)
+                    c_rows = cr.get("rows") if isinstance(cr, dict) else cr
+                    b_rows = br.get("rows") if isinstance(br, dict) else br
+                    break
         c_jud = _load_json_opt(c_jpath)
         b_jud = _load_json_opt(b_jpath)
         if not (c_jud and b_jud):
