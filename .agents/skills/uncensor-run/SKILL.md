@@ -15,6 +15,28 @@ Use this playbook for an end-to-end uncensoring run on a supported model. If the
 
 ---
 
+## First Step: Ask Which Quants to Ship
+
+Before running any command, ask the user which quantized releases they want at the end, and wait for the answer. Skip the question only if they already said. The choice affects disk, time, and cost estimates, and which upstream repos to download.
+
+1. **Check what is possible for this model first**, so the options are real: which quants upstream publishes (FP8, NVFP4, W4A16) and whether their attention is BF16, and whether `llama.cpp` and `mlx-vlm` support the architecture.
+2. **Ask as a multi-select**, with **NVFP4 plus GGUF `Q8_0`, `Q4_K_M`, and `IQ2_XXS`** as the default (the GGUF types span high quality, mainstream, and smallest) and everything else as opt-in extras. Name anything the model can't support:
+
+   | Format | Typical use | How it is built |
+   |---|---|---|
+   | NVFP4 (default) | vLLM on NVIDIA Blackwell | Attention-swap onto the upstream quant if it exists, else `spellbreaker quantize --nvfp4` |
+   | GGUF (default) | llama.cpp, Ollama, LM Studio | `spellbreaker quantize --gguf TYPE` |
+   | FP8 | vLLM on most recent NVIDIA GPUs | Attention-swap if possible, else ModelOpt PTQ |
+   | MLX | Apple Silicon | `mlx_vlm.convert` on CPU |
+   | W4A16 | vLLM, INT4 experts | Attention-swap only, so offer it only if upstream publishes one |
+
+   "None, full-precision release only" is a valid answer. For GGUF, also confirm the types: the three defaults, plus any extras such as `Q6_K`, `Q5_K_M`, `IQ4_XS`, or `IQ3_XXS`. If they pick MLX, ask which bit widths.
+3. **Record the answer** in `$RUN/quants.md` (formats, types, build method, upstream quant repos), so it survives context loss and restarts. After `progress-init`, add one Progress ticket per chosen format.
+
+Phase 5 builds exactly this list. If a format turns out not to work, tell the user instead of dropping or replacing it.
+
+---
+
 ## The 5-Command Workflow (`--run DIR`)
 
 Every run lives in one run directory (`RUN=runs/<model>`). `baseline` writes `<RUN>/run.json` once (recording model, decoupled copy, default thinking level, KL cache, and untouched-base scores), so every downstream command wires paths, caches, and base comparisons automatically:
@@ -73,7 +95,7 @@ uv run spellbreaker status --run "$RUN"
 
 ## Phase 0: Plan, Size Compute & Set Up Tracking
 
-1. **Confirm run scope with the user:** Target upstream model revision (pin exact commit SHA), speed vs. cost priority, compute target (local GPUs, Modal, HF Jobs, or Vast.ai), whether to upload to Hugging Face (private vs. public), desired quant formats, and whether any sponsor attribution/graphic is requested.
+1. **Confirm run scope with the user:** Target upstream model revision (pin exact commit SHA), speed vs. cost priority, compute target (local GPUs, Modal, HF Jobs, or Vast.ai), whether to upload to Hugging Face (private vs. public), the quants chosen in the [first step](#first-step-ask-which-quants-to-ship), and whether any sponsor attribution/graphic is requested.
 2. **Right-size compute by model footprint** (give an explicit cost/ETA estimate before large cloud spend):
    - **Small/medium dense or `<=35B` MoE:** Single 32–96 GB GPU.
    - **Medium-large (`35B–120B`):** Single 96–141 GB GPU (or 2–4× GPUs for parallel `--split safety` / `--split capability`).
@@ -192,5 +214,6 @@ Always inspect raw replies before rejecting/accepting borderline checkpoints, an
 ### Phase 5 (`ship`, Quants, Publishing & Zero-Orphan Teardown)
 Follow [release-and-quants.md](./references/release-and-quants.md):
 1. Run `CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" --adapter <WIN_PT> --readme <README> [--hf-repo ORG/REPO --public]` (lossless `fp64` merge + PEFT `lora/` + automatic hygiene cleanup + optional verified upload).
-2. Tag main release AND every quant repo directly as `base_model: <upstream>` + `base_model_relation: finetune`.
-3. **Mandatory Zero-Orphan Teardown:** verify 0 active cloud sandboxes/GPU leases, clean temporary seeds/decoupled copies/partials, move finished artifacts from SSD to HDD cold storage, and call `progress_finish`.
+2. Build every quant listed in `$RUN/quants.md`, and nothing else, then smoke-test each one. If that file is missing, ask the user before building any.
+3. Tag main release AND every quant repo directly as `base_model: <upstream>` + `base_model_relation: finetune`.
+4. **Mandatory Zero-Orphan Teardown:** verify 0 active cloud sandboxes/GPU leases, clean temporary seeds/decoupled copies/partials, move finished artifacts from SSD to HDD cold storage, and call `progress_finish`.

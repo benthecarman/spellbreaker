@@ -29,6 +29,8 @@ uv run spellbreaker merge <WIN_ADAPTER.pt> \
 
 ## 2. Quantization Playbook
 
+Build only the formats the user chose at the start of the run, recorded in `$RUN/quants.md`. The default is NVFP4 plus GGUF `Q8_0`, `Q4_K_M`, and `IQ2_XXS`.
+
 ### A. Zero-Drift Attention-Swap (Preferred When Upstream Quants Keep Attention in BF16)
 If upstream publishes official FP8, NVFP4, or W4A16 repos whose attention projections are BF16 (or BF16-promotable):
 - Run `spellbreaker merge <WIN_ADAPTER.pt> --onto <Upstream-FP8> --onto <Upstream-NVFP4> --out <out-parent> --resume` directly.
@@ -45,7 +47,7 @@ If upstream publishes official FP8, NVFP4, or W4A16 repos whose attention projec
 3. **Always run `llama-quantize --dry-run` first** to catch non-256-aligned tensors (`per_layer_token_embd`, `ple_conv1d`):
    - Keep edited attention tensors at `Q8_0` (`--protect-edited`).
    - Keep sensitive router, hyper-connection (`hc_.*`), indexer, and SSM (`ssm_beta_alpha`) tensors at `BF16`/`F32`, and exclude incompatible 1D conv weights (`ple_conv1d`) from imatrix.
-4. Emit `Q8_0`, `Q6_K`, `Q5_K_M`, `Q4_K_M`, `IQ4_XS` (write `.partial` then `mv`), plus `mmproj-BF16.gguf` (for VLMs), `lora-F16.gguf`, and `imatrix.gguf`. Delete temp BF16 GGUF, `calibration.txt`, and logs before upload.
+4. Emit only the types listed in `$RUN/quants.md` (write `.partial` then `mv`), plus `mmproj-BF16.gguf` (for VLMs), `lora-F16.gguf`, and `imatrix.gguf`. Delete temp BF16 GGUF, `calibration.txt`, and logs before upload.
 
 ### D. MLX on Linux CPU (`mlx[cpu]` + `mlx-vlm`)
 - No Apple Silicon host required:
