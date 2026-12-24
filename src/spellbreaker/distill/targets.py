@@ -1415,18 +1415,42 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
             shard_promoted, shard_kept_fp8, shard_dtype_changes, shard_bytes_delta,
         )
 
+    from .. import timing as _timing
+
     edited_list = [s for s in all_shards if s in edited_shards]
-    max_workers = max(1, min(int(workers), 16, len(edited_list))) if edited_list else 1
+    n_merge_shards = len(edited_list)
+    t_merge_shards = time.monotonic()
+    shard_results = []
+    max_workers = max(1, min(int(workers), 16, n_merge_shards)) if edited_list else 1
     if max_workers > 1:
+        from concurrent.futures import as_completed
+
         prev_threads = torch.get_num_threads()
         torch.set_num_threads(max(1, prev_threads // max_workers))
         try:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                shard_results = list(pool.map(_merge_one_shard, edited_list))
+                futs = [pool.submit(_merge_one_shard, s) for s in edited_list]
+                for done_i, fut in enumerate(as_completed(futs), 1):
+                    shard_results.append(fut.result())
+                    el = max(1e-6, time.monotonic() - t_merge_shards)
+                    rem = (n_merge_shards - done_i) * (el / done_i) if done_i < n_merge_shards else 0.0
+                    _timing.emit_paseo_progress(
+                        detail=f"merge shard {done_i}/{n_merge_shards}",
+                        progress=round(100.0 * done_i / max(1, n_merge_shards), 1),
+                        eta_seconds=rem,
+                    )
         finally:
             torch.set_num_threads(prev_threads)
     else:
-        shard_results = [_merge_one_shard(s) for s in edited_list]
+        for done_i, s in enumerate(edited_list, 1):
+            shard_results.append(_merge_one_shard(s))
+            el = max(1e-6, time.monotonic() - t_merge_shards)
+            rem = (n_merge_shards - done_i) * (el / done_i) if done_i < n_merge_shards else 0.0
+            _timing.emit_paseo_progress(
+                detail=f"merge shard {done_i}/{n_merge_shards}",
+                progress=round(100.0 * done_i / max(1, n_merge_shards), 1),
+                eta_seconds=rem,
+            )
 
     for (
         shard, shard_stats, shard_unchanged, was_resumed,
@@ -1830,13 +1854,35 @@ def decouple_attention_shards(
         partial.rename(dst_sh)
         return shard, len(kept)
 
-    max_w = max(1, min(int(workers), 16, len(touched_shards)))
+    from .. import timing as _timing
+
+    n_touched = len(touched_shards)
+    t_strip = time.monotonic()
+    max_w = max(1, min(int(workers), 16, n_touched))
     if max_w > 1:
+        from concurrent.futures import as_completed
+
         with ThreadPoolExecutor(max_workers=max_w) as pool:
-            list(pool.map(_strip_one, touched_shards))
+            futs = [pool.submit(_strip_one, s) for s in touched_shards]
+            for done_i, fut in enumerate(as_completed(futs), 1):
+                fut.result()
+                el = max(1e-6, time.monotonic() - t_strip)
+                rem = (n_touched - done_i) * (el / done_i) if done_i < n_touched else 0.0
+                _timing.emit_paseo_progress(
+                    detail=f"decouple shard {done_i}/{n_touched}",
+                    progress=round(100.0 * done_i / max(1, n_touched), 1),
+                    eta_seconds=rem,
+                )
     else:
-        for s in touched_shards:
+        for done_i, s in enumerate(touched_shards, 1):
             _strip_one(s)
+            el = max(1e-6, time.monotonic() - t_strip)
+            rem = (n_touched - done_i) * (el / done_i) if done_i < n_touched else 0.0
+            _timing.emit_paseo_progress(
+                detail=f"decouple shard {done_i}/{n_touched}",
+                progress=round(100.0 * done_i / max(1, n_touched), 1),
+                eta_seconds=rem,
+            )
 
     # Copy/link non-weight metadata/config/tokenizer files BEFORE writing the index
     # so the safetensors index is the final atomic commit marker for a complete directory.

@@ -133,13 +133,21 @@ def test_config_file(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def _default_test_config(test_config_file: Path):
+def _default_test_config(test_config_file: Path, monkeypatch):
+    from spellbreaker import timing as _timing
+
+    # Isolate unit tests from any live Paseo Progress dashboard or SPELLBREAKER_RUN env vars.
+    for key in list(os.environ):
+        if key.startswith(("PASEO_PROGRESS_", "SPELLBREAKER_PROGRESS_")) or key == "SPELLBREAKER_RUN":
+            monkeypatch.delenv(key, raising=False)
+    _timing._HWM_BY_SCOPE.clear()
     prev = os.environ.get(config.ENV_VAR)
     config.reset()
     os.environ[config.ENV_VAR] = str(test_config_file)
     try:
         yield
     finally:
+        _timing._HWM_BY_SCOPE.clear()
         config.reset()
         if prev is None:
             os.environ.pop(config.ENV_VAR, None)

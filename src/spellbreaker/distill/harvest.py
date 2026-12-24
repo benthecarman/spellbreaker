@@ -1626,7 +1626,25 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
 
     from .. import timing as _timing
 
-    timer = _timing.PhaseTimer("harvest", out_path=out_path.parent / "timing.json")
+    timer = _timing.PhaseTimer(
+        "harvest",
+        out_path=out_path.parent / "timing.json",
+        phase_weights={
+            "anchors": (0.0, 15.0),
+            "pass1": (15.0, 42.0),
+            "pass1_audn": (42.0, 52.0),
+            "extra_step1": (52.0, 56.0),
+            "extra_step2": (56.0, 62.0),
+            "load2_fused": (42.0, 74.0),
+            "pass2": (74.0, 84.0),
+            "pass2_audn": (84.0, 90.0),
+            "moralize_select": (90.0, 95.0),
+            "base_negatives": (95.0, 97.0),
+            "base_negatives_audn": (97.0, 98.0),
+            "extra_pairs": (98.0, 99.0),
+            "assemble": (99.0, 100.0),
+        },
+    )
     tok = generate.load_tokenizer(tok_path)
     efforts = efforts or detect_efforts(tok.chat_template, tokenizer_path=tok_path)
     harvester = seed_model

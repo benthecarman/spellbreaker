@@ -20,7 +20,15 @@ Use this playbook for an end-to-end uncensoring run on a supported model. If the
 Every run lives in one run directory (`RUN=runs/<model>`). `baseline` writes `<RUN>/run.json` once (recording model, decoupled copy, default thinking level, KL cache, and untouched-base scores), so every downstream command wires paths, caches, and base comparisons automatically:
 
 ```bash
-RUN=runs/<model>
+export SPELLBREAKER_RUN=runs/<model>   # default for --run across all commands
+RUN="$SPELLBREAKER_RUN"
+
+# 0. Optional (recommended): create all 9 Paseo Progress tickets wired to $RUN/.progress/*.json
+#    Every downstream spellbreaker command auto-updates its own ticket (%, integer ETA, live metrics, done/blocked).
+uv run spellbreaker progress-init --run "$RUN" --title "Uncensor <model>"
+
+# 0b. Zero-GPU sanity check (family, efforts, default effort, vLLM recipe, attention dtypes, config)
+uv run spellbreaker preflight /path/to/Base
 
 # 1. Baseline: decouple shards (if multi-shard), cache kl_base.pt, and run base evals ONCE
 uv run spellbreaker baseline /path/to/Base --run "$RUN" --profile standard --gpus N
@@ -48,6 +56,9 @@ uv run spellbreaker eval --run "$RUN" --adapter "$RUN/r2/train/zerosft_ipo_step9
 CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" \
   --adapter "$RUN/r2/train/zerosft_ipo_step90.pt" \
   --readme "$RUN/README.md" --hf-repo org/model-uncensored --public
+
+# Any time (zero-GPU): inspect live progress, cached stages, base vs candidate metrics, and next command
+uv run spellbreaker status --run "$RUN"
 ```
 
 ### Eval Defaults Built Into `--profile standard` (Single Release-Grade Suite)
@@ -70,7 +81,13 @@ CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" \
    - **CPU-only workers for I/O:** Run downloads, `ship` (`fp64` merge + PEFT + upload), and CPU quants on CPU (`CUDA_VISIBLE_DEVICES=""`).
 3. **Storage, resumability & device hygiene:**
    - Keep `$RUN` (active checkpoints, datasets, caches, `.partial.jsonl` / resume state, and `TMPDIR`) on persistent SSD/NVMe — or on a Modal Volume (`/vol/runs/<name>`) for cloud runs — for the entire run; never put active runs on ephemeral `/tmp` or container rootfs. Archive to HDD only after uploads finish.
-   - Coordinate GPUs through `gpu-broker`, pin `CUDA_VISIBLE_DEVICES`, and track multi-stage runs in `paseo-progress`.
+   - Coordinate GPUs through `gpu-broker`, pin `CUDA_VISIBLE_DEVICES`, and initialize live tracking once up front with `uv run spellbreaker progress-init --run "$RUN"`.
+   - **Automatic Paseo Progress (no manual polling or fragile `paseo-progress pipe` scraping):**
+     - `spellbreaker progress-init --run "$RUN"` creates the 9 stage tickets wired to per-stage watch files (`$RUN/.progress/<stage>.json`) and saves the ticket map in `$RUN/.progress/tickets.json`.
+     - Every `spellbreaker` stage (`baseline`, `harvest`, `train`, `eval`, `ship`, `abliterate`) resolves its ticket ID with precedence `--ticket ID` > `$RUN/.progress/tickets.json` > `$PASEO_PROGRESS_TICKET`, maps sub-phase progress monotonically with a per-stage high-water mark (propagating the active phase span into persistent vLLM worker subprocesses), emits Paseo-compatible integer/ISO phase ETAs and live metrics (`tok_s`, `step`, `ipo`, `kl`, `deliv`, `refused`, `moralize`), and transitions the ticket `working` → `done` (or `blocked` with `note` error reason on crash). Partial runs (`abliterate`, `--skip-eval`, `--split`, `--mode canary`) leave the parent ticket open rather than prematurely marking it `done` at `100%` (after both parallel `--split safety` and `--split capability` workers finish, mark that ticket `done` via `paseo-progress ticket update <ID> --status done`).
+     - Delivers across local shells (`$PASEO_PROGRESS_INBOX`), detached `docker run -d` containers (via mounted `$RUN/.progress/*.json` `--watch-file` — note Paseo stops watching a ticket once settled, so pass `--ticket` or reopen if screening additional checkpoints after a round's first screen finishes), and `spellbreaker remote` (forwards `$PASEO_PROGRESS_URL`/`$PASEO_PROGRESS_TICKET`, delivers `$PASEO_PROGRESS_TOKEN` via a `0600` stdin env file rather than argv, opens an isolated optional reverse tunnel for localhost ingest, and waits until exports download before marking the ticket `done`).
+     - Avoid piping raw vLLM/eval stdout through `paseo-progress pipe` without `PASEO_PROGRESS_STDOUT=1` — regex heuristics misread shard-loading `100%` and refusal percentages as ticket progress.
+     - Use `uv run spellbreaker status --run "$RUN"` (or `--json`) instead of ad-hoc Python one-liners to inspect live progress, partial counts, cached metrics, and the suggested next command.
 
 ---
 
@@ -88,7 +105,7 @@ Every command in the 5-command pipeline writes artifacts **atomically** (`.parti
 
 ### Operator Rules to Prevent Data Loss
 1. **Always decouple long-running GPU jobs & tunnels from foreground shells:**
-   - **Local Docker:** Launch detached (`docker run -d --name ...`) and monitor via `docker logs -f ... | paseo-progress pipe --ticket Txx` so an agent interrupt or user message never kills the GPU container.
+   - **Local Docker:** Launch detached (`docker run -d --name ...`) with `$RUN` mounted (so `$RUN/.progress/*.json` updates the Paseo dashboard automatically even with zero attached shell) and inspect via `spellbreaker status --run "$RUN"` or `docker logs --tail 50 ...`.
    - **Local host jobs, reverse SSH judge tunnels (`[services].tunnel_ports`), and `spellbreaker remote` drivers:** Run inside `systemd-run --user --scope` (with auto-reconnecting SSH loops for tunnels) so session/Paseo restarts never kill the watcher, drop the judge tunnel, or orphan a cloud sandbox. On Colab (1-SSH-session limit / `HTTP 429`), multiplex the tunnel and shell over a single OpenSSH `ControlMaster` connection.
    - **Never leave multi-phase jobs unmonitored:** Keep a 20–30 min check-in timer active until the process exits (e.g., `harvest` still runs `pass2`, `moralize_select`, and `extra_pairs` after `load2_fused`), so nobody has to interrupt a quiet task to check on it.
 2. **Re-run with identical `--run`, `--round`, `--tag`, and hyperparameters to resume.** Fingerprints reject mismatched configs so incompatible runs never silently mix.

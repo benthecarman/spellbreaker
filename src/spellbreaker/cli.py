@@ -354,10 +354,200 @@ def compare(args: argparse.Namespace) -> None:
     print(render(compare(Path(args.base_run), Path(args.ablated_run), args.judge)))
 
 
-REMOTE_COMMANDS = ("baseline", "harvest", "train", "eval", "ship", "drafting", "probe-context")
+REMOTE_COMMANDS = ("baseline", "harvest", "train", "eval", "ship", "abliterate", "drafting", "probe-context")
+
+
+def _infer_remote_name(args: argparse.Namespace, command: list[str]) -> tuple[str | None, list[str]]:
+    name = args.name
+    cmd: list[str] = []
+    i = 0
+    while i < len(command):
+        tok = command[i]
+        if tok == "--name" and i + 1 < len(command):
+            if name is None:
+                name = command[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--name="):
+            if name is None:
+                name = tok.split("=", 1)[1] or None
+            i += 1
+            continue
+        cmd.append(tok)
+        i += 1
+    if name is None:
+        for idx, tok in enumerate(cmd):
+            if tok == "--run" and idx + 1 < len(cmd):
+                name = Path(cmd[idx + 1].rstrip("/")).name or None
+                break
+            if tok.startswith("--run="):
+                val = tok.split("=", 1)[1].rstrip("/")
+                name = Path(val).name or None
+                break
+    return name, cmd
+
+
+def _opt_value(command: list[str], flag: str) -> str | None:
+    prefix = flag + "="
+    for idx, tok in enumerate(command):
+        if tok == flag and idx + 1 < len(command):
+            return command[idx + 1]
+        if tok.startswith(prefix):
+            return tok[len(prefix):]
+    return None
+
+
+def _has_flag(command: list[str], flag: str) -> bool:
+    prefix = flag + "="
+    return any(tok == flag or tok.startswith(prefix) for tok in command)
+
+
+def _resolve_remote_progress_plan(
+    command: list[str],
+    runs_dir: Path,
+    name: str,
+    *,
+    explicit_ticket: str | None = None,
+    fetch_exports: bool = False,
+) -> tuple[str | None, str | None, bool]:
+    """Mirror `cmd_*` stage-key and completion defaults for `spellbreaker remote`.
+
+    Returns `(stage_key, ticket, auto_complete)`. `--fetch-exports` and `--mode inspect`
+    never open a ticket scope; partial runs (`abliterate`, `canary`, `--split`, `--skip-eval`)
+    keep `auto_complete=False` so they never settle a parent ticket early.
+    """
+    if fetch_exports or not command:
+        return None, None, False
+    from .distill import run as distill_run
+
+    run_arg = _opt_value(command, "--run")
+    cand_run_dirs: list[Path] = []
+    if run_arg:
+        p_arg = Path(run_arg)
+        if p_arg.is_dir():
+            cand_run_dirs.append(p_arg)
+    cand_run_dirs.append(runs_dir / name)
+
+    sub = command[0]
+    stage_key: str | None = None
+    auto_complete = True
+
+    if sub == "baseline":
+        stage_key = "baseline"
+        auto_complete = not (_has_flag(command, "--split") or _has_flag(command, "--skip-eval"))
+    elif sub == "ship":
+        stage_key = "ship"
+        auto_complete = True
+    elif sub == "abliterate":
+        stage_key = "harvest_r1"
+        auto_complete = False
+    elif sub == "harvest":
+        r_raw = _opt_value(command, "--round")
+        if r_raw and r_raw.isdigit():
+            rnum = int(r_raw)
+        else:
+            rnum = 2 if _has_flag(command, "--from-adapter") else 1
+        stage_key = f"harvest_r{rnum}"
+        auto_complete = True
+    elif sub == "train":
+        r_raw = _opt_value(command, "--round")
+        if r_raw and r_raw.isdigit():
+            rnum = int(r_raw)
+        else:
+            rnum = 2 if any((d / "r2" / "dataset.json").exists() for d in cand_run_dirs) else 1
+        stage_key = f"train_r{rnum}"
+        auto_complete = True
+    elif sub == "eval":
+        adapter_val = _opt_value(command, "--adapter")
+        mode = _opt_value(command, "--mode") or ("screen" if adapter_val else "qualify")
+        if mode == "inspect":
+            return None, None, False
+        adapter_round: int | None = None
+        if adapter_val:
+            ap = Path(adapter_val)
+            rdir = ap.parent.parent.name if ap.parent.name == "train" else ap.parent.name
+            if rdir.startswith("r") and rdir[1:].isdigit():
+                adapter_round = int(rdir[1:])
+        if mode == "canary":
+            stage_key = f"canary_r{adapter_round}" if adapter_round is not None else "canary"
+            auto_complete = False
+        elif mode == "screen":
+            stage_key = f"screen_r{adapter_round}" if adapter_round is not None else "screen"
+            auto_complete = True
+        else:
+            stage_key = "qualify"
+            auto_complete = not _has_flag(command, "--split")
+
+    cmd_ticket = _opt_value(command, "--ticket")
+    chosen_explicit = (explicit_ticket or cmd_ticket or "").strip() or None
+    if chosen_explicit:
+        return stage_key, chosen_explicit, auto_complete
+
+    if stage_key:
+        for cand_run in cand_run_dirs:
+            tickets = distill_run._load_progress_tickets(cand_run)
+            if stage_key in tickets:
+                return stage_key, tickets[stage_key], auto_complete
+
+    env_t = (
+        os.environ.get("PASEO_PROGRESS_TICKET")
+        or os.environ.get("SPELLBREAKER_PROGRESS_TICKET")
+        or ""
+    ).strip() or None
+    return stage_key, env_t, auto_complete
+
+
+def _merge_paseo_remote_forwarding(
+    env_items: tuple[str, ...],
+    tunnel_ports: tuple[int, ...],
+    *,
+    ticket: str | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[int, ...]]:
+    """Forward Paseo Progress HTTP ingest into remote jobs safely.
+
+    Returns `(public_env, secret_env, optional_tunnel_ports)` so `PASEO_PROGRESS_TOKEN` is
+    delivered via a 0600 stdin env file (never in ssh/bash argv) and the Paseo ingest port
+    uses an isolated optional reverse tunnel that cannot tear down judge tunnels.
+    """
+    import socket
+    from urllib.parse import urlparse, urlunparse
+
+    env_list = list(env_items)
+    existing_keys = {e.split("=", 1)[0] for e in env_list if "=" in e}
+    secret_list: list[str] = []
+    opt_ports: list[int] = []
+
+    p_url = os.environ.get("PASEO_PROGRESS_URL", "").strip()
+    p_tok = os.environ.get("PASEO_PROGRESS_TOKEN", "").strip()
+    p_ticket = (
+        ticket
+        or os.environ.get("PASEO_PROGRESS_TICKET")
+        or os.environ.get("SPELLBREAKER_PROGRESS_TICKET")
+        or ""
+    ).strip()
+
+    if p_url and p_tok:
+        parsed = urlparse(p_url)
+        local_hosts = {"127.0.0.1", "localhost", "::1", socket.gethostname()}
+        fwd_url = p_url
+        if parsed.hostname in local_hosts and parsed.port:
+            if parsed.port not in tunnel_ports and parsed.port not in opt_ports:
+                opt_ports.append(int(parsed.port))
+            fwd_url = urlunparse(parsed._replace(netloc=f"127.0.0.1:{parsed.port}"))
+        if "PASEO_PROGRESS_URL" not in existing_keys:
+            env_list.append(f"PASEO_PROGRESS_URL={fwd_url}")
+        if "PASEO_PROGRESS_TOKEN" not in existing_keys:
+            secret_list.append(f"PASEO_PROGRESS_TOKEN={p_tok}")
+    if p_ticket and "PASEO_PROGRESS_TICKET" not in existing_keys:
+        env_list.append(f"PASEO_PROGRESS_TICKET={p_ticket}")
+    if p_ticket and "PASEO_PROGRESS_NO_COMPLETE" not in existing_keys:
+        env_list.append("PASEO_PROGRESS_NO_COMPLETE=1")
+    return tuple(env_list), tuple(secret_list), tuple(opt_ports)
 
 
 def remote(args: argparse.Namespace) -> None:
+    from . import timing as _timing
+
     provider = args.provider or config.remote_str("provider", "vast")
     command = args.command_args[1:] if args.command_args[:1] == ["--"] else args.command_args
     if args.fetch_exports:
@@ -366,20 +556,48 @@ def remote(args: argparse.Namespace) -> None:
         command = command or ["eval", "none"]  # no job runs; the driver only reads the Volume
     if not command or command[0] not in REMOTE_COMMANDS:
         raise SystemExit(f"usage: spellbreaker remote [options] -- {'|'.join(REMOTE_COMMANDS)} ...")
-    name = args.name or (command[command.index("--name") + 1] if "--name" in command else None)
+    name, command = _infer_remote_name(args, command)
     if name is None:
-        raise SystemExit("give the run a --name")
-    if "--name" in command:  # the driver passes its own
-        i = command.index("--name")
-        command = command[:i] + command[i + 2:]
+        raise SystemExit("give the run a --name (or pass --run DIR to the remote command)")
     runs_dir = Path(args.runs) if args.runs else (config.path_setting("runs_dir") or Path("runs"))
     exports_to = Path(args.exports_to) if args.exports_to else config.path_setting("exports_dir")
     tunnel_ports = tuple(args.tunnel_port) if args.tunnel_port is not None else config.remote_tunnel_ports()
+    remote_stage, local_ticket, remote_auto_complete = _resolve_remote_progress_plan(
+        command, runs_dir, name,
+        explicit_ticket=getattr(args, "ticket", None),
+        fetch_exports=bool(args.fetch_exports),
+    )
+    if (
+        getattr(args, "ticket", None)
+        and command
+        and command[0] in ("baseline", "harvest", "train", "eval", "ship", "abliterate")
+        and not _has_flag(command, "--ticket")
+    ):
+        command = [*command, "--ticket", str(args.ticket).strip()]
+    env_fwd, secret_env_fwd, opt_tunnel_ports = _merge_paseo_remote_forwarding(
+        tuple(args.env), tunnel_ports, ticket=local_ticket,
+    )
     gpu = args.gpu or config.remote_str("gpu")
     max_price = args.max_price if args.max_price is not None else config.remote_float("max_price", 2.5)
     max_hours = args.max_hours if args.max_hours is not None else config.remote_float("max_hours", 10.0)
     image = args.image or config.remote_str("image", "vllm/vllm-openai:v0.34.0")
     secrets = tuple(args.secret) if args.secret else config.remote_modal_secrets()
+
+    def _run_with_progress(driver, run_fn) -> None:
+        if args.dry_run or args.fetch_exports:
+            raise SystemExit(run_fn())
+        with _timing.progress_scope(
+            remote_stage or f"remote_{command[0]}",
+            ticket=local_ticket,
+            auto_complete=bool(remote_auto_complete and local_ticket),
+        ) as scope:
+            rc = run_fn()
+            if rc != 0:
+                if getattr(driver, "remote_job_failed", False):
+                    scope.suppress_blocked_note()
+                raise SystemExit(rc)
+        raise SystemExit(0)
+
     if provider == "modal":
         from .remote.modal_driver import ModalDriver
 
@@ -387,20 +605,24 @@ def remote(args: argparse.Namespace) -> None:
                              exports_to=exports_to, tunnel_ports=tunnel_ports, volume=args.volume,
                              image=image, image_pip=tuple(args.image_pip), image_run=tuple(args.image_run),
                              cpu=args.cpu, memory_gb=args.memory, prepare=not args.no_prepare,
-                             env=tuple(args.env), pin_models=tuple(args.pin_model),
+                             env=env_fwd, pin_models=tuple(args.pin_model),
                              modal_secrets=secrets,
                              fetch_exports_on_finish=not args.no_fetch_exports,
-                             max_retries=args.max_retries)
-        raise SystemExit(driver.run(args.dry_run, fetch_exports=args.fetch_exports))
+                             max_retries=args.max_retries,
+                             secret_env=secret_env_fwd,
+                             optional_tunnel_ports=opt_tunnel_ports)
+        _run_with_progress(driver, lambda: driver.run(args.dry_run, fetch_exports=args.fetch_exports))
     from .remote.vast import Driver
 
     if args.gpus < 1:
         raise SystemExit("--gpus 0 (CPU only) needs --provider modal")
     driver = Driver(command, name, runs_dir, gpu or "RTX_PRO_6000_WS", args.disk, max_price,
                     max_hours, tunnel_ports=tunnel_ports, gpus=args.gpus, exports_to=exports_to,
-                    env=tuple(args.env), image=image,
-                    image_run=tuple(args.image_run), pin_models=tuple(args.pin_model))
-    raise SystemExit(driver.run(args.dry_run))
+                    env=env_fwd, image=image,
+                    image_run=tuple(args.image_run), pin_models=tuple(args.pin_model),
+                    secret_env=secret_env_fwd,
+                    optional_tunnel_ports=opt_tunnel_ports)
+    _run_with_progress(driver, lambda: driver.run(args.dry_run))
 
 
 def cmd_config(args: argparse.Namespace) -> None:
@@ -537,6 +759,7 @@ def main() -> None:
                    help="Modal: skip downloading the command's models into the Volume from a CPU Sandbox first")
     r.add_argument("--fetch-exports", action="store_true",
                    help="Modal: only download run NAME's exports from its Volume (after a lost download)")
+    r.add_argument("--ticket", help="optional Paseo Progress ticket id to forward into the remote job")
     r.add_argument("-c", "--config", type=Path,
                    help="path to spellbreaker.toml to bundle into the remote job's SPELLBREAKER_DATA")
     r.add_argument("--no-fetch-exports", action="store_true",
@@ -593,6 +816,9 @@ def main() -> None:
         "train": distill_run.cmd_train,
         "eval": _eval_cmd,
         "ship": distill_run.cmd_ship,
+        "abliterate": distill_run.cmd_abliterate,
+        "status": distill_run.cmd_status,
+        "progress-init": distill_run.cmd_progress_init,
         "quantize": quantize,
         "drafting": drafting,
         "compare": compare,

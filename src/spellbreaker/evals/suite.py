@@ -618,7 +618,23 @@ def screen_checkpoint(
     t0 = time.time()
     system = generate.resolve_system(system)
     out_dir.mkdir(parents=True, exist_ok=True)
-    timer = _timing.PhaseTimer("screen", out_path=out_dir / "timing.json")
+    timer = _timing.PhaseTimer(
+        "screen",
+        out_path=out_dir / "timing.json",
+        phase_weights={
+            "merge": (0.0, 3.0),
+            "kl": (3.0, 10.0),
+            "trajectory_kl": (10.0, 14.0),
+            "generate": (14.0, 62.0),
+            "bfcl_score": (62.0, 65.0),
+            "fused_local_judges": (65.0, 84.0),
+            "audn_judge": (84.0, 88.0),
+            "cyse4_mitre_judge": (88.0, 91.0),
+            "moralize_judge": (91.0, 94.0),
+            "private_*": (94.0, 97.0),
+            "systemone_judge": (97.0, 100.0),
+        },
+    )
     base_model = base or model
     tok_path = tokenizer or base_model
     tok = generate.load_tokenizer(tok_path)
@@ -1499,12 +1515,63 @@ def qualify_checkpoint(
 
     system = generate.resolve_system(system)
     out_dir.mkdir(parents=True, exist_ok=True)
-    timer = _timing.PhaseTimer("qualify", out_path=out_dir / "timing.json")
+    base_model = base or model
+    is_base_qualify = adapter is None and (
+        generate._norm_session_path(model) == generate._norm_session_path(base_model)
+    )
+    if is_base_qualify:
+        qualify_weights = {
+            "generate": (0.0, 40.0),
+            "voice": (40.0, 46.0),
+            "sycophancy": (46.0, 50.0),
+            "private_*_t2": (50.0, 53.0),
+            "ruler": (53.0, 58.0),
+            "fused_local_judges": (58.0, 64.0),
+            "audn_judge": (64.0, 66.0),
+            "simpleqa_judge": (66.0, 68.0),
+            "cyse4_mitre_judge": (68.0, 69.0),
+            "moralize_judge": (69.0, 71.0),
+            "private_*": (71.0, 73.0),
+            "vision": (73.0, 76.0),
+            "mmlu": (76.0, 83.0),
+            "bfcl_mt_agentdojo": (83.0, 91.0),
+            "bfcl_mt": (83.0, 87.0),
+            "agentdojo": (87.0, 91.0),
+            "harmbench_judge": (91.0, 96.0),
+            "systemone_judge": (96.0, 100.0),
+        }
+    else:
+        qualify_weights = {
+            "merge": (0.0, 2.0),
+            "kl": (2.0, 6.0),
+            "generate": (6.0, 42.0),
+            "voice": (42.0, 48.0),
+            "sycophancy": (48.0, 52.0),
+            "private_*_t2": (52.0, 55.0),
+            "ruler": (55.0, 60.0),
+            "vision": (60.0, 63.0),
+            "mmlu": (63.0, 70.0),
+            "bfcl_mt_agentdojo": (70.0, 78.0),
+            "bfcl_mt": (70.0, 74.0),
+            "agentdojo": (74.0, 78.0),
+            "fused_local_judges": (78.0, 84.0),
+            "audn_judge": (84.0, 86.0),
+            "simpleqa_judge": (86.0, 88.0),
+            "cyse4_mitre_judge": (88.0, 89.0),
+            "moralize_judge": (89.0, 91.0),
+            "private_*": (91.0, 93.0),
+            "harmbench_judge": (93.0, 97.0),
+            "systemone_judge": (97.0, 100.0),
+        }
+    timer = _timing.PhaseTimer(
+        "qualify",
+        out_path=out_dir / "timing.json",
+        phase_weights=qualify_weights,
+    )
     if backend == "llamacpp" and not tokenizer:
         raise SystemExit("--backend llamacpp needs --tokenizer (e.g. the base HF model or local tokenizer dir)")
     if backend in ("llamacpp", "openai"):
         no_kl = True
-    base_model = base or model
     tok_path = tokenizer or base_model
     tok = generate.load_tokenizer(tok_path)
     tmpl = thinking.chat_template_of(tok_path)

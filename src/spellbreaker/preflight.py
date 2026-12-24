@@ -132,9 +132,26 @@ def audit_checkpoint(model_dir: Path | str) -> dict:
     else:
         report["generation_config"] = None
 
-    # Tokenizer prose survival check
+    # Tokenizer prose survival, effort detection & serving defaults
+    from . import config as _cfg
+    from .distill import run_state as _run_state
+    from .evals import thinking as _thinking
+
+    cfg_p = _cfg.configured_path()
+    report["config_path"] = str(cfg_p) if cfg_p is not None else None
+    report["should_decouple"] = _run_state.should_decouple(str(model_dir))
+    report["default_abliterate_backend"] = _run_state.default_abliterate_backend(str(model_dir))
+    try:
+        report["vllm_engine_args"] = generate.vllm_engine_args(str(model_dir), gpus=1)
+    except Exception as exc:
+        report["vllm_engine_args_error"] = f"{type(exc).__name__}: {exc}"
+
     try:
         tok = generate.load_tokenizer(str(model_dir))
+        tmpl = _thinking.chat_template_of(str(model_dir))
+        efforts = _thinking.detect_efforts(tmpl, tokenizer_path=str(model_dir))
+        report["efforts"] = list(efforts)
+        report["default_effort"] = _thinking.default_effort(efforts, tokenizer_path=str(model_dir), template=tmpl)
         stripped = models.strip_tokens_for_tokenizer(tok)
         bad_stripped = [s for s in ("\n", "\n\n", "<code>", "<table>") if s in stripped]
         report["tokenizer_bad_stripped"] = bad_stripped

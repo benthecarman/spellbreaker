@@ -250,10 +250,12 @@ class ModalDriver(Driver):
                  env: tuple[str, ...] = (), pin_models: tuple[str, ...] = (),
                  modal_secrets: tuple[str, ...] = (),
                  fetch_exports_on_finish: bool = True,
-                 max_retries: int | None = None):
+                 max_retries: int | None = None,
+                 secret_env: tuple[str, ...] = (),
+                 optional_tunnel_ports: tuple[int, ...] = ()):
         super().__init__(command, name, runs, gpu or "B200", disk=0, max_price=0, max_hours=max_hours,
                          copy_every=copy_every, tunnel_ports=tunnel_ports, gpus=gpus, exports_to=exports_to,
-                         env=env)
+                         env=env, secret_env=secret_env, optional_tunnel_ports=optional_tunnel_ports)
         self.volume_name = volume or f"spellbreaker-{name}"
         self.image_ref, self.image_pip, self.image_run = image, tuple(image_pip), tuple(image_run)
         # Requests, billed whether used or not; a container may use more if its host has it.

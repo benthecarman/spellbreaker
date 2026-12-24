@@ -35,7 +35,13 @@ def load_run(run_dir: Path) -> dict[str, Any]:
             f"No {RUN_MANIFEST} found in {run_dir}. "
             f"Run `spellbreaker baseline <MODEL> --run {run_dir}` first."
         )
-    return json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not data.get("model"):
+        raise SystemExit(
+            f"{path} is not initialized by `baseline` yet (missing `model`). "
+            f"Run `spellbreaker baseline <MODEL> --run {run_dir}` first."
+        )
+    return data
 
 
 def save_run(run_dir: Path, data: dict[str, Any]) -> Path:

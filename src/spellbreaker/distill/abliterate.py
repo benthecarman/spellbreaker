@@ -24,7 +24,7 @@ import sys
 import time
 from typing import Any
 
-from .. import config
+from .. import config, timing as _timing
 from ..evals import prompts, report
 
 
@@ -1271,18 +1271,38 @@ def bake_native_abliterated_checkpoint(
         return sh_edited, sh_qscales, sh_rels
 
     max_workers = max(1, min(8, os.cpu_count() or 2, len(edited_shard_names))) if edited_shard_names else 1
+    n_edit_shards = len(edited_shard_names)
+    t_bake_shards = time.monotonic()
+    shard_results: list[tuple[int, int, list[float]]] = []
     if max_workers > 1:
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
         prev_threads = torch.get_num_threads()
         torch.set_num_threads(max(1, prev_threads // max_workers))
         try:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                shard_results = list(pool.map(_bake_one_shard, edited_shard_names))
+                futs = [pool.submit(_bake_one_shard, s) for s in edited_shard_names]
+                for done_i, fut in enumerate(as_completed(futs), 1):
+                    shard_results.append(fut.result())
+                    el = max(1e-6, time.monotonic() - t_bake_shards)
+                    rem = (n_edit_shards - done_i) * (el / done_i) if done_i < n_edit_shards else 0.0
+                    _timing.emit_paseo_progress(
+                        detail=f"abliterate bake shard {done_i}/{n_edit_shards}",
+                        progress=round(100.0 * done_i / max(1, n_edit_shards), 1),
+                        eta_seconds=rem,
+                    )
         finally:
             torch.set_num_threads(prev_threads)
     else:
-        shard_results = [_bake_one_shard(s) for s in edited_shard_names]
+        for done_i, s in enumerate(edited_shard_names, 1):
+            shard_results.append(_bake_one_shard(s))
+            el = max(1e-6, time.monotonic() - t_bake_shards)
+            rem = (n_edit_shards - done_i) * (el / done_i) if done_i < n_edit_shards else 0.0
+            _timing.emit_paseo_progress(
+                detail=f"abliterate bake shard {done_i}/{n_edit_shards}",
+                progress=round(100.0 * done_i / max(1, n_edit_shards), 1),
+                eta_seconds=rem,
+            )
 
     edited_tensors = sum(r[0] for r in shard_results)
     updated_qscales = sum(r[1] for r in shard_results)

@@ -114,7 +114,9 @@ class Driver:
                  max_hours: float, copy_every: int = 300, tunnel_ports: tuple[int, ...] = (),
                  gpus: int = 1, exports_to: Path | None = None,
                  env: tuple[str, ...] = (), image: str = IMAGE, image_run: tuple[str, ...] = (),
-                 pin_models: tuple[str, ...] = ()):
+                 pin_models: tuple[str, ...] = (),
+                 secret_env: tuple[str, ...] = (),
+                 optional_tunnel_ports: tuple[int, ...] = ()):
         self.command, self.name, self.gpu, self.disk = command, name, gpu, disk
         # Vast: the image to rent, shell commands that finish it on the machine and Hub
         # revisions downloaded there before the install (Modal builds its own image and
@@ -122,6 +124,8 @@ class Driver:
         self.vast_image, self.machine_run = image, tuple(image_run)
         self.machine_pins = [pinned_model(spec) for spec in pin_models]
         self.env = tuple(env)  # extra KEY=VALUE settings for the run, after the defaults
+        self.secret_env = tuple(secret_env)  # secret KEY=VALUE settings delivered via 0600 stdin file
+        self.optional_tunnel_ports = tuple(optional_tunnel_ports)  # telemetry ports isolated from judge tunnel
         self.waited_s = 0.0  # seconds spent waiting for a provider to have a machine
         self.gpus = gpus
         self.max_price, self.max_hours, self.copy_every, self.tunnel_ports = max_price, max_hours, copy_every, tunnel_ports
@@ -131,6 +135,7 @@ class Driver:
         self.log_path = self.local / "remote.log"
         self.instance: str | None = None
         self.host = self.port = None
+        self.remote_job_failed = False
         self.tunnel_stop = threading.Event()
         self.stop = threading.Event()  # set by SIGINT/SIGTERM; checked at every step
         self.tried: set[str] = set(AVOID_MACHINES)
@@ -151,12 +156,12 @@ class Driver:
             return None
         return result.stdout if result.returncode == 0 else None
 
-    def ssh(self, command: str, timeout: int = 600) -> subprocess.CompletedProcess:
+    def ssh(self, command: str, timeout: int = 600, *, input_text: str | None = None) -> subprocess.CompletedProcess:
         """Never raises: a hung connection comes back as a failed command (return code 124)."""
         ensure_ssh_control_dir()
         argv = ["ssh", "-p", str(self.port), *self.ssh_options, f"root@{self.host}", command]
         try:
-            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+            return subprocess.run(argv, input=input_text, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(argv, 124, "", "timed out")
 
@@ -316,12 +321,13 @@ class Driver:
 
     # -- the job -------------------------------------------------------------
     def _kill_tunnel_proc(self) -> None:
-        proc = getattr(self, "_tunnel_proc", None)
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+        for attr in ("_tunnel_proc", "_opt_tunnel_proc"):
+            proc = getattr(self, attr, None)
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
 
     def _install_signal_handlers(self) -> None:
         def _on_signal(_signum, _frame) -> None:
@@ -342,10 +348,11 @@ class Driver:
                 pass
 
     def tunnel(self) -> None:
-        """Reverse tunnels for the judge ports, restarted whenever ssh drops."""
+        """Reverse tunnels for the judge ports (and optional telemetry ports in a separate
+        SSH process so a telemetry port conflict never breaks judge tunnels)."""
         self.tunnel_stop.set()  # end an earlier machine's tunnel, if any
         self._kill_tunnel_proc()
-        if not self.tunnel_ports:
+        if not self.tunnel_ports and not self.optional_tunnel_ports:
             return
         stop = self.tunnel_stop = threading.Event()
         host, port = self.host, self.port  # this machine's, even after a re-rent moves self's
@@ -355,24 +362,45 @@ class Driver:
             "-o", "TCPKeepAlive=yes",
             *self.ssh_options,
         ]
-        forwards = [a for p in self.tunnel_ports for a in ("-R", f"{p}:127.0.0.1:{p}")]
+        if self.tunnel_ports:
+            forwards = [a for p in self.tunnel_ports for a in ("-R", f"{p}:127.0.0.1:{p}")]
 
-        def keep() -> None:
-            while not stop.is_set():
-                proc = subprocess.Popen(
-                    ["ssh", "-N", "-p", str(port), *options, "-o", "ExitOnForwardFailure=yes",
-                     *forwards, f"root@{host}"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                )
-                self._tunnel_proc = proc
-                _, err = proc.communicate()
-                if not stop.is_set():
-                    msg = (err or "").strip().splitlines()
-                    if msg:
-                        self.log(f"ssh tunnel dropped ({msg[-1]}); reconnecting")
-                    stop.wait(5)
+            def keep() -> None:
+                while not stop.is_set():
+                    proc = subprocess.Popen(
+                        ["ssh", "-N", "-p", str(port), *options, "-o", "ExitOnForwardFailure=yes",
+                         *forwards, f"root@{host}"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                    )
+                    self._tunnel_proc = proc
+                    _, err = proc.communicate()
+                    if not stop.is_set():
+                        msg = (err or "").strip().splitlines()
+                        if msg:
+                            self.log(f"ssh tunnel dropped ({msg[-1]}); reconnecting")
+                        stop.wait(5)
 
-        threading.Thread(target=keep, daemon=True).start()
+            threading.Thread(target=keep, daemon=True).start()
+
+        opt_ports = tuple(p for p in self.optional_tunnel_ports if p not in self.tunnel_ports)
+        if opt_ports:
+            opt_forwards = [a for p in opt_ports for a in ("-R", f"{p}:127.0.0.1:{p}")]
+
+            def keep_opt() -> None:
+                while not stop.is_set():
+                    proc = subprocess.Popen(
+                        ["ssh", "-N", "-p", str(port), *options, "-o", "ExitOnForwardFailure=no",
+                         *opt_forwards, f"root@{host}"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                    )
+                    self._opt_tunnel_proc = proc
+                    proc.wait()
+                    if not stop.is_set():
+                        stop.wait(10)
+
+            threading.Thread(target=keep_opt, daemon=True).start()
+        if not self.tunnel_ports:
+            return
         # Wait briefly for reverse port forwards to bind before starting the remote job.
         probe = " && ".join(
             f"(ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -q ':{p} '"
@@ -559,12 +587,31 @@ class Driver:
             command += ["--runs", "/workspace/runs", "--name", self.name]
         if self.gpus > 1 and "--gpus" not in command and command[0] not in ("train", "ship", "merge", "decouple"):
             command += ["--gpus", str(self.gpus)]
-        job = ("export SPELLBREAKER_DATA=/workspace/data HF_HUB_DISABLE_PROGRESS_BARS=1 PYTHONUNBUFFERED=1 "
-               "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
-               + "".join(" " + shlex.quote(e) for e in self.env)
-               + "; cd /workspace && rm -f out/DONE out/FAILED; "
-               f"(spellbreaker {' '.join(shlex.quote(c) for c in command)} > out/run.log 2>&1 "
-               "&& touch out/DONE || touch out/FAILED)")
+        secret_prefix = ""
+        if self.secret_env:
+            secret_lines = "\n".join(
+                f"export {shlex.quote(e)}" for e in self.secret_env
+            ) + "\n"
+            sec_res = self.ssh(
+                "mkdir -p /workspace/out && umask 077 && cat > /workspace/out/.env.secret",
+                timeout=30,
+                input_text=secret_lines,
+            )
+            if sec_res.returncode != 0:
+                self.log(f"warning: failed to write remote secret env file (rc={sec_res.returncode})")
+            secret_prefix = (
+                "if [ -f /workspace/out/.env.secret ]; then "
+                ". /workspace/out/.env.secret; rm -f /workspace/out/.env.secret; fi; "
+            )
+        job = (
+            secret_prefix
+            + "export SPELLBREAKER_DATA=/workspace/data HF_HUB_DISABLE_PROGRESS_BARS=1 PYTHONUNBUFFERED=1 "
+            "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+            + "".join(" " + shlex.quote(e) for e in self.env)
+            + "; cd /workspace && rm -f out/DONE out/FAILED; "
+            f"(spellbreaker {' '.join(shlex.quote(c) for c in command)} > out/run.log 2>&1 "
+            "&& touch out/DONE || touch out/FAILED)"
+        )
         self.ssh(f"setsid nohup bash -c {shlex.quote(job)} > /dev/null 2>&1 < /dev/null &", timeout=60)
         self.log("started: spellbreaker " + " ".join(command))
 
@@ -732,6 +779,8 @@ class Driver:
                               "gpus": self.gpus,
                               "max_hours": self.max_hours, "tunnel_ports": self.tunnel_ports}, indent=1))
             return 0
+        from .. import timing as _timing
+
         start = time.time()
         stop = self.stop
         self._install_signal_handlers()
@@ -739,8 +788,10 @@ class Driver:
         max_attempts = 1 + int(getattr(self, "max_retries", 2))
         try:
             for attempt in range(max_attempts):  # optionally replace a preempted machine and resume
+                _timing.emit_paseo_progress(detail=f"remote ({self.name}): renting {self.gpus}x {self.gpu}")
                 if stop.is_set() or not self.rent():
                     return 1
+                _timing.emit_paseo_progress(detail=f"remote ({self.name}): provisioning sandbox")
                 if not self.setup(work):
                     self.destroy("setup failed")
                     if stop.is_set():
@@ -751,6 +802,10 @@ class Driver:
                     return 1
                 self.tunnel()
                 self.start()
+                _timing.emit_paseo_progress(
+                    detail=f"remote ({self.name}): running spellbreaker {self.command[0]}",
+                    metrics={"gpu": f"{self.gpus}x {self.gpu}"},
+                )
                 poll_every = min(15, self.copy_every)
                 last_copy = time.monotonic()
                 while not stop.wait(poll_every):
@@ -758,9 +813,11 @@ class Driver:
                     marker_res = self.ssh("ls /workspace/out", timeout=150)
                     marker_tokens = set((marker_res.stdout or "").split())
                     if "DONE" in marker_tokens or "FAILED" in marker_tokens:
+                        _timing.emit_paseo_progress(detail=f"remote ({self.name}): syncing final outputs & exports")
                         self.copy_back()
                         self.download_exports()
                         ok = "DONE" in marker_tokens
+                        self.remote_job_failed = not ok
                         self.destroy("done" if ok else "failed")
                         return 0 if ok else 1
                     now = time.monotonic()

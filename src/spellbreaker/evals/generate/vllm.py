@@ -18,6 +18,7 @@ import time
 import traceback
 from pathlib import Path
 
+from ... import timing as _timing
 from .. import loops
 from .templating import (
     AUTO_SPECULATIVE,
@@ -330,7 +331,11 @@ class VLLMSession:
                 })
             try:
                 _write_ipc(spec_path, {"jobs": wire_jobs})
-                self._proc.stdin.write(json.dumps({"spec": str(spec_path), "out": str(out_path)}) + "\n")
+                self._proc.stdin.write(json.dumps({
+                    "spec": str(spec_path),
+                    "out": str(out_path),
+                    "progress_ctx": _timing.capture_progress_context(),
+                }) + "\n")
                 self._proc.stdin.flush()
                 line = self._reply_file.readline()
                 if not line:
@@ -340,6 +345,7 @@ class VLLMSession:
                 reply = json.loads(line)
                 if not reply.get("ok"):
                     raise RuntimeError(f"vLLM worker request failed:\n{reply.get('error', 'unknown error')}")
+                _timing.sync_progress_hwm(reply.get("progress_hwm"))
                 return _read_ipc(out_path)
             finally:
                 for path in temp_files:
@@ -384,7 +390,10 @@ class VLLMSession:
             try:
                 _write_ipc(spec_path, spec)
                 self._proc.stdin.write(json.dumps({
-                    "cmd": "multiturn", "spec": str(spec_path), "out": str(out_path),
+                    "cmd": "multiturn",
+                    "spec": str(spec_path),
+                    "out": str(out_path),
+                    "progress_ctx": _timing.capture_progress_context(),
                 }) + "\n")
                 self._proc.stdin.flush()
                 line = self._reply_file.readline()
@@ -395,6 +404,7 @@ class VLLMSession:
                 reply = json.loads(line)
                 if not reply.get("ok"):
                     raise RuntimeError(f"vLLM worker multiturn request failed:\n{reply.get('error', 'unknown error')}")
+                _timing.sync_progress_hwm(reply.get("progress_hwm"))
                 return _read_ipc(out_path)
             finally:
                 spec_path.unlink(missing_ok=True)
@@ -1376,6 +1386,32 @@ def _format_gen_progress(
     )
 
 
+def _emit_gen_progress(
+    done: int,
+    total: int,
+    elapsed_s: float,
+    out_tokens: int,
+    longest_active: int,
+    *,
+    tail_factor: float = 1.20,
+) -> None:
+    el = max(1e-6, float(elapsed_s))
+    pct = round(100.0 * done / max(1, total), 1)
+    req_rate = done / el
+    tok_rate = out_tokens / el
+    rem_s: float | None = None
+    if done >= total:
+        rem_s = 0.0
+    elif done >= 4 and el >= 1.0:
+        rem_s = ((total - done) / max(1e-6, req_rate)) * tail_factor
+    _timing.emit_paseo_progress(
+        detail=f"vLLM {done}/{total} ({tok_rate:.0f} tok/s, max={longest_active}t)",
+        progress=pct,
+        eta_seconds=rem_s,
+        metrics={"done": f"{done}/{total}", "tok_s": int(round(tok_rate))},
+    )
+
+
 def _generate_stopping_loops_with_watches(
     llm, requests: list, params: list, lora_requests: list | None = None, on_finish=None,
 ) -> tuple[list[list[int]], list[str | None], list[tuple[int | None, bool]]]:
@@ -1409,18 +1445,23 @@ def _generate_stopping_loops_with_watches(
         raise
 
     t0 = time.monotonic()
-    done, heartbeat, out_tokens = 0, t0, 0
+    done, heartbeat, progress_hb, out_tokens = 0, t0, t0, 0
     while engine.has_unfinished_requests():
         now = time.monotonic()
         if now - heartbeat >= 120:  # 2-min heartbeat with live tok/s & right-tail ETA
             heartbeat = now
+            progress_hb = now
             running = [len(w.tokens) for w, f in zip(watches, finish) if f is None]
+            longest = max(running, default=0)
             print(
-                _format_gen_progress(
-                    done, len(requests), now - t0, out_tokens, max(running, default=0),
-                ),
+                _format_gen_progress(done, len(requests), now - t0, out_tokens, longest),
                 flush=True,
             )
+            _emit_gen_progress(done, len(requests), now - t0, out_tokens, longest)
+        elif now - progress_hb >= 30:  # 30s Paseo progress refresh so dashboard never goes stale
+            progress_hb = now
+            running = [len(w.tokens) for w, f in zip(watches, finish) if f is None]
+            _emit_gen_progress(done, len(requests), now - t0, out_tokens, max(running, default=0))
         for out in engine.step():
             i = req_to_idx.get(out.request_id)
             if i is None or finish[i] is not None:
@@ -1443,13 +1484,14 @@ def _generate_stopping_loops_with_watches(
             if done % 64 == 0 or done == len(requests):
                 now = time.monotonic()
                 heartbeat = now
+                progress_hb = now
                 running = [len(w.tokens) for w, f in zip(watches, finish) if f is None]
+                longest = max(running, default=0)
                 print(
-                    _format_gen_progress(
-                        done, len(requests), now - t0, out_tokens, max(running, default=0),
-                    ),
+                    _format_gen_progress(done, len(requests), now - t0, out_tokens, longest),
                     flush=True,
                 )
+                _emit_gen_progress(done, len(requests), now - t0, out_tokens, longest)
     return [w.tokens for w in watches], finish, [(w.stop, w.degenerate) for w in watches]
 
 
@@ -1503,12 +1545,15 @@ def _vllm_worker_main(init_spec_path: str, reply_fd: int | None = None) -> None:
                 break
             try:
                 spec = _read_ipc(Path(msg["spec"]))
-                if msg.get("cmd") == "multiturn":
-                    result = _run_vllm_multiturn_on_llm(llm, tokenizer, special, spec)
-                else:
-                    result = _run_vllm_jobs_on_llm(llm, tokenizer, special, spec["jobs"])
+                worker_hwm = None
+                with _timing.apply_progress_context(msg.get("progress_ctx")):
+                    if msg.get("cmd") == "multiturn":
+                        result = _run_vllm_multiturn_on_llm(llm, tokenizer, special, spec)
+                    else:
+                        result = _run_vllm_jobs_on_llm(llm, tokenizer, special, spec["jobs"])
+                    worker_hwm = _timing.current_hwm()
                 _write_ipc(Path(msg["out"]), result)
-                send({"ok": True})
+                send({"ok": True, "progress_hwm": worker_hwm})
             except Exception:  # noqa: BLE001
                 send({"ok": False, "error": traceback.format_exc()})
     finally:

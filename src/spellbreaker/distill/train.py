@@ -2073,6 +2073,7 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
         else:
             prog_path.unlink(missing_ok=True)
     start_idx = len(refs)
+    t_ipo_pre = time.monotonic()
     for i, ex in enumerate(dpo_pairs[start_idx:], start_idx + 1):
         c_start, r_start, win = _resolve_pair_window(
             ex, ans_window=ans_window, tool_ans_window=tool_ans_window,
@@ -2139,6 +2140,16 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
             refs.append((float(c_lp.item()), float(r_lp.item())))
         if i % 50 == 0 and i < len(dpo_pairs):
             report.torch_save({"refs": refs, "meta": expected_meta}, prog_path)
+            done_session = i - start_idx
+            el_pre = max(1e-6, time.monotonic() - t_ipo_pre)
+            rem_pre = (len(dpo_pairs) - i) * (el_pre / max(1, done_session))
+            from .. import timing as _timing
+
+            _timing.emit_paseo_progress(
+                detail=f"ipo_refs {i}/{len(dpo_pairs)}",
+                progress=round(100.0 * i / max(1, len(dpo_pairs)), 1),
+                eta_seconds=rem_pre,
+            )
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
     report.torch_save({"refs": refs, "meta": expected_meta}, cache_path)
@@ -2404,8 +2415,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 flush=True,
             )
             resume_path.unlink(missing_ok=True)
+            resume_path.with_suffix(".meta.json").unlink(missing_ok=True)
     elif not resume:
         resume_path.unlink(missing_ok=True)
+        resume_path.with_suffix(".meta.json").unlink(missing_ok=True)
 
     def _save_resume_state(next_ep: int, next_s: int, dperm_cur, aperm_cur, acur_cur: int) -> None:
         if not resume:
@@ -2435,6 +2448,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
             "last_th_dr": last_th_dr,
             "last_sib_dr": last_sib_dr,
         }, resume_path)
+        report.write_json(
+            resume_path.with_suffix(".meta.json"),
+            {"global_step": global_step, "total_steps": total_steps, "epoch": next_ep},
+        )
 
     term_requested = [0]
     prev_handlers: dict[int, object] = {}
@@ -2892,7 +2909,13 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                     _timing.emit_paseo_progress(
                         detail=f"train step {global_step}/{total_steps} (ipo={st_ipo:.3f}, kl={st_kl:.4f})",
                         progress=round(100.0 * global_step / max(1, total_steps), 1),
-                        eta=f"{eta_min:.1f}m",
+                        eta_seconds=eta_min * 60.0,
+                        metrics={
+                            "step": f"{global_step}/{total_steps}",
+                            "ipo": round(st_ipo, 3),
+                            "kl": round(st_kl, 4),
+                            "margin": round(st_m, 3),
+                        },
                     )
                 if global_step in save_steps:
                     p = out_dir / f"{tag}_step{global_step}.pt"
@@ -2957,6 +2980,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
     }
     report.write_json(out_dir / f"{tag}_summary.json", summary, indent=2)
     resume_path.unlink(missing_ok=True)
+    resume_path.with_suffix(".meta.json").unlink(missing_ok=True)
     return summary
 
 
@@ -3115,7 +3139,18 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     from .. import timing as _timing
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    timer = _timing.PhaseTimer("train", out_path=out_dir / "timing.json")
+    timer = _timing.PhaseTimer(
+        "train",
+        out_path=out_dir / "timing.json",
+        phase_weights={
+            "audit": (0.0, 2.0),
+            "load_model": (2.0, 10.0),
+            "anchors": (10.0, 22.0),
+            "ipo_refs": (22.0, 35.0),
+            "nullspace": (35.0, 38.0),
+            "train_loop": (38.0, 98.0),
+        },
+    )
     raw = json.loads(dataset_path.read_text())
     dpo_pairs = [p for p in (raw.get("dpo_pairs") or []) if p.get("rejected_ids")]
     anc_raw = _drop_control_anchors(raw.get("anchors") or [])
