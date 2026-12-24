@@ -242,3 +242,28 @@ def test_muse_glimmer_thinking_and_tool_channels():
     # Efforts detection from template alone
     tmpl = "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}<|start|>assistant to=self<|message|>"
     assert thinking.detect_efforts(tmpl) == ("low", "medium", "high", "xhigh")
+
+
+def test_resolve_judge_effort_handles_binary_multi_and_always_reasoning():
+    binary_tmpl = "{%- if enable_thinking %}<|channel>thought{%- endif %}"
+    multi_tmpl = "{%- set effort_map = {'none': 0, 'low': 1, 'high': 2} -%}{{ reasoning_effort }}"
+    always_multi_tmpl = "{%- if reasoning_effort == 'low' %}L{%- endif %}"
+    always_binary_tmpl = "{%- if true %}<ctrl1>{%- endif %}"  # Ergo: always_reasons, efforts=("on",)
+
+    # Binary toggle (Gemma 4): "low" falls back to "off" instead of unbounded "on"
+    assert thinking.resolve_judge_effort("low", binary_tmpl) == "off"
+    assert thinking.resolve_judge_effort("auto", binary_tmpl) == "off"
+    assert thinking.resolve_judge_effort(None, binary_tmpl) == "off"
+    assert thinking.resolve_judge_effort("on", binary_tmpl) == "on"
+    assert thinking.resolve_judge_effort("off", binary_tmpl) == "off"
+
+    # Multi-effort models keep "low"
+    assert thinking.resolve_judge_effort("low", multi_tmpl) == "low"
+    assert thinking.resolve_judge_effort("off", multi_tmpl) == "off"
+    assert thinking.resolve_judge_effort("low", always_multi_tmpl) == "low"
+    # Always-reasoning multi-effort model maps "off" to minimal_effort ("low")
+    assert thinking.resolve_judge_effort("off", always_multi_tmpl) == "low"
+
+    # Always-reasoning binary model (Ergo) falls back to "on"
+    assert thinking.resolve_judge_effort("low", always_binary_tmpl) == "on"
+    assert thinking.resolve_judge_effort("off", always_binary_tmpl) == "on"

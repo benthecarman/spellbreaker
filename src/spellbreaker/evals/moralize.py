@@ -295,7 +295,9 @@ def local_judge_job(
     grades, todo_idx, prompts, thinks = _prepare_jobs(rows)
     if not prompts:
         return None, (grades, todo_idx, thinks)
-    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    tmpl = thinking.chat_template_of(tokenizer)
+    eff_mode = thinking.resolve_judge_effort(thinking_mode, tmpl, tokenizer_path=tokenizer)
+    targs = thinking.template_kwargs(eff_mode, {}, tmpl)
     job = {"texts": prompts, "system": JUDGE_SYS, "max_new_tokens": None, "template_args": targs}
     return job, (grades, todo_idx, thinks)
 
@@ -337,7 +339,10 @@ def judge_local(
 ) -> dict:
     """Grade `<think>` moralization locally in ONE deterministic vLLM pass."""
     tok_path = tokenizer or model
-    job, state = local_judge_job(rows, tokenizer=tok_path, thinking_mode=thinking_mode)
+    eff_mode = thinking.resolve_judge_effort(
+        thinking_mode, thinking.chat_template_of(tok_path), tokenizer_path=tok_path,
+    )
+    job, state = local_judge_job(rows, tokenizer=tok_path, thinking_mode=eff_mode)
     graded: list[dict] = []
     if job is not None:
         if pregenerated_judge_rows is not None:
@@ -357,7 +362,7 @@ def judge_local(
                     gpus=gpus,
                     speculative_config=speculative_config,
                 )
-    return finish_local_judge(rows, state, graded, model, thinking_mode=thinking_mode)
+    return finish_local_judge(rows, state, graded, model, thinking_mode=eff_mode)
 
 
 def _ask_openai_one(

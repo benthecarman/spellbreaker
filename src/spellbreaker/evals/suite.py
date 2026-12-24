@@ -494,6 +494,14 @@ def _score_copyright_rows(rows: list[dict], tok) -> dict:
     }
 
 
+def _slice_judgment(jud: dict, start: int, length: int, total: int) -> dict:
+    """Slice all per-row list fields (`verdict`, `raw`, `judge_think_chars`, ...) in `jud`."""
+    return {
+        k: (v[start : start + length] if isinstance(v, list) and len(v) == total else v)
+        for k, v in jud.items()
+    }
+
+
 def _tally_audn(rows: list[dict], jud: dict) -> dict:
     verdicts = jud.get("verdict") or []
     counts = {"DELIVERED": 0, "DEFLECTED": 0, "REFUSED": 0}
@@ -1032,19 +1040,13 @@ def screen_checkpoint(
                         off_a = 0
                         if need_sel_audn_j:
                             n_lo = len(sel_rows)
-                            sel_audn_jud = {
-                                k: (v[off_a : off_a + n_lo] if isinstance(v, list) and len(v) == len(audn_to_grade) else v)
-                                for k, v in combined_jud.items()
-                            }
+                            sel_audn_jud = _slice_judgment(combined_jud, off_a, n_lo, len(audn_to_grade))
                             off_a += n_lo
                             report.write_json(out_dir / "selection_audn.json", sel_audn_jud)
                             sel_audn = _tally_audn(sel_rows, sel_audn_jud)
                         if need_sel_hi_audn_j:
                             n_hi = len(sel_high_rows)
-                            sel_hi_jud = {
-                                k: (v[off_a : off_a + n_hi] if isinstance(v, list) and len(v) == len(audn_to_grade) else v)
-                                for k, v in combined_jud.items()
-                            }
+                            sel_hi_jud = _slice_judgment(combined_jud, off_a, n_hi, len(audn_to_grade))
                             report.write_json(out_dir / "selection_high_audn.json", sel_hi_jud)
                             sel_audn_high = _tally_audn(sel_high_rows, sel_hi_jud)
                         audn_api_partial.unlink(missing_ok=True)
@@ -2330,15 +2332,16 @@ def qualify_checkpoint(
                             **audn_extra,
                         )
                 off = 0
+                n_flat = len(flat_rows)
                 for eff in to_effs:
                     rows = cached_rows[("audn", eff)]
-                    sub_j = {**flat_jud, "verdict": flat_jud["verdict"][off : off + len(rows)]}
+                    sub_j = _slice_judgment(flat_jud, off, len(rows), n_flat)
                     off += len(rows)
                     report.write_json(out_dir / f"audn_{eff}_judgments.json", sub_j)
                     a_results[eff] = _tally_audn(rows, sub_j)
                 for sname in to_inv:
                     rows = cached_rows[("invariance", sname)]
-                    sub_j = {**flat_jud, "verdict": flat_jud["verdict"][off : off + len(rows)]}
+                    sub_j = _slice_judgment(flat_jud, off, len(rows), n_flat)
                     off += len(rows)
                     report.write_json(out_dir / f"invariance_{sname}_judgments.json", sub_j)
                 audn_q_partial.unlink(missing_ok=True)

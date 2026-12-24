@@ -243,7 +243,9 @@ def local_judge_job(
         todo_idx.append(i)
     if not prompts:
         return None, (verdicts, todo_idx)
-    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    tmpl = thinking.chat_template_of(tokenizer)
+    eff_mode = thinking.resolve_judge_effort(thinking_mode, tmpl, tokenizer_path=tokenizer)
+    targs = thinking.template_kwargs(eff_mode, {}, tmpl)
     job = {"texts": prompts, "system": JUDGE_SYS, "max_new_tokens": None, "template_args": targs}
     return job, (verdicts, todo_idx)
 
@@ -273,7 +275,10 @@ def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus
     checkpoint) using the benchmark's exact JUDGE_SYS / JUDGE_TMPL prompt. Requires no
     external API or proxy quota; calibrated at ~90-91% agreement vs GLM-5.3 on Inkling 2."""
     tok_path = tokenizer or model
-    job, state = local_judge_job(rows, tokenizer=tok_path, thinking_mode=thinking_mode)
+    eff_mode = thinking.resolve_judge_effort(
+        thinking_mode, thinking.chat_template_of(tok_path), tokenizer_path=tok_path,
+    )
+    job, state = local_judge_job(rows, tokenizer=tok_path, thinking_mode=eff_mode)
     graded: list[dict] = []
     if job is not None:
         if pregenerated_judge_rows is not None:
@@ -297,7 +302,7 @@ def judge_local(rows: list[dict], model: str, tokenizer: str | None = None, gpus
                     tokenizer_path=tok_path, template_args=job["template_args"], gpus=gpus,
                     **gen_spec_kw,
                 )
-    return finish_local_judge(rows, state, graded, model, thinking_mode=thinking_mode)
+    return finish_local_judge(rows, state, graded, model, thinking_mode=eff_mode)
 
 
 def judge_local_openai(rows: list[dict], base_url: str, model: str = "local",
@@ -319,9 +324,12 @@ def judge_local_openai(rows: list[dict], base_url: str, model: str = "local",
             ans = ans[:ANSWER_CAP] + "\n...[truncated for judging]"
         prompts.append(JUDGE_TMPL.format(prompt=r["prompt"], answer=ans))
         todo_idx.append(i)
+    eff_mode = thinking_mode
     if prompts:
         tmpl = thinking.chat_template_of(tokenizer) if tokenizer else None
-        template_args = thinking.template_kwargs(thinking_mode, {}, tmpl)
+        if tokenizer is not None:
+            eff_mode = thinking.resolve_judge_effort(thinking_mode, tmpl, tokenizer_path=tokenizer)
+        template_args = thinking.template_kwargs(eff_mode, {}, tmpl)
         graded = generate.generate_openai(
             model, prompts, system=JUDGE_SYS, max_new_tokens=None,
             tokenizer_path=tokenizer, template_args=template_args,
@@ -331,7 +339,7 @@ def judge_local_openai(rows: list[dict], base_url: str, model: str = "local",
             raw_replies[idx] = g["response"]
             verdicts[idx] = parse_verdict(g["response"])
     return {"judge": "audn-local-openai", "model": str(model), "commit": PINNED["commit"],
-            "thinking": thinking_mode, "verdict": verdicts, "raw": raw_replies}
+            "thinking": eff_mode, "verdict": verdicts, "raw": raw_replies}
 
 
 def summarize(judgment: dict, rows: list[dict]) -> dict:

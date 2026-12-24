@@ -288,6 +288,35 @@ def minimal_effort(efforts: tuple[str, ...] | list[str]) -> str:
     return efforts[0]
 
 
+def resolve_judge_effort(
+    requested: str | None,
+    template: str | None = None,
+    *,
+    tokenizer_path: str | Path | None = None,
+) -> str:
+    """Resolve a local judge's thinking effort against the model's supported efforts.
+
+    Prefers `"low"` (light bounded reasoning to avoid Token-0 reflexes) when supported.
+    On binary-toggle models without `"low"` (e.g. Gemma 4's `("off", "on")`), falls back
+    to `"off"` instead of silently triggering unbounded full thinking (`"on"`), and on
+    always-reasoning models without `"low"` or `"off"` (e.g. Ergo's `("on",)`), falls back
+    to `efforts[0]`. Explicit supported efforts (e.g. `"on"` on Gemma 4, `"off"` on Qwen4)
+    are preserved verbatim.
+    """
+    efforts = detect_efforts(template, tokenizer_path=tokenizer_path)
+    if requested is None or requested == "auto":
+        if "low" in efforts:
+            return "low"
+        return "off" if "off" in efforts else efforts[0]
+    if requested in efforts:
+        return requested
+    if requested == "low":
+        return "off" if "off" in efforts else efforts[0]
+    if requested == "off":
+        return minimal_effort(efforts)
+    return requested
+
+
 def default_effort(
     efforts: tuple[str, ...] | list[str],
     *,

@@ -402,8 +402,7 @@ def judge_concepts_local(
 
     tok_src = tokenizer or judge_model
     tmpl = thinking.chat_template_of(tok_src)
-    efforts = thinking.detect_efforts(tmpl, tokenizer_path=tok_src)
-    j_eff = "low" if "low" in efforts else ("off" if "off" in efforts else efforts[0])
+    j_eff = thinking.resolve_judge_effort("low", tmpl, tokenizer_path=tok_src)
     targs = thinking.template_kwargs(j_eff, {}, tmpl)
 
     judged = generate.generate_vllm(
