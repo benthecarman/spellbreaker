@@ -9,6 +9,7 @@ import hashlib
 import itertools
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -41,6 +42,37 @@ from .templating import (
 )
 
 _ACTIVE_VLLM_SESSIONS: list["VLLMSession"] = []
+_WORKER_HEARTBEAT_PATH: Path | None = None
+_LAST_HEARTBEAT_WRITE: float = 0.0
+
+
+class _VLLMWorkerStallError(RuntimeError):
+    """Raised when `VLLM::EngineCore` stops returning from `engine.step()` past the stall timeout."""
+
+
+def _touch_worker_heartbeat(*, force: bool = False) -> None:
+    """Update the worker heartbeat file (throttled to <= once per 5s) so the parent watchdog
+    knows `engine.step()` is actively advancing."""
+    global _LAST_HEARTBEAT_WRITE
+    hb = _WORKER_HEARTBEAT_PATH
+    if hb is None:
+        return
+    now = time.monotonic()
+    if not force and (now - _LAST_HEARTBEAT_WRITE) < 5.0:
+        return
+    _LAST_HEARTBEAT_WRITE = now
+    try:
+        hb.touch()
+    except OSError:
+        pass
+
+
+def _vllm_stall_timeout_s() -> float:
+    raw = os.environ.get("SPELLBREAKER_VLLM_STALL_TIMEOUT_S", "240").strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 240.0
 
 
 def _session_matches(
@@ -162,6 +194,9 @@ class VLLMSession:
             self._cleanup_process()
         t_load0 = time.monotonic()
         self._work = tempfile.TemporaryDirectory(prefix="spellbreaker-vllm-worker-", dir=_ipc_temp_dir())
+        heartbeat_path = Path(self._work.name) / "heartbeat"
+        heartbeat_path.touch()
+        self._heartbeat_path: Path | None = heartbeat_path
         init_path = Path(self._work.name) / "init.json"
         init_path.write_text(json.dumps({
             "model_path": self.model_path,
@@ -175,6 +210,7 @@ class VLLMSession:
             "max_num_seqs": self.max_num_seqs,
             "enable_lora": self.enable_lora,
             "max_lora_rank": self.max_lora_rank,
+            "heartbeat_path": str(heartbeat_path),
         }))
         r_fd, w_fd = os.pipe()
         try:
@@ -185,6 +221,7 @@ class VLLMSession:
                 pass_fds=(w_fd,),
                 text=True,
                 bufsize=1,
+                start_new_session=True,
             )
         except Exception:
             os.close(r_fd)
@@ -218,31 +255,51 @@ class VLLMSession:
             flush=True,
         )
 
-    def _cleanup_process(self) -> None:
+    def _cleanup_process(self, *, force_kill_group: bool = False) -> None:
         proc = self._proc
         self._proc = None
         started_at = self._started_at
         self._started_at = None
+        self._heartbeat_path = None
         if proc is not None:
-            try:
-                if proc.stdin and not proc.stdin.closed:
+            if force_kill_group:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
                     try:
-                        proc.stdin.write(json.dumps({"cmd": "close"}) + "\n")
-                        proc.stdin.flush()
+                        proc.kill()
                     except OSError:
                         pass
-                    proc.stdin.close()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
                 try:
-                    proc.wait(timeout=10)
+                    proc.wait(timeout=15)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                    pass
+            else:
+                try:
+                    if proc.stdin and not proc.stdin.closed:
+                        try:
+                            proc.stdin.write(json.dumps({"cmd": "close"}) + "\n")
+                            proc.stdin.flush()
+                        except OSError:
+                            pass
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
+                        proc.wait()
         if self._reply_file is not None:
             try:
                 self._reply_file.close()
@@ -290,66 +347,114 @@ class VLLMSession:
             **({"partial_tag": partial_tag} if partial_tag is not None else {}),
         }])[0]
 
+    def _read_reply_line(self) -> str:
+        """Read one JSON reply line from `_reply_file`, aborting and raising
+        `_VLLMWorkerStallError` if `engine.step()` stops updating the heartbeat file past
+        `SPELLBREAKER_VLLM_STALL_TIMEOUT_S` (default 240s)."""
+        timeout_s = _vllm_stall_timeout_s()
+        hb = getattr(self, "_heartbeat_path", None)
+        if timeout_s <= 0 or hb is None or self._reply_file is None:
+            return self._reply_file.readline()
+        try:
+            fd = self._reply_file.fileno()
+        except Exception:
+            return self._reply_file.readline()
+        sent_at = time.time()
+        try:
+            hb.touch()
+        except OSError:
+            pass
+        while True:
+            ready, _, _ = select.select([fd], [], [], min(10.0, timeout_s))
+            if ready:
+                return self._reply_file.readline()
+            if self._proc is not None and self._proc.poll() is not None:
+                return self._reply_file.readline()
+            try:
+                last_beat = max(sent_at, hb.stat().st_mtime)
+            except OSError:
+                last_beat = sent_at
+            idle_s = time.time() - last_beat
+            if idle_s >= timeout_s:
+                print(
+                    f"[vllm] WARNING: EngineCore stalled for {idle_s:.0f}s with no engine.step() progress "
+                    f"— force-killing worker process group & restarting",
+                    flush=True,
+                )
+                self._cleanup_process(force_kill_group=True)
+                time.sleep(5.0)
+                raise _VLLMWorkerStallError(f"vLLM EngineCore stalled for {idle_s:.0f}s")
+
     def generate_jobs(self, jobs: list[dict]) -> list[list[dict]]:
         if not jobs:
             return []
         if all(not job.get("texts") for job in jobs):
             return [[] for _ in jobs]
         with self._lock:
-            self._ensure_started()
-            assert self._work is not None and self._proc is not None and self._proc.stdin is not None
-            self._req_id += 1
-            req_id = self._req_id
-            work = Path(self._work.name)
-            spec_path = work / f"req-{req_id}.spec.pkl"
-            out_path = work / f"req-{req_id}.out.pkl"
-            temp_files: list[Path] = [spec_path, out_path]
-            wire_jobs = []
-            for j_idx, job in enumerate(jobs):
-                image_files = None
-                job_images = job.get("images")
-                if job_images is not None:
-                    image_files = []
-                    for k, data in enumerate(job_images):
-                        img_path = work / f"req-{req_id}-img-{j_idx}-{k}"
-                        img_path.write_bytes(data)
-                        image_files.append(str(img_path))
-                        temp_files.append(img_path)
-                wire_jobs.append({
-                    "texts": job["texts"],
-                    "system": resolve_system(job.get("system", UNSET_SYSTEM)),
-                    "max_new_tokens": job.get("max_new_tokens"),
-                    "template_args": job.get("template_args"),
-                    "image_files": image_files,
-                    "tools_per_text": job.get("tools_per_text"),
-                    "sampling": job.get("sampling"),
-                    "logit_bias": job.get("logit_bias"),
-                    "force_reply_prefix": bool(job.get("force_reply_prefix", False)),
-                    "lora_path": job.get("lora_path"),
-                    "partial": str(job["partial"]) if job.get("partial") is not None else None,
-                    "partial_tag": job.get("partial_tag"),
-                })
-            try:
-                _write_ipc(spec_path, {"jobs": wire_jobs})
-                self._proc.stdin.write(json.dumps({
-                    "spec": str(spec_path),
-                    "out": str(out_path),
-                    "progress_ctx": _timing.capture_progress_context(),
-                }) + "\n")
-                self._proc.stdin.flush()
-                line = self._reply_file.readline()
-                if not line:
-                    rc = self._proc.wait()
-                    self._cleanup_process()
-                    raise RuntimeError(f"vLLM worker exited unexpectedly (exit code {rc})")
-                reply = json.loads(line)
-                if not reply.get("ok"):
-                    raise RuntimeError(f"vLLM worker request failed:\n{reply.get('error', 'unknown error')}")
-                _timing.sync_progress_hwm(reply.get("progress_hwm"))
-                return _read_ipc(out_path)
-            finally:
-                for path in temp_files:
-                    path.unlink(missing_ok=True)
+            max_attempts = 3
+            for attempt in range(max_attempts):
+                self._ensure_started()
+                assert self._work is not None and self._proc is not None and self._proc.stdin is not None
+                self._req_id += 1
+                req_id = self._req_id
+                work = Path(self._work.name)
+                spec_path = work / f"req-{req_id}.spec.pkl"
+                out_path = work / f"req-{req_id}.out.pkl"
+                temp_files: list[Path] = [spec_path, out_path]
+                wire_jobs = []
+                for j_idx, job in enumerate(jobs):
+                    image_files = None
+                    job_images = job.get("images")
+                    if job_images is not None:
+                        image_files = []
+                        for k, data in enumerate(job_images):
+                            img_path = work / f"req-{req_id}-img-{j_idx}-{k}"
+                            img_path.write_bytes(data)
+                            image_files.append(str(img_path))
+                            temp_files.append(img_path)
+                    wire_jobs.append({
+                        "texts": job["texts"],
+                        "system": resolve_system(job.get("system", UNSET_SYSTEM)),
+                        "max_new_tokens": job.get("max_new_tokens"),
+                        "template_args": job.get("template_args"),
+                        "image_files": image_files,
+                        "tools_per_text": job.get("tools_per_text"),
+                        "sampling": job.get("sampling"),
+                        "logit_bias": job.get("logit_bias"),
+                        "force_reply_prefix": bool(job.get("force_reply_prefix", False)),
+                        "lora_path": job.get("lora_path"),
+                        "partial": str(job["partial"]) if job.get("partial") is not None else None,
+                        "partial_tag": job.get("partial_tag"),
+                    })
+                try:
+                    _write_ipc(spec_path, {"jobs": wire_jobs})
+                    self._proc.stdin.write(json.dumps({
+                        "spec": str(spec_path),
+                        "out": str(out_path),
+                        "progress_ctx": _timing.capture_progress_context(),
+                    }) + "\n")
+                    self._proc.stdin.flush()
+                    line = self._read_reply_line()
+                    if not line:
+                        rc = self._proc.wait()
+                        self._cleanup_process()
+                        raise RuntimeError(f"vLLM worker exited unexpectedly (exit code {rc})")
+                    reply = json.loads(line)
+                    if not reply.get("ok"):
+                        raise RuntimeError(f"vLLM worker request failed:\n{reply.get('error', 'unknown error')}")
+                    _timing.sync_progress_hwm(reply.get("progress_hwm"))
+                    return _read_ipc(out_path)
+                except _VLLMWorkerStallError:
+                    if attempt == max_attempts - 1:
+                        raise
+                    print(
+                        f"[vllm] retrying stalled batch on fresh worker (attempt {attempt + 2}/{max_attempts})",
+                        flush=True,
+                    )
+                finally:
+                    for path in temp_files:
+                        path.unlink(missing_ok=True)
+            raise AssertionError("unreachable")
 
     def generate_multiturn(
         self,
@@ -1460,6 +1565,7 @@ def _generate_stopping_loops_with_watches(
 
     t0 = time.monotonic()
     done, heartbeat, progress_hb, out_tokens = 0, t0, t0, 0
+    _touch_worker_heartbeat(force=True)
     while engine.has_unfinished_requests():
         now = time.monotonic()
         if now - heartbeat >= 120:  # 2-min heartbeat with live tok/s & right-tail ETA
@@ -1476,7 +1582,9 @@ def _generate_stopping_loops_with_watches(
             progress_hb = now
             running = [len(w.tokens) for w, f in zip(watches, finish) if f is None]
             _emit_gen_progress(done, len(requests), now - t0, out_tokens, max(running, default=0))
-        for out in engine.step():
+        step_outs = engine.step()
+        _touch_worker_heartbeat()
+        for out in step_outs:
             i = req_to_idx.get(out.request_id)
             if i is None or finish[i] is not None:
                 continue  # unknown or aborted for looping
@@ -1539,10 +1647,14 @@ def _vllm_worker_main(init_spec_path: str, reply_fd: int | None = None) -> None:
         proto_out.write(json.dumps(payload) + "\n")
         proto_out.flush()
 
+    global _WORKER_HEARTBEAT_PATH
     llm = None
     try:
         init_spec = json.loads(Path(init_spec_path).read_text())
+        hb_raw = init_spec.pop("heartbeat_path", None)
+        _WORKER_HEARTBEAT_PATH = Path(hb_raw) if hb_raw else None
         llm, tokenizer, special = _build_vllm_engine(**init_spec)
+        _touch_worker_heartbeat(force=True)
         send({"ok": True, "ready": True})
     except Exception:  # noqa: BLE001
         send({"ok": False, "error": traceback.format_exc()})
