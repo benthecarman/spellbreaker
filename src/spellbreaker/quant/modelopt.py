@@ -52,8 +52,35 @@ def default_config(has_experts: bool) -> str:
 def build(checkpoint: Path, out: Path, log: Path, recipe: str | None = None, protect: list[str] | None = None) -> Path:
     """An NVFP4 checkpoint of `checkpoint` in `out`. `recipe` names a ModelOpt config
     (e.g. NVFP4_AWQ_LITE_CFG) in place of the default. The weights `protect` names
-    (checkpoint keys) stay unquantized (protected_patterns)."""
-    from . import llamacpp
+    (checkpoint keys) stay unquantized (protected_patterns).
+
+    Checkpoints that already store packed OCP MXFP4 weights (HF `config.json` or
+    Mistral consolidated `params.json`) are repacked directly via `mxfp4_to_nvfp4`
+    (`compressed-tensors` W4A16_NVFP4, keeping all non-MXFP4 weights bit-exact).
+    """
+    from . import llamacpp, mxfp4_to_nvfp4
+
+    if mxfp4_to_nvfp4.has_packed_mxfp4_weights(checkpoint):
+        sig = llamacpp._manifest_sig({
+            "checkpoint": llamacpp._checkpoint_fingerprint(checkpoint),
+            "converter": "mxfp4_to_nvfp4_w4a16",
+            "recipe": recipe,
+            "protect": sorted(protect) if protect else None,
+        })
+        meta_path = out / "nvfp4.json"
+        cached_sig = None
+        if (out / ".exported").exists() and meta_path.exists():
+            try:
+                cached_sig = json.loads(meta_path.read_text()).get("manifest_sig")
+            except (OSError, json.JSONDecodeError):
+                cached_sig = None
+        if cached_sig != sig:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            summary = mxfp4_to_nvfp4.build(checkpoint, out, protect=protect, verify=True)
+            summary["manifest_sig"] = sig
+            meta_path.write_text(json.dumps(summary, indent=2))
+            (out / ".exported").touch()
+        return out
 
     sig = llamacpp._manifest_sig({
         "checkpoint": llamacpp._checkpoint_fingerprint(checkpoint),

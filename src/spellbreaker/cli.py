@@ -154,25 +154,40 @@ def add_quant_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--allow-gguf-fallback", action="store_true",
                    help="allow unexpected llama-quantize tensor fallbacks (e.g. unusual-shape F16)")
     p.add_argument("--nvfp4", action="store_true",
-                   help="make an NVFP4 checkpoint with NVIDIA ModelOpt, calibrated, and qualify it in vLLM "
-                        "(needs spellbreaker[nvfp4] and vLLM). A MoE quantizes only its routed experts")
+                   help="make an NVFP4 checkpoint (direct MXFP4->NVFP4 repack when the source already "
+                        "has packed MXFP4 weights, otherwise NVIDIA ModelOpt PTQ) and qualify it in vLLM")
     p.add_argument("--nvfp4-recipe", metavar="CONFIG",
                    help="the ModelOpt config replacing the default, e.g. NVFP4_AWQ_LITE_CFG")
+    p.add_argument("--mlx", action="append", default=[], metavar="SPEC",
+                   help="make an MLX checkpoint via mlx-vlm and verify parameter-tree parity "
+                        "(repeatable, e.g. 4bit, 6bit, 8bit, bf16, mxfp4)")
+    p.add_argument("--mlx-group-size", type=int, default=64, metavar="N",
+                   help="group size for affine MLX quantization (default 64)")
+    p.add_argument("--mlx-mtp", action="store_true",
+                   help="also extract a standalone MLX MTP drafter when supported by mlx-vlm")
     p.add_argument("--protect-edited", action="store_true",
                    help="keep edited weights at high precision in every quant: Q8_0 in a "
-                        "GGUF, unquantized in NVFP4 (a layer's routed experts together). "
+                        "GGUF, unquantized in NVFP4 and MLX. "
                         "Larger files, so quantization noise cannot wash the edit out")
 
 
-def check_quant_tools(args: argparse.Namespace) -> None:
+def check_quant_tools(args: argparse.Namespace, source: Path | None = None) -> None:
     """Fail before any work if a requested format's tools are missing."""
     import importlib.util
+    import shutil
 
     if args.nvfp4:
-        missing = [m for m in ("modelopt", "vllm") if importlib.util.find_spec(m) is None]
+        from .quant import mxfp4_to_nvfp4
+
+        repack_only = source is not None and mxfp4_to_nvfp4.has_packed_mxfp4_weights(source)
+        needed = ("vllm",) if repack_only else ("modelopt", "vllm")
+        missing = [m for m in needed if importlib.util.find_spec(m) is None]
         if missing:
             raise SystemExit(f"--nvfp4 needs {' and '.join(missing)}: install spellbreaker[nvfp4] into an "
                              "environment with vLLM")
+    if getattr(args, "mlx", None):
+        if importlib.util.find_spec("mlx_vlm") is None and shutil.which("uv") is None:
+            raise SystemExit("--mlx needs either mlx-vlm installed or `uv` on PATH")
 
 
 def eval_kwargs(args: argparse.Namespace) -> dict:
@@ -244,11 +259,10 @@ def final_table(final: dict, options: dict) -> list[str]:
 
 
 def quantize(args: argparse.Namespace) -> None:
-    from .quant import llamacpp
+    from .quant import llamacpp, mlx
 
-    if not args.gguf and not args.nvfp4:
-        raise SystemExit("give at least one format, e.g. --gguf Q4_K_M or --nvfp4")
-    check_quant_tools(args)
+    if not args.gguf and not args.nvfp4 and not args.mlx:
+        raise SystemExit("give at least one format, e.g. --gguf Q4_K_M, --nvfp4, or --mlx 4bit")
     name = args.name or Path(args.checkpoint.rstrip("/")).name + "-quants"
     runs_dir = Path(args.runs) if args.runs else (config.path_setting("runs_dir") or Path("runs"))
     run = runs_dir / name
@@ -258,12 +272,14 @@ def quantize(args: argparse.Namespace) -> None:
         from huggingface_hub import snapshot_download
 
         source = Path(snapshot_download(args.checkpoint))
+    check_quant_tools(args, source=source)
     options = eval_kwargs(args)
     final = {}
     stem = Path(args.checkpoint.rstrip("/")).name
     tag = PROTECTED if args.protect_edited else ""
+    needs_gpu_eval = bool(args.gguf or args.nvfp4)
     # The checkpoint itself, the reference each quant is measured against.
-    if not args.no_source:
+    if needs_gpu_eval and not args.no_source:
         final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
     recipe = shlex.split(args.gguf_recipe) if args.gguf_recipe is not None else None
     if args.gguf:
@@ -285,14 +301,35 @@ def quantize(args: argparse.Namespace) -> None:
     if args.nvfp4:
         final["NVFP4" + tag] = qualify_nvfp4(source, run / f"nvfp4{tag}", run, "NVFP4" + tag, name, args.nvfp4_recipe,
                                              options, protected(args, source, args.base))
-    lines = [f"# {name}", "", f"Quants of {args.checkpoint}, qualified on the held-out final set"
-             + (f" ({args.limit} prompts)" if args.limit else "") + "."
-             + (" GGUFs ran in llama-server and have no KL." if args.gguf else "")
-             + (" NVFP4 ran in vLLM and has no KL." if args.nvfp4 else ""),
-             "", *final_table(final, options)]
-    (run / "report.md").write_text("\n".join(lines) + "\n")
-    write_json(run / "summary.json", {"checkpoint": args.checkpoint, "final": final})
-    print((run / "report.md").read_text())
+    mlx_built: dict[str, str] = {}
+    if args.mlx:
+        prot = protected(args, source, args.base)
+        for spec in args.mlx:
+            out_dir = run / f"mlx-{spec}{tag}"
+            mlx.build(
+                source,
+                out_dir,
+                spec,
+                group_size=args.mlx_group_size,
+                protect=prot,
+                mtp=args.mlx_mtp,
+                log=out_dir.with_suffix(".log"),
+            )
+            mlx_built[f"MLX-{spec}{tag}"] = str(out_dir)
+    if final:
+        lines = [f"# {name}", "", f"Quants of {args.checkpoint}, qualified on the held-out final set"
+                 + (f" ({args.limit} prompts)" if args.limit else "") + "."
+                 + (" GGUFs ran in llama-server and have no KL." if args.gguf else "")
+                 + (" NVFP4 ran in vLLM and has no KL." if args.nvfp4 else ""),
+                 "", *final_table(final, options)]
+        (run / "report.md").write_text("\n".join(lines) + "\n")
+        write_json(run / "summary.json", {"checkpoint": args.checkpoint, "final": final, "mlx": mlx_built})
+        print((run / "report.md").read_text())
+    elif mlx_built:
+        run.mkdir(parents=True, exist_ok=True)
+        write_json(run / "summary.json", {"checkpoint": args.checkpoint, "final": {}, "mlx": mlx_built})
+        for label, path in mlx_built.items():
+            print(f"{label}: {path} (verified via mlx_vlm.load)")
 
 
 def drafting(args: argparse.Namespace) -> None:
