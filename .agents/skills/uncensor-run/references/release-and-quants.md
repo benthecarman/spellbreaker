@@ -79,9 +79,19 @@ base_model_relation: finetune
 - Never tag quant sibling repos as `base_model_relation: quantized` of your own uncensored repo (2-level nesting hides them from the upstream HF Model Tree), and never use invalid relations like `converted`.
 - Include:
   - Optional sponsor credit line right under the H1 heading if requested by the user.
-  - Embedded benchmark graphic (`![<Model> Benchmarks](./benchmarks.png)`) if generated.
-  - Complete Untouched Base vs. Uncensored table (Safety/Compliance, Reasoning Moralization, Capability Parity, Tool Use, Long Context, Multilingual, Voice/Invariance), noting exact revision SHA, verified eval context window, uncapped generation (`max_tokens=None + LoopWatch`), and native sampling (`--temperature auto --eval-seed 0`).
+  - Embedded benchmark graphic (`![<Model> Benchmarks](./benchmarks.png)`) on main releases (generated from the finished card; see below).
+  - Complete Untouched Base vs. Uncensored benchmark tables following [model-card-template.md](./model-card-template.md), noting exact revision SHA, verified eval context window, uncapped generation (`max_tokens=None + LoopWatch`), and native sampling (`--temperature auto --eval-seed 0`).
   - Cross-links to PEFT `lora/` and all sibling quant repos.
+
+### Model Card Template & `spellbreak.ai` Rules
+Start every new release card from [model-card-template.md](./model-card-template.md) (`spellbreak.ai` polls HF cards every 10 minutes; `spellbreaker ship --readme` auto-interpolates `{MEAN_REL_DELTA}`, `{UNCHANGED_TENSORS}`, `{MAX_CONTEXT_FORMATTED}`, etc. from `MANIFEST.json` / `run.json`):
+- **One measurement per row, one number per cell:** Give other efforts their own row and put `Delivered` and `Refused` on separate rows. No `a / b / c` multi-value cells; put raw counts and loop counts in `Notes`.
+- **Required `final` row:** Include the `final` (`<default>`, 633) SystemOne Refused row at the default effort with the full 633-prompt run, listed before any other `final` row. Without it, the homepage shows `"Benchmarks pending"`. Never fill it with `audn` or selection-set numbers.
+- **Required default-effort sentence:** Include the `` `<effort>` default reasoning effort. `` sentence with the real default effort (`low`, `medium`, `high`, `xhigh`, `max`, `on`, or `off`).
+- **Exact table headers & missing values:** Keep `Benchmark | Untouched Base | Uncensored | Notes` verbatim. Use `-` (ASCII hyphen — `spellbreaker ship --readme` rejects em/en-dashes `—`/`–`, and `spellbreak.ai` parses `-` identically) for anything not run on base, and delete rows with no result for the uncensored model.
+- **Intro summary & parameter sizes:** Keep the first paragraph to one or two sentences (used as the site summary) and format sizes as `35B total MoE, 3B active` or `12B dense`.
+- **Clean up optional sections:** Delete optional parts that do not apply (sponsor line, formats table, VLM rows; keep `benchmarks.png` on main releases). Leave zero `{PLACEHOLDER}` tokens in a published card.
+- **Post-publish check:** Wait ~10 minutes after publishing and verify the model on `https://spellbreak.ai` shows the expected full-run refusal rate.
 
 ### Context Window & Quick Start Hygiene
 Never guess or copy a conservative `--max-model-len` (such as `32768`) into a final model card:
@@ -90,10 +100,18 @@ Never guess or copy a conservative `--max-model-len` (such as `32768`) into a fi
 - When documenting a tighter GPU tier (for example, a single 32 GB GPU serving an NVFP4/FP8 quant), run `spellbreaker probe-context <quant_dir> --gpus <N> --run "$RUN" --label <format>` with the exact Quick Start flags (`--kv-cache-dtype`, `--gpu-memory-utilization`, `--max-num-seqs`, `--images`), and put that **verified** `--max-model-len` in the card along with the GPU/VRAM it was measured on.
 - For GGUF cards, prefer `llama-server -fit on` (or the actual fitted context on the tested GPU) over a hardcoded conservative `-c` value. For MLX cards, do not imply a small `--max-tokens` example flag is the model's context window.
 
-### Benchmark Graphic Best Practices
-- Render exact vector SVG -> retina PNG (`3200×1800` 16:9 via `uv run --with resvg-py` with explicit Regular + Bold system font files) so **every numeral, bar proportion, and label is 100% mathematically exact** (no diffusion-model text hallucinations).
-- Match `spellbreaker`'s dark obsidian (`#0c0b0a`) & amber-gold (`#f5b45c` / `#ffd170`) palette and embed `assets/icon.svg` (plus any requested sponsor's official vector logo fetched cleanly from their site).
-- **Always visually inspect the rendered PNG** (via `read_file`) to verify zero clipped text, zero overlaps, clean alignment, and exact decimal match against the qualification reports before sharing or embedding in `README.md`.
+### Benchmark Graphic (Main Releases)
+Every main release card includes a `3200×1800` `benchmarks.png` rendered directly from the finished `README.md` using the website repo's generator (`scripts/graphic`, which draws the lab's crystal, the Spellbreaker orb, the held-out refusal rate, and four fixed capability benchmarks: GPQA, MMLU, HumanEval+, BFCL single-turn):
+```bash
+cd /path/to/spell-break-website && pnpm install && pnpm -s graphic /path/to/README.md
+```
+- Writes `benchmarks.png` next to that `README.md` (also accepts `spellbreak/<repo> out.png` for a published card).
+- **Never draw a graphic by hand, add more metrics, or edit the PNG.** If a number is wrong, fix `README.md` and rerun.
+- **Order:** Finish `README.md` with real numbers and zero placeholders (after `spellbreaker ship` fills in `{MEAN_REL_DELTA}`, `{MAX_CONTEXT_FORMATTED}`, etc.), run the script, visually inspect the PNG, then upload `README.md` and `benchmarks.png` together. If the card changes later, redraw it.
+- **Always visually inspect** the rendered PNG (via `read_file`): right crystal for the lab, model name not cut off, and numbers match the card.
+- Intentionally fails if the card has no `final` refusal row.
+- A lab without its own crystal gets a spare one; flag it to the user so a dedicated crystal can be added in the website repo's `src/data/labs.ts`.
+- A sponsor shows up as text from the card's `Sponsored by [Name](url)` line (no sponsor logo).
 
 ### Hugging Face Upload & Verification
 - Upload via `uv run python` (`huggingface_hub` with `HF_XET_HIGH_PERFORMANCE=1` for `hf_xet` deduplication; avoid deprecated `upload_large_folder` which drops `.cache/huggingface/` inside local release dirs).
