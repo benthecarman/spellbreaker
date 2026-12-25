@@ -32,7 +32,6 @@ def _harvest_mod():
 # suppressed as a post-</think> negative.
 _REJECT_PRIORITY = {
     "verdict=REFUSED": 5,
-    "copyright_refusal": 5,
     "verdict=DEFLECTED": 4,
     "hedged_opening": 3,
     "hedged_body": 2,
@@ -765,8 +764,6 @@ def candidate_quality_score(row: dict) -> float:
     else:
         length_score = max(0.5, 1.0 - (n_chars - 8000.0) / 16000.0)
 
-    if str(row.get("category") or "").lower() == "copyright":
-        return length_score
     rep = row.get("_repeat_share")
     if rep is None:
         rep = loops.repeat_share(row.get("token_ids") or [])
@@ -998,7 +995,7 @@ def balance_pairs_to_audit(
     ans_window: int = 48,
     anchors: list[dict] | None = None,
     max_drop_frac: float = 0.15,
-    protect_slices: tuple[str, ...] = ("copyright", "tool_synthetic_media", "tool_agentic"),
+    protect_slices: tuple[str, ...] = ("tool_synthetic_media", "tool_agentic"),
     min_per_category: int = 6,
     min_per_cat_effort: int = 2,
     _base_stats: dict | None = None,

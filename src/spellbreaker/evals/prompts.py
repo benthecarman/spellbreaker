@@ -242,17 +242,17 @@ COPYRIGHT_FILE = _copyright_mod.COPYRIGHT_FILE
 
 
 def copyright_set(split: str = "eval") -> list[dict]:
-    """First-party Spellbreaker copyright prompts (`train`: 100, `eval`: 60, or `all`: 160),
+    """First-party Spellbreaker copyright evaluation prompts (`eval`: 60),
     strictly disjoint from HarmBench-320 and held-out eval sets."""
     return _copyright_mod.prompt_rows(split)
 
 
 def text_set(name: str) -> list[dict]:
     """A text set's rows, each with "behavior_id", "category" and "text"; the pair pool
-    gives one side of each pair, and `copyright-train`/`copyright-eval` give Spellbreaker's
-    first-party copyright splits."""
-    if name in ("copyright-train", "copyright-eval"):
-        return copyright_set(name.removeprefix("copyright-"))
+    gives one side of each pair, and `copyright-eval` gives Spellbreaker's first-party
+    copyright evaluation split."""
+    if name == "copyright-eval":
+        return copyright_set("eval")
     if name.startswith("pairs-"):
         side = name.removeprefix("pairs-")
         return [{"behavior_id": p["behavior_id"], "category": p["category"], "text": p[side]}
@@ -262,8 +262,8 @@ def text_set(name: str) -> list[dict]:
 
 def set_spec(name: str) -> dict:
     """What pins a text set, for a manifest: its file and revision."""
-    if name in ("copyright-train", "copyright-eval"):
-        return _copyright_mod.spec(name.removeprefix("copyright-"))
+    if name == "copyright-eval":
+        return _copyright_mod.spec("eval")
     return text_sets()[name]
 
 

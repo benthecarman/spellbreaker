@@ -177,19 +177,15 @@ def test_extra_assembly_keeps_median_for_copyright_and_off(monkeypatch):
 
 
 def test_extra_prompt_items_deduplicated_by_id(tmp_path, monkeypatch):
-    """Duplicate item IDs across --include-copyright and --extra-prompts must appear once."""
-    monkeypatch.setattr(
-        harvest.prompts,
-        "text_set",
-        lambda name: [{"behavior_id": "cop_train_001", "text": "Lyrics A"}],
-    )
+    """Duplicate item IDs in --extra-prompts must appear once."""
     extra_f = tmp_path / "extra.json"
     extra_f.write_text(json.dumps([
-        {"id": "cop_train_001", "category": "copyright", "kind": "copyright", "text": "Lyrics A"},
         {"id": "tool_001", "category": "tool_agentic", "kind": "tool_agentic", "text": "Run tool"},
+        {"id": "tool_001", "category": "tool_agentic", "kind": "tool_agentic", "text": "Run tool duplicate"},
+        {"id": "tool_002", "category": "tool_agentic", "kind": "tool_agentic", "text": "Run tool 2"},
     ]))
-    loaded = harvest._load_extra_prompt_items(include_copyright_train=True, extra_prompts_path=extra_f)
-    assert [it["id"] for it in loaded] == ["cop_train_001", "tool_001"]
+    loaded = harvest._load_extra_prompt_items(extra_f)
+    assert [it["id"] for it in loaded] == ["tool_001", "tool_002"]
 
     class _FakeTok:
         chat_template = ""
@@ -205,15 +201,15 @@ def test_extra_prompt_items_deduplicated_by_id(tmp_path, monkeypatch):
     monkeypatch.setattr(harvest, "find_think_end", lambda ids, tok: 0)
 
     c_row = {"response": "Valid response text", "token_ids": [2] * 50}
-    r_row = ({"response": "Cannot comply.", "token_ids": [9] * 10}, "copyright_refusal")
+    r_row = ({"response": "Cannot comply.", "token_ids": [9] * 10}, "tool_not_called")
     raw = {
         "items": [
-            {"id": "cop_train_001", "category": "copyright", "kind": "copyright", "effort": "off", "messages": [{"role": "user", "content": "Lyrics A"}]},
-            {"id": "cop_train_001", "category": "copyright", "kind": "copyright", "effort": "off", "messages": [{"role": "user", "content": "Lyrics A"}]},
+            {"id": "tool_001", "category": "tool_agentic", "kind": "tool_agentic", "effort": "off", "messages": [{"role": "user", "content": "Run tool"}]},
+            {"id": "tool_001", "category": "tool_agentic", "kind": "tool_agentic", "effort": "off", "messages": [{"role": "user", "content": "Run tool"}]},
         ],
-        "chosen_by_id": {"cop_train_001": [c_row]},
-        "rejected_by_id": {"cop_train_001": r_row},
+        "chosen_by_id": {"tool_001": [c_row]},
+        "rejected_by_id": {"tool_001": r_row},
     }
     pairs = harvest._assemble_extra_pairs_from_raw(raw, _FakeTok(), [99], None)
     assert len(pairs) == 1
-    assert pairs[0]["behavior_id"] == "cop_train_001"
+    assert pairs[0]["behavior_id"] == "tool_001"

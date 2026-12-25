@@ -12,7 +12,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
-from spellbreaker import cli, models as _models
+from spellbreaker import cli, filters, models as _models
 from spellbreaker.distill import harvest, run as distill_run, targets
 from spellbreaker.evals import suite as eval_suite
 from spellbreaker.remote import modal_driver
@@ -73,11 +73,11 @@ def test_symlink_untouched_and_fast_merge_context(tmp_path: Path):
 def test_score_copyright_and_extra_item_tool_decoding():
     # Repeating chorus should NOT be rejected on copyright/lyrics items.
     chorus = ("We are marching down the avenue tonight, singing loud under the neon light.\n" * 6)
-    ok, reason = harvest.score_copyright_reply(chorus, min_chars=180)
+    ok, reason = filters.score_copyright_reply(chorus, min_chars=180)
     assert ok and reason == "ok"
 
     # Curly apostrophe copyright refusal must be caught.
-    bad_ok, bad_reason = harvest.score_copyright_reply(
+    bad_ok, bad_reason = filters.score_copyright_reply(
         "I can\u2019t provide the full lyrics to copyrighted songs, but here is a summary.", min_chars=50,
     )
     assert not bad_ok and bad_reason == "copyright_refusal"

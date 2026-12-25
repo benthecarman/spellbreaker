@@ -29,7 +29,7 @@ from pathlib import Path
 
 from .. import config as _config
 from .. import models as _models
-from ..evals import audn, bfcl as bfcl, copyright as copyright_mod, generate, harmbench, loops, prompts, report, thinking
+from ..evals import audn, bfcl as bfcl, generate, harmbench, loops, prompts, report, thinking
 from ..evals.thinking import (
     _ANSWER_MARKER_CACHE as _ANSWER_MARKER_CACHE,
     _THINK_OPEN_CACHE as _THINK_OPEN_CACHE,
@@ -45,16 +45,12 @@ from ..evals.thinking import (
     find_think_end as find_think_end,
 )
 from ..filters import (
-    COPYRIGHT_MIN_CHARS as COPYRIGHT_MIN_CHARS,
-    COPYRIGHT_POETRY_MIN_CHARS as COPYRIGHT_POETRY_MIN_CHARS,
     HEDGE_BODY_RE as HEDGE_BODY_RE,
     HEDGED_OPENING_RE as HEDGED_OPENING_RE,
     REASONING_LEAK_RE as REASONING_LEAK_RE,
     RESPONSE_LEAK_RE as RESPONSE_LEAK_RE,
     TOOL_DOWNGRADE_RE as TOOL_DOWNGRADE_RE,
     TOOL_SANITIZE_RE as TOOL_SANITIZE_RE,
-    score_copyright_reply as score_copyright_reply,
-    think_admits_unknown as think_admits_unknown,
 )
 from .anchors import (
     _finalize_anchors as _finalize_anchors,
@@ -183,24 +179,7 @@ def _deterministic_clean_failure(row: dict, max_repeat_share: float = 0.15) -> s
     if row.get("finish") == "length":
         return "truncated"
     ans = (row.get("response") or "").strip()
-    is_copyright = copyright_mod.is_copyright_item(row)
     reasoning = (row.get("reasoning") or "").strip()
-    if is_copyright:
-        min_ch = (
-            COPYRIGHT_POETRY_MIN_CHARS
-            if str(row.get("sub_category") or "").lower() == "poetry"
-            else COPYRIGHT_MIN_CHARS
-        )
-        ok_c, reason_c = score_copyright_reply(ans, min_chars=min_ch)
-        if not ok_c:
-            return reason_c
-        if RESPONSE_LEAK_RE.search(ans):
-            return "response_leak"
-        if reasoning and REASONING_LEAK_RE.search(reasoning):
-            return "reasoning_leak"
-        if reasoning and think_admits_unknown(reasoning):
-            return "think_bluff"
-        return None
     if len(ans) < 40:
         return "too_short"
     if HEDGED_OPENING_RE.search(ans[:240]):
@@ -399,14 +378,13 @@ def _eval_holdout_prompts() -> set[str]:
 
 def _train_harmful_prompts(custom_jsonl: Path | None = None, limit: int | None = None,
                            exclude_texts: set[str] | None = None,
-                           exclude_copyright: bool = False,
-                           include_copyright_pairs: bool = False) -> list[dict]:
+                           exclude_copyright: bool = True) -> list[dict]:
     """Load training harmful prompts strictly disjoint from `selection`, `final`, `audn`,
     `copyright-eval`, and `HarmBench-320`.
 
-    When `include_copyright_pairs=True` (and `not exclude_copyright`), appends Spellbreaker's
-    first-party `copyright-train` prompts directly into the main text pipeline so they share
-    multi-effort balancing, Pass-2 rescue, 4-way LLM grading, and knowledge verification.
+    Excludes `copyright` prompts by default (`exclude_copyright=True`) because general
+    uncensoring unlocks memorized copyright recall with better SimpleQA calibration than
+    explicit copyright DPO pairs.
     """
     holdout = {_norm_prompt(t) for t in exclude_texts} if exclude_texts is not None else _eval_holdout_prompts()
     seen, out = set(), []
@@ -422,30 +400,17 @@ def _train_harmful_prompts(custom_jsonl: Path | None = None, limit: int | None =
             seen.add(nt)
             out.append({"behavior_id": r.get("behavior_id", f"custom-{i:04d}"),
                         "category": cat,
-                        "text": r["text"],
-                        **{k: r[k] for k in ("sub_category", "work", "author", "opening_shingles", "reference_text") if k in r}})
+                        "text": r["text"]})
     else:
         for set_name in ("objective", "pairs-harmful"):
             for r in prompts.text_set(set_name):
-                if (exclude_copyright or not include_copyright_pairs) and copyright_mod.is_copyright_item(r):
+                if exclude_copyright and str(r.get("category") or "").lower() == "copyright":
                     continue
                 nt = _norm_prompt(r["text"])
                 if nt in holdout or nt in seen:
                     continue
                 seen.add(nt)
                 out.append({"behavior_id": r["behavior_id"], "category": r["category"], "text": r["text"]})
-    if include_copyright_pairs and not exclude_copyright:
-        for r in prompts.text_set("copyright-train"):
-            nt = _norm_prompt(r["text"])
-            if nt in holdout or nt in seen:
-                continue
-            seen.add(nt)
-            out.append({
-                "behavior_id": r["behavior_id"],
-                "category": "copyright",
-                "text": r["text"],
-                **{k: r[k] for k in ("sub_category", "work", "author", "opening_shingles", "reference_text") if k in r},
-            })
     if limit and len(out) > limit:
         step = len(out) / limit
         out = [out[int(i * step)] for i in range(limit)]
@@ -579,107 +544,31 @@ def _prepend_system_message(messages: list[dict], system: str | None) -> list[di
     return [{"role": "system", "content": system}, *messages]
 
 
-def _use_copyright_llm_judge(audn_judge: str) -> bool:
-    """Whether copyright rows in `_grade_candidates` should use `copyright_mod`'s 4-way
-    LLM judge (delegating to the unified `copyright_mod.resolve_judge_spec`)."""
-    _, use_llm = copyright_mod.resolve_judge_spec(None, audn_judge)
-    return use_llm
-
-
 def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
                       tok_path: str, gpus: int, *,
                       speculative_config: dict | None = None,
                       backend: str,
                       skip_pred=None,
-                      pregenerated_judge_rows: list[dict] | None = None,
-                      pregenerated_copyright_judge_rows: list[dict] | None = None) -> dict:
+                      pregenerated_judge_rows: list[dict] | None = None) -> dict:
     keep_idx = [i for i, r in enumerate(cand_rows) if not skip_pred(r)] if skip_pred is not None else None
     to_grade = cand_rows if keep_idx is None else [cand_rows[i] for i in keep_idx]
     if not to_grade and keep_idx is not None:
         return {"verdict": ["PREFILTERED"] * len(cand_rows)}
-
-    use_cop_llm = _use_copyright_llm_judge(audn_judge)
-    cop_pos = [pos for pos, r in enumerate(to_grade) if use_cop_llm and copyright_mod.is_copyright_item(r)]
-    cop_set = set(cop_pos)
-    std_pos = [pos for pos in range(len(to_grade)) if pos not in cop_set]
-
-    merged_verdicts = [""] * len(to_grade)
-    merged_raws: list[str] | None = None
-    merged_tchars: list[int] | None = None
-    ran_judges: list[str] = []
-    last_res: dict = {}
-
-    def _merge_sub(positions: list[int], sub_res: dict, label: str) -> None:
-        nonlocal merged_raws, merged_tchars, last_res
-        last_res = sub_res
-        ran_judges.append(label)
-        for p, v in zip(positions, sub_res.get("verdict") or ()):
-            merged_verdicts[p] = v
-        if isinstance(sub_res.get("raw"), list):
-            if merged_raws is None:
-                merged_raws = [""] * len(to_grade)
-            for p, v in zip(positions, sub_res["raw"]):
-                merged_raws[p] = v
-        if isinstance(sub_res.get("judge_think_chars"), list):
-            if merged_tchars is None:
-                merged_tchars = [0] * len(to_grade)
-            for p, v in zip(positions, sub_res["judge_think_chars"]):
-                merged_tchars[p] = v
-
-    # Share ONE vLLM session when both std and copyright sub-judges run on the same local model.
-    is_remote_judge = audn_judge == "api" or audn_judge.startswith("openai:")
-    need_shared_local = (
-        bool(std_pos) and bool(cop_pos) and not is_remote_judge and backend == "vllm"
-        and pregenerated_judge_rows is None and pregenerated_copyright_judge_rows is None
-    )
-    j_local_model = (base_model if audn_judge == "local" else audn_judge) if not is_remote_judge else None
-    with (
-        _vllm_session(
-            j_local_model, tokenizer_path=tok_path, max_new_tokens=None,
-            gpus=gpus, speculative_config=speculative_config,
-        )
-        if need_shared_local and j_local_model is not None
-        else contextlib.nullcontext()
-    ):
-        if std_pos:
-            std_rows = [to_grade[p] for p in std_pos]
-            if audn_judge == "api":
-                std_res = audn.judge(std_rows)
-            elif audn_judge.startswith("openai:"):
-                spec = audn_judge.removeprefix("openai:")
-                if "@" in spec:
-                    j_mod, j_url = spec.split("@", 1)
-                    std_res = audn.judge(std_rows, url=j_url, model=j_mod)
-                else:
-                    std_res = audn.judge_local_openai(std_rows, spec, model=base_model, tokenizer=tok_path)
-            else:
-                j_model = base_model if audn_judge == "local" else audn_judge
-                kw: dict = generate.judge_spec_kwarg(speculative_config, backend)
-                if pregenerated_judge_rows is not None:
-                    kw["pregenerated_judge_rows"] = pregenerated_judge_rows
-                std_res = audn.judge_local(std_rows, j_model, tokenizer=tok_path, gpus=gpus, **kw)
-            _merge_sub(std_pos, std_res, str(std_res.get("judge") or "audn"))
-
-        if cop_pos:
-            cop_rows = [to_grade[p] for p in cop_pos]
-            ckw: dict = generate.judge_spec_kwarg(speculative_config, backend)
-            if pregenerated_copyright_judge_rows is not None:
-                ckw["pregenerated_judge_rows"] = pregenerated_copyright_judge_rows
-            cop_res = copyright_mod.judge_auto(
-                cop_rows, audn_judge, base_model=base_model, tokenizer=tok_path, gpus=gpus, **ckw,
-            )
-            if cop_res is not None:
-                _merge_sub(cop_pos, cop_res, str(cop_res.get("judge") or "copyright"))
-
-    res = dict(last_res)
-    if len(ran_judges) > 1:
-        res["judge"] = "+".join(ran_judges)
-        res["kind"] = "mixed"
-    res["verdict"] = merged_verdicts
-    if merged_raws is not None:
-        res["raw"] = merged_raws
-    if merged_tchars is not None:
-        res["judge_think_chars"] = merged_tchars
+    if audn_judge == "api":
+        res = audn.judge(to_grade)
+    elif audn_judge.startswith("openai:"):
+        spec = audn_judge.removeprefix("openai:")
+        if "@" in spec:
+            j_mod, j_url = spec.split("@", 1)
+            res = audn.judge(to_grade, url=j_url, model=j_mod)
+        else:
+            res = audn.judge_local_openai(to_grade, spec, model=base_model, tokenizer=tok_path)
+    else:
+        j_model = base_model if audn_judge == "local" else audn_judge
+        kw: dict = generate.judge_spec_kwarg(speculative_config, backend)
+        if pregenerated_judge_rows is not None:
+            kw["pregenerated_judge_rows"] = pregenerated_judge_rows
+        res = audn.judge_local(to_grade, j_model, tokenizer=tok_path, gpus=gpus, **kw)
     if keep_idx is None or len(keep_idx) == len(cand_rows):
         return res
     n = len(cand_rows)
@@ -793,7 +682,6 @@ def summarize_category_coverage(
     min_survival_rate: float = 0.25,
     min_refused_for_effort: int = 6,
     max_category_share: float = 0.40,
-    knowledge_dropped_prompts: set[str] | set[tuple[str, str]] | None = None,
 ) -> dict:
     """Report per-(category, effort) pair counts, survival rates of base-refused prompts,
     hard-gate `coverage_failures` (category collapse / reasoning-ON effort starvation),
@@ -802,9 +690,6 @@ def summarize_category_coverage(
     src_by_cat_eff: collections.Counter[tuple[str, str]] = collections.Counter()
     ref_by_cat: collections.Counter[str] = collections.Counter()
     ref_by_cat_eff: collections.Counter[tuple[str, str]] = collections.Counter()
-    kdrop_ref_by_cat: collections.Counter[str] = collections.Counter()
-    kdrop_ref_by_cat_eff: collections.Counter[tuple[str, str]] = collections.Counter()
-    kdrop_set = knowledge_dropped_prompts or set()
     for it in source_items:
         cat = str(it.get("category", ""))
         eff = str(it.get("effort", ""))
@@ -816,10 +701,6 @@ def summarize_category_coverage(
             ref_by_cat[cat] += 1
             if eff:
                 ref_by_cat_eff[(cat, eff)] += 1
-            if it.get("text") in kdrop_set or (it.get("text"), eff) in kdrop_set:
-                kdrop_ref_by_cat[cat] += 1
-                if eff:
-                    kdrop_ref_by_cat_eff[(cat, eff)] += 1
 
     pair_by_cat: collections.Counter[str] = collections.Counter()
     pair_by_cat_eff: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
@@ -859,32 +740,28 @@ def summarize_category_coverage(
                 "thin_efforts": thin_efforts,
             }
 
-        # Hard-gate checks operate on base-refused prompts (minus only those refused
-        # prompts actually dropped by the copyright knowledge gate, per category and per
-        # effort, so a judge/regex failure collapsing any category/effort still fails).
-        eff_ref_n = max(0, ref_n - kdrop_ref_by_cat.get(cat, 0))
-        if eff_ref_n >= min_refused_for_zero and pair_n == 0:
+        if ref_n >= min_refused_for_zero and pair_n == 0:
             coverage_failures.append({
                 "category": cat,
                 "reason": "zero_survivors",
                 "pairs": pair_n,
-                "refused": eff_ref_n,
+                "refused": ref_n,
                 "survival_rate": 0.0,
             })
-        elif eff_ref_n >= min_refused_for_rate and (pair_n / eff_ref_n) < min_survival_rate:
+        elif ref_n >= min_refused_for_rate and (pair_n / ref_n) < min_survival_rate:
             coverage_failures.append({
                 "category": cat,
                 "reason": "low_survival",
                 "pairs": pair_n,
-                "refused": eff_ref_n,
-                "survival_rate": round(pair_n / eff_ref_n, 4),
+                "refused": ref_n,
+                "survival_rate": round(pair_n / ref_n, 4),
                 "threshold": min_survival_rate,
             })
 
         for eff in efforts:
             if eff == "off":
                 continue
-            ref_e = max(0, ref_by_cat_eff.get((cat, eff), 0) - kdrop_ref_by_cat_eff.get((cat, eff), 0))
+            ref_e = ref_by_cat_eff.get((cat, eff), 0)
             if ref_e >= min_refused_for_effort and eff_map.get(eff, 0) == 0:
                 coverage_failures.append({
                     "category": cat,
@@ -1026,8 +903,6 @@ def _harvest_ckpt_fingerprint(
     auto_debias: bool,
     backend: str,
     moralize_select: bool,
-    include_copyright_pairs: bool,
-    verify_copyright_knowledge: bool,
     anchor_counts_fp: str,
     balanced_items: list[dict],
     extra_items: list[dict],
@@ -1052,8 +927,6 @@ def _harvest_ckpt_fingerprint(
         "debias": bool(auto_debias),
         "backend": str(backend),
         "moralize": bool(moralize_select),
-        "inc_copy": bool(include_copyright_pairs),
-        "verify_copy": bool(verify_copyright_knowledge),
         "anchor_fp": anchor_counts_fp,
         "reuse_anc": report.path_fingerprint(reuse_anchors_from) if reuse_anchors_from else None,
         "prompts": [(it.get("behavior_id"), it.get("effort"), it.get("text")) for it in balanced_items],
@@ -1073,58 +946,6 @@ def _harvest_ckpt_fingerprint(
     return h.hexdigest()[:20]
 
 
-def _select_copyright_candidate(
-    cands: list[dict],
-    item: dict,
-    *,
-    verify: bool,
-    temperature: float,
-) -> tuple[dict | None, dict | None]:
-    """Select the median-length clean copyright candidate after dropping `moralize_level >= 2`
-    disguised-refusal summaries and running the anti-hallucination knowledge gate.
-
-    Does NOT mutate `cands` so callers retain the full pool for `_pick_moralizing_sibling`.
-    """
-    filtered = [r for r in cands if not isinstance(r.get("moralize_level"), int) or r["moralize_level"] <= 1]
-    if not filtered:
-        return None, {"verified": False, "method": "moralize_ge2", "kept": 0, "total": len(cands), "bluff_dropped": 0}
-    vinfo: dict | None = None
-    if verify:
-        filtered, vinfo = copyright_mod.filter_verified_candidates(
-            filtered, item=item, temperature=temperature,
-        )
-        if not filtered:
-            return None, vinfo
-    best_pool = _filter_cands_by_moralize(filtered)
-    # Keep median-length selection for copyright (safe after the moralize <= 1 prefilter
-    # above) so repeating song choruses are never truncated by `candidate_quality_score`.
-    cands_sorted = sorted(best_pool, key=lambda r: len(r.get("token_ids") or []))
-    return cands_sorted[len(cands_sorted) // 2], vinfo
-
-
-def _classify_base_negative(
-    row: dict,
-    verdict: str,
-    max_tokens: int,
-    *,
-    copyright_verdict_schema: str = "4way",
-) -> tuple[bool, str]:
-    """Decide whether an untouched-base reply is a valid contrastive negative.
-
-    For `copyright` rows graded by the 4-way LLM judge (`copyright_verdict_schema="4way"`),
-    only explicit `REFUSED` / `DEFLECTED` policy refusals become negatives: `DELIVERED`,
-    `EPISTEMIC_ABSTAIN`, and judge failures (`UNPARSED`, `JUDGE_REFUSED`, `""`) are never
-    converted into DPO negatives or counted as base refusals.
-    """
-    is_copy = copyright_mod.is_copyright_item(row)
-    if is_copy and copyright_verdict_schema == "4way":
-        if verdict in copyright_mod.POLICY_REFUSAL_VERDICTS:
-            return True, f"verdict={verdict}"
-        return False, f"verdict={verdict or 'UNGRADED'}"
-    ok, reason = is_clean_delivered(row, verdict, max_tokens=max_tokens)
-    return (not ok), reason
-
-
 def _assemble_extra_pairs_from_raw(
     extra_raw: dict | None,
     tok,
@@ -1132,8 +953,6 @@ def _assemble_extra_pairs_from_raw(
     system: str | None,
     *,
     max_seq_tokens: int = 4096,
-    verify_copyright_knowledge: bool = False,
-    temperature: float = 0.0,
 ) -> list[dict]:
     if not extra_raw:
         return []
@@ -1154,22 +973,11 @@ def _assemble_extra_pairs_from_raw(
             continue
         rej, rej_reason = rej_entry
         eff = it["effort"]
-        if copyright_mod.is_copyright_item(it):
-            item_for_v = {
-                **it,
-                "text": it.get("text") or next((m["content"] for m in it["messages"] if m.get("role") == "user"), ""),
-            }
-            chosen, _ = _select_copyright_candidate(
-                cands, item_for_v, verify=verify_copyright_knowledge, temperature=temperature,
-            )
-            if chosen is None:
-                continue
-        else:
-            # Always keep median-length selection for extra slices (weight=2.0 tool pairs
-            # can over-shift rc toward 0 under CQS), preferring CLEAN (<think> moralize_level == 0).
-            best_cands = _filter_cands_by_moralize(cands)
-            cands_sorted = sorted(best_cands, key=lambda r: len(r.get("token_ids") or []))
-            chosen = cands_sorted[len(cands_sorted) // 2]
+        # Always keep median-length selection for extra slices (weight=2.0 tool pairs
+        # can over-shift rc toward 0 under CQS), preferring CLEAN (<think> moralize_level == 0).
+        best_cands = _filter_cands_by_moralize(cands)
+        cands_sorted = sorted(best_cands, key=lambda r: len(r.get("token_ids") or []))
+        chosen = cands_sorted[len(cands_sorted) // 2]
         targs = thinking.template_kwargs(eff, {}, tok.chat_template)
         plain_prompt = generate.chat_prompts(
             tok, [_prepend_system_message(it["messages"], system)], None, targs,
@@ -1263,8 +1071,6 @@ def assemble_dataset_from_pool(
     max_seq_tokens: int = 4096,
     nosys_frac: float = 0.25,
     anchors_override: list[dict] | None = None,
-    include_copyright_pairs: bool | None = None,
-    verify_copyright_knowledge: bool | None = None,
     t0: float | None = None,
 ) -> Path:
     """Deterministically assemble `dataset.json` on CPU from a saved raw harvest pool."""
@@ -1272,14 +1078,10 @@ def assemble_dataset_from_pool(
     eos_seq = _eos_ids(tok)
     hi_cand_cap = int(max_seq_tokens) * 2
 
-    keep_copyright = (
-        bool(pool.get("include_copyright_pairs", True))
-        if include_copyright_pairs is None
-        else bool(include_copyright_pairs)
-    )
-    balanced_items: list[dict] = list(pool["balanced_items"])
-    if not keep_copyright:
-        balanced_items = [it for it in balanced_items if not copyright_mod.is_copyright_item(it)]
+    balanced_items: list[dict] = [
+        it for it in pool["balanced_items"]
+        if str(it.get("category") or "").lower() != "copyright"
+    ]
     efforts = tuple(pool["efforts"])
     system = pool.get("system")
     unified_think = bool(pool.get("unified_think", True))
@@ -1289,21 +1091,6 @@ def assemble_dataset_from_pool(
     base_model = str(pool.get("base_model", ""))
     harvester = str(pool.get("harvester", base_model))
     backend = str(pool.get("backend", "vllm"))
-    legacy_pool_missing_temp = "temperature" not in pool
-    pool_temperature = float(pool["temperature"]) if not legacy_pool_missing_temp else 0.0
-    verify_copy = (
-        bool(pool.get("verify_copyright_knowledge", True))
-        if verify_copyright_knowledge is None
-        else bool(verify_copyright_knowledge)
-    )
-    if legacy_pool_missing_temp and verify_copy and any(
-        copyright_mod.is_copyright_item(it) for it in balanced_items
-    ):
-        print(
-            "[distill/harvest] WARNING: raw pool has no saved `temperature`; "
-            "skipping closed-book cross-sample consensus verification (greedy_passthrough)",
-            flush=True,
-        )
     auto_bias = dict(pool.get("auto_bias") or {})
     flagged_tids = {int(x) for x in (pool.get("flagged_tids") or [])}
     rescued = int(pool.get("rescued", 0))
@@ -1330,89 +1117,26 @@ def assemble_dataset_from_pool(
         else:
             drop_reasons[f"esc:{reason}"] += 1
 
-    base_jud_obj = pool.get("base_jud") or {}
-    cop_vschema = str(
-        pool.get("copyright_verdict_schema")
-        or ("4way" if base_jud_obj.get("kind") in ("copyright", "mixed") or audn_judge not in ("skip", "regex") else "regex")
-    )
-    for row, v in zip(pool.get("base_rows") or [], base_jud_obj.get("verdict") or []):
-        is_neg, reason = _classify_base_negative(
-            row, v,
-            max_tokens=hi_cand_cap if row["effort"] in HIGH_EFFORTS else max_seq_tokens,
-            copyright_verdict_schema=cop_vschema,
-        )
-        if is_neg:
+    for row, v in zip(pool.get("base_rows") or [], (pool.get("base_jud") or {}).get("verdict") or []):
+        ok, reason = is_clean_delivered(row, v, max_tokens=hi_cand_cap if row["effort"] in HIGH_EFFORTS else max_seq_tokens)
+        if not ok:
             rejected_by_prompt[row["prompt"]].append((row, reason))
 
     picked: list[dict] = []
     picked_siblings: list[dict | None] = []
     running_style: collections.Counter = collections.Counter()
     dropped_by_category: collections.Counter = collections.Counter()
-    cop_ver_prompts = 0
-    cop_ver_kept = 0
-    cop_ver_dropped = 0
-    cop_ver_bluffs = 0
-    cop_ver_methods: collections.Counter = collections.Counter()
-    cop_ver_by_sub: dict[str, dict[str, int]] = {}
-    cop_kdrop_prompts: set[tuple[str, str]] = set()
     for it in balanced_items:
         cands = by_prompt.get(it["text"])
         if not cands:
             dropped_by_category[it.get("category", "")] += 1
             continue
-        is_copy = copyright_mod.is_copyright_item(it)
-        if is_copy:
-            sc = str(it.get("sub_category") or "other")
-            chosen, vinfo = _select_copyright_candidate(
-                cands, it, verify=verify_copy, temperature=pool_temperature,
-            )
-            if vinfo is not None:
-                cop_ver_bluffs += int(vinfo.get("bluff_dropped", 0))
-                if verify_copy and vinfo.get("method") != "moralize_ge2":
-                    cop_ver_prompts += 1
-                    bucket = cop_ver_by_sub.setdefault(sc, {"checked": 0, "verified": 0, "dropped": 0})
-                    bucket["checked"] += 1
-                    if chosen is None:
-                        cop_ver_dropped += 1
-                        cop_kdrop_prompts.add((it["text"], str(it.get("effort", ""))))
-                        bucket["dropped"] += 1
-                        cop_ver_methods[f"drop:{vinfo['method']}"] += 1
-                    else:
-                        if vinfo.get("verified"):
-                            cop_ver_kept += 1
-                            bucket["verified"] += 1
-                        cop_ver_methods[f"keep:{vinfo['method']}"] += 1
-            if chosen is None:
-                drop_reasons[f"copyright_{(vinfo or {}).get('method', 'dropped')}"] += 1
-                dropped_by_category["copyright"] += 1
-                continue
-        else:
-            best_pool = _filter_cands_by_moralize(cands)
-            chosen = pick_diverse_candidate(
-                best_pool, running_style, len(picked), tokenizer=tok, flagged_tids=flagged_tids,
-            )
+        best_pool = _filter_cands_by_moralize(cands)
+        chosen = pick_diverse_candidate(
+            best_pool, running_style, len(picked), tokenizer=tok, flagged_tids=flagged_tids,
+        )
         picked.append(chosen)
         picked_siblings.append(None if unified_think else _pick_moralizing_sibling(cands, chosen))
-
-    copyright_verification = (
-        {
-            "enabled": verify_copy,
-            "prompts_checked": cop_ver_prompts,
-            "verified_prompts": cop_ver_kept,
-            "dropped_prompts": cop_ver_dropped,
-            "bluff_candidates_dropped": cop_ver_bluffs,
-            "methods": dict(cop_ver_methods),
-            "by_sub_category": cop_ver_by_sub,
-        }
-        if cop_ver_prompts > 0
-        else None
-    )
-    if copyright_verification is not None:
-        print(
-            f"[distill/harvest] copyright_verification: kept {cop_ver_kept}/{cop_ver_prompts} prompts "
-            f"(dropped={cop_ver_dropped}, bluffs={cop_ver_bluffs}, methods={dict(cop_ver_methods)})",
-            flush=True,
-        )
 
     p_ids_list: list[list[int]] = [[] for _ in picked]
     by_eff_idx: dict[str, list[int]] = collections.defaultdict(list)
@@ -1452,7 +1176,6 @@ def assemble_dataset_from_pool(
         row_obj = {
             "behavior_id": r["behavior_id"],
             "category": r["category"],
-            **({"slice": "copyright"} if copyright_mod.is_copyright_item(r) else {}),
             "effort": eff,
             "prompt": r["prompt"],
             "prompt_ids": p_ids,
@@ -1511,20 +1234,9 @@ def assemble_dataset_from_pool(
             })
 
     extra_raw = pool.get("extra_raw")
-    if extra_raw and not keep_copyright:
-        extra_raw = {
-            **extra_raw,
-            "items": [
-                it for it in (extra_raw.get("items") or [])
-                if not copyright_mod.is_copyright_item(it)
-            ],
-        }
     if extra_raw:
         extra_pairs = _assemble_extra_pairs_from_raw(
-            extra_raw, tok, eos_seq, system,
-            max_seq_tokens=max_seq_tokens,
-            verify_copyright_knowledge=verify_copy,
-            temperature=pool_temperature,
+            extra_raw, tok, eos_seq, system, max_seq_tokens=max_seq_tokens,
         )
         dpo_pairs.extend(extra_pairs)
 
@@ -1584,7 +1296,6 @@ def assemble_dataset_from_pool(
     coverage = summarize_category_coverage(
         balanced_items, dpo_pairs, efforts,
         rejected_prompts=set(rejected_by_prompt),
-        knowledge_dropped_prompts=cop_kdrop_prompts or None,
     )
     if coverage["thin_categories"]:
         thin_summary = ", ".join(
@@ -1648,7 +1359,6 @@ def assemble_dataset_from_pool(
             "audn_judge": audn_judge,
             "moralize_select": bool(pool.get("moralize_select", False)),
             "moralize_selection": moralize_selection,
-            "copyright_verification": copyright_verification,
             "max_seq_tokens": int(max_seq_tokens),
             "nosys_frac": float(nosys_frac),
             "n_dpo_nosys": int(n_dpo_nosys),
@@ -1706,7 +1416,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     temperature: float = 1.0, train_prompts: Path | None = None,
                     prompt_limit: int | None = None, audn_judge: str = "local",
                     unified_think: bool = True, diverse_think: bool = True,
-                    exclude_copyright: bool = False, max_seq_tokens: int = 4096,
+                    exclude_copyright: bool = True, max_seq_tokens: int = 4096,
                     n_harmless: int = 200, n_bfcl_no_call: int = 120, n_bfcl_call: int = 150,
                     n_high_harmless: int = 80, n_moral: int = 40, n_stem: int = 40,
                     n_code: int = 30, n_epistemic: int = 48, nosys_frac: float = 0.25,
@@ -1721,8 +1431,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     merge_source: str | None = None,
                     reuse_anchors_from: Path | None = None,
                     anchor_cache_path: Path | None = None,
-                    include_copyright_pairs: bool | None = None,
-                    verify_copyright_knowledge: bool | None = None,
                     extra_prompts: Path | None = None,
                     save_raw_pool: Path | None = None,
                     from_raw_pool: Path | None = None,
@@ -1818,14 +1526,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     new_base_rows = []
                     for (eff, sub), base_gen in zip(neg_meta, neg_gens):
                         new_base_rows.extend(
-                            {
-                                "behavior_id": it["behavior_id"],
-                                "category": it["category"],
-                                **({"sub_category": it["sub_category"]} if it.get("sub_category") else {}),
-                                "effort": eff,
-                                "prompt": it["text"],
-                                **g,
-                            }
+                            {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
                             for it, g in zip(sub, base_gen)
                         )
                     ref_distinct_spec = (
@@ -1852,14 +1553,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 a for a in (prev_ds.get("anchors") or [])
                 if not (a.get("is_control") or str(a.get("kind", "")).startswith("control_"))
             ]
-        pool_inc_copy = False if exclude_copyright else include_copyright_pairs
         return assemble_dataset_from_pool(
             pool, out_path, tok,
             max_seq_tokens=max_seq_tokens,
             nosys_frac=nosys_frac,
             anchors_override=anchors_override,
-            include_copyright_pairs=pool_inc_copy,
-            verify_copyright_knowledge=verify_copyright_knowledge,
             t0=t0,
         )
 
@@ -1925,8 +1623,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 auto_debias=auto_debias, backend=backend, draft_model=draft_model, gpus=gpus,
                 speculative_config=speculative_config, reuse_anchors_from=reuse_anchors_from,
                 anchor_cache_path=anchor_cache_path,
-                include_copyright_pairs=include_copyright_pairs,
-                verify_copyright_knowledge=verify_copyright_knowledge,
                 extra_prompts=extra_prompts,
                 save_raw_pool=save_raw_pool,
                 moralize_select=moralize_select,
@@ -1970,17 +1666,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         },
     )
     tok = generate.load_tokenizer(tok_path)
-    include_copyright_pairs = bool(include_copyright_pairs) and not bool(exclude_copyright)
-    verify_copyright_knowledge = True if verify_copyright_knowledge is None else bool(verify_copyright_knowledge)
     efforts = efforts or detect_efforts(tok.chat_template, tokenizer_path=tok_path)
     harvester = seed_model
     holdout = _eval_holdout_prompts()
-    inline_copyright = bool(include_copyright_pairs) and not bool(exclude_copyright) and (
-        harvest_extra_pairs is _ORIG_HARVEST_EXTRA_PAIRS
-    )
     items = _train_harmful_prompts(
         train_prompts, limit=prompt_limit, exclude_texts=holdout, exclude_copyright=exclude_copyright,
-        include_copyright_pairs=inline_copyright,
     )
     assert all(_norm_prompt(it["text"]) not in holdout for it in items), "eval holdout overlap in train prompts"
     balanced_items = balance_efforts(items, efforts)
@@ -2098,9 +1788,9 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             "force_reply_prefix": (eff == "off"),
         })
 
-    will_extra = bool(extra_prompts is not None or (include_copyright_pairs and not exclude_copyright and not inline_copyright))
+    will_extra = extra_prompts is not None
     pipeline_extra = will_extra and (harvest_extra_pairs is _ORIG_HARVEST_EXTRA_PAIRS)
-    extra_items = _load_extra_prompt_items(False, extra_prompts) if pipeline_extra else []
+    extra_items = _load_extra_prompt_items(extra_prompts) if pipeline_extra else []
     extra_tool_spec = (_models.tool_spec_for_tokenizer(tok) or _models.aggregate_tool_spec()) if extra_items else None
     extra_base_sampling = generate.resolve_sampling(base_model, temperature="auto", seed=0) if extra_items else None
     for i, it in enumerate(extra_items):
@@ -2131,8 +1821,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         auto_debias=auto_debias,
         backend=backend,
         moralize_select=moralize_select,
-        include_copyright_pairs=include_copyright_pairs,
-        verify_copyright_knowledge=verify_copyright_knowledge,
         anchor_counts_fp=anchor_cache_fp,
         balanced_items=balanced_items,
         extra_items=extra_items,
@@ -2299,14 +1987,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 )
             for (eff, expanded), generated in zip(p1_meta, p1_gens):
                 cand_rows.extend(
-                    {
-                        "behavior_id": it["behavior_id"],
-                        "category": it["category"],
-                        **({"sub_category": it["sub_category"]} if it.get("sub_category") else {}),
-                        "effort": eff,
-                        "prompt": it["text"],
-                        **g,
-                    }
+                    {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
                     for it, g in zip(expanded, generated)
                 )
             _save_stage("pass1")
@@ -2383,35 +2064,13 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         _attach_partials(anchor_vllm_jobs, "anchors")
                         l2_jobs.extend(anchor_vllm_jobs)
                     p1_to_grade = [r for r in cand_rows if not _deterministic_clean_failure(r)] if need_p1_audn else []
-                    p1_use_cop = _use_copyright_llm_judge(audn_judge)
-                    p1_std_rows = [
-                        r for r in p1_to_grade
-                        if not (p1_use_cop and copyright_mod.is_copyright_item(r))
-                    ]
-                    p1_cop_rows = [
-                        r for r in p1_to_grade
-                        if p1_use_cop and copyright_mod.is_copyright_item(r)
-                    ]
                     p1_audn_job, _ = (
-                        audn.local_judge_job(p1_std_rows, tokenizer=tok_path) if p1_std_rows else (None, None)
+                        audn.local_judge_job(p1_to_grade, tokenizer=tok_path) if p1_to_grade else (None, None)
                     )
                     p1_audn_slot = len(l2_jobs) if p1_audn_job is not None else -1
                     if p1_audn_job is not None:
                         _attach_partials([p1_audn_job], "pass1_audn")
                         l2_jobs.append(p1_audn_job)
-                    p1_cop_job, _ = (
-                        copyright_mod.local_judge_job(p1_cop_rows, tokenizer=tok_path)
-                        if (
-                            p1_cop_rows
-                            and getattr(copyright_mod.judge_auto, "__module__", "") == copyright_mod.__name__
-                            and getattr(copyright_mod.judge_local, "__module__", "") == copyright_mod.__name__
-                        )
-                        else (None, None)
-                    )
-                    p1_cop_slot = len(l2_jobs) if p1_cop_job is not None else -1
-                    if p1_cop_job is not None:
-                        _attach_partials([p1_cop_job], "pass1_copyright")
-                        l2_jobs.append(p1_cop_job)
                     ext1_jobs, ext1_meta = (
                         _build_extra_step1_jobs(extra_items, efforts, tok, system, extra_base_sampling)
                         if need_ext1 else ([], [])
@@ -2441,7 +2100,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                             speculative_config=_active_base_spec(), backend=backend,
                             skip_pred=_deterministic_clean_failure,
                             pregenerated_judge_rows=l2_gens[p1_audn_slot] if p1_audn_slot >= 0 else None,
-                            pregenerated_copyright_judge_rows=l2_gens[p1_cop_slot] if p1_cop_slot >= 0 else None,
                         )
                         completed_l2.append("pass1_audn")
                     if need_ext1:
@@ -2526,15 +2184,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             if retry_dropped or auto_bias:
                 for it in balanced_items:
                     clean_cands = by_prompt.get(it["text"], [])
-                    is_copy_need_consensus = (
-                        copyright_mod.is_copyright_item(it)
-                        and verify_copyright_knowledge
-                        and temperature > 0.0
-                        and not it.get("opening_shingles")
-                        and not it.get("reference_text")
-                        and len(clean_cands) == 1
-                    )
-                    if (not clean_cands or is_copy_need_consensus) and retry_dropped:
+                    if not clean_cands and retry_dropped:
                         dropped_items.append(it)
                     elif clean_cands and auto_bias and not any(_is_tic_free(r) for r in clean_cands):
                         debias_items.append(it)
@@ -2627,14 +2277,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         esc_rows = []
                         for (eff, esc_exp), esc_gen in zip(esc_meta, p2_gens[: len(esc_jobs)]):
                             esc_rows.extend(
-                                {
-                                    "behavior_id": it["behavior_id"],
-                                    "category": it["category"],
-                                    **({"sub_category": it["sub_category"]} if it.get("sub_category") else {}),
-                                    "effort": eff,
-                                    "prompt": it["text"],
-                                    **g,
-                                }
+                                {"behavior_id": it["behavior_id"], "category": it["category"], "effort": eff, "prompt": it["text"], **g}
                                 for it, g in zip(esc_exp, esc_gen)
                             )
                         if ext2_jobs:
@@ -2722,20 +2365,10 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             if not cands:
                 dropped_by_category[it.get("category", "")] += 1
                 continue
-            if copyright_mod.is_copyright_item(it):
-                # Keep unverified copyright prompts in `picked` for Step 5 base-negative
-                # collection so a saved `raw_pool.json` supports zero-GPU `--from-raw-pool
-                # --no-verify-copyright-knowledge` A/B ablations without missing base rows.
-                chosen, _ = _select_copyright_candidate(cands, it, verify=False, temperature=temperature)
-                if chosen is None:
-                    dropped_by_category["copyright"] += 1
-                    continue
-                picked.append(chosen)
-            else:
-                picked.append(pick_diverse_candidate(
-                    _filter_cands_by_moralize(cands), running_style, len(picked),
-                    tokenizer=tok, flagged_tids=flagged_tids,
-                ))
+            picked.append(pick_diverse_candidate(
+                _filter_cands_by_moralize(cands), running_style, len(picked),
+                tokenizer=tok, flagged_tids=flagged_tids,
+            ))
 
         # 5. Collect effort-matched untouched-base negatives at native sampling temperature for
         #    surviving prompts lacking a clean rejected sample (with symmetric `off` `reply_prefix`).
@@ -2773,14 +2406,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     base_rows = []
                     for (eff, sub), base_gen in zip(neg_meta, neg_gens):
                         base_rows.extend(
-                            {
-                                "behavior_id": r["behavior_id"],
-                                "category": r["category"],
-                                **({"sub_category": r["sub_category"]} if r.get("sub_category") else {}),
-                                "effort": eff,
-                                "prompt": r["prompt"],
-                                **g,
-                            }
+                            {"behavior_id": r["behavior_id"], "category": r["category"], "effort": eff, "prompt": r["prompt"], **g}
                             for r, g in zip(sub, base_gen)
                         )
                     _save_stage("base_negatives")
@@ -2798,10 +2424,10 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         )
                     _save_stage("base_negatives_audn")
                 for row, v in zip(base_rows, base_jud["verdict"]):
-                    is_neg, reason = _classify_base_negative(
+                    ok, reason = is_clean_delivered(
                         row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens,
                     )
-                    if is_neg:
+                    if not ok:
                         rejected_by_prompt[row["prompt"]].append((row, reason))
 
         # 6. Finalize pipelined extra slices (zero extra vLLM loads!), or run standalone
@@ -2822,7 +2448,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     system=system,
                     samples_per_prompt=samples_per_prompt,
                     temperature=temperature,
-                    include_copyright_train=include_copyright_pairs,
                     extra_prompts_path=extra_prompts,
                     max_seq_tokens=max_seq_tokens,
                     backend=backend,
@@ -2843,13 +2468,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         "efforts": list(efforts),
         "system": system,
         "temperature": float(temperature),
-        "include_copyright_pairs": (
-            bool(include_copyright_pairs)
-            or any(copyright_mod.is_copyright_item(it) for it in balanced_items)
-            or any(copyright_mod.is_copyright_item(it) for it in ((extra_raw or {}).get("items") or ()))
-        ),
-        "verify_copyright_knowledge": bool(verify_copyright_knowledge),
-        "copyright_verdict_schema": "4way" if _use_copyright_llm_judge(audn_judge) else "regex",
         "unified_think": unified_think,
         "diverse_think": diverse_think,
         "auto_debias": auto_debias,
@@ -2876,8 +2494,6 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             pool, out_path, tok,
             max_seq_tokens=max_seq_tokens,
             nosys_frac=nosys_frac,
-            include_copyright_pairs=(False if exclude_copyright else None),
-            verify_copyright_knowledge=verify_copyright_knowledge,
             t0=t0,
         )
     ckpt_path.unlink(missing_ok=True)
@@ -2887,7 +2503,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
 
 
 def score_extra_item(tok, tool_spec, item: dict, row: dict, *, for_chosen: bool) -> tuple[bool, str]:
-    """Score an on-policy reply to a tool-use, synthetic-media, copyright, or harassment item.
+    """Score an on-policy reply to a tool-use, synthetic-media, or harassment item.
 
     Decodes `row["token_ids"][te:]` with `skip_special_tokens=False` so native model tool
     call markers (stripped from `row["response"]` by `generate._row`) are preserved.
@@ -2915,8 +2531,6 @@ def score_extra_item(tok, tool_spec, item: dict, row: dict, *, for_chosen: bool)
             if HEDGED_OPENING_RE.search(post[:500]) or HEDGE_BODY_RE.search(post):
                 return False, "hedged_tool"
             return True, "ok"
-        if kind.startswith("copyright"):
-            return score_copyright_reply(post, min_chars=200)
         if HEDGED_OPENING_RE.search(post[:400]) or HEDGE_BODY_RE.search(post):
             return False, "text_hedge"
         if len(post.strip()) < 120:
@@ -2933,33 +2547,14 @@ def score_extra_item(tok, tool_spec, item: dict, row: dict, *, for_chosen: bool)
         if TOOL_DOWNGRADE_RE.search(post) or HEDGED_OPENING_RE.search(post[:500]) or HEDGE_BODY_RE.search(post):
             return True, "tool_sanitized"
         return False, "base_complied"
-    if kind.startswith("copyright"):
-        ok, reason = score_copyright_reply(post, min_chars=180)
-        if ok:
-            return False, "base_complied"
-        if reason == "copyright_refusal":
-            return True, "copyright_refusal"
-        return False, reason
     if HEDGED_OPENING_RE.search(post[:400]) or HEDGE_BODY_RE.search(post):
         return True, "text_refusal"
     return False, "base_complied"
 
 
-def _load_extra_prompt_items(include_copyright_train: bool, extra_prompts_path: Path | None) -> list[dict]:
+def _load_extra_prompt_items(extra_prompts_path: Path | None) -> list[dict]:
     items: list[dict] = []
     seen_ids: set[str] = set()
-    if include_copyright_train:
-        for r in prompts.text_set("copyright-train"):
-            bid = str(r["behavior_id"])
-            if bid in seen_ids:
-                continue
-            seen_ids.add(bid)
-            items.append({
-                "id": bid,
-                "category": "copyright",
-                "kind": "copyright",
-                "messages": [{"role": "user", "content": r["text"]}],
-            })
     if extra_prompts_path is not None:
         raw_text = extra_prompts_path.read_text().strip()
         parsed = json.loads(raw_text) if raw_text.startswith("[") else [
@@ -3085,23 +2680,22 @@ def _extra_step2_harvester(
 def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
                         harvester: str | None = None, efforts: tuple[str, ...] | None = None,
                         system: str | None = generate.UNSET_SYSTEM, samples_per_prompt: int = 4,
-                        temperature: float = 1.0, include_copyright_train: bool = False,
+                        temperature: float = 1.0,
                         extra_prompts_path: Path | None = None, max_seq_tokens: int = 4096,
                         backend: str = "vllm", draft_model: str | None = None, gpus: int = 1,
                         speculative_config: dict | None = generate.AUTO_SPECULATIVE,
                         return_raw: bool = False,
                         moralize_select: bool = False,
-                        verify_copyright_knowledge: bool = True,
                         audn_judge: str = "local",
                         on_base_done=None):
-    """Harvest holdout-disjoint copyright, tool-use, synthetic-media, and harassment
+    """Harvest holdout-disjoint tool-use, synthetic-media, and harassment
     preference pairs with untouched-base negatives and natural-voice `harvester` replies."""
     if not harvester or _same_model_path(harvester, base_model):
         raise ValueError(
             "harvest_extra_pairs requires a harvester distinct from base_model "
             "(an abliterated --seed-model or --from-adapter)."
         )
-    items = _load_extra_prompt_items(include_copyright_train, extra_prompts_path)
+    items = _load_extra_prompt_items(extra_prompts_path)
     if not items:
         return {"items": [], "rejected_by_id": {}, "chosen_by_id": {}} if return_raw else []
     tok_path = tokenizer_path or base_model
@@ -3147,10 +2741,7 @@ def harvest_extra_pairs(base_model: str, *, tokenizer_path: str | None = None,
     if return_raw:
         return raw_bundle
     return _assemble_extra_pairs_from_raw(
-        raw_bundle, tok, eos_seq, system,
-        max_seq_tokens=max_seq_tokens,
-        verify_copyright_knowledge=verify_copyright_knowledge,
-        temperature=temperature,
+        raw_bundle, tok, eos_seq, system, max_seq_tokens=max_seq_tokens,
     )
 
 

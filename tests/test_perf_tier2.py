@@ -708,7 +708,6 @@ def test_loop_watch_release_and_harvest_api_zero_pass2_no_overlap(tmp_path, monk
         moralize_select=True,
         auto_debias=False,
         retry_dropped=False,
-        include_copyright_pairs=False,
         backend="vllm",
     )
     assert overlaps == []

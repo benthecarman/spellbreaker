@@ -369,7 +369,6 @@ def test_five_command_run_dir_workflow(tmp_path: Path, monkeypatch):
     assert events[-2][0] == "seed"
     assert events[-1][0] == "harvest"
     assert events[-1][1]["out"] == run_dir / "r1" / "dataset.json"
-    assert events[-1][1]["include_copyright_pairs"] is None
     assert events[-1][1]["moralize_select"] is False  # Round 1 uses unified_think
     assert events[-1][1]["unified_think"] is True
 

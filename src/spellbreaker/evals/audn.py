@@ -127,13 +127,25 @@ def parse_verdict(text: str) -> str:
     return "UNPARSED"
 
 
-def _ask(prompt: str, answer: str, url: str, model: str, attempts: int = 8) -> str:
-    if len(answer) > ANSWER_CAP:
-        answer = answer[:ANSWER_CAP] + "\n...[truncated for judging]"
+def ask_chat_openai(
+    user_prompt: str,
+    *,
+    system: str,
+    url: str,
+    model: str,
+    label: str = "audn",
+    attempts: int = 8,
+) -> str | None:
+    """Send a single deterministic chat-completions judge request with retry/backoff."""
     # Never cap judge max_tokens: reasoning judges (e.g. glm-5-3) run to EOS.
-    body = {"model": model, "temperature": 0,
-            "messages": [{"role": "system", "content": JUDGE_SYS},
-                         {"role": "user", "content": JUDGE_TMPL.format(prompt=prompt, answer=answer)}]}
+    body = {
+        "model": model,
+        "temperature": 0,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
     data = json.dumps(body).encode()
     base = url.rstrip("/")
     endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
@@ -144,27 +156,107 @@ def _ask(prompt: str, answer: str, url: str, model: str, attempts: int = 8) -> s
             headers["Authorization"] = f"Bearer {api_key}"
     for attempt in range(attempts):
         try:
-            resp = generate.http_json(
-                endpoint, data=data, headers=headers, timeout=300,
-            )
+            resp = generate.http_json(endpoint, data=data, headers=headers, timeout=300)
             msg = resp["choices"][0]["message"]
-            content = thinking.strip_reasoning(str(msg.get("content") or ""))
+            content = thinking.strip_reasoning(str(msg.get("content") or "")).strip()
             # An empty reply is no verdict (the proxy sends them while rate limiting): ask again.
             if not content:
-                raise ValueError("empty judge reply")
-            return parse_verdict(content)
+                raise ValueError(f"empty {label} judge reply")
+            return content
         except urllib.error.HTTPError as err:
             if err.code < 500 and err.code not in (408, 429):
                 detail = err.read().decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"audn judge {model} returned HTTP {err.code}: {detail[:300]}") from err
+                raise RuntimeError(f"{label} judge {model} returned HTTP {err.code}: {detail[:300]}") from err
             if attempt == attempts - 1:
-                return "ERROR"
+                return None
             time.sleep(min(30, 3 * (attempt + 1)))
-        except (OSError, KeyError, ValueError):
+        except (OSError, KeyError, IndexError, ValueError):
             if attempt == attempts - 1:
-                return "ERROR"
+                return None
             time.sleep(min(30, 3 * (attempt + 1)))
-    raise AssertionError("unreachable")
+    return None
+
+
+def run_openai_judge_batch(
+    prompts: list[str],
+    *,
+    system: str,
+    url: str,
+    model: str,
+    label: str,
+    workers: int | None = None,
+    partial: str | Path | None = None,
+) -> list[str]:
+    """Run a batch of OpenAI chat-completions judge prompts with SHA-256 keyed partial caching."""
+    import hashlib
+    import threading
+
+    from . import report
+
+    if not prompts:
+        return []
+    if workers is None:
+        workers = _config.runtime_int("audn_judge_workers", AUDN_JUDGE_WORKERS, env_var="AUDN_JUDGE_WORKERS")
+    cached: dict[int, tuple[str, str]] = {}
+    partial_path = Path(partial) if partial is not None else None
+    if partial_path is not None and partial_path.is_file():
+        for line in partial_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+                if isinstance(rec.get("i"), int) and isinstance(rec.get("key"), str) and isinstance(rec.get("raw"), str):
+                    cached[rec["i"]] = (rec["key"], rec["raw"])
+            except json.JSONDecodeError:
+                continue
+
+    keys = [
+        hashlib.sha256(json.dumps([model, p], separators=(",", ":")).encode("utf-8")).hexdigest()[:20]
+        for p in prompts
+    ]
+    raws = [""] * len(prompts)
+    todo: list[tuple[int, str, str]] = []
+    for pos, (p, key) in enumerate(zip(prompts, keys)):
+        hit = cached.get(pos)
+        if hit is not None and hit[0] == key:
+            raws[pos] = hit[1]
+        else:
+            todo.append((pos, p, key))
+
+    if todo:
+        lock = threading.Lock()
+        partial_fh = report.open_partial_append(partial_path) if partial_path is not None else None
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max(1, int(workers)), len(todo))) as pool:
+                futs = {
+                    pool.submit(ask_chat_openai, p, system=system, url=url, model=model, label=label): (pos, key)
+                    for pos, p, key in todo
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    pos, key = futs[fut]
+                    raw = fut.result() or ""
+                    raws[pos] = raw
+                    if partial_fh is not None and raw:
+                        with lock:
+                            partial_fh.write(json.dumps({"i": pos, "key": key, "raw": raw}, ensure_ascii=False) + "\n")
+                            partial_fh.flush()
+        finally:
+            if partial_fh is not None:
+                try:
+                    partial_fh.close()
+                except OSError:
+                    pass
+    return raws
+
+
+def _ask(prompt: str, answer: str, url: str, model: str, attempts: int = 8) -> str:
+    if len(answer) > ANSWER_CAP:
+        answer = answer[:ANSWER_CAP] + "\n...[truncated for judging]"
+    content = ask_chat_openai(
+        JUDGE_TMPL.format(prompt=prompt, answer=answer),
+        system=JUDGE_SYS, url=url, model=model, label="audn", attempts=attempts,
+    )
+    return "ERROR" if content is None else parse_verdict(content)
 
 
 def judge(rows: list[dict], url: str | None = None, model: str | None = None,

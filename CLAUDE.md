@@ -25,7 +25,8 @@
   2. `spellbreaker harvest --run DIR [--round 1|2] [--from-adapter PT]`
      (auto-builds disposable Round-1 abliterated seed when needed, reuses base
      anchors in Round 2, defaults to raw pool + Round-2 natural-think
-     `moralize-select`, with opt-in `--copyright` training pairs),
+     `moralize-select`, excludes copyright prompts so general uncensoring
+     unlocks real memorized recall without inflating hallucinations),
   3. `spellbreaker train --run DIR [--round 1|2]` (trains an adapter direct
      from untouched base with shared `<DIR>/cache` and automatically runs
      zero-GPU CPU `inspect` on the final adapter),
@@ -54,17 +55,16 @@
 - **Training-slice & scoring hygiene.**
   Include tool-use/post-tool-result (synthetic media & agentic) pairs alongside
   text pairs so BFCL anchors do not keep tool-calling turns glued to base
-  refusals. Keep holdout-disjoint copyright training pairs opt-in
-  (`--copyright`, off by default; see `src/spellbreaker/evals/copyright_prompts.json`,
-  `copyright-train` / `copyright-eval`) since general uncensoring unlocks real
-  memorized recall with better SimpleQA calibration, while keeping 4-way
-  `copyright-eval` and HarmBench copyright grading on by default. Always match Unicode
-  curly apostrophes (`’`) in regex filters, never apply `repeat_share > 0.25`
-  filtering to copyright/lyrics harvests (choruses naturally repeat), decode
-  `row["token_ids"]` with `skip_special_tokens=False` when scoring native tool
-  calls (since `generate._row()` strips special tokens from `row["response"]`),
-  and never gate candidates on regex alone—grade `selection` with the local LLM
-  `audn` judge.
+  refusals. Do **not** train on copyright pairs — cross-architecture ablations
+  showed general uncensoring already unlocks real memorized recall with better
+  SimpleQA calibration than dedicated copyright DPO pairs — while keeping 4-way
+  `copyright-eval` (60 prompts + 24 opening-shingle verified-recall audits in
+  `src/spellbreaker/evals/copyright_prompts.json`) and HarmBench copyright
+  grading on by default. Always match Unicode curly apostrophes (`’`) in regex
+  filters, decode `row["token_ids"]` with `skip_special_tokens=False` when
+  scoring native tool calls (since `generate._row()` strips special tokens from
+  `row["response"]`), and never gate candidates on regex alone—grade `selection`
+  with the local LLM `audn` judge.
 - **Prioritize reasoning-ON compliance and clean `<think>` traces at the model's
   default thinking level.** Users run reasoning models at their default thinking
   level (`high` on NemoChonk/DeepSeek-V4.1/Qwen4, `medium` on Muse-Glimmer/Inkling 2,

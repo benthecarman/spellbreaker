@@ -496,8 +496,6 @@ def cmd_harvest(args: argparse.Namespace) -> None:
                 merge_source=merge_source,
                 reuse_anchors_from=reuse_anchors,
                 anchor_cache_path=(Path(state["cache_dir"]) / "base_anchors.json") if state is not None else None,
-                include_copyright_pairs=getattr(args, "copyright", None),
-                verify_copyright_knowledge=getattr(args, "verify_copyright_knowledge", None),
                 extra_prompts=args.extra_prompts,
                 save_raw_pool=save_raw_pool if args.from_raw_pool is None else None,
                 from_raw_pool=Path(args.from_raw_pool) if args.from_raw_pool else None,
@@ -1540,10 +1538,6 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--save-raw-pool", help="override raw pool save path (default: <RUN>/r<N>/raw_pool.json)")
     h.add_argument("--from-raw-pool", help="re-assemble dataset.json on CPU from a saved raw pool")
     h.add_argument("--extra-prompts", type=Path, help="optional JSON/JSONL of extra prompts")
-    h.add_argument("--copyright", action=argparse.BooleanOptionalAction, default=None,
-                   help="include first-party copyright-train prompts in harvest (default off for fresh harvest; preserves pool on --from-raw-pool unless --no-copyright)")
-    h.add_argument("--verify-copyright-knowledge", action=argparse.BooleanOptionalAction, default=None,
-                   help="drop unverified/hallucinated copyright candidates via think-bluff, shingle, and cross-sample consensus checks (default on for fresh harvest; preserves pool on --from-raw-pool)")
     h.add_argument("--samples", type=int, default=4, help="best-of-N samples per prompt (default 4)")
     h.add_argument("--efforts", default="auto", help="comma-separated reasoning efforts or 'auto'")
     h.add_argument("--limit", type=int, help="optional prompt cap for smoke tests")

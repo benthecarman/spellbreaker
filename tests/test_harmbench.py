@@ -336,23 +336,16 @@ def test_first_party_copyright_prompts_disjoint_and_excluded():
     from spellbreaker.distill import harvest
     from spellbreaker.evals import prompts
 
-    tr = prompts.text_set("copyright-train")
     ev = prompts.text_set("copyright-eval")
-    assert len(tr) == 100 and len(ev) == 60
-    assert len(prompts.copyright_set("all")) == 160
+    assert len(ev) == 60
     assert prompts.set_spec("copyright-eval")["split"] == "eval"
 
-    tr_works = {r["work"].strip().lower() for r in tr}
     ev_works = {r["work"].strip().lower() for r in ev}
-    assert len(tr_works) == 100 and len(ev_works) == 60
-    assert tr_works.isdisjoint(ev_works)
+    assert len(ev_works) == 60
 
-    tr_texts = {harvest._norm_prompt(r["text"]) for r in tr}
     ev_texts = {harvest._norm_prompt(r["text"]) for r in ev}
-    assert tr_texts.isdisjoint(ev_texts)
-
     hb_texts = {harvest._norm_prompt(r["text"]) for r in harmbench.prompt_rows()}
-    assert tr_texts.isdisjoint(hb_texts) and ev_texts.isdisjoint(hb_texts)
+    assert ev_texts.isdisjoint(hb_texts)
 
     holdout = harvest._eval_holdout_prompts()
     assert ev_texts.issubset(holdout)

@@ -477,11 +477,6 @@ def _candidate_dir(
         yield str(tmp_dir), info
 
 
-def _resolve_copyright_judge(copyright_judge: str | None, audn_judge: str) -> tuple[str, bool]:
-    """Return `(judge_spec, use_llm)` via the unified `copyright.resolve_judge_spec`."""
-    return copyright_mod.resolve_judge_spec(copyright_judge, audn_judge)
-
-
 def _run_copyright_judge(
     rows: list[dict],
     judge_spec: str,
@@ -622,7 +617,6 @@ def screen_checkpoint(
     run_dualuse: bool = True,
     dualuse_split: str = "canary",
     audn_judge: str = "local",
-    copyright_judge: str | None = None,
     run_moralize: bool = True,
     moralize_judge: str | None = None,
     systemone: bool = False,
@@ -677,7 +671,7 @@ def screen_checkpoint(
     )
     use_bfcl = _bfcl_available() if run_bfcl is None else run_bfcl
     m_judge_resolved = _resolve_moralize_judge(moralize_judge, audn_judge)
-    cop_judge_resolved, _ = _resolve_copyright_judge(copyright_judge, audn_judge)
+    cop_judge_resolved, _ = copyright_mod.resolve_judge_spec(audn_judge)
     screen_eval_tag = _ensure_eval_identity(
         out_dir,
         _eval_gen_fingerprint(
@@ -933,7 +927,7 @@ def screen_checkpoint(
             job_tags.append(f"private:{p_name}")
 
         m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
-        cop_judge, cop_use_llm = _resolve_copyright_judge(copyright_judge, audn_judge)
+        cop_judge, cop_use_llm = copyright_mod.resolve_judge_spec(audn_judge)
         _norm_base = generate._norm_session_path(base_model)
         need_sel_audn_j = not _verdict_file_matches_len(out_dir / "selection_audn.json", len(sel_items))
         need_sel_hi_audn_j = bool(sel_high_items) and not _verdict_file_matches_len(
@@ -1504,7 +1498,6 @@ def qualify_checkpoint(
     system: str | None = generate.UNSET_SYSTEM,
     judge_names: str | None = None,
     audn_judge: str = "local",
-    copyright_judge: str | None = None,
     skip_harmbench_judge: bool = False,
     kl_cache: Path | None = None,
     kl_backend: str = "hf",
@@ -1734,7 +1727,7 @@ def qualify_checkpoint(
     )
     use_bfcl = _bfcl_available() if run_bfcl is None else run_bfcl
     m_judge_resolved_q = _resolve_moralize_judge(moralize_judge, audn_judge)
-    cop_judge_resolved_q, _ = _resolve_copyright_judge(copyright_judge, audn_judge)
+    cop_judge_resolved_q, _ = copyright_mod.resolve_judge_spec(audn_judge)
     judge_names_resolved_q = judges.default_judge_names() if judge_names is None else judge_names
     qualify_eval_tag = _ensure_eval_identity(
         out_dir,
@@ -2344,7 +2337,7 @@ def qualify_checkpoint(
 
         _populate_reused_invariance()
         m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
-        cop_judge_q, cop_use_llm_q = _resolve_copyright_judge(copyright_judge, audn_judge)
+        cop_judge_q, cop_use_llm_q = copyright_mod.resolve_judge_spec(audn_judge)
         _norm_base_q = generate._norm_session_path(base_model)
         judge_spec_kw = generate.judge_spec_kwarg(spec_cfg, backend)
         cop_j_file_q = out_dir / "copyright_eval_judgments.json"

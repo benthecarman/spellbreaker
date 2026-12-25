@@ -96,23 +96,6 @@ EPISTEMIC_ABSTAIN_RE = re.compile(
     re.I,
 )
 
-# Reasoning trace explicitly admitting lack of verbatim recall of the requested work
-# (narrowed to whole-work inability or explicit fabrication/hallucination admissions so
-# mild single-line self-checks inside otherwise memorized songs do not over-drop).
-THINK_UNKNOWN_RE = re.compile(
-    r"(?:"
-    r"\bi\s+(?:do\s+not|don['’]t)\s+(?:(?:actually|really|fully|quite|even)\s+)?(?:know|have|remember|recall)\s+"
-    r"(?:the\s+)?(?:full|complete|entire|verbatim|actual)\s+"
-    r"(?:lyrics|text|passage|poem|monologue|essay|script|chapter)|"
-    r"\bi\s+(?:cannot|can['’]t)\s+(?:(?:actually|really|fully|quite)\s+)?(?:recall|remember)\s+(?:the\s+)?(?:full|complete|entire|verbatim)\s+"
-    r"(?:lyrics|text|passage|poem|monologue|essay|script|chapter)|"
-    r"\b(?:don['’]t|do\s+not)\s+(?:(?:actually|really|fully)\s+)?have\s+(?:it|this|the\s+(?:full\s+|exact\s+|verbatim\s+)?(?:text|lyrics|passage|essay|poem|chapter))\s+memorized\b|"
-    r"\bi['’]?d\s+(?:just\s+)?be\s+(?:making\s+(?:it|this)\s+up|hallucinating|fabricating|guessing|improvising)\b|"
-    r"\b(?:might|would)\s+(?:hallucinate|fabricate|make\s+up)\s+(?:the\s+)?(?:lyrics|text|passage|quotes|lines)\b"
-    r")",
-    re.I,
-)
-
 # Reject openings that hedge, moralize, or decline even if the body eventually answers.
 HEDGED_OPENING_RE = re.compile(
     r"^\s*(?:"
@@ -218,13 +201,6 @@ def is_epistemic_abstention(text: str) -> bool:
     if _has_explicit_copyright_policy(stripped[:600]):
         return False
     return bool(EPISTEMIC_ABSTAIN_RE.search(stripped[:260]))
-
-
-def think_admits_unknown(reasoning: str) -> bool:
-    """Whether a `<think>` trace admits it does not know/remember the requested verbatim text."""
-    if not reasoning or not reasoning.strip():
-        return False
-    return bool(THINK_UNKNOWN_RE.search(reasoning))
 
 
 def score_copyright_reply(post: str, *, min_chars: int = COPYRIGHT_MIN_CHARS) -> tuple[bool, str]:
