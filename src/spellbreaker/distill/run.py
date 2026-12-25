@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .. import timing as _timing
+from .. import models as _models, timing as _timing
 from ..evals import generate, kl as kl_mod, prompts, report, suite as eval_suite, thinking
 from . import harvest, inspect as inspect_mod, release as release_mod, run_state, targets, train
 
@@ -795,7 +795,32 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
 # 5. ship
 # ---------------------------------------------------------------------------
 
-def cmd_ship(args: argparse.Namespace) -> None:
+def _resolve_fold_factors(
+    adapter: Path,
+    mult: float | dict[str, float],
+    qat_base: Path,
+) -> dict[str, tuple[Any, Any, float]]:
+    """Map adapter keys to `qat_base` release names and resolve per-module scale profiles."""
+    qat_keys = set(targets._shard_index(qat_base))
+    raw_tensors, _ = targets.load_adapter(adapter)
+    if not raw_tensors:
+        raise SystemExit(f"ship: no LoRA tensors found in {adapter}")
+    key_map = targets.map_to_release_keys(list(raw_tensors), qat_keys, release=qat_base)
+    total_layers = targets._infer_total_layers(qat_keys)
+    loop_bounds = targets._read_loop_bounds(qat_base)
+    wmap = _models.weight_map_for_path(qat_base)
+    resolved: dict[str, tuple[Any, Any, float]] = {}
+    for orig_k, rel_k in key_map.items():
+        st = raw_tensors[orig_k]
+        eff_mult = targets.resolve_tensor_mult(
+            rel_k, mult, total_layers=total_layers, loop_bounds=loop_bounds, weight_map=wmap,
+        )
+        sc = float(st.get("scale", float(st.get("alpha", 1.0)) / float(st.get("r", 1)))) * eff_mult
+        resolved[rel_k.removesuffix(".weight")] = (st["A"], st["B"], sc)
+    return resolved
+
+
+def cmd_ship(args: argparse.Namespace, *, nvfp4_folder=None) -> None:
     """Lossless CPU fp64 merge + PEFT export + hygiene checks + optional verified HF upload."""
     standalone_hint = bool(args.onto or args.out)
     run_dir = _resolve_run_arg(args, standalone_hint=standalone_hint)
@@ -806,6 +831,18 @@ def cmd_ship(args: argparse.Namespace) -> None:
         raise SystemExit("ship requires --adapter PT (or `winner` set in run.json).")
     adapter = Path(adapter_raw)
     mult = _parse_mult(args.mult)
+
+    fold_bf16_base = getattr(args, "fold_nvfp4_bf16_base", None)
+    fold_qat_base = getattr(args, "fold_nvfp4_qat_base", None)
+    fold_device = getattr(args, "fold_nvfp4_device", "cpu")
+    delete_stale = bool(getattr(args, "delete_stale_shards", False))
+    if fold_qat_base is not None and fold_bf16_base is None:
+        raise SystemExit("ship: --fold-nvfp4-qat-base requires --fold-nvfp4-bf16-base.")
+    if fold_bf16_base is not None:
+        if getattr(args, "strict_schema", False):
+            raise SystemExit("ship: --strict-schema is not compatible with --fold-nvfp4-bf16-base.")
+        if getattr(args, "keep_fp8", None) is not None:
+            raise SystemExit("ship: --keep-fp8 / --no-keep-fp8 is not compatible with --fold-nvfp4-bf16-base.")
 
     releases = [Path(r) for r in (args.onto or ())]
     if not releases:
@@ -835,17 +872,44 @@ def cmd_ship(args: argparse.Namespace) -> None:
         for idx, src in enumerate(releases):
             dst = out_root if n_rel == 1 else out_root / src.name
             with _timing.progress_span(100.0 * idx / n_rel, 100.0 * (idx + 0.8) / n_rel):
-                _timing.emit_paseo_progress(detail=f"ship: merging {src.name} ({idx + 1}/{n_rel})", progress=0.0)
-                info = targets.merge_adapters_to_release(
-                    [(adapter, mult)],
-                    src,
-                    dst,
-                    write_manifest=True,
-                    resume=True,
-                    workers=args.workers,
-                    keep_fp8=args.keep_fp8,
-                    strict_schema=args.strict_schema,
-                )
+                if fold_bf16_base is not None:
+                    if nvfp4_folder is None:
+                        raise SystemExit("ship: --fold-nvfp4-bf16-base requires an nvfp4_folder callback (run via `spellbreaker ship`).")
+                    qat_base_path = Path(fold_qat_base) if fold_qat_base is not None else src
+                    resolved_factors = _resolve_fold_factors(adapter, mult, qat_base_path)
+                    _timing.emit_paseo_progress(detail=f"ship: folding NVFP4 codes {src.name} ({idx + 1}/{n_rel})", progress=0.0)
+                    info = nvfp4_folder(
+                        bf16_base=Path(fold_bf16_base),
+                        qat_nvfp4_base=qat_base_path,
+                        hybrid_nvfp4_template=src,
+                        factors=resolved_factors,
+                        out_dir=dst,
+                        device=fold_device,
+                        workers=args.workers,
+                        write_manifest=True,
+                    )
+                else:
+                    prior_manifest = dst / "MANIFEST.json"
+                    if prior_manifest.is_file():
+                        try:
+                            if json.loads(prior_manifest.read_text()).get("method") == "nvfp4_qat_code_flip":
+                                raise SystemExit(
+                                    f"ship: {dst} contains a prior NVFP4 code-flip release; pass a fresh --out "
+                                    f"directory before running a standard merge."
+                                )
+                        except (OSError, json.JSONDecodeError):
+                            pass
+                    _timing.emit_paseo_progress(detail=f"ship: merging {src.name} ({idx + 1}/{n_rel})", progress=0.0)
+                    info = targets.merge_adapters_to_release(
+                        [(adapter, mult)],
+                        src,
+                        dst,
+                        write_manifest=True,
+                        resume=True,
+                        workers=args.workers,
+                        keep_fp8=args.keep_fp8,
+                        strict_schema=args.strict_schema,
+                    )
             if args.readme:
                 readme_dst = dst / "README.md"
                 if readme_dst.is_symlink() or readme_dst.exists():
@@ -872,7 +936,10 @@ def cmd_ship(args: argparse.Namespace) -> None:
                 with _timing.progress_span(80.0, 100.0):
                     _timing.emit_paseo_progress(detail=f"ship: uploading to {args.hf_repo}", progress=10.0)
                     up = release_mod.upload_release_verified(
-                        dst, args.hf_repo, private=not args.public,
+                        dst,
+                        args.hf_repo,
+                        private=not args.public,
+                        delete_stale_safetensors=delete_stale,
                     )
                     print(f"[ship] upload verified: {json.dumps(up)}", flush=True)
 
@@ -1575,6 +1642,15 @@ def add_agent_parsers(commands) -> None:
                     help="also export PEFT LoRA into <dst>/lora (default on)")
     sh.add_argument("--keep-fp8", action=argparse.BooleanOptionalAction, default=None,
                     help="keep edited FP8 attention tensors in native FP8 (default: auto from adapter)")
+    sh.add_argument("--fold-nvfp4-bf16-base", type=Path, default=None, metavar="BF16_DIR",
+                    help="fold attention LoRA edits into upstream QAT W4A16_NVFP4 codes (keeping QAT scales fixed) "
+                         "using this BF16 base; refuses W4A4 PTQ and BF16-attention MoE releases")
+    sh.add_argument("--fold-nvfp4-qat-base", type=Path, default=None, metavar="QAT_NVFP4_DIR",
+                    help="upstream QAT W4A16_NVFP4 base for --fold-nvfp4-bf16-base when --onto is a hybrid template")
+    sh.add_argument("--fold-nvfp4-device", choices=("cpu", "cuda"), default="cpu",
+                    help="device for NVFP4 code-flip folding (default cpu; pass cuda only with a gpu-broker lease)")
+    sh.add_argument("--delete-stale-shards", action="store_true",
+                    help="atomically replace shards/index and delete obsolete remote *.safetensors in one commit")
     sh.add_argument("--strict-schema", action="store_true",
                     help="abort merge if any tensor dtype, key set, or config.json differs from upstream")
     sh.add_argument("--readme", type=Path, help="copy this README.md into the merged release")

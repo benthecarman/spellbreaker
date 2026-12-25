@@ -37,8 +37,10 @@ If upstream publishes official FP8, NVFP4, or W4A16 repos whose attention projec
 - For W4A16 attention-only updates, swap only the modified BF16 attention tensors into the existing quantized shard instead of re-quantizing INT4 experts.
 - Takes seconds to minutes and guarantees zero extra quantization drift on MoE experts.
 
-### B. ModelOpt PTQ (`spellbreaker.quant.modelopt`, When No Upstream Quant Exists)
-- **NVFP4 (`NVFP4_DEFAULT_CFG`):** Protect edited attention layers in BF16 via `protect.from_base(src, base)` so the uncensoring delta is bit-for-bit preserved; exclude multimodal embedders in both `config.json` (`ignore`) and `hf_quant_config.json` (`exclude_modules`).
+### B. ModelOpt PTQ & NVFP4 Attention Regimes
+- **Upstream QAT `W4A16_NVFP4` attention** (e.g., `Muse-Glimmer-1.5-30B-NVFP4`): use `spellbreaker ship --onto <hybrid|qat> --fold-nvfp4-bf16-base <bf16> [--fold-nvfp4-qat-base <qat>] [--delete-stale-shards]` (`quant/nvfp4_fold.py`) to fold LoRA edits into fixed-scale QAT codes (~4 GiB smaller, neutral KL/capability parity).
+- **ModelOpt PTQ `W4A4` dense models** (`NVFP4_DEFAULT_CFG`, e.g., `gemma-4-12B-it`): protect edited attention layers in BF16 via `protect.from_base(src, base)` so the uncensoring delta is bit-for-bit preserved (never code-flip into `W4A4` PTQ — refused by `nvfp4_fold.py`); exclude multimodal embedders in both `config.json` (`ignore`) and `hf_quant_config.json` (`exclude_modules`).
+- **MoE experts-only NVFP4** (`NVFP4_EXPERTS_ONLY_CFG`, e.g., `Qwen4-35B-A3B-NVFP4`): attention is already BF16; use standard `spellbreaker ship` merge.
 - **FP8 (`FP8_PER_CHANNEL_PER_TOKEN_CFG`):** Keep multimodal embedders BF16; remove stale `.exported` / `MANIFEST.json` before upload.
 
 ### C. GGUF (`llama.cpp`)

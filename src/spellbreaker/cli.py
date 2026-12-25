@@ -851,6 +851,11 @@ def main() -> None:
 
         distill_run.cmd_eval(ns, server_launcher=llamacpp.serve)
 
+    def _ship_cmd(ns: argparse.Namespace) -> None:
+        from .quant import nvfp4_fold
+
+        distill_run.cmd_ship(ns, nvfp4_folder=nvfp4_fold.build_folded_nvfp4_checkpoint)
+
     def _preflight_cmd(ns: argparse.Namespace) -> None:
         from . import preflight
 
@@ -866,7 +871,7 @@ def main() -> None:
         "harvest": distill_run.cmd_harvest,
         "train": distill_run.cmd_train,
         "eval": _eval_cmd,
-        "ship": distill_run.cmd_ship,
+        "ship": _ship_cmd,
         "abliterate": distill_run.cmd_abliterate,
         "status": distill_run.cmd_status,
         "progress-init": distill_run.cmd_progress_init,

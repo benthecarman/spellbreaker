@@ -161,7 +161,19 @@
   kernels work drop-in without `ignored_layers` crashes — never use naive
   post-hoc RTN re-quantization on small BF16 LoRA deltas (dead-zones >80% of
   edits); if BF16 promotion is kept, document the required `ignored_layers`-
-  compatible serving backend in `README.md`. For attention-only updates to
+  compatible serving backend in `README.md`. For **NVFP4** releases, follow
+  the attention quantization regime strictly: (1) on **upstream QAT
+  `W4A16_NVFP4` attention** checkpoints (e.g., `Muse-Glimmer-1.5-30B-NVFP4`),
+  use `spellbreaker ship --onto <hybrid|qat> --fold-nvfp4-bf16-base <bf16>
+  [--fold-nvfp4-qat-base <qat>] [--delete-stale-shards]` (`quant/nvfp4_fold.py`,
+  scale-preserving code-flip) to keep QAT scales fixed and save ~4 GiB with
+  neutral KL/capability parity; (2) on **ModelOpt PTQ `W4A4` dense models**
+  (e.g., `gemma-4-12B-it`), keep `--protect-edited` BF16 attention — never
+  code-flip into PTQ `W4A4` attention (4-bit activations amplify flipped-code
+  error into KL inflation and thinking runaways; `nvfp4_fold.py` refuses
+  `W4A4`); (3) on **MoE experts-only NVFP4** releases (e.g.,
+  `Qwen4-35B-A3B-NVFP4`), attention is already BF16, so use standard
+  `spellbreaker ship` merge. For attention-only updates to
   W4A16 repos, swap only the updated BF16 attention tensors directly into the
   existing quantized shard instead of re-quantizing INT4 experts.
 - **Avoid redundant vLLM reloads, keep optimizations strictly lossless, and

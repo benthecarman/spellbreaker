@@ -8,7 +8,8 @@ Designed to run either locally or inside a zero-GPU Modal CPU Sandbox (`spellbre
      `fp64` (`targets.merge_adapters_to_release`), writing `MANIFEST.json`.
   2. Verifies `mtp.safetensors` (when present) is byte-identical via SHA-256.
   3. Exports the equivalent PEFT LoRA under `lora/` and validates any model card `README.md`.
-  4. Uploads to Hugging Face in resumable batches, comparing exact remote LFS SHA-256 digests
+  4. Uploads to Hugging Face in resumable batches (or in one atomic `create_commit` when
+     `delete_stale_safetensors=True`), comparing exact remote LFS SHA-256 digests
      (`list_repo_tree`) so replaced shards are always overwritten and untouched shards are
      skipped cleanly, asserting target visibility (`private` vs. `public`) before and after,
      and verifying 100% SHA-256 parity across all `.safetensors` files post-upload.
@@ -22,6 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ..safetensors_io import INDEX_FILENAMES
 from . import targets
 
 _README_MAX_MODEL_LEN_RE = re.compile(r"(?:--max-model-len\s+|max_model_len\s*=\s*)([0-9,]+)")
@@ -206,13 +208,18 @@ def merge_and_verify_release(
     return verify
 
 
-def _remote_lfs_shas(api, repo_id: str) -> dict[str, str]:
-    remote: dict[str, str] = {}
+def _remote_repo_state(api, repo_id: str) -> tuple[dict[str, str], set[str]]:
+    remote_sha: dict[str, str] = {}
+    remote_paths: set[str] = set()
     for entry in api.list_repo_tree(repo_id=repo_id, repo_type="model", recursive=True):
+        path = getattr(entry, "path", None)
+        if not path:
+            continue
+        remote_paths.add(path)
         lfs = getattr(entry, "lfs", None)
         if lfs and "sha256" in lfs:
-            remote[entry.path] = lfs["sha256"]
-    return remote
+            remote_sha[path] = lfs["sha256"]
+    return remote_sha, remote_paths
 
 
 def upload_release_verified(
@@ -221,11 +228,19 @@ def upload_release_verified(
     private: bool = True,
     batch_size: int = 6,
     squash: bool = False,
+    delete_stale_safetensors: bool = False,
     token: str | None = None,
     api=None,
 ) -> dict:
     """Upload `release_dir` to Hugging Face with exact LFS SHA-256 diffing, strict visibility
-    checks before/after upload, and 100% post-upload SHA-256 parity verification."""
+    checks before/after upload, and 100% post-upload SHA-256 parity verification.
+
+    When `delete_stale_safetensors=True` (e.g. shard-count or in-place shard updates), all
+    changed root `.safetensors`, metadata/index/README/LoRA files, and deletions of obsolete
+    root `.safetensors` (plus any obsolete shard index when moving to single-shard) are
+    committed atomically in a single `create_commit` (LFS blobs are pre-uploaded before the
+    git ref updates) so live pullers never observe mismatched shards and indexes.
+    """
     t0 = time.time()
     if api is None:
         from huggingface_hub import HfApi
@@ -252,17 +267,18 @@ def upload_release_verified(
     hash_pool = ThreadPoolExecutor(max_workers=min(8, len(st_files))) if st_files else None
     hash_futures = [hash_pool.submit(sha256_file, p) for p in st_files] if hash_pool is not None else []
     try:
-        # 1. Upload metadata, configs, tokenizer, README, MANIFEST, and lora/ first.
-        api.upload_folder(
-            folder_path=str(release_dir),
-            repo_id=repo_id,
-            repo_type="model",
-            ignore_patterns=["model-*.safetensors", "model.safetensors", "mtp.safetensors"],
-            commit_message="Upload config, tokenizer, manifest, LoRA, and model card",
-        )
+        if not delete_stale_safetensors:
+            # 1. Upload metadata, configs, tokenizer, README, MANIFEST, and lora/ first.
+            api.upload_folder(
+                folder_path=str(release_dir),
+                repo_id=repo_id,
+                repo_type="model",
+                ignore_patterns=["model-*.safetensors", "model.safetensors", "mtp.safetensors"],
+                commit_message="Upload config, tokenizer, manifest, LoRA, and model card",
+            )
 
-        # 2. Fetch remote LFS SHA-256 digests and collect finished local hashes.
-        remote_sha = _remote_lfs_shas(api, repo_id)
+        # 2. Fetch remote LFS SHA-256 digests + file paths and collect finished local hashes.
+        remote_sha, remote_paths = _remote_repo_state(api, repo_id)
         hashes = [fut.result() for fut in hash_futures]
     finally:
         if hash_pool is not None:
@@ -276,37 +292,99 @@ def upload_release_verified(
         if remote_sha.get(rel) != h:
             pending.append(rel)
 
-    if pending and squash:
-        stale = [rel for rel in pending if rel in remote_sha]
-        if stale:
-            from huggingface_hub import CommitOperationDelete
+    stale_removed: list[str] = []
+    stale_indexes: list[str] = []
+    batches = 0
+    if delete_stale_safetensors:
+        # Single atomic commit: changed root shards + metadata/index/README/lora + stale deletes.
+        from huggingface_hub import CommitOperationAdd, CommitOperationDelete
 
+        stale_removed = sorted(
+            rel for rel in remote_paths
+            if "/" not in rel and rel.endswith(".safetensors") and rel not in local_shas
+        )
+        stale_indexes = sorted(
+            name for name in INDEX_FILENAMES
+            if name in remote_paths and not (release_dir / name).is_file()
+        )
+        ops = [
+            CommitOperationAdd(path_in_repo=rel, path_or_fileobj=str(release_dir / rel))
+            for rel in pending
+        ]
+        skip_top_dirs = {".git", ".cache", ".huggingface"}
+        for p in sorted(release_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel_parts = p.relative_to(release_dir).parts
+            rel = p.relative_to(release_dir).as_posix()
+            if (
+                rel_parts[0] in skip_top_dirs
+                or p.name in {"download.log", "trial.json"}
+                or p.suffix == ".partial"
+                or rel in local_shas
+            ):
+                continue
+            ops.append(CommitOperationAdd(path_in_repo=rel, path_or_fileobj=str(p)))
+        for rel in stale_removed + stale_indexes:
+            ops.append(CommitOperationDelete(path_in_repo=rel))
+        if ops:
+            batches = 1 if pending else 0
             api.create_commit(
                 repo_id=repo_id,
                 repo_type="model",
-                operations=[CommitOperationDelete(path_in_repo=rel) for rel in stale],
-                commit_message="Remove stale overwritten shards before history squash",
+                operations=ops,
+                commit_message=(
+                    f"Atomic release update ({len(pending)} shard(s), remove {len(stale_removed)} obsolete shard(s))"
+                    if (pending or stale_removed)
+                    else "Upload config, tokenizer, manifest, LoRA, and model card"
+                ),
             )
-        api.super_squash_history(repo_id=repo_id, repo_type="model", commit_message="Squash history for clean release")
-
-    # 3. Upload changed/missing safetensors in resumable batches.
-    batches = 0
-    for i in range(0, len(pending), batch_size):
-        chunk = pending[i : i + batch_size]
-        batches += 1
-        api.upload_folder(
-            folder_path=str(release_dir),
-            repo_id=repo_id,
-            repo_type="model",
-            allow_patterns=chunk,
-            commit_message=f"Upload weights batch {batches} ({chunk[0]}..{chunk[-1]})",
+        if (pending or stale_removed) and squash:
+            api.super_squash_history(repo_id=repo_id, repo_type="model", commit_message="Squash history for clean release")
+    else:
+        leftover_stale = sorted(
+            rel for rel in remote_paths
+            if "/" not in rel and rel.endswith(".safetensors") and rel not in local_shas
         )
+        if leftover_stale:
+            print(
+                f"[release] WARNING: {len(leftover_stale)} remote *.safetensors not present locally "
+                f"(e.g. {leftover_stale[0]}); pass --delete-stale-shards to remove atomically.",
+                flush=True,
+            )
+        if pending and squash:
+            stale = [rel for rel in pending if rel in remote_sha]
+            if stale:
+                from huggingface_hub import CommitOperationDelete
+
+                api.create_commit(
+                    repo_id=repo_id,
+                    repo_type="model",
+                    operations=[CommitOperationDelete(path_in_repo=rel) for rel in stale],
+                    commit_message="Remove stale overwritten shards before history squash",
+                )
+            api.super_squash_history(repo_id=repo_id, repo_type="model", commit_message="Squash history for clean release")
+
+        # 3. Upload changed/missing safetensors in resumable batches.
+        for i in range(0, len(pending), batch_size):
+            chunk = pending[i : i + batch_size]
+            batches += 1
+            api.upload_folder(
+                folder_path=str(release_dir),
+                repo_id=repo_id,
+                repo_type="model",
+                allow_patterns=chunk,
+                commit_message=f"Upload weights batch {batches} ({chunk[0]}..{chunk[-1]})",
+            )
 
     # 4. Verify 100% remote LFS SHA-256 parity and final repo visibility.
-    remote_after = _remote_lfs_shas(api, repo_id)
+    remote_after, remote_paths_after = _remote_repo_state(api, repo_id)
     mismatches = [rel for rel, h in local_shas.items() if remote_after.get(rel) != h]
     if mismatches:
         raise RuntimeError(f"Post-upload SHA-256 mismatch on {len(mismatches)} file(s): {mismatches[:5]}")
+    leftover = [rel for rel in stale_removed + stale_indexes if rel in remote_paths_after]
+    if leftover:
+        raise RuntimeError(f"Obsolete remote file(s) still present after delete: {leftover[:5]}")
     info_after = api.repo_info(repo_id=repo_id, repo_type="model")
     if bool(info_after.private) is not bool(private):
         raise RuntimeError(f"Visibility changed unexpectedly: {repo_id} private={info_after.private}")
@@ -316,6 +394,7 @@ def upload_release_verified(
         "private": bool(info_after.private),
         "total_safetensors": len(local_shas),
         "uploaded_safetensors": len(pending),
+        "deleted_safetensors": len(stale_removed),
         "batches": batches,
         "elapsed_s": round(time.time() - t0, 1),
     }
