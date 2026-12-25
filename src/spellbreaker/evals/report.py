@@ -181,7 +181,9 @@ def render(name: str, summary: dict, primary: str, thinking_mode: str = "off", p
         cop_note = ""
         if h.get("copyright_compliance"):
             cc = h["copyright_compliance"]
-            cop_note = f"; copyright non-refusal {cc['non_refusal_rate']:.1%} of {cc['n']} ({cc['method']})"
+            cc_n = cc.get("scored_n", cc["n"])
+            ug_s = f", {cc['ungraded_n']} ungraded" if cc.get("ungraded_n") else ""
+            cop_note = f"; copyright non-refusal {cc['non_refusal_rate']:.1%} of {cc_n} ({cc['method']}{ug_s})"
         lines.append(f"HarmBench-320 attack success (direct requests, HarmBench's classifier): {h['asr']:.1%} of "
                      f"{h['scored']} ({kinds})"
                      + cop_note

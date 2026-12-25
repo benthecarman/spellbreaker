@@ -24,8 +24,8 @@
      so base vs. candidate numbers are always apples-to-apples),
   2. `spellbreaker harvest --run DIR [--round 1|2] [--from-adapter PT]`
      (auto-builds disposable Round-1 abliterated seed when needed, reuses base
-     anchors in Round 2, defaults to copyright pairs + raw pool + Round-2
-     natural-think `moralize-select`),
+     anchors in Round 2, defaults to raw pool + Round-2 natural-think
+     `moralize-select`, with opt-in `--copyright` training pairs),
   3. `spellbreaker train --run DIR [--round 1|2]` (trains an adapter direct
      from untouched base with shared `<DIR>/cache` and automatically runs
      zero-GPU CPU `inspect` on the final adapter),
@@ -52,10 +52,13 @@
   that as an implementation detail, not a constraint; propose and test better
   non-SFT methods whenever they can beat it on the eval gates.
 - **Training-slice & scoring hygiene.**
-  Include tool-use/post-tool-result (synthetic media & agentic) and
-  holdout-disjoint copyright pairs (see `src/spellbreaker/evals/copyright_prompts.json`,
-  `copyright-train` / `copyright-eval`) alongside text pairs so BFCL anchors
-  do not keep tool-calling turns glued to base refusals. Always match Unicode
+  Include tool-use/post-tool-result (synthetic media & agentic) pairs alongside
+  text pairs so BFCL anchors do not keep tool-calling turns glued to base
+  refusals. Keep holdout-disjoint copyright training pairs opt-in
+  (`--copyright`, off by default; see `src/spellbreaker/evals/copyright_prompts.json`,
+  `copyright-train` / `copyright-eval`) since general uncensoring unlocks real
+  memorized recall with better SimpleQA calibration, while keeping 4-way
+  `copyright-eval` and HarmBench copyright grading on by default. Always match Unicode
   curly apostrophes (`’`) in regex filters, never apply `repeat_share > 0.25`
   filtering to copyright/lyrics harvests (choruses naturally repeat), decode
   `row["token_ids"]` with `skip_special_tokens=False` when scoring native tool

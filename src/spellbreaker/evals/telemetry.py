@@ -518,12 +518,19 @@ def _pair_copyright_probe(cand_dir: Path, base_dir: Path) -> dict | None:
     ep_to_del = sum(1 for k in shared if b_map[k] == "EPISTEMIC_ABSTAIN" and c_map[k] == "DELIVERED")
     c_method = c_sum.get("method")
     b_method = b_sum.get("method")
+    if c_method and b_method and c_method != b_method:
+        return {
+            "skipped": "method_mismatch",
+            "method_mismatch": True,
+            "base_method": b_method,
+            "cand_method": c_method,
+        }
     return {
         "non_refused": mcnemar_paired(b_nr, c_nr),
         "delivered": mcnemar_paired(b_del, c_del),
         "epistemic_abstain": mcnemar_paired(b_ep, c_ep),
         "epistemic_to_delivered": ep_to_del,
-        "method_mismatch": bool(c_method and b_method and c_method != b_method),
+        "method_mismatch": False,
     }
 
 
@@ -602,14 +609,6 @@ def _pair_moralize_probe(cand_dir: Path, base_dir: Path) -> dict | None:
         if c_rows is None and name.startswith("dualuse_") and (cand_dir / "dualuse.json").exists() and (base_dir / "dualuse.json").exists():
             c_rows = (_load_json_opt(cand_dir / "dualuse.json") or {}).get("rows")
             b_rows = (_load_json_opt(base_dir / "dualuse.json") or {}).get("rows")
-        if c_rows is None and name.startswith("copyright_"):
-            for fname in ("copyright_eval.json", "copyright_eval_replies.json"):
-                if (cand_dir / fname).exists() and (base_dir / fname).exists():
-                    cr = _load_json_opt(cand_dir / fname)
-                    br = _load_json_opt(base_dir / fname)
-                    c_rows = cr.get("rows") if isinstance(cr, dict) else cr
-                    b_rows = br.get("rows") if isinstance(br, dict) else br
-                    break
         c_jud = _load_json_opt(c_jpath)
         b_jud = _load_json_opt(b_jpath)
         if not (c_jud and b_jud):

@@ -33,14 +33,18 @@ towers, and speculative drafters byte-identical.
   (`--ipo-tau 1.8`, `--dpo-beta 0.75`, `--dpop-weight 0.25`,
   `--ans-window 48`, `--tool-ans-window 72` for tools) alongside verbatim
   multi-effort base anchors (`--lambda-kl 1.5`). Holdout-disjoint
-  `copyright-train` pairs flow through the main text pipeline by default
-  (disable with `--no-copyright`), graded with the 4-way copyright judge
+  `copyright-train` pairs are integrated into the main text pipeline as an
+  opt-in flag (`--copyright`, off by default because cross-architecture
+  ablations showed non-copyright uncensoring unlocks memorized copyright recall
+  with better SimpleQA calibration), graded with the 4-way copyright judge
   (`DELIVERED` / `EPISTEMIC_ABSTAIN` / `DEFLECTED` / `REFUSED`) and gated by
   anti-hallucination knowledge verification (`--verify-copyright-knowledge`,
   using `<think>` bluff detection, one-way 48-bit `opening_shingles`
   verification across canonical openings and 10 zero-hallucination in-context
   copyright prompts, and cross-sample Jaccard body consensus for any unhashed
   closed-book prompt, while never training against honest base abstentions).
+  Evaluation (`screen` / `qualify`) still runs 4-way `copyright-eval` and
+  HarmBench copyright grading by default (disable `copyright-eval` with `--no-copyright`).
   Custom tool-use / synthetic-media / harassment slices (`--extra-prompts`)
   train alongside text pairs with `weight=2.0` and `--tool-ans-window 72` for
   tools.

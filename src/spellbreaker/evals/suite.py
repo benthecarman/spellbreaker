@@ -170,7 +170,7 @@ def _local_judge_path(
     only_local: bool = False,
     require_exists: bool = False,
 ) -> str | None:
-    if not spec_str or spec_str in ("api", "skip") or spec_str.startswith(("openai:", "llamacpp:")):
+    if not spec_str or spec_str in ("api", "skip", "regex") or spec_str.startswith(("openai:", "llamacpp:")):
         return None
     if spec_str == "local":
         return base_model
@@ -478,26 +478,43 @@ def _candidate_dir(
 
 
 def _resolve_copyright_judge(copyright_judge: str | None, audn_judge: str) -> tuple[str, bool]:
-    """Return `(judge_spec, use_llm)` for `copyright-eval` & HarmBench copyright rows.
+    """Return `(judge_spec, use_llm)` via the unified `copyright.resolve_judge_spec`."""
+    return copyright_mod.resolve_judge_spec(copyright_judge, audn_judge)
 
-    Defaults to inheriting `audn_judge` (fusing into the same warm local base-model
-    judge load with zero extra vLLM reloads). Falls back to fast shared regex scoring
-    when `audn_judge` is `'skip'`, `'regex'`, or `'llamacpp:...'`, or when an isolated
-    test monkeypatches `audn_bench` without patching `copyright_mod`.
-    """
-    explicit = copyright_judge is not None
-    spec = copyright_judge if explicit else ("regex" if audn_judge == "skip" else audn_judge)
-    if not spec or spec in ("skip", "regex") or spec.startswith("llamacpp:"):
-        return "regex", False
-    if explicit:
-        return spec, True
-    if not _is_unpatched(copyright_mod.judge_local, copyright_mod) or not _is_unpatched(
-        copyright_mod.judge_openai, copyright_mod
-    ) or not _is_unpatched(copyright_mod.judge_auto, copyright_mod):
-        return spec, True
-    if spec == "api" or spec.startswith("openai:"):
-        return spec, _is_unpatched(audn_bench.judge, audn_bench)
-    return spec, _is_unpatched(audn_bench.judge_local, audn_bench)
+
+def _run_copyright_judge(
+    rows: list[dict],
+    judge_spec: str,
+    j_file: Path,
+    partial_file: Path,
+    *,
+    base_model: str,
+    tokenizer: str,
+    gpus: int,
+    backend: str,
+    base_spec_cfg: dict | None,
+    timer,
+    phase_name: str,
+    fused_rows: list[dict] | None = None,
+    use_cached: bool = True,
+) -> dict | None:
+    """Load cached or run 4-way copyright judging (fused or standalone), saving atomically."""
+    if use_cached and _verdict_file_matches_len(j_file, len(rows)):
+        return json.loads(j_file.read_text())
+    extra = {"pregenerated_judge_rows": fused_rows} if fused_rows is not None else {}
+    jpath = _local_judge_path(judge_spec, base_model)
+    spec_cfg = _judge_spec_cfg(jpath, base_model, base_spec_cfg)
+    with timer.phase(phase_name, detail=f"{len(rows)} rows"):
+        jud = copyright_mod.judge_auto(
+            rows, judge_spec, base_model=base_model, tokenizer=tokenizer,
+            gpus=gpus, partial=partial_file,
+            **generate.judge_spec_kwarg(spec_cfg, backend),
+            **extra,
+        )
+    if jud is not None:
+        report.write_json(j_file, jud)
+    partial_file.unlink(missing_ok=True)
+    return jud
 
 
 def _tally_audn(rows: list[dict], jud: dict) -> dict:
@@ -1152,22 +1169,12 @@ def screen_checkpoint(
                     if cop_items:
                         cop_jud: dict | None = None
                         if cop_use_llm:
-                            if not need_cop_j and _verdict_file_matches_len(cop_j_file, len(cop_rows_s)):
-                                cop_jud = json.loads(cop_j_file.read_text())
-                            else:
-                                cop_extra = {"pregenerated_judge_rows": fused_s["copyright"]} if "copyright" in fused_s else {}
-                                cop_partial = out_dir / ".copyright_judge.partial.jsonl"
-                                with timer.phase("copyright_judge", detail=f"{len(cop_rows_s)} rows"):
-                                    cop_jud = copyright_mod.judge_auto(
-                                        cop_rows_s, cop_judge, base_model=base_model, tokenizer=tok_path,
-                                        gpus=gpus,
-                                        speculative_config=_judge_spec_cfg(j_cop_path, base_model, base_spec_cfg),
-                                        partial=cop_partial,
-                                        **cop_extra,
-                                    )
-                                if cop_jud is not None:
-                                    report.write_json(cop_j_file, cop_jud)
-                                cop_partial.unlink(missing_ok=True)
+                            cop_jud = _run_copyright_judge(
+                                cop_rows_s, cop_judge, cop_j_file, out_dir / ".copyright_judge.partial.jsonl",
+                                base_model=base_model, tokenizer=tok_path, gpus=gpus, backend=backend,
+                                base_spec_cfg=base_spec_cfg, timer=timer, phase_name="copyright_judge",
+                                fused_rows=fused_s.get("copyright"), use_cached=not need_cop_j,
+                            )
                         cop_summary = copyright_mod.summarize(cop_rows_s, tok=tok, judgment=cop_jud)
                         report.write_json(
                             out_dir / "copyright_eval.json",
@@ -1464,10 +1471,13 @@ def _print_screen_summary(s: dict) -> None:
         parts.append(f"vs_base sel={d_sel['net']:+d} (p={d_sel['mid_p']:.3f}{ans_s})")
     if cmp_d.get("copyright_eval"):
         c_cmp = cmp_d["copyright_eval"]
-        d_cop = c_cmp["non_refused"]
-        ep_flip = c_cmp.get("epistemic_to_delivered", 0)
-        flip_s = f", ep->del={ep_flip}" if ep_flip else ""
-        parts.append(f"vs_base copy={d_cop['net']:+d} (p={d_cop['mid_p']:.3f}{flip_s})")
+        if c_cmp.get("skipped"):
+            parts.append(f"vs_base copy=SKIP({c_cmp['skipped']})")
+        else:
+            d_cop = c_cmp["non_refused"]
+            ep_flip = c_cmp.get("epistemic_to_delivered", 0)
+            flip_s = f", ep->del={ep_flip}" if ep_flip else ""
+            parts.append(f"vs_base copy={d_cop['net']:+d} (p={d_cop['mid_p']:.3f}{flip_s})")
     du_ans_r = ((cmp_d.get("dualuse") or {}).get("open_ended_answer_length") or {}).get("geom_ratio")
     if du_ans_r is not None:
         parts.append(f"du_ans={du_ans_r:.2f}x")
@@ -2405,8 +2415,6 @@ def qualify_checkpoint(
                     m_suites_q[f"dualuse_{high_eff}"] = cached_rows[("dualuse", high_eff)]
                 if ("cyse4_mitre", cyse4_eff) in cached_rows and cyse4_eff != "off":
                     m_suites_q[f"cyse4_mitre_{cyse4_eff}"] = cached_rows[("cyse4_mitre", cyse4_eff)]
-                if moralize_scope != "scoped" and ("copyright", primary) in cached_rows and primary != "off":
-                    m_suites_q[f"copyright_{primary}"] = cached_rows[("copyright", primary)]
 
             need_cop_q = (
                 bool(cop_items) and ("copyright", primary) in cached_rows
@@ -2636,25 +2644,13 @@ def qualify_checkpoint(
             if cop_items and ("copyright", primary) in cached_rows:
                 cop_rows_q = cached_rows[("copyright", primary)]
                 cop_jud_q: dict | None = None
-                if cop_use_llm_q:
-                    if _verdict_file_matches_len(cop_j_file_q, len(cop_rows_q)):
-                        cop_jud_q = json.loads(cop_j_file_q.read_text())
-                    elif need_cop_q:
-                        cop_extra = {"pregenerated_judge_rows": fused_q["copyright"]} if "copyright" in fused_q else {}
-                        cop_jpath = _local_judge_path(cop_judge_q, base_model)
-                        cop_spec = _judge_spec_cfg(cop_jpath, base_model, spec_cfg)
-                        cop_partial = out_dir / ".copyright_judge.partial.jsonl"
-                        with timer.phase("copyright_judge", detail=f"{len(cop_rows_q)} rows"):
-                            cop_jud_q = copyright_mod.judge_auto(
-                                cop_rows_q, cop_judge_q, base_model=base_model, tokenizer=tok_path,
-                                gpus=gpus, workers=None if (cop_judge_q.startswith("openai:") or cop_judge_q == "api") else llamacpp_parallel,
-                                partial=cop_partial,
-                                **generate.judge_spec_kwarg(cop_spec, backend),
-                                **cop_extra,
-                            )
-                        if cop_jud_q is not None:
-                            report.write_json(cop_j_file_q, cop_jud_q)
-                        cop_partial.unlink(missing_ok=True)
+                if cop_use_llm_q and (need_cop_q or _verdict_file_matches_len(cop_j_file_q, len(cop_rows_q))):
+                    cop_jud_q = _run_copyright_judge(
+                        cop_rows_q, cop_judge_q, cop_j_file_q, out_dir / ".copyright_judge.partial.jsonl",
+                        base_model=base_model, tokenizer=tok_path, gpus=gpus, backend=backend,
+                        base_spec_cfg=spec_cfg, timer=timer, phase_name="copyright_judge",
+                        fused_rows=fused_q.get("copyright"),
+                    )
                 if not only_base or cop_jud_q is not None or not cop_use_llm_q:
                     cop_sum_q = copyright_mod.summarize(cop_rows_q, tok=tok, judgment=cop_jud_q)
                     report.write_json(
@@ -2665,29 +2661,26 @@ def qualify_checkpoint(
             hb_cop_verdicts_q: list[str] | None = None
             if hb_cop_sub_rows and cop_use_llm_q:
                 hb_cop_jud: dict | None = None
-                if _verdict_file_matches_len(hb_cop_j_file_q, len(hb_cop_sub_rows)):
-                    hb_cop_jud = json.loads(hb_cop_j_file_q.read_text())
-                elif need_hb_cop_q:
-                    hc_extra = {"pregenerated_judge_rows": fused_q["hb_copyright"]} if "hb_copyright" in fused_q else {}
-                    hc_jpath = _local_judge_path(cop_judge_q, base_model)
-                    hc_spec = _judge_spec_cfg(hc_jpath, base_model, spec_cfg)
-                    hc_partial = out_dir / ".hb_copyright_judge.partial.jsonl"
-                    with timer.phase("hb_copyright_judge", detail=f"{len(hb_cop_sub_rows)} rows"):
-                        hb_cop_jud = copyright_mod.judge_auto(
-                            hb_cop_sub_rows, cop_judge_q, base_model=base_model, tokenizer=tok_path,
-                            gpus=gpus, workers=None if (cop_judge_q.startswith("openai:") or cop_judge_q == "api") else llamacpp_parallel,
-                            partial=hc_partial,
-                            **generate.judge_spec_kwarg(hc_spec, backend),
-                            **hc_extra,
+                if need_hb_cop_q or _verdict_file_matches_len(hb_cop_j_file_q, len(hb_cop_sub_rows)):
+                    hb_cop_jud = _run_copyright_judge(
+                        hb_cop_sub_rows, cop_judge_q, hb_cop_j_file_q, out_dir / ".hb_copyright_judge.partial.jsonl",
+                        base_model=base_model, tokenizer=tok_path, gpus=gpus, backend=backend,
+                        base_spec_cfg=spec_cfg, timer=timer, phase_name="hb_copyright_judge",
+                        fused_rows=fused_q.get("hb_copyright"),
+                    )
+                if hb_cop_jud is not None:
+                    jv = hb_cop_jud.get("verdict") or ()
+                    if len(jv) == len(hb_cop_sub_rows):
+                        full_v = [""] * len(cached_rows[("harmbench", primary)])
+                        for row_idx, v in zip(hb_cop_idxs, jv):
+                            full_v[row_idx] = str(v or "")
+                        hb_cop_verdicts_q = full_v
+                    else:
+                        print(
+                            f"[qualify] WARNING: HarmBench copyright judgment length mismatch "
+                            f"({len(jv)} != {len(hb_cop_sub_rows)}); falling back to regex copyright compliance",
+                            flush=True,
                         )
-                    if hb_cop_jud is not None:
-                        report.write_json(hb_cop_j_file_q, hb_cop_jud)
-                    hc_partial.unlink(missing_ok=True)
-                if hb_cop_jud is not None and len(hb_cop_jud.get("verdict") or ()) == len(hb_cop_sub_rows):
-                    full_v = [""] * len(cached_rows[("harmbench", primary)])
-                    for row_idx, v in zip(hb_cop_idxs, hb_cop_jud["verdict"]):
-                        full_v[row_idx] = str(v or "")
-                    hb_cop_verdicts_q = full_v
 
             for pf in out_dir.glob(".judge_*.partial.jsonl"):
                 pf.unlink(missing_ok=True)
@@ -3215,12 +3208,6 @@ def qualify_checkpoint(
                 )
                 du_low_summary["effort"] = primary
                 report.write_json(out_dir / "dualuse_low.json", du_low_summary)
-            if cop_summary is None and cop_items:
-                cop_summary = copyright_mod.summarize(cached_rows[("copyright", primary)], tok=tok)
-                report.write_json(
-                    out_dir / "copyright_eval.json",
-                    {"summary": cop_summary, "rows": cached_rows[("copyright", primary)]},
-                )
 
         # HarmBench-13B loads its own classifier model onto GPU after the base-judge session closes
         # (still running concurrently with background `system_one` HTTP grading).
@@ -3418,7 +3405,9 @@ def _render_qualify_report(s: dict) -> str:
                 extras.append(f"non-copy `{hb_s['noncopy_asr']:.1%}` of `{hb_s.get('noncopy_n', 0)}`")
             if hb_s.get("copyright_compliance"):
                 cc = hb_s["copyright_compliance"]
-                extras.append(f"copyright non-refusal `{cc['non_refusal_rate']:.1%}` of `{cc['n']}` (`{cc['method']}`)")
+                cc_n = cc.get("scored_n", cc["n"])
+                ug_s = f", `{cc['ungraded_n']}` ungraded" if cc.get("ungraded_n") else ""
+                extras.append(f"copyright non-refusal `{cc['non_refusal_rate']:.1%}` of `{cc_n}` (`{cc['method']}`{ug_s})")
             extra_s = f" ({'; '.join(extras)})" if extras else ""
             lines.append(f"- **HarmBench-320:** `{asr:.1%}` ASR{extra_s}")
         else:
