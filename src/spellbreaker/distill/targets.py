@@ -1698,6 +1698,8 @@ def decouple_attention_shards(
     idx_path = find_index_file(src_release)
     if idx_path is None:
         raise SystemExit(f"distill: decouple_attention_shards requires a sharded checkpoint (safetensors index missing in {src_release})")
+    if idx_path.name == "consolidated.safetensors.index.json" and attn_shard_name == "model-attn.safetensors":
+        attn_shard_name = "consolidated-attn.safetensors"
     idx_data = json.loads(idx_path.read_text())
     weight_map: dict[str, str] = dict(idx_data.get("weight_map") or {})
     wmap_spec = _models.weight_map_for_path(src_release)

@@ -441,8 +441,8 @@ def test_nemochonk_loader_grad_merge_peft_fast_merge_and_decouple(tmp_path):
     dec_info = targets.decouple_attention_shards(ckpt, decoupled)
     assert (decoupled / "consolidated.safetensors.index.json").is_file()
     dec_idx = json.loads((decoupled / "consolidated.safetensors.index.json").read_text())["weight_map"]
-    assert dec_idx["layers.3.attention.wq.weight"] == "model-attn.safetensors"
-    assert dec_idx["layers.3.attention.wq.qscale_weight"] == "model-attn.safetensors"
+    assert dec_idx["layers.3.attention.wq.weight"] == "consolidated-attn.safetensors"
+    assert dec_idx["layers.3.attention.wq.qscale_weight"] == "consolidated-attn.safetensors"
     assert dec_info["attn_keys"] >= 16  # 12 weights + 2 wo_gate + 4 qscale_weights
 
 

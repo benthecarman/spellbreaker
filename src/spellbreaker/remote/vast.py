@@ -63,7 +63,7 @@ COPY_BACK_FILTER = [
     "--exclude", "*.bin",
 ]
 # What the image brings and the install must not move.
-KEEP_PINNED = r"vllm|torch|torchvision|torchaudio|transformers|tokenizers|triton|xformers|flashinfer[a-z_-]*"
+KEEP_PINNED = r"vllm|torch|torchvision|torchaudio|transformers|tokenizers|triton|xformers|flashinfer[a-z_-]*|humming-kernels|nvidia-cudnn-frontend|nvidia-cutlass-dsl"
 
 
 def pinned_model(spec: str, root: str = "/vol/models") -> tuple[str, str, str]:

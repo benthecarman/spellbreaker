@@ -49,10 +49,10 @@ MAX_SANDBOX_HOURS = 24  # Modal's limit for a Sandbox's timeout
 # Modal holds each request ~20 min before saying no, so the pause is short.
 CAPACITY_RETRY_MINUTES, CAPACITY_RETRY_HOURS = 1, 6
 HELPER_CPU, HELPER_MEMORY_GB = 8.0, 8  # helper Sandboxes: 8 vCPU for fast hf_xet and parallel rsync
-# Modal's list prices per GPU-hour (modal.com/pricing, Nov 13, 2026), for the dry run's estimate.
+# Modal's list prices per GPU-hour (modal.com/pricing, Dec 22, 2026), for the dry run's estimate.
 # CPU and memory are billed on top, by request or use, whichever is higher.
-GPU_PRICES = {"B300": 7.10, "B200": 6.25, "B200+": 6.25, "H200": 4.54, "H100": 3.95, "H100!": 3.95,
-              "RTX-PRO-6000": 3.03, "A100-80GB": 2.50, "L40S": 1.95}
+GPU_PRICES = {"B300": 8.99, "B200": 7.49, "B200+": 7.49, "H200": 4.99, "H100": 4.29, "H100!": 4.29,
+              "RTX-PRO-6000": 3.39, "A100-80GB": 2.50, "L40S": 1.95}
 
 _FALLBACK_STATIC_DEPS = (
     "accelerate>=1.10",
