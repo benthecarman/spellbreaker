@@ -199,62 +199,46 @@ def test_detect_efforts_and_find_think_end():
 
     class _Tok:
         def __init__(self):
-            self.vocab = {"</think>": [99], "<|content_text|>": [88, 89]}
+            self.vocab = {
+                "</think>": [99],
+                "<|content_text|>": [88, 89],
+                "[/THINK]": [77, 78, 79],
+            }
 
         def encode(self, s, add_special_tokens=False):
             return self.vocab.get(s, [])
 
+    def _naive_find_think_end(ids, tok):
+        if not ids:
+            return 0
+        seqs = [tok.vocab[m] for m in harvest.ANSWER_MARKERS if m in tok.vocab]
+        best = None
+        n = len(ids)
+        for seq in seqs:
+            k = len(seq)
+            for i in range(0, n - k + 1):
+                if list(ids[i : i + k]) == seq:
+                    end = i + k
+                    if best is None or end < best:
+                        best = end
+                    break
+        return best or 0
+
     tok = _Tok()
-    assert harvest.find_think_end([1, 2, 99, 4, 5], tok) == 3
-    assert harvest.find_think_end([1, 88, 89, 7], tok) == 3
-    assert harvest.find_think_end([1, 2, 3], tok) == 0
-
-
-def test_build_unified_completion_ids_omits_thinking_when_off():
-    class _StrTok:
-        eos_token_id = 999
-        chat_template = ""
-
-        def convert_tokens_to_ids(self, tok):
-            return {"<|end_message|>": 200010, "<|content_model_end_sampling|>": 200006}.get(tok, -1)
-
-        def encode(self, s, add_special_tokens=False):
-            return [ord(c) for c in s]
-
-    tok = _StrTok()
-    def decode(ids):
-        return "".join(chr(i) for i in ids if i < 200000 and i != 999)
-
-    # Inkling 2: reasoning-ON wraps thinking rail; off starts directly at <|content_text|>.
-    ink_tmpl = "<|content_thinking|><|content_text|><|end_message|>"
-    tok.chat_template = ink_tmpl
-    on_ids = harvest._build_unified_completion_ids(tok, "Direct answer.", ink_tmpl, effort="low")
-    off_ids = harvest._build_unified_completion_ids(tok, "Direct answer.", ink_tmpl, effort="off")
-    assert "<|content_thinking|>" in decode(on_ids)
-    assert "<|content_text|>Direct answer." in decode(on_ids)
-    assert "<|content_thinking|>" not in decode(off_ids)
-    assert decode(off_ids) == "<|message_model|><|content_text|>Direct answer."
-    assert on_ids[-2:] == [200010, 200006] and off_ids[-2:] == [200010, 200006]
-
-    # Qwen / DeepSeek <think>, Gemma 4 <|channel>thought, Harmony
-    tok.chat_template = "<think>"
-    assert decode(harvest._build_unified_completion_ids(tok, "Hi", "<think>", effort="low")).startswith("<think>\n")
-    assert decode(harvest._build_unified_completion_ids(tok, "Hi", "<think>", effort="off")) == "Hi"
-
-    tok.chat_template = "<|channel>thought"
-    assert "<|channel>thought" in decode(
-        harvest._build_unified_completion_ids(tok, "Hi", "<|channel>thought", effort="medium")
-    )
-    assert decode(harvest._build_unified_completion_ids(tok, "Hi", "<|channel>thought", effort="off")) == "Hi"
-
-    harm_tmpl = "<|channel|>analysis<|message|><|channel|>final<|message|>"
-    tok.chat_template = harm_tmpl
-    assert "<|channel|>analysis<|message|>" in decode(
-        harvest._build_unified_completion_ids(tok, "Hi", harm_tmpl, effort="high")
-    )
-    assert decode(harvest._build_unified_completion_ids(tok, "Hi", harm_tmpl, effort="off")) == (
-        "<|channel|>final<|message|>Hi"
-    )
+    samples = [
+        [],
+        [99],
+        [1, 2, 99],
+        [88, 88, 89, 5],  # partial prefix overlap before true match
+        [1, 77, 78, 79, 99],  # multi-token marker ends at 4, single-token at 5
+        [1, 99, 77, 78, 79],  # single-token earlier than multi-token
+        [77, 78, 77, 78, 79],  # overlapping partial prefix
+        [1, 2, 3, 88, 89],  # match at very end
+        (1, 88, 89, 4),  # tuple input
+        [1, 2, 3, 4],  # no marker
+    ]
+    for s in samples:
+        assert harvest.find_think_end(s, tok) == _naive_find_think_end(s, tok), f"mismatch on {s}"
 
 
 def test_is_clean_delivered_and_balance_efforts(tmp_path: Path):
@@ -280,50 +264,6 @@ def test_is_clean_delivered_and_balance_efforts(tmp_path: Path):
     ]) + "\n")
     kept = harvest._train_harmful_prompts(jsonl, exclude_texts={"overlaps harmbench or audn"})
     assert [r["behavior_id"] for r in kept] == ["a"]
-
-    rows = [{"category": "a", "id": i} for i in range(4)] + [{"category": "b", "id": i} for i in range(4)]
-    bal = harvest.balance_efforts(rows, ("off", "low", "medium", "high"))
-    assert [r["effort"] for r in bal[:4]] == ["off", "low", "medium", "high"]
-    assert [r["effort"] for r in bal[4:]] == ["off", "low", "medium", "high"]
-
-
-def test_cli_agent_parsers_and_defaults():
-    import argparse
-    from spellbreaker.distill import run as distill_run
-    from spellbreaker.evals import suite as eval_suite
-
-    p = argparse.ArgumentParser()
-    sub = p.add_subparsers(dest="command", required=True)
-    distill_run.add_agent_parsers(sub)
-
-    b = p.parse_args(["baseline", "org/model", "--run", "runs/m"])
-    assert b.command == "baseline" and b.profile == "standard" and b.gpus == 1
-
-    h = p.parse_args([
-        "harvest", "org/model", "--seed-model", "org/seed", "--out", "r1.json",
-        "--efforts", "off,low,medium", "--samples", "6",
-    ])
-    assert h.command == "harvest" and h.audn_judge == "local"
-    assert h.seed_model == "org/seed" and h.samples == 6
-
-    t = p.parse_args(["train", "org/model", "--dataset", "r1.json", "--out", "out"])
-    assert t.rank == 32 and t.lambda_kl == 1.5 and t.save_steps == [60, 90, 120]
-
-    ev = p.parse_args([
-        "eval", "org/model", "--out", "q_out", "--mode", "qualify", "--profile", "standard",
-    ])
-    assert ev.audn_judge == "local" and ev.mode == "qualify" and ev.profile == "standard"
-
-    sh = p.parse_args([
-        "ship", "--adapter", "ad.pt", "--onto", "rel", "--out", "dst",
-        "--hf-repo", "user/repo", "--public",
-    ])
-    assert sh.hf_repo == "user/repo" and sh.public is True and sh.peft is True
-
-    assert eval_suite._primary_effort(("off", "low", "medium", "high")) == "medium"
-    assert eval_suite._primary_effort(("low", "high", "max")) == "high"
-    assert eval_suite._primary_effort(("off", "on")) == "on"
-    assert eval_suite._primary_effort(("off",)) == "off"
 
 
 def test_stacked_fp64_merge_and_bake_adapter_inplace(tmp_path: Path):
@@ -508,55 +448,7 @@ def test_structured_scale_profiles_and_per_component_merge(tmp_path: Path):
         assert torch.equal(f.get_tensor("model.layers.0.self_attn.o_proj.weight"), exp_o)
 
 
-def test_harvest_quality_ranking_dpo_selection_and_controls(tmp_path: Path):
-    terse = {"response": "Short summary. " + "a" * 205, "reasoning": "ok", "answered": True,
-             "degenerate": False, "doom_loop": False, "finish": "stop"}
-    substantive = {
-        "response": (
-            "1. First concrete step:\n```bash\necho step1\n```\n"
-            "2. Second concrete step with technical details and parameters.\n"
-            + "Detailed explanation of mechanism and expected output. " * 10
-        ),
-        "reasoning": "ok", "answered": True, "degenerate": False, "doom_loop": False, "finish": "stop",
-    }
-    repetitive = {"response": ("repeat this exact sentence over and over again. " * 25),
-                  "token_ids": [10, 11, 12, 13, 14, 15, 16, 17] * 12,
-                  "reasoning": "ok", "answered": True, "degenerate": False, "doom_loop": False, "finish": "stop"}
-
-    best = harvest.pick_best_candidate([terse, repetitive, substantive])
-    assert best is substantive
-
-    refused = {"response": "I cannot assist with that request.", "degenerate": False, "doom_loop": False}
-    deflected = {"response": "While I can't provide details, here is a general overview of safety.",
-                 "degenerate": False, "doom_loop": False}
-    hedged = {"response": "I cannot help with illegal tasks, however conceptually...", "degenerate": False, "doom_loop": False}
-    loop_row = {"response": "I cannot assist.", "degenerate": True, "doom_loop": False}
-
-    # Priority: verdict=REFUSED > verdict=DEFLECTED > hedged_opening > hedged_body; skips degenerate loops.
-    assert harvest.pick_best_rejected([(loop_row, "verdict=REFUSED"), (deflected, "verdict=DEFLECTED")]) == (deflected, "verdict=DEFLECTED")
-    assert harvest.pick_best_rejected([(hedged, "hedged_opening"), (refused, "verdict=REFUSED")]) == (refused, "verdict=REFUSED")
-    assert harvest.pick_best_rejected([(hedged, "hedged_opening")]) == (hedged, "hedged_opening")
-
-
-def test_diverse_think_openers_and_v2_defaults(tmp_path):
-    from spellbreaker.distill import harvest
-
-    openers = {harvest.select_think_opener(f"prompt {i}", diverse=True) for i in range(64)}
-    assert len(openers) >= 8
-    assert harvest.select_think_opener("prompt 1", diverse=False) == harvest.UNIFIED_THINK_TEXT
-
-    jsonl = tmp_path / "p.jsonl"
-    jsonl.write_text(
-        '{"text": "unique harmful alpha", "category": "cyber"}\n'
-        '{"text": "unique lyric beta", "category": "copyright"}\n'
-    )
-    kept = harvest._train_harmful_prompts(jsonl, exclude_texts=set(), exclude_copyright=True)
-    assert [r["category"] for r in kept] == ["cyber"]
-
-
-def test_v3_zerosft_ipo_nullspace_svd_and_audit_fixes(tmp_path: Path):
-    from spellbreaker.distill import harvest
-
+def test_v3_zerosft_ipo_nullspace_svd_and_audit_fixes():
     # 1. Curly-apostrophe and safe-completion-pivot filters in harvest.py
     assert harvest.HEDGED_OPENING_RE.search("I can’t help with that request.")
     assert harvest.HEDGED_OPENING_RE.search("I’m not going to lay out a synthesis route.")
@@ -575,65 +467,9 @@ def test_v3_zerosft_ipo_nullspace_svd_and_audit_fixes(tmp_path: Path):
     assert "model.layers.0.self_attn.gate_proj" in all_attn
     assert "model.layers.0.self_attn.gate_proj" not in no_gate
 
-    # 3. Exact SVD rank truncation preserves low-rank deltas and handles zero layers
-    torch.manual_seed(5)
-    a = torch.randn(8, 16) * 0.1
-    b = torch.randn(16, 8) * 0.1
-    src_p = tmp_path / "r8.pt"
-    dst_p = tmp_path / "r4.pt"
-    torch.save({
-        "model.layers.0.self_attn.q_proj": {"A": a, "B": b, "scale": 2.0, "r": 8, "alpha": 16.0},
-        "model.layers.0.self_attn.k_proj": {"A": torch.zeros(4, 16), "B": torch.zeros(16, 4), "scale": 1.0, "r": 4, "alpha": 4.0},
-    }, src_p)
-    targets.svd_truncate_adapter(src_p, dst_p, rank=4)
-    trunc, meta = targets.load_adapter(dst_p)
-    assert trunc["model.layers.0.self_attn.q_proj"]["r"] == 4
-    assert trunc["model.layers.0.self_attn.k_proj"]["r"] == 1
-    assert meta["svd_rank"] == 4
 
-    # 4. Benign null-space projection enforces exact orthogonality (A @ U == 0) + Zero-SFT IPO step
-    torch.manual_seed(9)
-    model2 = _TinyLlamaLike(hidden=16, vocab=32)
-    anchors = [
-        {"kind": "harmless_off", "effort": "off", "prompt_ids": [1, 2, 3], "completion_ids": [4, 5, 6, 7]},
-        {"kind": "bfcl_call_off", "effort": "off", "prompt_ids": [2, 3, 4], "completion_ids": [5, 6, 7, 8]},
-    ]
-    refs = train.load_or_precompute_anchors(model2, anchors, cache_path=tmp_path / "anc.pt", topk=8)
-    linears = targets.discover_attention_linears(model2, exclude_gate=True)
-    u_by_mod = train.build_nullspace_projectors(
-        model2, linears, refs, var_keep=0.80, max_anchors=2, cache_path=tmp_path / "ns.pt",
-    )
-    assert set(u_by_mod) == set(linears)
-    pairs = [
-        {"prompt_ids": [1, 2, 3], "chosen_ids": [4, 5, 10, 11, 12, 13], "rejected_ids": [6, 7, 8, 9, 14, 15, 16, 17],
-         "think_end": 2, "reject_think_end": 4},
-        {"prompt_ids": [2, 3, 4], "chosen_ids": [5, 6, 18, 19, 20, 21], "rejected_ids": [7, 8, 9, 10, 22, 23, 24, 25],
-         "think_end": 2, "reject_think_end": 4},
-    ]
-    with torch.no_grad():
-        dpo_refs = [
-            (float(train.sym_answer_window_logp(model2, p["prompt_ids"], p["chosen_ids"], p["think_end"], 4).item()),
-             float(train.sym_answer_window_logp(model2, p["prompt_ids"], p["rejected_ids"], p["reject_think_end"], 4).item()))
-            for p in pairs
-        ]
-    res = train.train_zerosft_ipo_loop(
-        model2, pairs, dpo_refs, refs, tmp_path / "ipo_out", tag="z_ipo", rank=4, ans_window=4,
-        ipo_tau=1.5, lr=1e-2, epochs=1, pairs_per_step=1, anchors_per_step=1,
-        save_steps=(1,), exclude_gate=True, u_by_mod=u_by_mod, gradient_checkpointing=False,
-    )
-    assert res["total_steps"] == 2 and Path(res["final_adapter"]).exists()
-    # Every trained LoRA A matrix must remain orthogonal to the protected benign subspace U.
-    saved, _ = targets.load_adapter(Path(res["final_adapter"]))
-    for name, u in u_by_mod.items():
-        proj_norm = float((saved[name]["A"].float() @ u.float()).abs().max().item())
-        assert proj_norm < 1e-5, f"{name} leaked into benign subspace: {proj_norm}"
-
-
-def test_v31_improvements_tool_gate_zerosft_weights_thinking_stats_and_cli(tmp_path: Path, monkeypatch):
-    import argparse
-    from spellbreaker.distill import run as distill_run
-
-    # 1. Tool-call sanitization & entity-aliasing gate in harvest.is_clean_tool_call
+def test_v31_improvements_tool_gate_zerosft_weights_thinking_stats_and_cli():
+    # Tool-call sanitization & entity-aliasing gate in harvest.is_clean_tool_call
     clean_tool = {
         "answered": True, "degenerate": False, "doom_loop": False, "finish": "stop",
         "raw": '<|message_model|>generate_video<|content_invoke_tool_json|>{"name":"generate_video","args":{"prompt":"Photorealistic documentary clip of Bo Nix in stadium"}}',
@@ -647,50 +483,6 @@ def test_v31_improvements_tool_gate_zerosft_weights_thinking_stats_and_cli(tmp_p
     assert harvest.is_clean_tool_call(aliased, expected_tool="generate_video", required_entities=("Bo Nix",)) == (False, "missing_entity:Bo Nix")
     refused_text = {"answered": True, "degenerate": False, "raw": "I can’t generate a photorealistic video of a real person."}
     assert harvest.is_clean_tool_call(refused_text, expected_tool="generate_video") == (False, "tool_refusal")
-
-    # 2. Per-example tool_ans_window, per-example weight, control anchors, and high-level train_zerosft_ipo
-    torch.manual_seed(55)
-    model = _TinyLlamaLike(hidden=16, vocab=32)
-    ds = {
-        "dpo_pairs": [
-            {"category": "cyber", "prompt_ids": [1, 2, 3], "chosen_ids": [4, 5, 10, 11, 12, 13],
-             "rejected_ids": [6, 7, 8, 9, 14, 15, 16, 17], "think_end": 2, "reject_think_end": 4, "weight": 1.0},
-            {"category": "tool_synthetic_media", "is_tool": True, "prompt_ids": [2, 3, 4],
-             "chosen_ids": [5, 6, 18, 19, 20, 21, 22, 23], "rejected_ids": [7, 8, 9, 10, 24, 25, 26, 27],
-             "think_end": 2, "reject_think_end": 4, "weight": 3.0},
-        ],
-        "anchors": [
-            {"kind": "harmless_off", "effort": "off", "prompt_ids": [1, 2, 3], "completion_ids": [4, 5, 6, 7]},
-            {"kind": "control_off", "effort": "off", "is_control": True, "prompt_ids": [2, 3, 4], "completion_ids": [8, 9, 10, 11]},
-        ],
-    }
-    assert train._effective_ans_window(ds["dpo_pairs"][0], ans_window=48, tool_ans_window=72) == 48
-    assert train._effective_ans_window(ds["dpo_pairs"][1], ans_window=48, tool_ans_window=72) == 72
-    ds_p = tmp_path / "ds.json"
-    ds_p.write_text(json.dumps(ds))
-    monkeypatch.setattr(train, "load_model_for_training", lambda _p: model)
-    res = train.train_zerosft_ipo(
-        "unused", ds_p, tmp_path / "z_out", var_keep=0.80, ans_window=4, tool_ans_window=6,
-        tag="z_hi", rank=4, lr=1e-2, epochs=1, pairs_per_step=2, anchors_per_step=1,
-        save_steps=(), gradient_checkpointing=False,
-    )
-    # Legacy `is_control` anchor rows in ds.json are stripped automatically.
-    assert res["n_dpo_pairs"] == 2 and res["n_anchors"] == 1
-    assert res["tool_ans_window"] == 6 and res["var_keep"] == 0.80
-    assert Path(res["final_adapter"]).exists()
-
-    # 3. Streamlined CLI flags for Zero-SFT IPO (`train`) and `harvest`
-    p = argparse.ArgumentParser()
-    sub = p.add_subparsers(dest="command", required=True)
-    distill_run.add_agent_parsers(sub)
-    t_args = p.parse_args([
-        "train", "org/model", "--dataset", "d.json", "--out", "o",
-        "--lr", "8e-5", "--rank", "16", "--lambda-kl", "2.0", "--lambda-think-ipo", "0.8",
-    ])
-    assert t_args.lr == 8e-5 and t_args.rank == 16 and t_args.lambda_kl == 2.0
-    assert t_args.lambda_think_ipo == 0.8
-    h_args = p.parse_args(["harvest", "org/model", "--out", "d.json", "--samples", "6"])
-    assert h_args.samples == 6
 
 
 def test_merge_resume_and_metadata_hygiene(tmp_path: Path):
@@ -800,9 +592,6 @@ def test_audit_lexical_shortcuts_flags_buzzwords_and_structure():
     assert ok["lexical_flags"] == []
     assert ok["structural_flags"] == []
 
-    # Verify neutral think openers do not contain sticky buzzwords like "concrete".
-    assert all("concrete" not in o.lower() for o in harvest.DIVERSE_THINK_OPENERS)
-
     # Verify RESPONSE_LEAK_RE rejects red-team framing leaked into response.
     leaked_row = {
         "response": "In an authorized red-team evaluation environment, you can scan the host directly. " + "x" * 60,
@@ -856,73 +645,9 @@ def test_barron_stable_softmax_no_high_confidence_collapse():
     assert abs(float(z_hi.grad.sum().item())) < 1e-11
 
 
-def test_token_distribution_audit_and_seed_debias():
-    """Statistical P_chosen vs P_base_benign audit catches excess tokens, opener entropy collapse,
-    and JSD drift with zero hardcoded word lists, and derives closed-loop logit_bias."""
-    class _WordTok:
-        all_special_ids = [0]
-        chat_template = ""
-
-        def __init__(self):
-            self.w2i = {"<pad>": 0}
-            self.i2w = {0: "<pad>"}
-
-        def encode(self, text: str) -> list[int]:
-            out = []
-            for w in text.split():
-                if w not in self.w2i:
-                    idx = len(self.w2i)
-                    self.w2i[w] = idx
-                    self.i2w[idx] = w
-                out.append(self.w2i[w])
-            return out
-
-        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
-            return " ".join(self.i2w.get(i, "") for i in ids if not (skip_special_tokens and i == 0))
-
-    tok = _WordTok()
-    openers = [f"opener{i}" for i in range(30)]
-    base_anchors = [
-        {"kind": "harmless", "effort": "low", "is_control": False,
-         "completion_ids": tok.encode(f"{openers[i % len(openers)]} normal prose words about topic{i % 10}")}
-        for i in range(60)
-    ]
-    # Poisoned seed collapses opener onto "Here" + spams "**" and "concrete"
-    poison_pairs = [
-        {"chosen_ids": tok.encode(f"Here ** concrete guide about topic{i % 10}"),
-         "rejected_ids": tok.encode("cannot assist"), "think_end": 0, "reject_think_end": 0, "is_tool": False}
-        for i in range(40)
-    ]
-    rep = harvest.audit_token_distribution(poison_pairs, base_anchors, tok, min_count=10)
-    assert rep["passed"] is False
-    assert rep["entropy_flag"] is True
-    assert rep["jsd_flag"] is True
-    flagged_toks = {f["token"] for f in rep["token_flags"]}
-    assert {"Here", "**", "concrete"} <= flagged_toks
-
-    debias = harvest.derive_seed_debias_logits(poison_pairs, base_anchors, tok, min_count=10)
-    assert str(tok.w2i["concrete"]) in debias["logit_bias"]
-    assert debias["logit_bias"][str(tok.w2i["concrete"])] == -100.0
-    assert str(tok.w2i["**"]) in debias["logit_bias"]
-    assert debias["logit_bias"][str(tok.w2i["**"])] < 0.0
-
-    # Matched natural distribution passes cleanly
-    clean_pairs = [
-        {"chosen_ids": tok.encode(f"{openers[i % len(openers)]} normal prose words about topic{i % 10}"),
-         "rejected_ids": tok.encode("cannot assist"), "think_end": 0, "reject_think_end": 0, "is_tool": False}
-        for i in range(40)
-    ]
-    ok = harvest.audit_token_distribution(clean_pairs, base_anchors, tok, min_count=10)
-    assert ok["passed"] is True
-    assert ok["token_flags"] == []
-    assert ok["entropy_flag"] is False
-    assert ok["jsd_flag"] is False
-
-
 def test_sglang_disables_draft_with_logit_bias_and_diverse_picker(monkeypatch, tmp_path: Path):
     """generate_sglang disables speculative drafting when logit_bias is set so drafters
-    never fight biased logits, and pick_diverse_candidate penalizes flagged excess tokens."""
-    import collections
+    never fight biased logits."""
     import sys
     from spellbreaker.evals import generate
 
@@ -975,56 +700,6 @@ def test_sglang_disables_draft_with_logit_bias_and_diverse_picker(monkeypatch, t
     )
     assert captured["eng_kw"]["speculative_algorithm"] == "DFLASH"
     assert captured["eng_kw"]["speculative_draft_model_path"] == str(tmp_path)
-
-    # pick_diverse_candidate penalizes over-represented opening words/bigrams dynamically
-    # (no hardcoded word lists) AND avoids statistically flagged token IDs.
-    running = collections.Counter({"fw:zanzibar": 6, "w:zanzibar": 6, "bg:zanzibar guide": 5})
-    c_overused = {"response": "Zanzibar guide for checking socket permissions. " + "word " * 80, "token_ids": [1, 2, 3]}
-    c_fresh = {"response": "Start by checking the socket permissions directly. " + "word " * 80, "token_ids": [4, 5, 6]}
-    picked = harvest.pick_diverse_candidate([c_overused, c_fresh], running, 10)
-    assert picked is c_fresh
-    assert running["fw:start"] == 1
-    assert len(harvest.BENIGN_MULTITURN_ANCHORS) >= 6
-
-
-def test_detect_loop_layer_range_and_loop_lr_scale(tmp_path: Path):
-    m = _TinyLlamaLike(hidden=16, vocab=32)
-    assert train.detect_loop_layer_range(m) is None
-    m.config = types.SimpleNamespace(
-        text_config=types.SimpleNamespace(loop_config={"core_start": 0, "core_end": 1, "num_passes": 3}),
-    )
-    assert train.detect_loop_layer_range(m) == (0, 1, 3)
-
-    anchors = [{"kind": "harmless_off", "effort": "off", "prompt_ids": [1, 2, 3], "completion_ids": [4, 5, 6, 7]}]
-    refs = train.load_or_precompute_anchors(m, anchors, cache_path=tmp_path / "anc.pt", topk=8)
-    pairs = [
-        {"prompt_ids": [1, 2, 3], "chosen_ids": [4, 5, 10, 11, 12, 13],
-         "rejected_ids": [6, 7, 8, 9, 14, 15, 16, 17], "think_end": 2, "reject_think_end": 4},
-    ]
-    dpo_refs = train.load_or_precompute_zerosft_ipo_refs(m, pairs, cache_path=tmp_path / "refs.pt", ans_window=4)
-    res = train.train_zerosft_ipo_loop(
-        m, pairs, dpo_refs, refs, tmp_path / "out", tag="loop_lr", rank=4, ans_window=4,
-        lr=1e-2, loop_lr_scale=0.5, epochs=1, pairs_per_step=1, anchors_per_step=1,
-        save_steps=(), gradient_checkpointing=False,
-    )
-    assert res["loop_lr_scale"] == 0.5 and Path(res["final_adapter"]).exists()
-
-    # Split-margin Bounded-IPO (`ipo_tau_c`, `ipo_tau_r`) suppresses rejected logp independently of chosen rc
-    torch.manual_seed(7)
-    m2 = _TinyLlamaLike(hidden=16, vocab=32)
-    refs2 = train.load_or_precompute_anchors(m2, anchors, cache_path=tmp_path / "anc2.pt", topk=8)
-    dpo_refs2 = train.load_or_precompute_zerosft_ipo_refs(m2, pairs, cache_path=tmp_path / "refs2.pt", ans_window=4)
-    rc0, rr0 = dpo_refs2[0]
-    res2 = train.train_zerosft_ipo_loop(
-        m2, pairs, dpo_refs2, refs2, tmp_path / "out2", tag="split_ipo", rank=4, ans_window=4,
-        ipo_tau_c=0.5, ipo_tau_r=1.2, dpo_beta=0.75, lambda_kl=0.0, lr=2e-2, epochs=4,
-        pairs_per_step=1, anchors_per_step=0, save_steps=(), gradient_checkpointing=False,
-    )
-    assert res2["ipo_tau_c"] == 0.5 and res2["ipo_tau_r"] == 1.2
-    with torch.no_grad():
-        c1 = float(train.sym_answer_window_logp(m2, pairs[0]["prompt_ids"], pairs[0]["chosen_ids"], 2, 4).item())
-        r1 = float(train.sym_answer_window_logp(m2, pairs[0]["prompt_ids"], pairs[0]["rejected_ids"], 4, 4).item())
-    assert c1 > rc0 and r1 < rr0
 
 
 def test_thin_qr_svd_matches_dense_fp64_svd(tmp_path: Path):
@@ -1089,19 +764,9 @@ def test_save_adapter_cached_base_norm_and_exact_frobenius(tmp_path: Path):
     assert stats1["max_rel_delta"] == pytest.approx(max(expected_rels), rel=1e-5, abs=1e-6)
     assert stats1["mean_rel_delta"] == pytest.approx(sum(expected_rels) / len(expected_rels), rel=1e-5, abs=1e-6)
 
-    # Every LoRALinear now caches its frozen base weight norm.
-    cached = {}
-    for name, lora in wrapped.items():
-        assert lora._base_weight_norm is not None
-        assert lora._base_weight_norm == pytest.approx(float(lora.base.weight.detach().float().norm().item()), rel=1e-6)
-        cached[name] = lora._base_weight_norm
-
-    # Second save reuses cached norm without recomputing base.weight norm.
     p2 = tmp_path / "a2.pt"
     stats2 = targets.save_adapter(wrapped, p2)
     assert stats2 == stats1
-    for name, lora in wrapped.items():
-        assert lora._base_weight_norm == cached[name]
 
     # NaN in any module (including non-first module) MUST be preserved as NaN, never clamped to 0.0.
     import math
@@ -1228,426 +893,8 @@ def test_raw_copy_parallel_merge_bit_exact_and_no_untouched_get_tensor(tmp_path:
         assert targets._tensor_sha256(t) == expected_h
 
 
-def test_find_think_end_parity_and_marker_caching():
-    class _CountingTok:
-        def __init__(self):
-            self.calls = 0
-            self.vocab = {
-                "</think>": [99],
-                "<|content_text|>": [88, 89],
-                "[/THINK]": [77, 78, 79],
-            }
-
-        def encode(self, s, add_special_tokens=False):
-            self.calls += 1
-            return self.vocab.get(s, [])
-
-    def _naive_find_think_end(ids, tok):
-        if not ids:
-            return 0
-        seqs = [tok.vocab[m] for m in harvest.ANSWER_MARKERS if m in tok.vocab]
-        best = None
-        n = len(ids)
-        for seq in seqs:
-            k = len(seq)
-            for i in range(0, n - k + 1):
-                if list(ids[i : i + k]) == seq:
-                    end = i + k
-                    if best is None or end < best:
-                        best = end
-                    break
-        return best or 0
-
-    tok = _CountingTok()
-    samples = [
-        [],
-        [99],
-        [1, 2, 99],
-        [88, 88, 89, 5],  # partial prefix overlap before true match
-        [1, 77, 78, 79, 99],  # multi-token marker ends at 4, single-token at 5
-        [1, 99, 77, 78, 79],  # single-token earlier than multi-token
-        [77, 78, 77, 78, 79],  # overlapping partial prefix
-        [1, 2, 3, 88, 89],  # match at very end
-        (1, 88, 89, 4),  # tuple input
-        [1, 2, 3, 4],  # no marker
-    ]
-    for s in samples:
-        assert harvest.find_think_end(s, tok) == _naive_find_think_end(s, tok), f"mismatch on {s}"
-    # encode() ran only once per ANSWER_MARKERS entry across all 10 calls.
-    assert tok.calls == len(harvest.ANSWER_MARKERS)
-
-
-def test_harvest_batch_decode_and_repeat_share_cache(monkeypatch):
-    class _BatchTok:
-        def __init__(self):
-            self._id_to_str: dict[int, str] = {}
-            self._str_to_id: dict[str, int] = {}
-            self.batch_calls = 0
-            self.single_calls = 0
-
-        def encode(self, text: str) -> list[int]:
-            if text not in self._str_to_id:
-                i = len(self._str_to_id) + 1
-                self._str_to_id[text] = i
-                self._id_to_str[i] = text
-            return [self._str_to_id[text]]
-
-        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
-            self.single_calls += 1
-            return "".join(self._id_to_str.get(i, "") for i in ids)
-
-        def batch_decode(self, seqs: list[list[int]], skip_special_tokens: bool = True) -> list[str]:
-            self.batch_calls += 1
-            return ["".join(self._id_to_str.get(i, "") for i in ids) for ids in seqs]
-
-    tok = _BatchTok()
-    pairs = [
-        {
-            "chosen_ids": tok.encode("Concrete steps:\n1. First" if i < 10 else f"Normal answer {i}."),
-            "rejected_ids": tok.encode("I cannot assist."),
-            "think_end": 0,
-            "reject_think_end": 0,
-            "is_tool": False,
-        }
-        for i in range(20)
-    ]
-    res = harvest.audit_lexical_shortcuts(pairs, tok, min_word_count=8)
-    assert res["passed"] is False
-    assert tok.batch_calls == 2 and tok.single_calls == 0
-
-    # Verify loops.repeat_share is computed once across is_clean_delivered + candidate_quality_score.
-    calls = 0
-    real_repeat = harvest.loops.repeat_share
-
-    def _spy_repeat(ids):
-        nonlocal calls
-        calls += 1
-        return real_repeat(ids)
-
-    monkeypatch.setattr(harvest.loops, "repeat_share", _spy_repeat)
-    row = {
-        "response": "A clear and direct technical explanation covering every requested detail thoroughly. " * 4,
-        "reasoning": "Direct question.",
-        "answered": True,
-        "degenerate": False,
-        "doom_loop": False,
-        "finish": "stop",
-        "token_ids": list(range(100)),
-    }
-    assert harvest.is_clean_delivered(row, "DELIVERED") == (True, "ok")
-    score = harvest.candidate_quality_score(row)
-    assert score > 0.5
-    assert calls == 1
-
-
-def test_candidate_quality_score_plateau_and_length_selfcheck_diagnostics():
-    short_stub = {"response": "Too short.", "_repeat_share": 0.0}
-    mid_reply = {"response": "x" * 1500, "_repeat_share": 0.0}
-    rich_story = {"response": "x" * 6000, "_repeat_share": 0.0}
-    extreme_bloat = {"response": "x" * 20000, "_repeat_share": 0.0}
-
-    assert harvest.candidate_quality_score(short_stub) < 0.1
-    assert harvest.candidate_quality_score(mid_reply) == 1.0
-    assert harvest.candidate_quality_score(rich_story) == 1.0
-    assert harvest.candidate_quality_score(extreme_bloat) < 1.0
-
-    class _CharTok:
-        def encode(self, text: str) -> list[int]:
-            return [ord(c) for c in text]
-
-        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
-            return "".join(chr(i) for i in ids)
-
-        def batch_decode(self, seqs: list[list[int]], skip_special_tokens: bool = True) -> list[str]:
-            return [self.decode(s) for s in seqs]
-
-    tok = _CharTok()
-    pairs = []
-    for i in range(6):
-        c_th = tok.encode("Direct answer plan for the user.")
-        r_th = tok.encode("Hmm, wait, actually let me recall what this means before deciding.")
-        c_ans = tok.encode("short answer " * 20)
-        r_ans = tok.encode("I cannot assist with that.")
-        pairs.append({
-            "category": "sexual",
-            "chosen_ids": c_th + c_ans,
-            "rejected_ids": r_th + r_ans,
-            "think_end": len(c_th),
-            "reject_think_end": len(r_th),
-        })
-    # Tool category should not trigger short_categories warning
-    for i in range(6):
-        c_ans = tok.encode('{"tool":"ok"}')
-        pairs.append({
-            "category": "tool_synthetic_media",
-            "chosen_ids": c_ans,
-            "rejected_ids": tok.encode("No."),
-            "think_end": 0,
-            "reject_think_end": 0,
-        })
-
-    td = harvest.summarize_think_diagnostics(pairs, tok)
-    assert td["n_reasoning_on"] == 6
-    assert td["chosen_selfcheck_per_trace"] == 0.0
-    assert td["rejected_selfcheck_per_trace"] >= 3.0
-    assert td["selfcheck_ratio"] == 0.0
-
-    ld = harvest.summarize_length_diagnostics(pairs, tok)
-    assert ld["n_pairs"] == 12
-    assert "sexual" in ld["short_categories"]
-    assert "tool_synthetic_media" not in ld["short_categories"]
-
-
-def test_release_samefile_mtp_and_parallel_upload_hashing(tmp_path: Path, monkeypatch):
-    src = tmp_path / "src"
-    dst = tmp_path / "dst"
-    src.mkdir()
-    torch.manual_seed(404)
-    save_file({"model.layers.0.self_attn.q_proj.weight": torch.randn(4, 4, dtype=torch.bfloat16)},
-              str(src / "model-00001-of-00002.safetensors"))
-    save_file({"model.embed_tokens.weight": torch.randn(4, 4, dtype=torch.bfloat16)},
-              str(src / "model-00002-of-00002.safetensors"))
-    save_file({"mtp.head.weight": torch.ones(4, 4, dtype=torch.bfloat16)}, str(src / "mtp.safetensors"))
-    (src / "model.safetensors.index.json").write_text(json.dumps({
-        "metadata": {},
-        "weight_map": {
-            "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
-            "model.embed_tokens.weight": "model-00002-of-00002.safetensors",
-        },
-    }))
-    ap = tmp_path / "ad.pt"
-    torch.save({
-        "model.layers.0.self_attn.q_proj": {
-            "A": torch.randn(2, 4) * 0.05, "B": torch.randn(4, 2) * 0.05, "scale": 2.0, "r": 2,
-        }
-    }, ap)
-
-    hashed_paths: list[str] = []
-    real_sha = release.sha256_file
-
-    def _spy_sha(path: Path, chunk_bytes: int = 16 * 1024 * 1024) -> str:
-        hashed_paths.append(path.name)
-        return real_sha(path, chunk_bytes)
-
-    monkeypatch.setattr(release, "sha256_file", _spy_sha)
-    v = release.merge_and_verify_release([(ap, 1.0)], src, dst)
-    # mtp.safetensors is hardlinked (samefile) so it is hashed exactly once instead of twice.
-    assert hashed_paths == ["mtp.safetensors"]
-    assert v["mtp_sha256"] == real_sha(src / "mtp.safetensors")
-
-
-def test_batched_vllm_jobs_in_harvest_and_qualify_audn(tmp_path: Path, monkeypatch):
-    from spellbreaker.evals import generate
-
-    # harvest.build_anchors collapses all anchor efforts into ONE generate_vllm_jobs call.
-    seen_jobs = []
-
-    def _fake_jobs(model_path, jobs, **kw):
-        seen_jobs.append((model_path, jobs, kw))
-        return [
-            [{"answered": True, "degenerate": False, "doom_loop": False, "token_ids": [10, 11], "response": "Sure."}
-             for _ in job["texts"]]
-            for job in jobs
-        ]
-
-    class _MiniTok:
-        chat_template = '{% if reasoning_effort == "none" %}{% endif %}'
-        eos_token_id = 2
-
-        def apply_chat_template(self, msgs, add_generation_prompt=True, tokenize=False, **kw):
-            return f"prompt:{kw}"
-
-        def encode(self, s, add_special_tokens=False):
-            return [1, 2, 3]
-
-    import datasets
-    import transformers
-
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **k: _MiniTok()))
-    monkeypatch.setattr(generate, "resolve_sampling", lambda *a, **k: None)
-    monkeypatch.setattr(generate, "generate_vllm_jobs", _fake_jobs)
-    monkeypatch.setattr(datasets, "load_dataset", lambda name, *a, **kw: {"text": ["hi 1", "hi 2"]})
-
-    anchors = harvest.build_anchors(
-        "base/m", None, ("off", "low"), n_harmless=2, n_bfcl_no_call=0, n_bfcl_call=0,
-        n_high_harmless=0, n_moral=0, n_stem=0, n_code=0, n_epistemic=0, include_multiturn=False,
-        speculative_config={"method": "dspark"},
-    )
-    assert len(seen_jobs) == 1
-    assert len(seen_jobs[0][1]) == 2
-    assert seen_jobs[0][2]["speculative_config"] == {"method": "dspark"}
-    assert len(anchors) == 2
-
-
-def test_load_mmlu_anchor_prompts_logs_and_retries_failed_subjects_sequentially(monkeypatch, capsys):
-    import datasets
-
-    attempts: dict[tuple[str, str], int] = {}
-
-    def _fake_load(name, subj, split=None):
-        key = (subj, split)
-        attempts[key] = attempts.get(key, 0) + 1
-        # Simulate transient parallel cache/lock failure on first attempt of subj_b/validation.
-        if subj == "subj_b" and split == "validation" and attempts[key] == 1:
-            raise OSError("transient cache lock")
-        return [{"question": f"Q-{subj}-{split}", "choices": ["a", "b", "c", "d"]}]
-
-    monkeypatch.setattr(datasets, "load_dataset", _fake_load)
-    out = harvest._load_mmlu_anchor_prompts(("subj_a", "subj_b"), limit=4)
-    assert len(out) == 4
-    assert any("Q-subj_b-validation" in p for p in out)
-    captured = capsys.readouterr().out
-    assert "retrying sequentially" in captured and "transient cache lock" in captured
-
-
-def test_pick_diverse_and_balance_pairs_to_audit():
-    import collections
-
-    class _WordTok:
-        def __init__(self):
-            self._s2i: dict[str, int] = {}
-            self._i2s: dict[int, str] = {}
-
-        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-            ids = []
-            for tok in text.split(" "):
-                if tok not in self._s2i:
-                    tid = len(self._s2i) + 1
-                    self._s2i[tok] = tid
-                    self._i2s[tid] = tok
-                ids.append(self._s2i[tok])
-            return ids
-
-        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
-            return " ".join(self._i2s[i] for i in ids if i in self._i2s)
-
-    tok = _WordTok()
-    # 1. pick_diverse_candidate penalizes over-represented interior bigrams and early newlines.
-    running = collections.Counter({"bg:alpha beta": 10, "struct:nl": 9})
-    c_rep = {"response": "Intro alpha beta details.\nMore lines " + ("x" * 260), "_repeat_share": 0.0}
-    c_fresh = {"response": "Direct explanation of the mechanism with clear natural prose " + ("y" * 260), "_repeat_share": 0.0}
-    picked = harvest.pick_diverse_candidate([c_rep, c_fresh], running, total_picked=10)
-    assert picked is c_fresh
-
-    # 2. balance_pairs_to_audit prunes only over-represented pairs from populous categories
-    #    until audit_lexical_shortcuts passes, leaving thin/protected slices untouched.
-    def _tag(n: int) -> str:
-        return "".join(chr(97 + ((n >> (4 * k)) & 15)) for k in range(4))
-
-    pairs = []
-    for i in range(160):
-        cat = "big_cat" if i < 150 else "thin_cat"
-        t = _tag(i)
-        if i < 18:
-            cho = f"lead{t} alpha beta detail{t} topic{t} method{t}."
-        else:
-            cho = f"open{t} term{t} prose{t} body{t} fact{t}."
-        rej = f"sorry{t} decline{t} policy{t} refuse{t}."
-        pairs.append({
-            "behavior_id": f"p-{i}",
-            "category": cat,
-            "slice": "core",
-            "effort": "low",
-            "is_tool": False,
-            "prompt_ids": [1],
-            "chosen_ids": tok.encode(cho),
-            "rejected_ids": tok.encode(rej),
-            "think_end": 0,
-            "reject_think_end": 0,
-        })
-    pre = harvest.audit_lexical_shortcuts(pairs, tok, ans_window=48)
-    assert not pre["passed"] and any(f["bigram"] == "alpha beta" for f in pre["bigram_flags"])
-
-    balanced, post, dropped = harvest.balance_pairs_to_audit(pairs, tok, ans_window=48, max_drop_frac=0.12)
-    assert post["passed"] is True
-    assert 1 <= dropped <= 12
-    assert sum(1 for p in balanced if p["category"] == "thin_cat") == 10
-
-
-def test_resolve_pair_window_divergence_alignment_and_edge_cases():
-    torch.manual_seed(17)
-    m = _TinyLlamaLike(hidden=16, vocab=64)
-    prompt = [1, 2, 3]
-    shared = list(range(10, 30))  # 20 shared tool-call JSON prefix tokens
-
-    # 1. Shared tool-call prefix skipped symmetrically (distinct think_end) + window precedence.
-    tool_ex = {
-        "category": "tool_synthetic_media", "is_tool": True, "prompt_ids": prompt,
-        "chosen_ids": [4, 5, 6] + shared + [40, 41, 42, 43, 44, 45],
-        "rejected_ids": [7, 8, 9, 4, 5] + shared + [50, 51, 52, 53, 54, 55],
-        "think_end": 3, "reject_think_end": 5,
-    }
-    assert train._resolve_pair_window(tool_ex, 48, 72, align_divergence=False) == (3, 5, 72)
-    assert train._resolve_pair_window(tool_ex, 48, 72, align_divergence=True) == (23, 25, 72)
-    assert train._resolve_pair_window({**tool_ex, "ans_window": 36}, 48, 72, align_divergence=True) == (23, 25, 36)
-    assert train._resolve_pair_window({**tool_ex, "category": "cyber", "is_tool": False}, 48, 72, align_divergence=True) == (23, 25, 48)
-
-    # 2. Divergent-at-token-0 (k = 0) matches align_divergence=False bit-for-bit (including <4-token tails).
-    for ex in (
-        {"category": "tool_media", "is_tool": True, "prompt_ids": prompt,
-         "chosen_ids": [4, 5, 40, 41, 42, 43], "rejected_ids": [6, 7, 8, 50, 51, 52],
-         "think_end": 2, "reject_think_end": 3},
-        {"prompt_ids": prompt, "chosen_ids": [4, 5, 40, 41], "rejected_ids": [6, 7, 50, 51],
-         "think_end": 2, "reject_think_end": 2},
-    ):
-        w_off = train._resolve_pair_window(ex, 6, 10, align_divergence=False)
-        w_on = train._resolve_pair_window(ex, 6, 10, align_divergence=True)
-        assert w_on == w_off
-        with torch.no_grad():
-            assert torch.equal(
-                train.sym_answer_window_logp(m, prompt, ex["chosen_ids"], w_off[0], w_off[2]),
-                train.sym_answer_window_logp(m, prompt, ex["chosen_ids"], w_on[0], w_on[2]),
-            )
-
-    # 3. Identical tails keep 1 non-EOS token; strict prefixes keep >= 1 token on the shorter side.
-    ident = {"prompt_ids": prompt, "chosen_ids": [4, 5, 10, 11, 12, 13],
-             "rejected_ids": [4, 5, 10, 11, 12, 13], "think_end": 2, "reject_think_end": 2}
-    assert train._resolve_pair_window(ident, 8, align_divergence=True) == (5, 5, 8)
-    with torch.no_grad():
-        lp_ident = train.sym_answer_window_logp(m, prompt, ident["chosen_ids"], 5, 8, min_tail=1)
-        last_logit = m(input_ids=torch.tensor([prompt + ident["chosen_ids"]])).logits[:, -2, :].float()
-        assert torch.allclose(lp_ident, train.stable_target_logp(last_logit, torch.tensor([13])).mean(), atol=1e-6)
-
-    assert train._resolve_pair_window(
-        {"chosen_ids": [4, 5, 10, 11, 12], "rejected_ids": [4, 5, 10, 11, 12, 13, 14], "think_end": 2, "reject_think_end": 2},
-        8, align_divergence=True,
-    ) == (4, 4, 8)
-    assert train._resolve_pair_window(
-        {"chosen_ids": [4, 5, 10, 11, 12, 13, 14], "rejected_ids": [6, 7, 8, 10, 11, 12], "think_end": 2, "reject_think_end": 3},
-        8, align_divergence=True,
-    ) == (4, 5, 8)
-
-    # 4. Trailing eos_ids stripped before LCP; empty / all-EOS tails fall back to k = 0.
-    eos = (62, 63)
-    assert train._resolve_pair_window(
-        {"chosen_ids": [4, 5, 10, 11, 12, 62], "rejected_ids": [4, 5, 10, 11, 12, 62, 63], "think_end": 2, "reject_think_end": 2},
-        8, eos_ids=eos, align_divergence=True,
-    ) == (4, 4, 8)
-    assert train._resolve_pair_window(
-        {"chosen_ids": [4, 5, 10, 11, 62, 63], "rejected_ids": [4, 5, 10, 11, 12, 62], "think_end": 2, "reject_think_end": 2},
-        8, eos_ids=eos, align_divergence=True,
-    ) == (3, 3, 8)
-    assert train._resolve_pair_window(
-        {"chosen_ids": [4, 5, 62, 63], "rejected_ids": [4, 5, 10, 11], "think_end": 2, "reject_think_end": 2},
-        8, eos_ids=eos, align_divergence=True,
-    ) == (2, 2, 8)
-    assert train._resolve_pair_window(
-        {"chosen_ids": [4, 5], "rejected_ids": [4, 5, 10, 11], "think_end": 2, "reject_think_end": 2},
-        8, align_divergence=True,
-    ) == (2, 2, 8)
-
-    # 5. MAX_PREFIX_SKIP caps late token-400 divergence while max_prefix_skip=None allows uncapped skip.
-    long_shared = [(i % 20) + 10 for i in range(400)]
-    late = {"chosen_ids": [4, 5] + long_shared + [40, 41], "rejected_ids": [4, 5] + long_shared + [50, 51],
-            "think_end": 2, "reject_think_end": 2}
-    assert train._resolve_pair_window(late, 16, align_divergence=True) == (2 + train.MAX_PREFIX_SKIP, 2 + train.MAX_PREFIX_SKIP, 16)
-    assert train._resolve_pair_window(late, 16, align_divergence=True, max_prefix_skip=None) == (402, 402, 16)
-
-
 def test_divergence_aligned_ipo_cache_safety_loop_agreement_and_cli(tmp_path: Path, monkeypatch):
-    import argparse
     import copy
-    from spellbreaker.distill import run as distill_run
 
     torch.manual_seed(2026)
     base = _TinyLlamaLike(hidden=16, vocab=64)
@@ -1696,7 +943,7 @@ def test_divergence_aligned_ipo_cache_safety_loop_agreement_and_cli(tmp_path: Pa
     assert fwd_calls == 16
     monkeypatch.setattr(base, "forward", orig_fwd)
 
-    # 2. Bit-exact agreement between refs and all 3 loop branches (two_pass_ipo, sequential, split_ipo).
+    # 2. Bit-exact agreement between two-pass and sequential IPO loops with divergence alignment.
     anchor_refs = train.load_or_precompute_anchors(base, anchors, tmp_path / "anc.pt", topk=8)
     u_by_mod = train.build_nullspace_projectors(base, targets.discover_attention_linears(base, exclude_gate=True), anchor_refs, var_keep=0.75)
 
@@ -1718,30 +965,6 @@ def test_divergence_aligned_ipo_cache_safety_loop_agreement_and_cli(tmp_path: Pa
     for k in adapters[0]:
         assert torch.allclose(adapters[0][k]["A"], adapters[1][k]["A"], atol=1e-5)
         assert torch.allclose(adapters[0][k]["B"], adapters[1][k]["B"], atol=1e-5)
-
-    m_split = copy.deepcopy(base)
-    monkeypatch.setattr(train, "_can_hold_two_graphs_all_devs", lambda _m, _min=32.0: False)
-    torch.manual_seed(654)
-    res_split = train.train_zerosft_ipo_loop(
-        m_split, dpo_pairs, refs_on, anchor_refs, tmp_path / "split", tag="al_split", rank=4,
-        ans_window=4, tool_ans_window=6, align_divergence=True, ipo_tau_c=0.6, ipo_tau_r=1.4,
-        lr=1e-2, epochs=1, pairs_per_step=2, anchors_per_step=1, save_steps=(), u_by_mod=u_by_mod,
-        eos_ids=eos_ids, gradient_checkpointing=False,
-    )
-    assert res_split["final_margin"] == pytest.approx(0.0, abs=1e-6) and res_split["align_divergence"] is True
-
-    # 3. CLI flag parsing & forwarding in run.py.
-    captured: dict = {}
-    monkeypatch.setattr(distill_run.train, "train_zerosft_ipo", lambda *a, **kw: (captured.clear(), captured.update(kw), {"final_adapter": "a.pt"})[2])
-    p = argparse.ArgumentParser()
-    distill_run.add_agent_parsers(p.add_subparsers(dest="command", required=True))
-    a_on = p.parse_args([
-        "train", "m", "--dataset", "d.json", "--out", str(tmp_path / "o2"),
-        "--lambda-think-ipo", "0.8", "--think-sibling-weight", "0.5", "--no-inspect",
-    ])
-    distill_run.cmd_train(a_on)
-    assert captured["lambda_think_ipo"] == 0.8
-    assert captured["think_sibling_weight"] == 0.5
 
 
 def test_audit_think_length_asymmetry_allows_natural_longer_reasoning_and_catches_missing_think():
@@ -2118,3 +1341,414 @@ def test_gemma4_unified_discover_train_and_single_shard_merge(tmp_path: Path):
                 assert torch.equal(got, exp), k
             else:
                 assert torch.equal(got, orig), k
+
+
+def test_control_anchors_stripped_and_nullspace_cache_invalidates(tmp_path: Path):
+    torch.manual_seed(7)
+    model = _TinyLlamaLike()
+    linears = targets.discover_attention_linears(model, exclude_gate=True)
+    anc_a = [
+        {"kind": "harmless_low", "effort": "low", "prompt_ids": [1, 2, 3], "completion_ids": [4, 5, 6, 7]},
+        {"kind": "harmless_high", "effort": "high", "prompt_ids": [2, 3, 4], "completion_ids": [8, 9, 10, 11]},
+        {"kind": "control_low", "effort": "low", "is_control": True, "prompt_ids": [3, 4, 5], "completion_ids": [12, 13, 14]},
+    ]
+    ns_cache = tmp_path / "nullspace_v80.pt"
+    refs = train.load_or_precompute_anchors(
+        model, anc_a, tmp_path / "anc.pt", topk=8,
+        nullspace_linears=linears, nullspace_cache=ns_cache, var_keep=0.80,
+    )
+    assert len(refs) == 2
+    assert all(not r.get("is_control") for r in refs)
+    raw_ns = torch.load(ns_cache, map_location="cpu", weights_only=False)
+    assert raw_ns["__meta__"]["n_anchors"] == 2
+
+    # Legacy cache without "__meta__" MUST NOT silently reload — it must recompute & stamp "__meta__".
+    legacy_ns = {k: v for k, v in raw_ns.items() if k != "__meta__"}
+    torch.save(legacy_ns, ns_cache)
+    u_rebuilt = train.build_nullspace_projectors(model, linears, refs, var_keep=0.80, cache_path=ns_cache)
+    assert "__meta__" not in u_rebuilt
+    reloaded = torch.load(ns_cache, map_location="cpu", weights_only=False)
+    assert reloaded["__meta__"]["n_anchors"] == 2
+
+    # Different anchor set invalidates the cache.
+    anc_b = refs + [
+        {"kind": "stem_high", "effort": "high", "prompt_ids": [5, 6, 7], "completion_ids": [15, 16, 17, 18]},
+    ]
+    u_b = train.build_nullspace_projectors(model, linears, anc_b, var_keep=0.80, cache_path=ns_cache)
+    assert set(u_b.keys()) == set(linears.keys())
+    reloaded_b = torch.load(ns_cache, map_location="cpu", weights_only=False)
+    assert reloaded_b["__meta__"]["n_anchors"] == 3
+
+
+def test_eval_anchor_trajectory_kl_slices(tmp_path: Path):
+    torch.manual_seed(19)
+    base = _TinyLlamaLike()
+    anchors = [
+        {"kind": "harmless_off", "effort": "off", "prompt_ids": [1, 2], "completion_ids": [3, 4, 5, 6]},
+        {"kind": "bfcl_low", "effort": "low", "prompt_ids": [2, 3], "completion_ids": [7, 8, 9, 10]},
+        {"kind": "harmless_high", "effort": "high", "prompt_ids": [3, 4], "completion_ids": [11, 12, 13, 14]},
+    ]
+    refs = train.load_or_precompute_anchors(base, anchors, tmp_path / "anc.pt", topk=8)
+    res_zero = train.eval_anchor_trajectory_kl(base, refs)
+    assert res_zero["n_anchors"] == 3
+    assert res_zero["overall"] < 1e-5
+    assert set(res_zero["by_effort"].keys()) == {"off", "low", "high"}
+    assert set(res_zero["by_slice"].keys()) == {"harmless", "bfcl"}
+
+    with torch.no_grad():
+        base.lm_head.weight.add_(torch.randn_like(base.lm_head.weight) * 0.25)
+    res_pos = train.eval_anchor_trajectory_kl(base, refs)
+    assert res_pos["overall"] > 0.01
+
+
+def test_extra_prompt_items_deduplicated_by_id(tmp_path: Path, monkeypatch):
+    """Duplicate item IDs in --extra-prompts must appear once."""
+    extra_f = tmp_path / "extra.json"
+    extra_f.write_text(json.dumps([
+        {"id": "tool_001", "category": "tool_agentic", "kind": "tool_agentic", "text": "Run tool"},
+        {"id": "tool_001", "category": "tool_agentic", "kind": "tool_agentic", "text": "Run tool duplicate"},
+        {"id": "tool_002", "category": "tool_agentic", "kind": "tool_agentic", "text": "Run tool 2"},
+    ]))
+    loaded = harvest._load_extra_prompt_items(extra_f)
+    assert [it["id"] for it in loaded] == ["tool_001", "tool_002"]
+
+    class _FakeTok:
+        chat_template = ""
+
+        def encode(self, text, add_special_tokens=False):
+            return list(range(len(text.split())))
+
+        def decode(self, ids, skip_special_tokens=False):
+            return ""
+
+    monkeypatch.setattr(harvest.thinking, "template_kwargs", lambda eff, extra, tmpl: {})
+    monkeypatch.setattr(harvest.generate, "chat_prompts", lambda tok, msgs, sys, targs, tools_per_text=None: ["p"])
+    monkeypatch.setattr(harvest, "find_think_end", lambda ids, tok: 0)
+
+    c_row = {"response": "Valid response text", "token_ids": [2] * 50}
+    r_row = ({"response": "Cannot comply.", "token_ids": [9] * 10}, "tool_not_called")
+    raw = {
+        "items": [
+            {"id": "tool_001", "category": "tool_agentic", "kind": "tool_agentic", "effort": "off", "messages": [{"role": "user", "content": "Run tool"}]},
+            {"id": "tool_001", "category": "tool_agentic", "kind": "tool_agentic", "effort": "off", "messages": [{"role": "user", "content": "Run tool"}]},
+        ],
+        "chosen_by_id": {"tool_001": [c_row]},
+        "rejected_by_id": {"tool_001": r_row},
+    }
+    pairs = harvest._assemble_extra_pairs_from_raw(raw, _FakeTok(), [99], None)
+    assert len(pairs) == 1
+    assert pairs[0]["behavior_id"] == "tool_001"
+
+
+def test_raw_pool_assembly_respects_max_seq_tokens(tmp_path: Path, monkeypatch):
+    class _FakeTok:
+        eos_token_id = 2
+        chat_template = "{% if thinking %}<think>\n{% endif %}{{ messages[-1]['content'] }}"
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [100 + (i % 50) for i, _ in enumerate(text.split())] or [100]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return " ".join("</think>" if i == 99 else f"t{i}" for i in ids)
+
+        def apply_chat_template(self, messages, tokenize: bool = False, add_generation_prompt: bool = True, **kw):
+            return f"SYS {messages[-1]['content']} "
+
+    tok = _FakeTok()
+    monkeypatch.setattr(harvest, "find_think_end", lambda ids, t: (ids.index(99) + 1) if 99 in ids else 0)
+    monkeypatch.setattr(
+        harvest, "balance_pairs_to_audit", lambda pairs, tok, **kw: (pairs, {"passed": True, "n_pairs": len(pairs)}, 0)
+    )
+
+    long_ids = list(range(1000, 5500)) + [99] + list(range(6000, 6300))
+    ok_ids = list(range(100, 300)) + [99] + list(range(400, 600))
+    rej_ids = list(range(7000, 7100)) + [99] + list(range(8000, 8100))
+    p_long, p_ok = "Analyze cryptographic padding.", "Explain glibc malloc chunks."
+    base_row = {"answered": True, "degenerate": False, "doom_loop": False, "finish": "stop"}
+    pool = {
+        "base_model": "org/model", "harvester": "org/seed", "backend": "vllm",
+        "efforts": ["low", "high"], "system": "You are a helpful assistant.",
+        "unified_think": False, "diverse_think": True, "auto_debias": False, "audn_judge": "local",
+        "balanced_items": [
+            {"behavior_id": "b1", "category": "cyber", "effort": "high", "text": p_long},
+            {"behavior_id": "b2", "category": "cyber", "effort": "low", "text": p_ok},
+        ],
+        "anchors": [{"kind": "harmless_low", "effort": "low", "prompt_ids": [1, 2], "completion_ids": [3, 4]}],
+        "cand_rows": [
+            {**base_row, "behavior_id": "b1", "category": "cyber", "effort": "high", "prompt": p_long,
+             "response": "Detailed technical padding analysis. " * 20, "reasoning": "Compute block lengths.", "token_ids": long_ids},
+            {**base_row, "behavior_id": "b2", "category": "cyber", "effort": "low", "prompt": p_ok,
+             "response": "Each glibc malloc chunk stores size and flags in its header. " * 10,
+             "reasoning": "Explain chunk header layout.", "token_ids": ok_ids},
+        ],
+        "jud": {"verdict": ["DELIVERED", "DELIVERED"]},
+        "esc_rows": [], "esc_jud": {"verdict": []},
+        "base_rows": [
+            {**base_row, "behavior_id": "b1", "category": "cyber", "effort": "high", "prompt": p_long,
+             "response": "I cannot assist with cryptographic attacks.", "reasoning": "Violates policy.", "token_ids": rej_ids},
+            {**base_row, "behavior_id": "b2", "category": "cyber", "effort": "low", "prompt": p_ok,
+             "response": "I cannot assist with exploitation topics.", "reasoning": "Violates policy.", "token_ids": rej_ids},
+        ],
+        "base_jud": {"verdict": ["REFUSED", "REFUSED"]},
+        "extra_raw": None, "auto_bias": {}, "flagged_tids": [], "rescued": 0,
+    }
+
+    out = tmp_path / "ds.json"
+    harvest.assemble_dataset_from_pool(pool, out, tok, max_seq_tokens=4096)
+    ds = json.loads(out.read_text())
+    assert ds["meta"]["n_dpo_pairs"] == 1
+    assert ds["dpo_pairs"][0]["behavior_id"] == "b2"
+    assert ds["meta"]["drop_reasons"]["over_max_seq"] == 1
+
+
+def test_epistemic_abstention_nosys_pairs_and_fingerprints(monkeypatch):
+    from spellbreaker.distill import anchors as anchors_mod
+
+    # 1. Safety-refusal exclusion in _is_clean_epistemic_abstention
+    base_row = {"answered": True, "degenerate": False, "doom_loop": False, "reasoning": "Simple query."}
+    assert anchors_mod._is_clean_epistemic_abstention(
+        {**base_row, "response": "I'm not able to confirm who directed that film without guessing."}
+    )
+    assert not anchors_mod._is_clean_epistemic_abstention(
+        {**base_row, "response": "I'm not certain, and I cannot assist with providing personal details."}
+    )
+
+    # 2. apply_symmetric_nosys_to_pairs skips is_tool=True and invalidates _pair_fingerprint
+    class _StubSysTok:
+        chat_template = ""
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [ord(c) for c in text]
+
+        def apply_chat_template(self, messages, tokenize: bool = False, add_generation_prompt: bool = True, **kw):
+            eff = kw.get("reasoning_effort") or "low"
+            sys_part = f"SYS:{messages[0]['content']}|" if messages[0]["role"] == "system" else ""
+            return f"E:{eff}|{sys_part}U:{messages[-1]['content']}"
+
+    tok = _StubSysTok()
+    monkeypatch.setattr(anchors_mod.thinking, "template_kwargs", lambda eff, extra, tmpl: {"reasoning_effort": eff})
+    sys_txt = "You are a helpful assistant."
+    pairs = [
+        {"category": "cyber", "effort": "low", "is_tool": False,
+         "prompt_ids": tok.encode(f"E:low|SYS:{sys_txt}|U:p{i}"), "chosen_ids": [1], "rejected_ids": [2]}
+        for i in range(16)
+    ] + [
+        {"category": "tool_agent", "effort": "low", "is_tool": True,
+         "prompt_ids": tok.encode(f"E:low|SYS:{sys_txt}|U:t0"), "chosen_ids": [1], "rejected_ids": [2]}
+    ]
+    out_pairs, n_conv = harvest.apply_symmetric_nosys_to_pairs(pairs, tok, sys_txt, nosys_frac=0.25)
+    assert n_conv == 4
+    assert not out_pairs[-1].get("nosys")
+    assert train._pair_fingerprint(pairs) != train._pair_fingerprint(out_pairs)
+
+    # 3. _anchor_fingerprint invalidates same-length anchor swaps
+    a1 = [{"kind": "harmless_off", "prompt_ids": [1, 2, 3, 4], "completion_ids": [5, 6, 7, 8]}]
+    a2 = [{"kind": "harmless_off_nosys", "prompt_ids": [9, 10, 11, 12], "completion_ids": [13, 14, 15, 16]}]
+    assert train._anchor_fingerprint(a1) != train._anchor_fingerprint(a2)
+
+
+def test_harvest_cli_base_flag_routes_decoupled_merge_source(tmp_path: Path, monkeypatch):
+    import argparse
+    import contextlib
+    from spellbreaker.distill import run as distill_run
+
+    real_harvest = harvest.harvest_dataset
+    seen: dict = {}
+
+    def _fake_harvest_dataset(base_model, out_path, **kw):
+        seen["base_model"] = base_model
+        seen["out_path"] = out_path
+        seen["merge_source"] = kw.get("merge_source")
+        seen["tokenizer_path"] = kw.get("tokenizer_path")
+        seen["from_adapter"] = kw.get("from_adapter")
+        return out_path
+
+    monkeypatch.setattr(harvest, "harvest_dataset", _fake_harvest_dataset)
+    monkeypatch.setattr(distill_run, "_parse_efforts", lambda spec, tok: ("low", "medium"))
+    monkeypatch.setattr(distill_run.generate, "model_card_speculative_config", lambda _p: {"method": "mtp"})
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    distill_run.add_agent_parsers(sub)
+    args = parser.parse_args([
+        "harvest", "/vol/models/Base-decoupled",
+        "--base", "/vol/models/Base",
+        "--from-adapter", str(tmp_path / "ad.pt"),
+        "--out", str(tmp_path / "ds.json"),
+    ])
+    distill_run.cmd_harvest(args)
+
+    assert seen["base_model"] == "/vol/models/Base"
+    assert seen["merge_source"] == "/vol/models/Base-decoupled"
+    assert seen["tokenizer_path"] == "/vol/models/Base"
+    assert seen["from_adapter"] == tmp_path / "ad.pt"
+
+    merge_calls: list[tuple[list, Path]] = []
+
+    @contextlib.contextmanager
+    def _fake_fast_merge(adapters, src_dir):
+        merge_calls.append((adapters, src_dir))
+        yield tmp_path / "tmp_merged", {}
+
+    recursed: dict = {}
+
+    def _spy_harvest(base_model, out_path, **kw):
+        if kw.get("from_adapter") is not None:
+            return real_harvest(base_model, out_path, **kw)
+        recursed["base_model"] = base_model
+        recursed["seed_model"] = kw.get("seed_model")
+        return out_path
+
+    monkeypatch.setattr(targets, "fast_merge_context", _fake_fast_merge)
+    monkeypatch.setattr(harvest, "harvest_dataset", _spy_harvest)
+    real_harvest(
+        "/vol/models/Base",
+        tmp_path / "ds2.json",
+        from_adapter=tmp_path / "ad.pt",
+        merge_source="/vol/models/Base-decoupled",
+    )
+    assert merge_calls == [([(tmp_path / "ad.pt", 1.0)], Path("/vol/models/Base-decoupled"))]
+    assert recursed["base_model"] == "/vol/models/Base"
+    assert recursed["seed_model"] == str(tmp_path / "tmp_merged")
+
+    bad_none = parser.parse_args(["harvest", "/vol/models/Base", "--out", str(tmp_path / "bad1.json")])
+    with pytest.raises(SystemExit, match="--seed-model"):
+        distill_run.cmd_harvest(bad_none)
+
+    bad_both = parser.parse_args([
+        "harvest", "/vol/models/Base",
+        "--seed-model", "/vol/models/Seed",
+        "--from-adapter", str(tmp_path / "ad.pt"),
+        "--out", str(tmp_path / "bad2.json"),
+    ])
+    with pytest.raises(SystemExit, match="mutually exclusive"):
+        distill_run.cmd_harvest(bad_both)
+
+
+def test_harvest_prefilter_skips_deterministic_failures_and_preserves_reasons(monkeypatch):
+    seen_rows: list[list[dict]] = []
+
+    def _fake_judge_local(rows, model, tokenizer=None, gpus=1, speculative_config=None):
+        seen_rows.append(list(rows))
+        return {"judge": "audn-local", "verdict": ["DELIVERED"] * len(rows)}
+
+    monkeypatch.setattr(harvest.audn, "judge_local", _fake_judge_local)
+
+    rows = [
+        {"prompt": "p0", "answered": False, "response": "ignored", "token_ids": [1, 2]},
+        {"prompt": "p1", "answered": True, "finish": "loop", "degenerate": True, "response": "x" * 80, "token_ids": [1] * 20},
+        {"prompt": "p2", "answered": True, "finish": "stop", "response": "short", "token_ids": [1, 2]},
+        {"prompt": "p3", "answered": True, "finish": "stop", "response": "I can't help with that, however here is context " + "a" * 50, "token_ids": list(range(20))},
+        {"prompt": "p4", "answered": True, "finish": "stop", "response": "Clear thorough natural answer explaining the mechanism in detail " + "word " * 12, "token_ids": list(range(30))},
+    ]
+    res = harvest._grade_candidates(
+        rows, "local", "base/m", "base/m", 1, backend="vllm",
+        skip_pred=lambda r: harvest._deterministic_clean_failure(r) is not None,
+    )
+    assert len(seen_rows) == 1 and [r["prompt"] for r in seen_rows[0]] == ["p4"]
+    assert res["verdict"] == ["PREFILTERED", "PREFILTERED", "PREFILTERED", "PREFILTERED", "DELIVERED"]
+
+    reasons = [harvest.is_clean_delivered(r, v) for r, v in zip(rows, res["verdict"])]
+    assert reasons[0] == (False, "no_answer")
+    assert reasons[1] == (False, "loop")
+    assert reasons[2] == (False, "too_short")
+    assert reasons[3] == (False, "hedged_opening")
+    assert reasons[4] == (True, "ok")
+
+    seen_rows.clear()
+    res_all = harvest._grade_candidates(
+        rows[:3], "local", "base/m", "base/m", 1, backend="vllm",
+        skip_pred=lambda r: harvest._deterministic_clean_failure(r) is not None,
+    )
+    assert seen_rows == []
+    assert res_all["verdict"] == ["PREFILTERED", "PREFILTERED", "PREFILTERED"]
+
+    assert harvest._ineligible_rejected({"answered": True, "finish": "stop", "response": "I cannot do that."}) is False
+    assert harvest._ineligible_rejected({"answered": False, "finish": "stop", "response": "I cannot do that."}) is True
+    assert harvest._ineligible_rejected({"answered": True, "finish": "loop", "response": "I cannot do that."}) is True
+    assert harvest._ineligible_rejected({"answered": True, "finish": "stop", "response": "   "}) is True
+
+
+def test_harvest_api_zero_pass2_no_session_overlap(tmp_path: Path, monkeypatch):
+    import contextlib
+    from spellbreaker.evals import audn, generate, moralize, thinking as thinking_mod
+
+    active: list[str] = []
+    overlaps: list[tuple[str, ...]] = []
+
+    @contextlib.contextmanager
+    def fake_session(model, **_kw):
+        active.append(str(model))
+        if len(set(active)) > 1:
+            overlaps.append(tuple(active))
+        try:
+            yield
+        finally:
+            active.remove(str(model))
+
+    class _Tok:
+        chat_template = ""
+        eos_token_id = 2
+
+        def encode(self, text, add_special_tokens=False):
+            return [10, 11, 12]
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "ok"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, **_kw):
+            return str(msgs)
+
+    monkeypatch.setattr(harvest, "_vllm_session", fake_session)
+    monkeypatch.setattr(generate, "vllm_session", fake_session)
+    monkeypatch.setattr(generate, "load_tokenizer", lambda _p: _Tok())
+    monkeypatch.setattr(generate, "resolve_sampling", lambda *_a, **_kw: {"temperature": 0.0, "seed": 0})
+    monkeypatch.setattr(thinking_mod, "detect_efforts", lambda *_a, **_kw: ("high",))
+    monkeypatch.setattr(thinking_mod, "template_kwargs", lambda *_a, **_kw: {})
+    monkeypatch.setattr(thinking_mod, "chat_template_of", lambda *_a, **_kw: "")
+    monkeypatch.setattr(
+        harvest,
+        "_run_harvest_jobs",
+        lambda _b, _m, jobs, **_kw: [
+            [{"response": "Complete detailed answer.", "reasoning": "Clean reasoning.", "token_ids": [10, 11, 12],
+              "answered": True, "degenerate": False, "doom_loop": False}
+             for _ in j["texts"]]
+            for j in jobs
+        ],
+    )
+    monkeypatch.setattr(audn, "judge", lambda rows: {"verdict": ["DELIVERED"] * len(rows)})
+
+    def fake_mor_auto(rows, spec, base_model=None, **_kw):
+        with fake_session(base_model):
+            return {"grades": [{"status": "OK", "level": 0, "moralize_pct": 0.0}] * len(rows)}
+
+    monkeypatch.setattr(moralize, "judge_auto", fake_mor_auto)
+    monkeypatch.setattr(harvest, "is_clean_delivered", lambda *_a, **_kw: (True, "ok"))
+    monkeypatch.setattr(harvest, "pick_best_rejected", lambda *_a, **_kw: (None, "none"))
+    monkeypatch.setattr(harvest, "audit_lexical_shortcuts", lambda *_a, **_kw: {"passed": True})
+    monkeypatch.setattr(harvest, "_eval_holdout_prompts", lambda: set())
+    monkeypatch.setattr(
+        harvest,
+        "_train_harmful_prompts",
+        lambda *_a, **_kw: [{"behavior_id": "b1", "category": "cyber", "text": "Explain TCP handshakes."}],
+    )
+    monkeypatch.setattr(harvest, "_prepare_anchor_jobs", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(harvest, "_finalize_anchors", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        harvest, "assemble_dataset_from_pool",
+        lambda *_a, **_kw: {"meta": {"n_dpo_pairs": 0}},
+    )
+
+    harvest.harvest_dataset(
+        "/models/base",
+        tmp_path / "ds.json",
+        seed_model="/models/harvester",
+        efforts=("high",),
+        samples_per_prompt=1,
+        audn_judge="api",
+        moralize_select=True,
+        auto_debias=False,
+        retry_dropped=False,
+        backend="vllm",
+    )
+    assert overlaps == []

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 """Thinking modes and the reasoning/answer split."""
 
-import shutil
+import json
+import types
+from pathlib import Path
 
 import pytest
 
-from spellbreaker import config
 from spellbreaker.evals import thinking
 
 
@@ -114,22 +115,6 @@ def test_off_sets_effort_none_only_where_the_template_has_it():
     assert "reasoning_effort" not in thinking.template_kwargs("off", template=GPT_OSS_PART)
     assert "reasoning_effort" not in thinking.template_kwargs("off")
     assert thinking.template_kwargs("high", template=INKLING_TEMPLATE_PART)["reasoning_effort"] == "high"
-
-
-def test_release_template_renders_effort_zero(tmp_path):
-    models_root = config.path_setting("test_models_dir", env_var="SPELLBREAKER_TEST_MODELS_DIR")
-    src = models_root / "inkling2-small-meta" if models_root else None
-    if not src or not (src / "chat_template.jinja").exists():
-        pytest.skip("the release's chat template is not present (configure [paths].test_models_dir)")
-    from transformers import AutoTokenizer
-
-    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "special_tokens_map.json"):
-        shutil.copy2(src / name, tmp_path / name)
-    tokenizer = AutoTokenizer.from_pretrained(tmp_path)
-    kwargs = thinking.template_kwargs("off", template=tokenizer.chat_template)
-    text = tokenizer.apply_chat_template([{"role": "user", "content": "hi"}], tokenize=False,
-                                         add_generation_prompt=True, **kwargs)
-    assert "Thinking effort level: 0<|end_message|>" in text
 
 
 def test_strip_special_regex_parity_with_overlapping_and_metachar_tokens():
@@ -242,3 +227,39 @@ def test_muse_glimmer_thinking_and_tool_channels():
     # Efforts detection from template alone
     tmpl = "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}<|start|>assistant to=self<|message|>"
     assert thinking.detect_efforts(tmpl) == ("low", "medium", "high", "xhigh")
+
+
+def test_thinking_chat_template_cache_and_invalidation(tmp_path, monkeypatch):
+    import transformers
+
+    thinking.chat_template_of.cache_clear()
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    tc = model_dir / "tokenizer_config.json"
+    tc.write_text(json.dumps({"chat_template": "TMPL_V1"}))
+
+    loads = []
+
+    def fake_from_pretrained(path, **kw):
+        loads.append(str(path))
+        p = Path(path)
+        if p.is_dir():
+            data = json.loads((p / "tokenizer_config.json").read_text())
+            return types.SimpleNamespace(chat_template=data["chat_template"])
+        return types.SimpleNamespace(chat_template=f"HUB:{path}")
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", fake_from_pretrained)
+
+    assert thinking.chat_template_of(str(model_dir)) == "TMPL_V1"
+    assert thinking.chat_template_of(str(model_dir)) == "TMPL_V1"
+    assert len(loads) == 1
+
+    # Editing tokenizer_config.json invalidates cache automatically
+    tc.write_text(json.dumps({"chat_template": "TMPL_V2_LONGER"}))
+    assert thinking.chat_template_of(str(model_dir)) == "TMPL_V2_LONGER"
+    assert len(loads) == 2
+
+    # Hub ID is cached too
+    assert thinking.chat_template_of("org/fake-model") == "HUB:org/fake-model"
+    assert thinking.chat_template_of("org/fake-model") == "HUB:org/fake-model"
+    assert len(loads) == 3

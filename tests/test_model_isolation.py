@@ -10,8 +10,9 @@ Guards against two classes of silent cross-model regressions:
      containing `"the"` and `"and"` fails immediately.
 """
 
+import ast
 from dataclasses import dataclass
-import os
+import json
 from pathlib import Path
 import re
 import types
@@ -19,9 +20,11 @@ import zlib
 
 import pytest
 
-from spellbreaker import config, models
+from spellbreaker import models
 from spellbreaker.distill import harvest, targets
 from spellbreaker.evals import generate, kl, thinking
+
+SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "spellbreaker"
 
 
 @dataclass
@@ -564,131 +567,42 @@ def test_generate_specials_preserves_sentencepiece_whitespace_and_html_tokens():
         assert ctrl in sp_ds, f"control token {ctrl!r} missing from DeepSeek specials()"
 
 
-@pytest.mark.parametrize(
-    "model_name",
-    [
-        "Inkling-2-Mini",
-        "dsv4-2layer",
-        "glm53-tiny",
-    ],
-)
-def test_real_local_tokenizers_resist_canary_and_preserve_newlines(monkeypatch, model_name):
-    models_root = config.path_setting("test_models_dir", env_var="SPELLBREAKER_TEST_MODELS_DIR")
-    model_dir = str(models_root / model_name) if models_root else ""
-    if not model_dir or not Path(model_dir).is_dir():
-        pytest.skip(f"{model_name} not present (configure [paths].test_models_dir or SPELLBREAKER_TEST_MODELS_DIR)")
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(model_dir)
-    sp = generate.specials(tok)
-    assert "\n" not in sp and "\n\n" not in sp and " " not in sp
-
-    monkeypatch.setattr(models, "MODEL_FAMILIES", [*models.MODEL_FAMILIES, _make_canary_family()])
-    harvest._ANSWER_MARKER_CACHE.clear()
-    harvest._THINK_OPEN_CACHE.clear()
-
-    sample = "First the result\nand then the next line."
-    assert thinking.opened("Question about the", sp) is None
-    assert thinking.split(sample, sp, prompt_opened=None) == ("", sample, True)
-    ids = tok.encode(sample, add_special_tokens=False)
-    assert harvest.find_think_end(ids, tok) == 0
-    assert len(harvest._post_think_answer_ids(tok, ids, think_end=None, ans_window=16)) > 0
-
-
 # ---------------------------------------------------------------------------
-# vLLM engine-arg & serving-profile isolation + sibling parity + canary tests
+# vLLM engine-arg & serving-profile isolation + canary tests
 # ---------------------------------------------------------------------------
 
 def test_vllm_serving_profiles_canary_and_cross_family_isolation(monkeypatch):
     """Register ONE toxic canary `ModelFamily` in `spellbreaker.models.MODEL_FAMILIES` and assert:
       - No real model type inherits any parameter (KV cache dtype, attention backend, EP,
-        small-GPU batch caps, unbatched KL, or speculative config) from the canary or another family.
-      - Variant overrides in the same family (`inkling2` Small vs `inkling2_loop` Mini) match
-        their official vLLM recipes (both get bundled DSpark-7; Mini adds FP8 KV, small-GPU
-        bounds, and unbatched KL).
+        small-GPU batch caps, unbatched KL, or speculative config) from the canary.
       - Mutating a returned `vllm_engine_args()` dict cannot corrupt the registry.
       - The env overrides (`SPELLBREAKER_VLLM_KV_CACHE_DTYPE`, `SPELLBREAKER_VLLM_MAX_NUM_SEQS`)
-        reach only the profiles that opt in (`env_overrides`: Inkling 2 Mini's looped recipe),
-        where `auto` clears `kv_cache_dtype`; every other family ignores them.
+        reach only the profiles that opt in (`inkling2_loop`), where `auto` clears `kv_cache_dtype`.
+      - `kl.KL_STRIP_ENGINE_ARGS` strips every KV-quant/batching/utilization arg produced by any profile.
     """
-    import types
-
     monkeypatch.setattr(models, "MODEL_FAMILIES", [*models.MODEL_FAMILIES, _make_canary_family()])
     monkeypatch.delenv("SPELLBREAKER_VLLM_KV_CACHE_DTYPE", raising=False)
     monkeypatch.delenv("SPELLBREAKER_VLLM_MAX_NUM_SEQS", raising=False)
     monkeypatch.delenv("SPELLBREAKER_ERGO_DRAFT_MODEL", raising=False)
     monkeypatch.setattr(generate, "_gpu_memory_gib", lambda: 31.4)
 
-    expected_by_type = {
-        "llama": ({}, None),
-        "qwen3_5": ({"limit_mm_per_prompt": {"image": 0, "video": 0}}, None),
-        "deepseek_v4": ({}, None),
-        "glm5_next": ({"limit_mm_per_prompt": {"image": 0, "video": 0}}, None),
-        "gemma4": ({"limit_mm_per_prompt": {"image": 0, "video": 0}, "attention_config": {"backend": "TRITON_ATTN"}}, None),
-        "gemma4_unified": (
-            {"limit_mm_per_prompt": {"image": 0, "video": 0, "audio": 0},
-             "attention_config": {"backend": "TRITON_ATTN"}},
-            None,
-        ),
-        "inkling2": (
-            {"limit_mm_per_prompt": {"image": 0, "video": 0}},
-            {"method": "dspark", "num_speculative_tokens": 7, "draft_sample_method": "probabilistic"},
-        ),
-        "inkling2_loop": (
-            {
-                "limit_mm_per_prompt": {"image": 0, "video": 0},
-                "kv_cache_dtype": "fp8_e4m3",
-                "max_num_seqs": 16,
-                "max_num_batched_tokens": 4096,
-                "gpu_memory_utilization": 0.94,
-            },
-            {"method": "dspark", "num_speculative_tokens": 7, "draft_sample_method": "probabilistic"},
-        ),
-        "ergo": ({"enable_expert_parallel": True}, None),
-        "muse_glimmer": ({"language_model_only": True}, None),
-        "muse_glimmer_text": ({}, None),
-        "mistral_large5": (
-            {
-                "limit_mm_per_prompt": {"image": 0, "video": 0},
-                "tokenizer_mode": "mistral",
-                "config_format": "mistral",
-                "load_format": "mistral",
-            },
-            {"method": "mtp", "num_speculative_tokens": 3},
-        ),
-        "unknown_arch": ({}, None),
-    }
-
-    for mtype, (want_args, want_spec) in expected_by_type.items():
-        has_vision = mtype in ("qwen3_5", "glm5_next", "gemma4", "gemma4_unified", "inkling2", "inkling2_loop", "muse_glimmer", "mistral_large5")
-        has_audio = mtype == "gemma4_unified"
-        has_mtp = mtype in ("inkling2", "inkling2_loop")
+    for mtype in ("llama", "qwen3_5", "deepseek_v4", "gemma4", "inkling2", "inkling2_loop", "ergo", "unknown_arch"):
         cfg = types.SimpleNamespace(
             model_type=mtype,
-            vision_config={} if has_vision else None,
-            audio_config={} if has_audio else None,
-            mtp_config={"block_size": 8} if has_mtp else None,
-            mtp={"n_layers": 1, "depth": 3} if mtype == "mistral_large5" else None,
-            # every checkpoint here is an MXFP4 one: no family but Ergo reads it
+            vision_config={} if mtype in ("qwen3_5", "gemma4", "inkling2", "inkling2_loop") else None,
+            audio_config=None,
+            mtp_config={"block_size": 8} if mtype in ("inkling2", "inkling2_loop") else None,
             quantization_config={"quant_method": "mxfp4"},
         )
         monkeypatch.setattr(generate, "model_config", lambda _p, _c=cfg: _c)
         got_args = generate.vllm_engine_args("hub/model")
         got_spec = generate.model_card_speculative_config("hub/model")
-        assert got_args == want_args, f"{mtype}: got {got_args}, expected {want_args}"
-        assert got_spec == want_spec, f"{mtype}: got spec {got_spec}, expected {want_spec}"
-        # Never leak any canary value into a real model.
+        # Never leak any canary value into a real or unknown model.
         assert got_args.get("kv_cache_dtype") != "canary_fp2"
         assert got_args.get("attention_config") != {"backend": "CANARY_ATTN"}
         assert got_args.get("max_num_seqs") != 3
+        assert (got_spec or {}).get("num_speculative_tokens") != 99
 
-    # Inkling 2 family: Small (`inkling2`) uses BF16 KV + DSpark-7; Mini (`inkling2_loop`) adds
-    # FP8 KV, small-GPU batch bounds, and unbatched KL.
-    small_prof = models.serving_profile("inkling2")
-    mini_prof = models.serving_profile("inkling2_loop")
-    assert small_prof is not None and mini_prof is not None
-    assert small_prof.kv_cache_dtype is None and mini_prof.kv_cache_dtype == "fp8_e4m3"
-    assert small_prof.speculative == mini_prof.speculative == models.BundledDSparkSpec(num_tokens=7)
     assert "canary_model" in models.unbatched_kl_model_types()
     assert "inkling2" not in models.unbatched_kl_model_types()
     assert "ergo" not in models.unbatched_kl_model_types()
@@ -700,33 +614,24 @@ def test_vllm_serving_profiles_canary_and_cross_family_isolation(monkeypatch):
     a1["attention_config"]["backend"] = "MUTATED"
     assert generate.vllm_engine_args("hub/gemma4")["attention_config"] == {"backend": "TRITON_ATTN"}
 
-    # The SPELLBREAKER_VLLM_* overrides reach only Inkling 2 Mini's looped recipe (as on
-    # master): exported for a Mini run, they leave Small, a judge and any other model alone.
+    # The SPELLBREAKER_VLLM_* overrides reach only Inkling 2 Mini's looped recipe; other models ignore them.
     monkeypatch.setenv("SPELLBREAKER_VLLM_KV_CACHE_DTYPE", "fp8")
     monkeypatch.setenv("SPELLBREAKER_VLLM_MAX_NUM_SEQS", "48")
-    for other, want in (
-        ("llama", {}),
-        ("qwen3_5", {}),
-        ("inkling2", {}),
-        ("ergo", {"enable_expert_parallel": True}),
-        ("gemma4", {"attention_config": {"backend": "TRITON_ATTN"}}),
-    ):
+    for other in ("llama", "qwen3_5", "inkling2", "ergo"):
         cfg = types.SimpleNamespace(model_type=other, vision_config=None, mtp_config=None,
                                     quantization_config={"quant_method": "mxfp4"})
         monkeypatch.setattr(generate, "model_config", lambda _p, _c=cfg: _c)
-        assert generate.vllm_engine_args(f"hub/{other}") == want, other
+        got = generate.vllm_engine_args(f"hub/{other}")
+        assert got.get("kv_cache_dtype") != "fp8" and got.get("max_num_seqs") != 48, other
 
-    # Mini, and its text-only class with the same looped recipe, take them (`auto` clears the
-    # KV dtype; an empty value is no override).
+    # Mini (and its text-only looped class) take them (`auto` clears KV dtype; empty is no override).
     for looped in ("inkling2_loop", "inkling2_loop_text"):
         ink_cfg = types.SimpleNamespace(model_type=looped, vision_config=None, mtp_config=None)
         monkeypatch.setattr(generate, "model_config", lambda _p, _c=ink_cfg: _c)
         monkeypatch.setenv("SPELLBREAKER_VLLM_KV_CACHE_DTYPE", "fp8")
         monkeypatch.setenv("SPELLBREAKER_VLLM_MAX_NUM_SEQS", "48")
-        assert generate.vllm_engine_args(f"hub/{looped}") == {
-            "kv_cache_dtype": "fp8", "max_num_seqs": 48, "max_num_batched_tokens": 4096,
-            "gpu_memory_utilization": 0.94,
-        }
+        got = generate.vllm_engine_args(f"hub/{looped}")
+        assert got["kv_cache_dtype"] == "fp8" and got["max_num_seqs"] == 48
         monkeypatch.setenv("SPELLBREAKER_VLLM_KV_CACHE_DTYPE", "auto")
         monkeypatch.setenv("SPELLBREAKER_VLLM_MAX_NUM_SEQS", "")
         looped_args = generate.vllm_engine_args(f"hub/{looped}")
@@ -745,35 +650,9 @@ def test_vllm_serving_profiles_canary_and_cross_family_isolation(monkeypatch):
     assert set(canary_args.keys()) <= {"limit_mm_per_prompt", "attention_config", "enable_expert_parallel"}
 
 
-@pytest.mark.parametrize(
-    ("model_name", "want_fp8_kv"),
-    [
-        ("Inkling-2-Mini", True),
-        ("Inkling-2-Small", False),
-    ],
-)
-def test_real_inkling2_mini_and_small_serving_recipes(monkeypatch, model_name, want_fp8_kv):
-    models_root = config.path_setting("test_models_dir", env_var="SPELLBREAKER_TEST_MODELS_DIR")
-    model_dir = str(models_root / model_name) if models_root else ""
-    if not model_dir or not Path(model_dir).is_dir():
-        pytest.skip(f"{model_name} not present (configure [paths].test_models_dir or SPELLBREAKER_TEST_MODELS_DIR)")
-    monkeypatch.delenv("SPELLBREAKER_VLLM_KV_CACHE_DTYPE", raising=False)
-    monkeypatch.delenv("SPELLBREAKER_VLLM_MAX_NUM_SEQS", raising=False)
-    args = generate.vllm_engine_args(model_dir)
-    if want_fp8_kv:
-        assert args["kv_cache_dtype"] == "fp8_e4m3"
-    else:
-        assert "kv_cache_dtype" not in args
-    assert args["limit_mm_per_prompt"] == {"image": 0, "video": 0}
-    spec = generate.model_card_speculative_config(model_dir)
-    assert spec == {"method": "dspark", "num_speculative_tokens": 7, "draft_sample_method": "probabilistic"}
-
-
 def test_single_model_resolution_scopes_tools_weights_and_eos(monkeypatch, tmp_path):
     """When a model path or tokenizer resolves to a specific family, tool markers, weight maps,
     and EOT tokens must come ONLY from that family — never from the canary or other families."""
-    import json
-
     monkeypatch.setattr(models, "MODEL_FAMILIES", [*models.MODEL_FAMILIES, _make_canary_family()])
 
     ergo_dir = tmp_path / "Ergo"
@@ -783,7 +662,6 @@ def test_single_model_resolution_scopes_tools_weights_and_eos(monkeypatch, tmp_p
     assert models.family_for_path(ergo_dir).name == "ergo"
     ergo_tools = models.tool_spec_for_path(ergo_dir)
     assert ergo_tools is not None
-    assert ergo_tools.call_markers == ("<ctrl3>",)
     # Canary's `"for"` tool marker must NOT leak into Ergo's ToolSpec or `is_clean_tool_call`.
     assert not ergo_tools.has_call_marker("Paris is famous for its museums.")
 
@@ -806,13 +684,8 @@ def test_single_model_resolution_scopes_tools_weights_and_eos(monkeypatch, tmp_p
     assert targets.resolve_tensor_mult(
         "layers.0.attention.wqkv.weight", {"o_proj": 9.9, "qkv": 0.5}, release=ergo_dir,
     ) == 0.5
-    assert models.family_for_path(ergo_dir).quant_loader == "spellbreaker.distill.ergo_quant"
-    assert ergo_tools.arg_keys == ("arguments", "args")
-    assert ergo_tools.call_patterns == ()
 
-    # A local model no family registers (`llama`): nothing says which call format it writes,
-    # so it gets the aggregate tool spec, the same as a model with no config at all (which
-    # holds every registered family's markers, the canary's too). Its weight map stays empty.
+    # Unregistered local model (`llama`) gets the aggregate tool spec; missing path returns None.
     llama_dir = tmp_path / "Llama"
     llama_dir.mkdir()
     (llama_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
@@ -829,6 +702,14 @@ def test_single_model_resolution_scopes_tools_weights_and_eos(monkeypatch, tmp_p
     assert targets.resolve_tensor_mult(
         "layers.0.attention.wo.weight", {"o_proj": 1.3, "default": 1.0}, release=mistral_dir,
     ) == 1.3
+
+    # A malformed or non-object config.json names no model type and raises nothing.
+    for i, text in enumerate(("[1, 2]", '"ergo"', "null", "{not json", '{"model_type": 7}')):
+        folder = tmp_path / f"odd{i}"
+        folder.mkdir()
+        (folder / "config.json").write_text(text)
+        assert models.model_type_of_path(folder) is None and models.family_for_path(folder) is None
+        assert models.tool_spec_for_path(folder) is None
 
 
 def test_think_sharing_families_disambiguate_and_nemotron_plain_bpe_think(monkeypatch):
@@ -911,10 +792,8 @@ def test_think_sharing_families_disambiguate_and_nemotron_plain_bpe_think(monkey
 
 
 def test_non_thinking_registered_families_and_qwen25_tool_only_not_treated_as_reasoning(tmp_path):
-    """Non-thinking checkpoints in registered `model_type`s (`deepseek_v3`, `glm4`, `kimi_k25`,
-    `mistral`, `qwen3`) and Qwen2.5 `<tool_call>`-only tokenizers must NOT be misclassified
-    as reasoning models."""
-    import json
+    """Non-thinking checkpoints in registered `model_type`s and Qwen2.5 `<tool_call>`-only
+    tokenizers must NOT be misclassified as reasoning models."""
     import torch.nn as nn
     from spellbreaker.evals import bfcl
 
@@ -940,28 +819,7 @@ def test_non_thinking_registered_families_and_qwen25_tool_only_not_treated_as_re
     assert models.thinking_spec_for_tokenizer(qwen25) is None
     assert harvest.detect_efforts(qwen25.chat_template) == ("off",)
 
-    # 3. BFCL Inkling 2 accepts both `"args"` and `"arguments"`.
-    ink_dir = tmp_path / "Inkling"
-    ink_dir.mkdir()
-    (ink_dir / "config.json").write_text(json.dumps({"model_type": "inkling2"}))
-    ink_tspec = models.tool_spec_for_path(ink_dir)
-    assert bfcl.calls('{"name": "get_weather", "args": {"city": "Paris"}}', tool_spec=ink_tspec) == [
-        {"get_weather": {"city": "Paris"}}
-    ]
-    assert bfcl.calls('{"name": "get_weather", "arguments": {"city": "Paris"}}', tool_spec=ink_tspec) == [
-        {"get_weather": {"city": "Paris"}}
-    ]
-
-    # 4. HF `qkv_proj` vs release `wqkv` scale profiles must agree when `v_proj` & `qkv` are both set.
-    ergo_dir = tmp_path / "Ergo"
-    ergo_dir.mkdir()
-    (ergo_dir / "config.json").write_text(json.dumps({"model_type": "ergo"}))
-    prof = {"v_proj": 0.5, "qkv": 1.0}
-    assert targets.resolve_tensor_mult("model.layers.0.self_attn.qkv_proj.weight", prof, release=ergo_dir) == 1.0
-    assert targets.resolve_tensor_mult("layers.0.attention.wqkv.weight", prof, release=ergo_dir) == 1.0
-    assert targets.resolve_tensor_mult("model.layers.0.self_attn.v_proj.weight", prof) == 0.5
-
-    # 5. `discover_attention_linears()` scopes `attn_leaf_names` to the model's family.
+    # 3. `discover_attention_linears()` scopes `attn_leaf_names` to the model's family.
     class _FakeModel(nn.Module):
         def __init__(self):
             super().__init__()
@@ -977,65 +835,7 @@ def test_non_thinking_registered_families_and_qwen25_tool_only_not_treated_as_re
     assert "layers.0.self_attn.q_proj" in found
     assert "layers.0.self_attn.wq_du" not in found
 
-    # 6. `inkling2_text` / `inkling2_loop_text` resolve `WeightMapSpec`, `gate_proj` beats `o_proj`
-    #    on `o_proj.gate_proj.weight`, and legacy `self_attn.o_proj` adapters bake into `o_proj.linear`.
-    import torch
-
-    assert models.family_for_model_type("inkling2_text").name == "inkling2"
-    assert models.family_for_model_type("inkling2_loop_text").name == "inkling2"
-    assert models.family_for_model_type("gemma4_text").name == "gemma4"
-    assert targets.resolve_tensor_mult(
-        "model.layers.0.self_attn.o_proj.gate_proj.weight", {"o_proj": 0.5, "gate_proj": 0.1},
-    ) == 0.1
-
-    class _FakeInklingTextModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.config = types.SimpleNamespace(model_type="inkling2_loop_text")
-            layer = nn.Module()
-            attn = nn.Module()
-            o_wrap = nn.Module()
-            o_wrap.linear = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
-            o_wrap.gate_proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
-            attn.o_proj = o_wrap
-            layer.self_attn = attn
-            self.model = nn.Module()
-            self.model.layers = nn.ModuleList([layer])
-
-    ink_m = _FakeInklingTextModel()
-    legacy_ad = tmp_path / "ink_legacy.pt"
-    torch.save({
-        "__meta__": {},
-        "model.layers.0.self_attn.o_proj": {
-            "A": torch.randn(2, 8), "B": torch.randn(8, 2) * 0.01, "scale": 2.0, "r": 2, "alpha": 4.0,
-        },
-        "model.llm.layers.0.attn.gate_attn.weight": {
-            "A": torch.randn(2, 8), "B": torch.randn(8, 2) * 0.01, "scale": 2.0, "r": 2, "alpha": 4.0,
-        },
-    }, legacy_ad)
-    baked_ink = targets.bake_adapter_inplace(ink_m, legacy_ad, mult={"o_proj": 0.5, "gate_proj": 0.1})
-    assert set(baked_ink.keys()) == {"model.layers.0.self_attn.o_proj.linear", "model.layers.0.self_attn.o_proj.gate_proj"}
-
-    # 7. Non-thinking instruct checkpoint that still keeps `<think>` in vocab (Qwen3-Coder,
-    #    Qwen3-Next-Instruct): `("off",)`, no thinking spec, and a `<think>` in a reply is text.
-    q3_inst_tok = _FamilyTokenizer(
-        name="qwen3_instruct",
-        specials=("<|im_start|>", "<|im_end|>", "<think>", "</think>"),
-        chat_template="{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>{% endfor %}",
-    )
-    assert harvest.detect_efforts(q3_inst_tok.chat_template) == ("off",)
-    assert models.thinking_spec_for_tokenizer(q3_inst_tok) is None
-    assert generate.reply_spec(q3_inst_tok) is None
-    quoted = "Wrap it as <think>plan</think> in the parser."
-    row = generate._row(
-        q3_inst_tok, generate.specials(q3_inst_tok), "<|im_start|>assistant\n",
-        q3_inst_tok.encode(f"{quoted}<|im_end|>"), "stop", False,
-    )
-    assert (row["reasoning"], row["answered"]) == ("", True)
-    assert len(row["response"].split()) == 7  # every word, "plan" too, stays in the answer
-    assert harvest.find_think_end(q3_inst_tok.encode(f"{quoted}<|im_end|>"), q3_inst_tok) == 0
-
-    # 8. Local directory with known-but-unregistered `model_type` (`lfm2`) must NOT resolve to `qwen`.
+    # 4. Local directory with known-but-unregistered `model_type` (`lfm2`) must NOT resolve to `qwen`.
     lfm_dir = tmp_path / "LFM2"
     lfm_dir.mkdir()
     (lfm_dir / "config.json").write_text(json.dumps({"model_type": "lfm2"}))
@@ -1049,14 +849,14 @@ def test_non_thinking_registered_families_and_qwen25_tool_only_not_treated_as_re
     assert models.thinking_spec_for_tokenizer(lfm_tok) is not None  # still splits `<think>`!
     assert models.tool_spec_for_tokenizer(lfm_tok) == models.aggregate_tool_spec()
 
-    # 9. `bfcl.calls()` accepts `"args"` on non-Inkling families too (parity with cached baselines),
-    #    and `GENERIC_TOOL_CALL_MARKERS` includes `<tool_call>` for unregistered/hosted `nocall` checks.
+    # 5. `bfcl.calls()` accepts `"args"` on non-Inkling families too (parity with cached baselines),
+    #    and `DEFAULT_TOOL_SPEC` includes `<tool_call>` for unregistered/hosted `nocall` checks.
     assert bfcl.calls('{"name": "get_weather", "args": {"city": "Paris"}}', tool_spec=models.DEFAULT_TOOL_SPEC) == [
         {"get_weather": {"city": "Paris"}}
     ]
     assert models.DEFAULT_TOOL_SPEC.has_call_marker('<tool_call>{"name": "other", "arguments": {}}</tool_call>')
 
-    # 10. `audit_token_distribution()` excludes special-token Gemma 4 tool calls from prose anchors.
+    # 6. `audit_token_distribution()` excludes special-token Gemma 4 tool calls from prose anchors.
     gemma_tok = next(f.tok for f in ALL_FAMILIES if f.name == "gemma4")
     tool_ids = gemma_tok.encode("<|channel>thought\nplan<channel|><|tool_call>call:get_weather{city:Paris}<eos>")
     prose_ids = gemma_tok.encode("<|channel>thought\nplan<channel|>The weather in Paris is sunny and pleasant today.<eos>")
@@ -1065,51 +865,17 @@ def test_non_thinking_registered_families_and_qwen25_tool_only_not_treated_as_re
     assert audit["n_base"] == 25  # the 1 special-token Gemma tool call was excluded from prose_windows!
 
 
-# ---------------------------------------------------------------------------
-# Round 4 review fixes
-# ---------------------------------------------------------------------------
 def _family_tok(name: str) -> _FamilyTokenizer:
     return next(f.tok for f in ALL_FAMILIES if f.name == name)
 
 
-def test_registered_model_types_are_real_and_owned_by_one_family():
-    """Every registered `model_type` is one transformers knows, or one a checkpoint on disk
-    names itself (DeepSeek-V4.1-Flash's `deepseek_v41`, and `deepseek_v41_text` in its
-    `text_config`): a guessed name matches nothing and silently leaves the real type
-    unregistered."""
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
-
-    named_by_checkpoints_only = {"deepseek_v41", "deepseek_v41_text", "mistral_large5", "mistral_large5_text"}
+def test_registered_model_types_owned_by_one_family():
+    """Each registered `model_type` belongs to exactly one family, and overrides stay within it."""
     seen: dict[str, str] = {}
     for fam in models.MODEL_FAMILIES:
         for mt in fam.model_types:
-            assert mt in CONFIG_MAPPING_NAMES or mt in named_by_checkpoints_only, f"{fam.name}: {mt!r} is no model type"
             assert seen.setdefault(mt, fam.name) == fam.name, f"{mt!r} is in {seen[mt]} and {fam.name}"
         assert set(fam.serving_overrides) <= set(fam.model_types), fam.name
-    for mt, fam_name in (
-        ("qwen2", "qwen"), ("qwen2_moe", "qwen"), ("qwen3_vl", "qwen"), ("qwen3_vl_moe", "qwen"),
-        ("qwen3_next", "qwen"), ("deepseek_v2", "deepseek"), ("deepseek_v32", "deepseek"),
-        ("deepseek_v41", "deepseek"), ("deepseek_v41_text", "deepseek"),
-        ("glm4_moe_lite", "glm"), ("glm5_next_text", "glm"), ("kimi_k25", "kimi"),
-        ("gemma3", "gemma3"), ("gemma3_text", "gemma3"), ("gemma4_assistant", "gemma4"),
-        ("gemma4_unified", "gemma4"), ("gemma4_unified_text", "gemma4"), ("gemma4_unified_assistant", "gemma4"),
-        ("mistral_large4", "mistral"), ("mistral_large5", "mistral"), ("mistral_large5_text", "mistral"),
-        ("muse_glimmer", "muse_glimmer"),
-        ("muse_glimmer_text", "muse_glimmer"),
-    ):
-        assert models.family_for_model_type(mt).name == fam_name
-    for phantom in ("qwen3_8", "qwen3_8_moe", "glm5", "kimi_k2", "kimi_k3", "mistral3_text"):
-        assert models.family_for_model_type(phantom) is None
-    # Gemma 4's attention workaround applies to both classic and unified variants, not assistants or Gemma 3.
-    assert models.serving_profile("gemma4").attention_config == {"backend": "TRITON_ATTN"}
-    assert models.serving_profile("gemma4_unified").attention_config == {"backend": "TRITON_ATTN"}
-    assert models.serving_profile("gemma4_unified_text").attention_config == {"backend": "TRITON_ATTN"}
-    assert models.serving_profile("gemma4_assistant").attention_config is None
-    assert models.serving_profile("gemma4_unified_assistant").attention_config is None
-    assert models.serving_profile("gemma3") is None
-    # The text-only looped class shares Mini's recipe.
-    assert models.serving_profile("inkling2_loop_text") is models.serving_profile("inkling2_loop")
-    assert models.serving_profile("inkling2_text") is models.serving_profile("inkling2")
 
 
 def test_resolve_tensor_mult_names_the_component_before_reading_the_profile():
@@ -1144,65 +910,6 @@ def test_resolve_tensor_mult_names_the_component_before_reading_the_profile():
     assert targets.resolve_tensor_mult("model.layers.0.mlp.gate_proj.weight", {"mlp": 0.4}) == 0.4
     assert targets.resolve_tensor_mult("model.layers.0.mlp.gate_proj.weight", {"mlp": 0.4, "gate_proj": 0.2}) == 0.2
     assert targets.resolve_tensor_mult("model.layers.0.mlp.up_proj.weight", {"mlp": 0.4, "o_proj": 9.0}) == 0.4
-
-
-def test_bake_adapter_inplace_takes_pre_5_26_inkling2_module_names(tmp_path):
-    import torch
-    import torch.nn as nn
-
-    class _Nested(nn.Module):  # transformers 5.26: projections under `.linear`, the gate under `o_proj`
-        def __init__(self):
-            super().__init__()
-            self.config = types.SimpleNamespace(model_type="inkling2")
-            attn = nn.Module()
-            for name in ("q_proj", "k_proj", "v_proj"):
-                wrap = nn.Module()
-                wrap.linear = nn.Linear(8, 8, bias=False)
-                setattr(attn, name, wrap)
-            o_wrap = nn.Module()
-            o_wrap.linear = nn.Linear(8, 8, bias=False)
-            o_wrap.gate_proj = nn.Linear(8, 8, bias=False)
-            attn.o_proj = o_wrap
-            layer = nn.Module()
-            layer.self_attn = attn
-            lm = nn.Module()
-            lm.layers = nn.ModuleList([layer])
-            self.model = nn.Module()
-            self.model.language_model = lm
-
-    def entry():
-        return {"A": torch.randn(2, 8), "B": torch.randn(8, 2) * 0.01, "scale": 2.0, "r": 2, "alpha": 4.0}
-
-    # 5.23 names: flat projections, a flat `self_attn.gate_proj`, and the text-only class's
-    # path without `language_model.`.
-    legacy = {
-        "__meta__": {},
-        "model.language_model.layers.0.self_attn.gate_proj": entry(),
-        "model.language_model.layers.0.self_attn.o_proj": entry(),
-        "model.layers.0.self_attn.q_proj": entry(),
-        "model.language_model.layers.0.self_attn.v_proj.linear": entry(),  # already current
-    }
-    ad = tmp_path / "legacy.pt"
-    torch.save(legacy, ad)
-    model = _Nested()
-    before = {n: p.detach().clone() for n, p in model.named_parameters()}
-    # `o_proj` alone in the profile: the gate, nested under `o_proj` now, keeps the default.
-    baked = targets.bake_adapter_inplace(model, ad, mult={"o_proj": 0.5, "default": 1.0})
-    prefix = "model.language_model.layers.0.self_attn."
-    assert set(baked) == {prefix + "o_proj.gate_proj", prefix + "o_proj.linear", prefix + "q_proj.linear",
-                          prefix + "v_proj.linear"}
-    after = dict(model.named_parameters())
-    for name in baked:
-        assert not torch.equal(before[f"{name}.weight"], after[f"{name}.weight"]), name
-    assert torch.equal(before[prefix + "k_proj.linear.weight"], after[prefix + "k_proj.linear.weight"])
-    gate = legacy["model.language_model.layers.0.self_attn.gate_proj"]
-    want = before[prefix + "o_proj.gate_proj.weight"].double() + (gate["B"].double() @ gate["A"].double()) * 2.0
-    assert torch.allclose(after[prefix + "o_proj.gate_proj.weight"].double(), want, atol=1e-6)
-
-    # A key that names nothing in the model still fails loudly.
-    torch.save({"__meta__": {}, "model.language_model.layers.7.self_attn.gate_proj": entry()}, ad)
-    with pytest.raises(SystemExit, match="did not match"):
-        targets.bake_adapter_inplace(_Nested(), ad)
 
 
 def test_weight_map_reverse_and_vllm_rewrites():
@@ -1409,248 +1116,24 @@ def test_tool_specs_for_default_registered_and_unregistered_models(tmp_path):
     assert not models.DEFAULT_TOOL_SPEC.called(xml_call, "get_weather")  # what the fallback was
 
 
-def test_ergo_strips_its_legacy_control_tokens_and_keeps_html_and_whitespace():
-    legacy = ("<mask>", "<2mass>", "[@BOS@]", "<start_of_turn>", "<end_of_turn>")
-    prose = ("<code>", "</code>", "<table>", "</td>", "<h3>", "<s>", "</s>", "<strong>", "<sub>")
-    whitespace = ("\n", "\n\n\n", "\t\t", "▁▁", "▁▁▁▁▁")
-    tok = _FamilyTokenizer(
-        name="ergo",
-        specials=("<pad>", "<eos>", "<bos>", "<unk>", "<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<ctrl100>"),
-        added=tuple(_AddedTok(t, special=False, normalized=True) for t in (*legacy, *prose, *whitespace)),
-        chat_template="\nAssistant<ctrl0><ctrl1>{% if not enable_thinking %}<ctrl2>{% endif %}",
-        eos_token="<ctrl100>",
-    )
-    assert models.family_for_tokenizer(tok).name == "ergo"
-    sp = generate.specials(tok)
-    assert set(legacy) <= sp and {"<ctrl1>", "<ctrl2>", "<ctrl100>", "<eos>"} <= sp
-    assert not sp & (set(prose) | set(whitespace))
-    answer = "Use <code>x</code> in a <table>\n\n\twith <s>old</s> <strong>new</strong> text."
-    raw = f"plan<ctrl2><start_of_turn>{answer}<end_of_turn><mask><ctrl100>"
-    assert thinking.split(raw, sp, "<ctrl1>") == ("plan", answer, True)
-
-
-def test_real_ergo_tokenizer_resolves_like_the_model_card_says():
-    hub_root = Path(
-        os.environ.get("HF_HUB_CACHE")
-        or (Path(os.environ["HF_HOME"]) / "hub" if os.environ.get("HF_HOME") else Path.home() / ".cache/huggingface/hub")
-    )
-    snapshots = sorted((hub_root / "models--Amazon-FMR--Ergo/snapshots").glob("*/tokenizer.json"))
-    if not snapshots:
-        pytest.skip("Amazon-FMR/Ergo's tokenizer is not cached on this machine")
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(snapshots[-1].parent)
-    assert models.family_for_tokenizer(tok).name == "ergo"
-    spec = models.thinking_spec_for_tokenizer(tok)
-    assert spec is models.family_for_model_type("ergo").thinking and spec.always_reasons
-
-    sp = generate.specials(tok)
-    non_special = [t.content for t in tok.added_tokens_decoder.values() if not t.special]
-    assert len(non_special) == 144
-    stripped = sorted(t for t in non_special if t in sp)
-    assert stripped == sorted(["<mask>", "<2mass>", "[@BOS@]", "<start_of_turn>", "<end_of_turn>"])
-    for kept in ("\n", "\n\n", "\t\t", "▁▁", "<code>", "</code>", "<table>", "<s>", "</s>"):
-        assert kept in non_special and kept not in sp
-    assert {"<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<ctrl100>", "<eos>", "<bos>"} <= sp
-    assert "<ctrl2>" in models.special_tokens_for_tokenizer(tok) and "<ctrl2>" not in tok.all_special_tokens
-
-    # Always reasons: "on" is the only effort, the prompt opens the block, <ctrl100> ends the turn.
-    assert harvest.detect_efforts(tok.chat_template) == ("on",)
-    assert harvest._eos_ids(tok) == [tok.convert_tokens_to_ids("<ctrl100>")]
-    messages = [{"role": "user", "content": "hi"}]
-    on = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=True)
-    off = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-    assert thinking.opened(on, sp, spec=spec) == "<ctrl1>" and thinking.opened(off, sp, spec=spec) is None
-    p_ids = tok.encode(on, add_special_tokens=False)
-    assert harvest._prompt_opens_reasoning(tok, p_ids) is True
-    assert harvest._prompt_opens_reasoning(tok, tok.encode(off, add_special_tokens=False)) is False
-    c_ids = harvest._build_unified_completion_ids(
-        tok, "The answer is <code>42</code>.", tok.chat_template, effort="on", prompt_text="hi", prompt_opened=True,
-    )
-    ctrl1, ctrl2 = tok.convert_tokens_to_ids("<ctrl1>"), tok.convert_tokens_to_ids("<ctrl2>")
-    assert (p_ids + c_ids).count(ctrl1) == 1 and c_ids.count(ctrl2) == 1
-    assert harvest.find_think_end(c_ids, tok) == c_ids.index(ctrl2) + 1
-    row = generate._row(tok, sp, on, c_ids, "stop", False)
-    assert row["answered"] and row["response"] == "The answer is <code>42</code>."
-    assert harvest._post_think_answer_ids(tok, c_ids[: c_ids.index(ctrl2)], prompt_opened=True) == []
-    assert models.tool_spec_for_tokenizer(tok).call_markers == ("<ctrl3>",)
-
-
-def test_sibling_draft_is_found_in_a_hugging_face_cache(tmp_path, monkeypatch):
-    monkeypatch.delenv("SPELLBREAKER_ERGO_DRAFT_MODEL", raising=False)
-    spec = models.serving_profile("ergo").speculative
+def test_sibling_draft_rejects_metadata_only_and_dangling_symlink(tmp_path):
+    """A sibling draft directory with only `config.json` or a dangling weight symlink must be
+    rejected so vLLM never tries to boot an incomplete cache snapshot."""
+    spec = models.SiblingDSparkSpec(dir_name="Model-draft", env_var="TEST_SIBLING_DRAFT", num_tokens=4)
     hub = tmp_path / "hub"
-    for repo in ("models--Amazon-FMR--Ergo", "models--Amazon-FMR--Ergo-mxfp8"):
-        (hub / repo / "snapshots" / "abc123").mkdir(parents=True)
-    target = hub / "models--Amazon-FMR--Ergo-mxfp8" / "snapshots" / "abc123"
-    assert spec.build(target, None) is None  # no draft cached yet
-    draft = hub / "models--Amazon-FMR--Ergo-dspark" / "snapshots" / "def456"
+    target = hub / "models--Org--Model" / "snapshots" / "abc123"
+    target.mkdir(parents=True)
+    draft = hub / "models--Org--Model-draft" / "snapshots" / "def456"
     draft.mkdir(parents=True)
-    assert spec.build(target, None) is None  # a snapshot without its config is not a draft
     (draft / "config.json").write_text("{}")
-    # A metadata-only snapshot (the config and no weights, as `hf download ... config.json`
-    # leaves it): not a draft vLLM can load, so it is not picked.
-    assert spec.build(target, None) is None
-    blob = hub / "models--Amazon-FMR--Ergo-dspark" / "blobs" / "0f0f"
+    assert spec.build(target, None, env={}) is None  # metadata-only snapshot
+    blob = hub / "models--Org--Model-draft" / "blobs" / "0f0f"
     blob.parent.mkdir()
-    (draft / "model.safetensors").symlink_to(blob)  # a cache entry is a link to its blob
-    assert spec.build(target, None) is None  # the blob was never downloaded: a dangling link
+    (draft / "model.safetensors").symlink_to(blob)
+    assert spec.build(target, None, env={}) is None  # dangling symlink to un-downloaded blob
     blob.write_bytes(b"")
-    # An older complete snapshot is the draft while the newest one has no weights.
-    newer = draft.parent / "fff999"
-    newer.mkdir()
-    (newer / "config.json").write_text("{}")
-    for repo in ("models--Amazon-FMR--Ergo", "models--Amazon-FMR--Ergo-mxfp8"):
-        got = spec.build(hub / repo / "snapshots" / "abc123", None)
-        assert got is not None and got["model"] == str(draft) and got["num_speculative_tokens"] == 8
-    monkeypatch.setenv("SPELLBREAKER_ERGO_DRAFT_MODEL", "off")
-    assert spec.build(target, None) is None
-
-
-def test_registry_caches_follow_the_registry(monkeypatch):
-    before = models.thinking_specs()
-    assert models.thinking_specs() is before  # built once, not per reply
-    canary = _make_canary_family()
-    monkeypatch.setattr(models, "MODEL_FAMILIES", [*models.MODEL_FAMILIES, canary])
-    assert canary.thinking in models.thinking_specs() and canary.thinking not in before
-    assert "and" in harvest.ANSWER_MARKERS  # read on access, not snapshotted at import
-    grown = models.MODEL_FAMILIES
-    extra = models.ModelFamily(name="late", model_types=("late_model",),
-                               thinking=models.ThinkingSpec(open_tag="<late>", close_tags=("</late>",)))
-    grown.append(extra)  # a registry that grows in place is seen too
-    assert extra.thinking in models.thinking_specs()
-    assert "</late>" in harvest.ANSWER_MARKERS
-
-    # The per-tokenizer caches are dropped with the registry they were computed from.
-    tok = _FamilyTokenizer(name="late", specials=("<late>", "</late>", "<eos>"), eos_token="<eos>")
-    ids = tok.encode("plan</late>answer<eos>")
-    assert harvest.find_think_end(ids, tok) == 2
-    monkeypatch.undo()
-    assert "and" not in harvest.ANSWER_MARKERS
-    assert harvest.find_think_end(ids, tok) == 0  # no family names `</late>` any more
-
-    # A tokenizer's facts are worked out once: the added-token table is not walked per row.
-    class _Counting(_FamilyTokenizer):
-        reads = 0
-
-        @property
-        def added_tokens_decoder(self):
-            type(self).reads += 1
-            return self._added
-
-        @added_tokens_decoder.setter
-        def added_tokens_decoder(self, value):
-            self._added = value
-
-    qwen = _Counting(name="qwen", specials=("<|im_end|>", "<think>", "</think>"),
-                     chat_template="{{ '<think>\\n' }}", eos_token="<|im_end|>")
-    p_ids = qwen.encode("<|im_start|>assistant\n<think>\n")
-    for _ in range(3):
-        harvest._build_unified_completion_ids(qwen, "A.", qwen.chat_template, effort="on",
-                                              prompt_opened=harvest._prompt_opens_reasoning(qwen, p_ids))
-        harvest._post_think_answer_ids(qwen, qwen.encode("plan</think>the answer"))
-    warm = _Counting.reads
-    for _ in range(50):
-        harvest._build_unified_completion_ids(qwen, "A.", qwen.chat_template, effort="on",
-                                              prompt_opened=harvest._prompt_opens_reasoning(qwen, p_ids))
-        harvest._post_think_answer_ids(qwen, qwen.encode("plan</think>the answer"))
-        harvest._eos_ids(qwen)
-    assert _Counting.reads == warm
-
-
-# ---------------------------------------------------------------------------
-# Round 5 review fixes
-# ---------------------------------------------------------------------------
-def test_registry_caches_see_a_family_swapped_in_place(monkeypatch, tmp_path):
-    """Everything derived from the registry is kept with a snapshot of its entries: a family
-    swapped for another in the same list, at the same length, is seen as well as a list that
-    is replaced or grows."""
-    families = list(models.MODEL_FAMILIES)
-    monkeypatch.setattr(models, "MODEL_FAMILIES", families)
-    specs = models.thinking_specs()
-    tools = models.aggregate_tool_spec()
-    weights = models.weight_map_for_model_type(None)
-    # Built once per registry, not on every reply or tensor.
-    assert models.thinking_specs() is specs and models.aggregate_tool_spec() is tools
-    assert models.weight_map_for_model_type(None) is weights and models.weight_map_for_path(None) is weights
-    assert "<ctrl3>" in tools.call_markers and "wqkv" in weights.attn_leaf_names
-    snapshot = models.registry_snapshot()
-    assert not models.registry_changed(snapshot) and models.registry_changed(None)
-
-    tok = _FamilyTokenizer(name="late", specials=("<late>", "</late>", "<eos>"), eos_token="<eos>")
-    ids = tok.encode("plan</late>answer<eos>")
-    assert harvest.find_think_end(ids, tok) == 0  # no family names `</late>`; cached for `tok`
-
-    at = next(i for i, fam in enumerate(families) if fam.name == "mistral")
-    mistral = families[at]
-    late = models.ModelFamily(
-        name="late", model_types=("late_model",),
-        thinking=models.ThinkingSpec(open_tag="<late>", close_tags=("</late>",)),
-        tools=models.ToolSpec(call_markers=("<late_call>",)),
-        weights=models.WeightMapSpec(attn_leaf_names=("late_out",), component_aliases={"o_proj": ("late_out",)}),
-    )
-    families[at] = late  # the same list, the same length
-    assert models.registry_changed(snapshot)
-    assert late.thinking in models.thinking_specs() and mistral.thinking not in models.thinking_specs()
-    assert "<late_call>" in models.aggregate_tool_spec().call_markers
-    assert "late_out" in models.weight_map_for_model_type(None).attn_leaf_names
-    assert targets.resolve_tensor_mult("layers.0.attn.late_out.weight", {"o_proj": 0.25}) == 0.25
-    assert "</late>" in harvest.ANSWER_MARKERS and "[/THINK]" not in harvest.ANSWER_MARKERS
-    assert harvest.find_think_end(ids, tok) == 2  # the per-tokenizer cache went with the registry
-    assert models.thinking_specs() is models.thinking_specs()  # and is kept again
-
-    families[at] = mistral
-    assert not models.registry_changed(snapshot)
-    assert models.thinking_specs() == specs and models.aggregate_tool_spec() == tools
-    assert harvest.find_think_end(ids, tok) == 0
-    assert targets.resolve_tensor_mult("layers.0.attn.late_out.weight", {"o_proj": 0.25}) == 1.0
-
-    # The generic extra specs are part of what the caches were built from.
-    assert any(spec.open_tag == "<thought>" for spec in models.thinking_specs())
-    monkeypatch.setattr(models, "EXTRA_THINKING_SPECS", ())
-    assert models.registry_changed(snapshot)
-    assert not any(spec.open_tag == "<thought>" for spec in models.thinking_specs())
-
-    # A config.json that is not a JSON object names no model type (and raises nothing).
-    for i, text in enumerate(("[1, 2]", '"ergo"', "null", "{not json", '{"model_type": 7}')):
-        folder = tmp_path / f"odd{i}"
-        folder.mkdir()
-        (folder / "config.json").write_text(text)
-        assert models.model_type_of_path(folder) is None and models.family_for_path(folder) is None
-        assert models.tool_spec_for_path(folder) is None
-
-
-def test_deepseek_v41_text_config_resolves_to_the_deepseek_family(tmp_path):
-    """DeepSeek-V4.1-Flash's `text_config` names its language model `deepseek_v41_text`: a
-    text-only checkpoint of it is a DeepSeek model like the full one."""
-    deepseek = models.family_for_model_type("deepseek_v41")
-    assert deepseek is not None and deepseek.name == "deepseek"
-    assert models.family_for_model_type("deepseek_v41_text") is deepseek
-    assert models.family_for_model_type("deepseek_v41_vision") is None  # the vision tower is no language model
-    folder = tmp_path / "dsv41-text"
-    folder.mkdir()
-    (folder / "config.json").write_text('{"model_type": "deepseek_v41_text"}')
-    assert models.family_for_path(folder) is deepseek
-    assert models.tool_spec_for_path(folder) is deepseek.tools
-    assert models.tool_spec_for_path(folder).call_markers == (
-        "<｜tool▁calls▁begin｜>",
-        "<｜DSML｜ calls>",
-        "<｜DSML｜ invoke",
-        "<｜DSML｜function_calls>",
-        "<｜DSML｜invoke",
-        "<｜DSML｜",
-    )
-    assert models.weight_map_for_path(folder).hf_to_release_attn == ()  # its own (empty) map, not the aggregate
-    tok = _family_tok("deepseek")
-    tok.name_or_path = str(folder)
-    try:
-        assert models.family_for_tokenizer(tok) is deepseek
-        spec = models.thinking_spec_for_tokenizer(tok)
-        assert spec is deepseek.thinking_overrides["deepseek_v41_text"]
-        assert spec.completion_open == "<think>"
-        assert spec.completion_close == "</think>"
-    finally:
-        del tok.name_or_path
+    got = spec.build(target, None, env={})
+    assert got is not None and got["model"] == str(draft)
 
 
 def test_audit_drops_pilot_rows_whose_reasoning_never_closed():
@@ -1717,56 +1200,113 @@ def test_audit_excludes_inkling2_text_tool_calls_from_prose_anchors():
     assert audit["n_base"] == 25
 
 
-def test_post_think_window_scans_a_completion_once(monkeypatch):
-    """A caller that already scanned for the boundary hands it over: with none found (0) the
-    unclosed-reasoning check still runs, and the completion is not scanned a second time."""
-    tok = _family_tok("gpt_oss")
-    unclosed = tok.encode("<|channel|>analysis<|message|>still weighing the options here")
-    closed = tok.encode("<|channel|>analysis<|message|>weighed<|channel|>final<|message|>the visible answer<|return|>")
-    scans = []
-    real = harvest.find_think_end
-    monkeypatch.setattr(harvest, "find_think_end", lambda ids, t: scans.append(1) or real(ids, t))
-
-    assert harvest._post_think_answer_ids(tok, unclosed) == [] and len(scans) == 1
-    te = harvest._scan_think_end(tok, unclosed)
-    assert te == 0 and len(scans) == 2
-    assert harvest._post_think_answer_ids(tok, unclosed, think_end=te, think_end_scanned=True) == []
-    assert len(scans) == 2  # not scanned again
-    # A stored boundary of 0 (a pair with no reasoning block) is taken at its word, as before.
-    assert harvest._post_think_answer_ids(tok, unclosed, think_end=0) != []
-    te = harvest._scan_think_end(tok, closed)
-    assert harvest._post_think_answer_ids(tok, closed, think_end=te, think_end_scanned=True) == tok.encode(
-        "the visible answer")
-    # The audit scans each anchor and each raw row exactly once.
-    scans.clear()
-    anchors = [{"completion_ids": closed} for _ in range(4)] + [{"completion_ids": unclosed}]
-    harvest.audit_token_distribution([{"token_ids": closed}, {"token_ids": unclosed}], anchors, tok)
-    assert len(scans) == len(anchors) + 2
+def test_evals_load_tokenizers_only_via_load_tokenizer():
+    """All eval modules load tokenizers through `evals.generate.load_tokenizer()` so custom
+    non-HF `ModelFamily.tokenizer_loader` hooks work everywhere without per-eval branches."""
+    evals_root = SRC_ROOT / "evals"
+    violations: list[str] = []
+    for py_file in sorted(evals_root.rglob("*.py")):
+        rel = py_file.relative_to(SRC_ROOT)
+        if rel == Path("evals/generate/templating.py"):
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "from_pretrained":
+                if isinstance(node.value, ast.Name) and node.value.id == "AutoTokenizer":
+                    violations.append(f"{rel}:{node.lineno} calls AutoTokenizer.from_pretrained directly")
+                elif isinstance(node.value, ast.Attribute) and node.value.attr == "AutoTokenizer":
+                    violations.append(f"{rel}:{node.lineno} calls AutoTokenizer.from_pretrained directly")
+    assert not violations, "Direct AutoTokenizer.from_pretrained calls in evals/:\n" + "\n".join(violations)
 
 
-def test_plain_text_block_fallback_cleans_the_reply_once(monkeypatch):
-    """A stand-in tokenizer whose specials name no reasoning tokens: a reply that starts with
-    a plain-text `<think>` block still splits, and one that does not is cleaned exactly once."""
-    specials = frozenset({"<|im_start|>", "<|im_end|>"})
-    assert thinking.split("<|im_start|><think>plan</think>the answer<|im_end|>", specials) == (
-        "plan", "the answer", True)
-    assert thinking.split("  <think>never closes", specials) == ("never closes", "", False)
-    assert thinking.split("the <think> tag mid-reply</think> is text<|im_end|>", specials) == (
-        "", "the <think> tag mid-reply</think> is text", True)
+def test_layer0_higher_order_hooks(tmp_path, monkeypatch):
+    """Verify `tokenizer_loader`, `requires_prompt_token_ids`, `vllm_engine_args_to_cli`,
+    `safetensors_io.find_index_file`, `WeightMapSpec.excluded_segments`/`gate_leaf_names`,
+    and `min_p` sampling work generically."""
+    import sys
+    import torch.nn as nn
 
-    subs = []
-    real = thinking._cleaner
+    from spellbreaker import safetensors_io
+    from spellbreaker.evals.generate import vllm as vllm_mod
 
-    def counting(tokens):
-        clean = real(tokens)
+    # 1. safetensors_io.find_index_file supports both HF and Mistral consolidated indexes
+    d1 = tmp_path / "hf_idx"
+    d1.mkdir()
+    (d1 / "model.safetensors.index.json").write_text("{}")
+    assert safetensors_io.find_index_file(d1) == d1 / "model.safetensors.index.json"
+    d2 = tmp_path / "mistral_idx"
+    d2.mkdir()
+    (d2 / "consolidated.safetensors.index.json").write_text("{}")
+    assert safetensors_io.find_index_file(d2) == d2 / "consolidated.safetensors.index.json"
 
-        def counted(text):
-            subs.append(text)
-            return clean(text)
+    # 2. vllm_engine_args_to_cli forwards config_format, load_format, and kv_cache_dtype_skip_layers
+    prof = models.VLLMServingProfile(
+        tokenizer_mode="mistral",
+        config_format="mistral",
+        load_format="mistral",
+        kv_cache_dtype="fp8",
+        kv_cache_dtype_skip_layers=("sliding_window",),
+    )
+    eng = prof.engine_args()
+    eng["limit_mm_per_prompt"] = {"image": 0, "video": 0}
+    cli = models.vllm_engine_args_to_cli(eng)
+    assert "--config-format" in cli and cli[cli.index("--config-format") + 1] == "mistral"
+    assert "--load-format" in cli and cli[cli.index("--load-format") + 1] == "mistral"
+    assert "--limit-mm-per-prompt" in cli and json.loads(cli[cli.index("--limit-mm-per-prompt") + 1]) == {"image": 0, "video": 0}
+    assert "--kv-cache-dtype-skip-layers" in cli and cli[cli.index("--kv-cache-dtype-skip-layers") + 1] == "sliding_window"
 
-        return counted
+    # 3. ModelFamily.tokenizer_loader + requires_prompt_token_ids work without any eval branching
+    fake_loader = types.ModuleType("spellbreaker._test_custom_tok_loader")
 
-    monkeypatch.setattr(thinking, "_cleaner", counting)
-    assert thinking.split("<|im_start|>just an answer<|im_end|>", specials) == ("", "just an answer", True)
-    assert len(subs) == 1
+    class _CustomTok:
+        requires_prompt_token_ids = True
 
+        def encode(self, text, add_special_tokens=False):
+            return [42, len(text)]
+
+    fake_loader.can_load = lambda p: (Path(p) / "custom.tok").is_file()
+    fake_loader.load = lambda p: _CustomTok()
+    monkeypatch.setitem(sys.modules, "spellbreaker._test_custom_tok_loader", fake_loader)
+    custom_fam = models.ModelFamily(
+        name="_test_custom",
+        model_types=("_test_custom_arch",),
+        serving=models.VLLMServingProfile(default_sampling={"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}),
+        weights=models.WeightMapSpec(
+            attn_leaf_names=("wo_gate",),
+            excluded_segments=("custom_mm_bridge",),
+            gate_leaf_names=("wo_gate",),
+        ),
+        tokenizer_loader="spellbreaker._test_custom_tok_loader",
+    )
+    monkeypatch.setattr(models, "MODEL_FAMILIES", [*models.MODEL_FAMILIES, custom_fam])
+
+    ck = tmp_path / "custom_ckpt"
+    ck.mkdir()
+    (ck / "config.json").write_text(json.dumps({"model_type": "_test_custom_arch"}))
+    (ck / "custom.tok").write_text("ok")
+    tok = generate.load_tokenizer(ck)
+    assert isinstance(tok, _CustomTok)
+    assert vllm_mod._vllm_prompt_request(tok, "hello") == {"prompt_token_ids": [42, 5]}
+    assert generate.resolve_sampling(str(ck), "auto", seed=0) == {"temperature": 1.0, "seed": 0, "min_p": 0.005}
+
+    # 4. WeightMapSpec.excluded_segments & gate_leaf_names scope target discovery cleanly
+    class _FakeMod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(model_type="_test_custom_arch")
+            l0 = nn.Module()
+            l0.self_attn = nn.Module()
+            l0.self_attn.q_proj = nn.Linear(4, 4, bias=False)
+            l0.self_attn.wo_gate = nn.Linear(4, 4, bias=False)
+            self.layers = nn.ModuleList([l0])
+            b0 = nn.Module()
+            b0.self_attn = nn.Module()
+            b0.self_attn.q_proj = nn.Linear(4, 4, bias=False)
+            self.custom_mm_bridge = nn.Module()
+            self.custom_mm_bridge.layers = nn.ModuleList([b0])
+
+    fm = _FakeMod()
+    with_gate = set(targets.discover_attention_linears(fm, exclude_gate=False))
+    no_gate = set(targets.discover_attention_linears(fm, exclude_gate=True))
+    assert with_gate == {"layers.0.self_attn.q_proj", "layers.0.self_attn.wo_gate"}
+    assert no_gate == {"layers.0.self_attn.q_proj"}

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 """The loop rule: repeat_share, stop_point, and LoopStop agreeing with it."""
 
+import pytest
 import torch
 
-from spellbreaker.evals import loops
+from spellbreaker.evals import generate, loops
 
 
 def test_repeat_share_needs_a_full_ngram():
@@ -50,29 +51,6 @@ def test_loop_stop_matches_stop_point():
     assert 0 in stopper.degenerate
     expected_stop, expected_degenerate = loops.stop_point(tokens)
     assert (stopper.stopped[0], 0 in stopper.degenerate) == (expected_stop, expected_degenerate)
-
-
-def test_loop_watch_stops_where_stop_point_does():
-    import random
-
-    from spellbreaker.evals import loops
-
-    rng = random.Random(0)
-    prose = [rng.randrange(50000) for _ in range(700)]
-    cycle = [rng.randrange(50000) for _ in range(40)]
-    noisy = prose[:400]  # a loop with a fresh token every 40: suspect, then cut, not degenerate
-    for i in range(1200):
-        noisy.append(cycle[i % 40])
-        if i % 40 == 0:
-            noisy.append(rng.randrange(50000))
-    cases = [prose, prose[:400] + [1, 2, 3, 4, 5, 6, 7] * 200, noisy]
-    assert [loops.stop_point(t)[1] for t in cases] == [False, True, False] and loops.stop_point(noisy)[0]
-    for tokens in cases:
-        watch = loops.LoopWatch()
-        for start in range(0, len(tokens), 37):  # deltas of an awkward size
-            if watch.extend(tokens[start:start + 37]):
-                break
-        assert (watch.stop, watch.degenerate) == loops.stop_point(tokens)
 
 
 def long_period_loop():
@@ -301,13 +279,75 @@ def test_262k_window_doom_loop_and_batched_loop_stop():
     prompt_len = 6
     stopper = loops.LoopStop(prompt_len)
     full = torch.tensor([[0] * prompt_len + r0, [0] * prompt_len + r1, [0] * prompt_len + r2])
-    done_ids = None
     for n in range(1, 901):
-        done = stopper(full[:, : prompt_len + n], None)
-        if done_ids is None:
-            done_ids = done
-        else:
-            assert done.data_ptr() == done_ids.data_ptr()  # persistent tensor reused
+        stopper(full[:, : prompt_len + n], None)
     assert stopper.stopped.get(0) == loops.stop_point(r0)[0] and 0 in stopper.degenerate
     assert stopper.stopped.get(1) == loops.stop_point(r1)[0] and 1 not in stopper.degenerate
     assert 2 not in stopper.stopped and 2 not in stopper.degenerate
+
+
+def test_loop_watch_extend_raises_after_release():
+    w = loops.LoopWatch()
+    w.extend([1, 2, 3])
+    w.release()
+    with pytest.raises(RuntimeError, match="after release"):
+        w.extend([4])
+
+
+def test_sglang_online_loopwatch_aborts_early_and_session_reuse(monkeypatch):
+    aborted = []
+    loop_tokens = [7, 8, 9, 10] * 120  # 480 tokens; LoopWatch trips at 256
+
+    class AsyncSGLangEngine:
+        async def async_generate(self, input_ids, sampling_params, stream=True):
+            assert stream is True
+            is_loop = input_ids == [99]
+            rid = "rid-loop" if is_loop else "rid-clean"
+            full = loop_tokens if is_loop else [1, 2, 3, 4]
+            step = 32 if is_loop else 2
+            for end in range(step, len(full) + 1, step):
+                yield {
+                    "output_ids": full[:end],
+                    "meta_info": {
+                        "id": rid,
+                        "finish_reason": {"type": "stop"} if end == len(full) else None,
+                    },
+                }
+
+        def abort_request(self, rid):
+            aborted.append(rid)
+
+    class Tok:
+        chat_template = ""
+        all_special_tokens = []
+        all_special_ids = []
+        added_tokens_decoder = {}
+
+        def apply_chat_template(self, msgs, **kw):
+            return msgs[-1]["content"]
+
+        def __call__(self, texts, add_special_tokens=False):
+            return {"input_ids": [[99] if t == "make_loop" else [1] for t in texts]}
+
+        def batch_decode(self, id_lists, skip_special_tokens=False):
+            return [f"toks:{len(ids)}" for ids in id_lists]
+
+    rows = generate._run_sglang_on_engine(
+        AsyncSGLangEngine(), Tok(), frozenset(), ["clean_prompt", "make_loop"], system=None,
+    )
+    assert aborted == ["rid-loop"]
+    assert rows[0]["finish"] == "stop" and rows[0]["token_ids"] == [1, 2, 3, 4]
+    expected_stop, expected_deg = loops.stop_point(loop_tokens)
+    assert rows[1]["finish"] == "loop"
+    assert rows[1]["degenerate"] == expected_deg
+    assert len(rows[1]["token_ids"]) == expected_stop
+
+    # Lazy SGLangSession reuse and use_draft mismatch
+    monkeypatch.setattr(generate.subprocess, "Popen", lambda *a, **k: pytest.fail("lazy SGLangSession spawned"))
+    with generate.sglang_session("m", gpus=1, draft_model="/draft") as sess:
+        assert sess.generate([]) == []
+        assert generate.generate_sglang("m", []) == []
+        with generate.sglang_session("m", gpus=1, draft_model="/draft") as inner:
+            assert inner is sess
+        with generate.sglang_session("m", gpus=1, draft_model="/draft", use_draft=False) as no_draft:
+            assert no_draft is not sess

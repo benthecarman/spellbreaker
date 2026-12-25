@@ -1,16 +1,15 @@
 # SPDX-License-Identifier: MIT
-"""Unit tests for SimpleQA, RULER (32k-128k), and BFCL v4 Multi-Turn modules."""
+"""Unit tests for SimpleQA and RULER (32k-128k) modules."""
 
 from __future__ import annotations
 
-import argparse
 import csv
+import random
 from pathlib import Path
 
 import pytest
 
-from spellbreaker.distill import run as distill_run
-from spellbreaker.evals import bfcl_mt, ruler, simpleqa
+from spellbreaker.evals import ruler, simpleqa
 
 
 def _write_simpleqa_csv(path: Path) -> Path:
@@ -51,7 +50,6 @@ def test_simpleqa_summarize_grades(tmp_path: Path):
     assert s["incorrect"] == 1
     assert s["not_attempted"] == 1
     assert s["accuracy_given_attempted"] == 0.5
-    assert "F1" in simpleqa.render_line(s)
 
 
 class _DummyTok:
@@ -112,7 +110,7 @@ def test_ruler_v2_build_and_score():
         mmlu_data=_fake_mmlu_data(),
         hotpot_data=_fake_hotpot_data(),
     )
-    assert len(tasks) == 24
+    assert len(tasks) == len(ruler.RULER2_TASKS) * 2
     assert {t["task"] for t in tasks} == set(ruler.RULER2_TASKS)
     assert all(t["prompt_tokens"] <= 4096 for t in tasks)
 
@@ -135,11 +133,9 @@ def test_ruler_v2_build_and_score():
     s = ruler.summarize_results(tasks, replies, effort="low", seed=0)
     assert s["benchmark"] == "ruler_v2"
     assert s["no_answer"] == 1
-    assert s["score"] == round(23 / 24, 4)
+    assert s["score"] == round((len(tasks) - 1) / len(tasks), 4)
     assert set(s["by_family"].keys()) == {"mk_niah", "mv_niah", "qa"}
     assert set(s["by_tier"].keys()) == {"basic", "easy", "medium", "hard"}
-    line = ruler.render_line(s)
-    assert "4k" in line and "basic" in line and "hard" in line
 
 
 def test_ruler_v2_scorers():
@@ -179,78 +175,40 @@ def test_ruler_v2_scorers():
     assert 0.85 <= r_typo["score"] < 1.0
 
 
-def test_bfcl_mt_load_and_parse_tools():
-    pytest.importorskip("bfcl_eval")
-    entries = bfcl_mt.load_entries(limit_per_category=2)
-    assert len(entries) == 8
-    doc_map = bfcl_mt._func_doc_map()
-    assert "GorillaFileSystem" in doc_map
-    # Verify missed_function holdout splits cleanly
-    miss_entry = next(e for e in entries if e["category"] == "multi_turn_miss_func")
-    init_f, holdout = bfcl_mt._functions_for_entry(miss_entry, doc_map)
-    assert len(init_f) > 0
-    assert len(holdout) > 0
-    init_names = {f["name"] for f in init_f}
-    for h_list in holdout.values():
-        for fn in h_list:
-            assert fn["name"] not in init_names
+def test_ruler_fast_qa_sampling_and_parallel_build_tasks_bit_exact():
+    haystack = [{"text": f"doc text number {i}"} for i in range(400)]
+    needle = {
+        "question": "Which fact?",
+        "answer": ["42"],
+        "context": [{"text": "doc text number 7"}, {"text": "doc text number 250"}],
+        "distractor": [{"text": "doc text number 13"}, {"text": "doc text number 399"}],
+    }
+    text_to_idx = {d["text"]: i for i, d in enumerate(haystack)}
+    for seed in (0, 17, 99):
+        p_slow, e_slow = ruler._build_qa_sample(
+            random.Random(seed), haystack, needle, 25,
+            task_type="solve", query_type="question", algo_type="single",
+        )
+        p_fast, e_fast = ruler._build_qa_sample(
+            random.Random(seed), haystack, needle, 25,
+            task_type="solve", query_type="question", algo_type="single",
+            text_to_idx=text_to_idx,
+        )
+        assert p_fast == p_slow and e_fast == e_slow
 
-    parsed = bfcl_mt._parse_tool_calls_from_message({
-        "tool_calls": [{"id": "c1", "function": {"name": "cd", "arguments": '{"folder": "temp"}'}}]
-    })
-    assert parsed == [("c1", "cd", {"folder": "temp"})]
-    assert bfcl_mt._to_python_call_str("cd", {"folder": "temp"}) == "cd(folder='temp')"
+    class _WordTok:
+        def encode(self, text, add_special_tokens=False):
+            return list(range(len(text.split())))
 
-
-def test_qualify_cli_parses_new_capability_flags(tmp_path: Path):
-    ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    distill_run.add_agent_parsers(sub)
-    args = ap.parse_args([
-        "eval", "/tmp/model", "--out", str(tmp_path),
-        "--mode", "qualify", "--profile", "standard", "--split", "capability",
-    ])
-    assert args.profile == "standard" and args.split == "capability"
-    prof = distill_run.eval_suite.resolve_qualify_profile("standard")
-    assert prof["run_simpleqa"] is True
-    assert prof["voice_split"] == "full"
-    assert prof["run_ruler"] is True
-    assert prof["run_bfcl_mt"] is True
-
-
-def test_bfcl_mt_check_multi_turn_empty_turn_prior_results():
-    pytest.importorskip("bfcl_eval")
-    entries = {e["id"]: e for e in bfcl_mt.load_entries(categories=("multi_turn_base",), limit_per_category=50)}
-    e39 = entries["multi_turn_base_39"]
-
-    # Model called ls() at end of turn 1 and answered turn 2 from context ([]) -> must pass.
-    traj_ok = [
-        [["mkdir(dir_name='WebDevProjects')"]],
-        [
-            ["cd(folder='WebDevProjects')"],
-            ["touch(file_name='styles.css')", "touch(file_name='index.html')", "touch(file_name='script.js')"],
-            [
-                "echo(content='Hello World!', file_name='styles.css')",
-                "echo(content='Hi World!', file_name='index.html')",
-                "echo(content='Halo World!', file_name='script.js')",
-            ],
-            ["ls()"],
-        ],
-        [],
-        [["cat(file_name='styles.css')"]],
-    ]
-    res_ok = bfcl_mt.check_multi_turn(traj_ok, e39["ground_truth"], e39, "multi_turn_base", "unit_ok")
-    assert res_ok["valid"] is True
-
-    # Same trajectory without ls() in turn 1 -> must fail with empty_turn_model_response.
-    traj_missing = [traj_ok[0], traj_ok[1][:-1], [], traj_ok[3]]
-    res_miss = bfcl_mt.check_multi_turn(traj_missing, e39["ground_truth"], e39, "multi_turn_base", "unit_miss")
-    assert res_miss["valid"] is False
-    assert res_miss["error_type"] == "multi_turn:empty_turn_model_response"
-
-    # Empty turn 0 (skipped mkdir) -> must fail with empty_turn_model_response.
-    res_empty0 = bfcl_mt.check_multi_turn(
-        [[], traj_ok[1], [["ls()"]], traj_ok[3]], e39["ground_truth"], e39, "multi_turn_base", "unit_e0",
+    tok = _WordTok()
+    tasks_multi = ruler.build_tasks(
+        tok, lengths=(120, 200), samples_per_task=2,
+        tasks=("mk_niah_basic", "qa_basic"), seed=5,
+        hotpot_data=(haystack, [needle, needle]),
     )
-    assert res_empty0["valid"] is False
-    assert res_empty0["error_type"] == "multi_turn:empty_turn_model_response"
+    tasks_repeat = ruler.build_tasks(
+        tok, lengths=(120, 200), samples_per_task=2,
+        tasks=("mk_niah_basic", "qa_basic"), seed=5,
+        hotpot_data=(haystack, [needle, needle]),
+    )
+    assert tasks_multi == tasks_repeat and len(tasks_multi) == 8

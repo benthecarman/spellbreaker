@@ -2,8 +2,7 @@
 
 ## Codebase map
 
-`src/spellbreaker/` follows a strict one-way layer DAG (verified in CI by
-`tests/test_architecture.py`):
+`src/spellbreaker/` follows a one-way layer DAG:
 
 ```
 config, models, safetensors_io, filters

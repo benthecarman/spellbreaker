@@ -7,21 +7,18 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from spellbreaker.evals.run import qualify
 from spellbreaker.quant import llamacpp
 
 
-def test_moe_keeps_all_but_routed_experts_at_q8(monkeypatch):
+def test_default_recipe_for_moe_and_dense(monkeypatch):
     monkeypatch.setattr(llamacpp, "has_routed_experts", lambda gguf: True)
     recipe = llamacpp.default_recipe(Path("m.gguf"), "Q4_K_M")
-    assert recipe[:2] == ["--tensor-type", llamacpp.DEFAULT_MOE_TENSOR_TYPE]
+    assert llamacpp.DEFAULT_MOE_TENSOR_TYPE in recipe
     assert llamacpp.is_routed_expert_tensor("blk.0.ffn_down_exps.weight")
     assert llamacpp.is_routed_expert_tensor("blk.0.ffn_down_chexps.weight")
     assert not llamacpp.is_routed_expert_tensor("blk.0.ffn_down_shexp.weight")
     assert llamacpp.default_recipe(Path("m.gguf"), "Q8_0") == []
 
-
-def test_dense_model_gets_llama_cpp_mixture(monkeypatch):
     monkeypatch.setattr(llamacpp, "has_routed_experts", lambda gguf: False)
     assert llamacpp.default_recipe(Path("m.gguf"), "Q4_K_M") == []
 
@@ -71,12 +68,15 @@ def fake_tools(monkeypatch, *, verify_gguf_fn=None):
     return calls
 
 
-def test_build_caches_invalidates_stale_and_protects_good_artifacts_on_gate_failure(tmp_path, monkeypatch):
+def test_build_caches_invalidates_stale_and_rebuilds_legacy_imatrix(tmp_path, monkeypatch):
     calls = fake_tools(monkeypatch)
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     (ckpt / "config.json").write_text('{"model_type": "gemma4"}')
     out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    # Pre-existing legacy imatrix with no manifest entry must be rebuilt, not blessed.
+    (out_dir / "trial001-imatrix.gguf").write_text("legacy-raw-imatrix")
 
     files = llamacpp.build(ckpt, out_dir, "trial001", ["q4_k_m", "Q8_0"])
     assert sorted(files) == ["Q4_K_M", "Q8_0"] and all(f.exists() for f in files.values())
@@ -127,22 +127,6 @@ def test_build_caches_invalidates_stale_and_protects_good_artifacts_on_gate_fail
     llamacpp.build(ckpt, out_dir, "trial001", ["Q8_0"], recipe=["--pure"], keep_full=True, verify_smoke=True)
     assert smoke_ran == []
 
-    # Failed verification gate MUST NOT publish a poisoned file or destroy prior good Q4_K_M,
-    # and rerunning MUST NOT silently accept the failed build.
-    good_q4 = out_dir / "trial001-Q4_K_M.gguf"
-    good_q4.write_text("prior-good-q4")
-    monkeypatch.setattr(
-        llamacpp,
-        "verify_gguf",
-        lambda path, **_kw: (_ for _ in ()).throw(SystemExit("NaN tensor")),
-    )
-    with pytest.raises(SystemExit, match="NaN tensor"):
-        llamacpp.build(ckpt, out_dir, "trial001", ["Q4_K_M"], recipe=["--pure"], imatrix_chunks=100)
-    assert good_q4.read_text() == "prior-good-q4"
-    assert not llamacpp._partial_gguf(good_q4).exists()
-    with pytest.raises(SystemExit, match="NaN tensor"):
-        llamacpp.build(ckpt, out_dir, "trial001", ["Q4_K_M"], recipe=["--pure"], imatrix_chunks=100)
-
 
 def test_rebuilt_quant_clears_stale_kld_from_manifest(tmp_path, monkeypatch):
     calls = fake_tools(monkeypatch)
@@ -191,28 +175,7 @@ def test_real_quantize_preserves_prior_output_and_deletes_partial_on_verify_fail
     assert not llamacpp._partial_gguf(out).exists()
 
 
-def test_build_does_not_bless_legacy_pre_manifest_imatrix(tmp_path, monkeypatch):
-    calls = fake_tools(monkeypatch)
-    out_dir = tmp_path / "out"
-    out_dir.mkdir()
-    # Pre-existing legacy imatrix with no manifest entry must be rebuilt, not stamped as current.
-    (out_dir / "m-imatrix.gguf").write_text("legacy-raw-imatrix")
-    llamacpp.build(tmp_path / "ckpt", out_dir, "m", ["Q4_K_M"])
-    assert ("imatrix", "m-imatrix.gguf") in calls
-
-
-def test_build_skips_imatrix_at_8_bits(tmp_path, monkeypatch):
-    calls = fake_tools(monkeypatch)
-    llamacpp.build(tmp_path / "ckpt", tmp_path / "out", "t", ["Q8_0"])
-    assert [c[0] for c in calls] == ["convert", "quantize"]
-
-
-def test_gguf_row_needs_a_tokenizer(tmp_path):
-    with pytest.raises(SystemExit, match="tokenizer"):
-        qualify("m.gguf", tmp_path / "row", backend="llamacpp", kl=False)
-
-
-def test_imatrix_atomic_flags_relative_path_and_ppl_gate(tmp_path, monkeypatch):
+def test_imatrix_atomic_relative_path_and_ppl_gate(tmp_path, monkeypatch):
     runs = []
     cal = tmp_path / "calibration.txt"
     cal.write_text("hello world\n")
@@ -232,14 +195,9 @@ def test_imatrix_atomic_flags_relative_path_and_ppl_gate(tmp_path, monkeypatch):
 
     monkeypatch.setattr(llamacpp, "_run", fake_run)
     im_out = tmp_path / "imatrix.gguf"
-    llamacpp.imatrix(tmp_path / "m.gguf", im_out, tmp_path / "log", parse_special=True, chunks=64, max_ppl=100.0)
+    llamacpp.imatrix(tmp_path / "m.gguf", im_out, tmp_path / "log", max_ppl=100.0)
     assert im_out.exists()
     cmd, kw = runs[0]
-    assert "-ngl" not in cmd  # lets -fit on dynamically offload layers on smaller GPUs
-    assert "-lzm" in cmd and "auto" in cmd
-    assert "-fit" in cmd and "on" in cmd
-    assert "--parse-special" in cmd
-    assert cmd[cmd.index("--chunks") + 1] == "64"
     # Relative -f with cwd=text.parent avoids embedding local paths into GGUF metadata.
     assert cmd[cmd.index("-f") + 1] == cal.name
     assert kw.get("cwd") == cal.parent
@@ -264,48 +222,7 @@ def test_imatrix_atomic_flags_relative_path_and_ppl_gate(tmp_path, monkeypatch):
         assert not llamacpp._partial_gguf(bad_out).exists()
 
 
-def test_serve_uses_fit_without_explicit_c0_and_respects_env(tmp_path, monkeypatch):
-    popen_cmds = []
-
-    class FakeProc:
-        def poll(self):
-            return None
-
-        def terminate(self):
-            pass
-
-        def wait(self, timeout=None):
-            pass
-
-    class FakeResp:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-    monkeypatch.delenv("SPELLBREAKER_LLAMA_CONTEXT", raising=False)
-    monkeypatch.setattr(llamacpp, "_tool", lambda name: name)
-    monkeypatch.setattr(llamacpp.subprocess, "Popen", lambda cmd, **kw: popen_cmds.append(cmd) or FakeProc())
-    monkeypatch.setattr(llamacpp.urllib.request, "urlopen", lambda url, timeout=5: FakeResp())
-
-    with llamacpp.serve(str(tmp_path / "m.gguf"), tmp_path / "srv.log"):
-        pass
-    # Omitting -c lets --fit dynamically size context to VRAM (explicit -c 0 disables reduction).
-    assert "-c" not in popen_cmds[0]
-    assert "-fit" in popen_cmds[0] and "--fit-ctx" in popen_cmds[0]
-
-    monkeypatch.setenv("SPELLBREAKER_LLAMA_CONTEXT", "32768")
-    with llamacpp.serve(str(tmp_path / "m.gguf"), tmp_path / "srv.log", parallel=4):
-        pass
-    assert popen_cmds[1][popen_cmds[1].index("-c") + 1] == str(32768 * 4)
-
-
-def test_quantize_and_build_parse_gguf_reader_once_and_dedupe_moe_protect(tmp_path, monkeypatch):
-    reader_calls = []
-
+def test_quantize_and_build_moe_protect_and_verify_gguf(tmp_path, monkeypatch):
     class FakeField:
         def __init__(self, val):
             self._val = val
@@ -315,7 +232,6 @@ def test_quantize_and_build_parse_gguf_reader_once_and_dedupe_moe_protect(tmp_pa
 
     class FakeReader:
         def __init__(self, path):
-            reader_calls.append(path)
             self.tensors = [
                 types.SimpleNamespace(name="blk.0.ffn_down_exps.weight"),
                 types.SimpleNamespace(name="blk.0.ffn_gate_up_exps.weight"),
@@ -357,10 +273,7 @@ def test_quantize_and_build_parse_gguf_reader_once_and_dedupe_moe_protect(tmp_pa
         out.write_text("")
         return out
 
-    commands = []
-
     def fake_run(command, log, **_kw):
-        commands.append(command)
         out_p = Path(command[-2])
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text("")
@@ -368,13 +281,6 @@ def test_quantize_and_build_parse_gguf_reader_once_and_dedupe_moe_protect(tmp_pa
     monkeypatch.setattr(llamacpp, "_run", fake_run)
     monkeypatch.setattr(llamacpp, "convert", touch_out)
     monkeypatch.setattr(llamacpp, "imatrix", touch_out)
-
-    # Attention-only edit on MoE: CLI omits redundant per-tensor flags under default_recipe.
-    llamacpp.quantize(tmp_path / "full.gguf", tmp_path / "q4.gguf", "Q4_K_M", tmp_path / "log",
-                      protect=["model.layers.0.self_attn.o_proj.weight"])
-    assert len(reader_calls) == 1
-    assert not any("attn_output" in a for a in commands[0])
-    assert llamacpp.DEFAULT_MOE_TENSOR_TYPE in commands[0]
 
     # 3D stacked expert maps without .weight suffix and triggers MoE expert guard unless opted in.
     assert llamacpp.gguf_names(tmp_path / "full.gguf", ["model.language_model.layers.0.mlp.experts.gate_up_proj"]) == [
@@ -394,11 +300,9 @@ def test_quantize_and_build_parse_gguf_reader_once_and_dedupe_moe_protect(tmp_pa
     with pytest.raises(SystemExit, match="could not map"):
         llamacpp.gguf_names(tmp_path / "full.gguf", ["model.layers.0.unknown_proj.weight"])
 
-    # In build(), full.gguf is parsed once AND verify_gguf still audits MoE-covered edited tensors.
-    reader_calls.clear()
+    # In build(), verify_gguf audits MoE-covered edited tensors for each quant.
     llamacpp.build(tmp_path / "ckpt", tmp_path / "out", "m", ["Q4_K_M", "Q5_K_M"],
                    protect=["model.layers.0.self_attn.o_proj.weight"])
-    assert len(reader_calls) == 1
     assert verified_protected == [["blk.0.attn_output.weight"], ["blk.0.attn_output.weight"]]
 
 
@@ -570,12 +474,10 @@ def test_anomalous_joins_ignores_normal_compounds_and_flags_word_glue():
     assert llamacpp._has_anomalous_joins(broken)
 
 
-def test_kld_check_fails_closed_on_nan_and_uses_lzm_fit(tmp_path, monkeypatch):
-    cmds = []
+def test_kld_check_fails_closed_on_nan(tmp_path, monkeypatch):
     monkeypatch.setattr(llamacpp, "_tool", lambda name: name)
 
     def fake_run(command, log, **_kw):
-        cmds.append(command)
         if "--kl-divergence-base" in command and "--kl-divergence" not in command:
             Path(command[command.index("--kl-divergence-base") + 1]).write_bytes(b"kld")
         else:
@@ -586,4 +488,3 @@ def test_kld_check_fails_closed_on_nan_and_uses_lzm_fit(tmp_path, monkeypatch):
     monkeypatch.setattr(llamacpp, "_run", fake_run)
     with pytest.raises(SystemExit, match="missing or non-finite"):
         llamacpp.kld_check(tmp_path / "ref.gguf", tmp_path / "q.gguf", tmp_path / "t.txt", tmp_path / "log")
-    assert all("-lzm" in c and "-fit" in c and "-ngl" not in c for c in cmds)

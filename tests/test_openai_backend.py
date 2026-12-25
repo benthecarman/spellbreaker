@@ -164,16 +164,6 @@ def test_a_loop_in_the_reasoning_is_cut_off_at_the_server(monkeypatch):
     assert row["finish"] == "loop" and row["degenerate"] and row["answered"] is False
 
 
-def test_streamed_special_tokens_are_dropped(monkeypatch):
-    # vLLM's streamed deltas keep a special token its non-streamed message drops
-    seen = []
-    monkeypatch.setattr(urllib.request, "urlopen",
-                        fake_urlopen([completion("<|im_start|>user\n\nask again", reasoning="plan")], seen))
-    monkeypatch.setattr(generate.AutoTokenizer, "from_pretrained", lambda path: WordTokenizer())
-    row = generate.generate_openai("m", ["q"], tokenizer_path="tok")[0]
-    assert row["response"] == "user\n\nask again" and row["answered"]
-
-
 class Stalls(Response):
     """A reply that streams some reasoning and then sends nothing until the read times out."""
 
@@ -222,48 +212,6 @@ def test_finished_replies_are_kept_for_a_retry(monkeypatch, tmp_path):
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen([completion("other")], seen))
     rows = generate.generate_openai("m", ["a changed"], workers=1, partial=partial)
     assert rows[0]["response"] == "other"  # a different request is asked, not taken from the file
-
-
-def test_openai_keepalive_connection_reuse_on_local_server():
-    import http.server
-    import threading
-
-    client_ports = set()
-
-    class SSEHandler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def do_POST(self):
-            client_ports.add(self.client_address[1])
-            length = int(self.headers.get("Content-Length", "0"))
-            _ = self.rfile.read(length)
-            chunks = (
-                f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': 'hello'}, 'finish_reason': 'stop'}]})}\n\n"
-                "data: [DONE]\n\n"
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(chunks)))
-            self.end_headers()
-            self.wfile.write(chunks)
-
-        def log_message(self, *args):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SSEHandler)
-    port = server.server_address[1]
-    t = threading.Thread(target=server.serve_forever, daemon=True)
-    t.start()
-    try:
-        rows = generate.generate_openai(
-            "local-m", ["a", "b", "c"], system=None,
-            base_url=f"http://127.0.0.1:{port}/v1", workers=1,
-        )
-        assert [r["response"] for r in rows] == ["hello", "hello", "hello"]
-        assert len(client_ports) == 1  # HTTP/1.1 keep-alive reused one socket across all 3 requests
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def test_openai_chunked_keepalive_drains_terminator_across_requests():
@@ -318,8 +266,12 @@ def test_openai_chunked_keepalive_drains_terminator_across_requests():
 
 
 def test_chat_prompts_caches_system_role_rejection():
+    import uuid
+
+    no_sys_tpl = f"no-sys-template-{uuid.uuid4().hex}"
+
     class NoSystemTokenizer:
-        chat_template = "no-sys-template-unique-test"
+        chat_template = no_sys_tpl
 
         def __init__(self):
             self.rejected = 0
@@ -330,30 +282,28 @@ def test_chat_prompts_caches_system_role_rejection():
                 raise ValueError("System role not supported")
             return "|".join(f"{m['role']}:{m['content']}" for m in messages)
 
-    generate._SYSTEM_ROLE_SUPPORTED.pop(("no-sys-template-unique-test", False), None)
-    generate._SYSTEM_ROLE_SUPPORTED.pop(("no-sys-template-unique-test", True), None)
     tok = NoSystemTokenizer()
     rendered = generate.chat_prompts(tok, [f"q{i}" for i in range(10)], system="be helpful")
     assert tok.rejected == 1  # failed only once, cached for remaining 9 prompts
     assert rendered[0] == "user:be helpful\n\nq0"
     assert rendered[-1] == "user:be helpful\n\nq9"
-    # Second call with same template hits module cache with 0 rejections
+    # Second call with same template hits cache with 0 rejections
     tok2 = NoSystemTokenizer()
     rendered2 = generate.chat_prompts(tok2, ["q10", "q11"], system="be helpful")
     assert tok2.rejected == 0
     assert rendered2 == ["user:be helpful\n\nq10", "user:be helpful\n\nq11"]
 
     # A failing multi-turn conversation must NOT poison single-turn system-role support
+    mt_tpl = f"multiturn-quirk-template-{uuid.uuid4().hex}"
+
     class MultiTurnOnlyRejectTokenizer:
-        chat_template = "multiturn-quirk-template-unique-test"
+        chat_template = mt_tpl
 
         def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False, **kwargs):
             if len(messages) > 2 and any(m["role"] == "system" for m in messages):
                 raise ValueError("Multi-turn system layout rejected")
             return "|".join(f"{m['role']}:{m['content']}" for m in messages)
 
-    generate._SYSTEM_ROLE_SUPPORTED.pop(("multiturn-quirk-template-unique-test", False), None)
-    generate._SYSTEM_ROLE_SUPPORTED.pop(("multiturn-quirk-template-unique-test", True), None)
     mt_tok = MultiTurnOnlyRejectTokenizer()
     mt_conv = [
         {"role": "system", "content": "sys"},
@@ -367,45 +317,9 @@ def test_chat_prompts_caches_system_role_rejection():
     assert st_out == ["system:sys|user:single"]
 
 
-def test_load_model_skips_double_vlm_load_when_unregistered(monkeypatch):
-
-    calls = []
-
-    class FakeVLMConfig:
-        vision_config = {"depth": 1}
-
-    class FakeModel:
-        def eval(self):
-            return self
-
-    monkeypatch.setattr(generate, "model_config", lambda path: FakeVLMConfig())
-    monkeypatch.setattr(
-        generate.AutoModelForCausalLM, "from_pretrained",
-        lambda *a, **k: (calls.append("causal"), FakeModel())[1],
-    )
-    monkeypatch.setattr(
-        generate.AutoModelForImageTextToText, "from_pretrained",
-        lambda *a, **k: (calls.append("vlm"), FakeModel())[1],
-    )
-    generate.load_model("/fake/vlm", keep_vision=False)
-    assert calls == ["vlm"]  # went straight to ImageTextToText without wasted CausalLM load
-
-
 def test_streamed_row_buffered_watch_matches_unbuffered_reference(monkeypatch):
     import io
-    import json
-    import urllib.request
-    from spellbreaker.evals import generate, loops
-
-    class WordTokenizer:
-        all_special_tokens = ["<|im_end|>"]
-
-        def __call__(self, text, add_special_tokens=False):
-            words = text.split()
-            return {"input_ids": [abs(hash(w)) % 50000 + 1 for w in words]}
-
-        def decode(self, ids, skip_special_tokens=True):
-            return " ".join(str(i) for i in ids)
+    from spellbreaker.evals import loops
 
     tok = WordTokenizer()
 

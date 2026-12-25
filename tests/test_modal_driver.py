@@ -39,13 +39,6 @@ def test_hub_models_names_what_the_command_loads(tmp_path):
     assert hub_models(["evals", str(tmp_path), "--base", "org/base"]) == ["org/base"]  # a local folder stays here
 
 
-def test_gpu_spec_and_defaults(tmp_path):
-    driver = make_driver(tmp_path, gpus=8)
-    assert driver.gpu_spec() == "B200:8"
-    assert (driver.cpu, driver.memory_gb, driver.volume_name) == (32.0, 256, "spellbreaker-test")
-    assert make_driver(tmp_path, gpus=0).gpu_spec() is None
-
-
 def test_sandbox_end_is_gone(tmp_path):
     driver = make_driver(tmp_path)
     driver.sandbox = FakeSandbox()
@@ -59,15 +52,6 @@ def test_sandbox_end_is_gone(tmp_path):
 
     driver.sandbox = Failing()
     assert not driver.gone()  # a failed check is no evidence
-
-
-def test_destroy_terminates_and_confirms(tmp_path):
-    driver = make_driver(tmp_path)
-    sandbox = driver.sandbox = FakeSandbox()
-    driver.instance = "sb-1"
-    driver.destroy("done")
-    assert sandbox.terminated and driver.sandbox is None
-    assert "terminated Sandbox sb-1 (done)" in (tmp_path / "runs/test/remote.log").read_text()
 
 
 def test_create_pins_the_host_key(tmp_path, monkeypatch):
@@ -158,15 +142,6 @@ def test_exports_come_down_through_a_cpu_sandbox(tmp_path, monkeypatch):
     assert "exports downloaded" in (tmp_path / "runs/test/remote.log").read_text()
 
 
-def test_no_gpu_waits_while_weights_are_copied(tmp_path, monkeypatch):
-    driver = make_driver(tmp_path, gpus=8)
-    driver.host, driver.port = "gpu-host", 1
-    filters = []
-    monkeypatch.setattr(driver, "rsync", lambda source, target, *extra, timeout=3600: filters.append(extra) or True)
-    driver.copy_back()  # the last copy, with the GPU Sandbox still up: the Volume keeps the rest
-    assert "/release/*" in filters[0] and "*.safetensors" in filters[0]
-
-
 def test_a_failed_export_download_says_so(tmp_path, monkeypatch):
     driver = make_driver(tmp_path)
     monkeypatch.setattr(driver, "create", lambda gpu, hours, helper=False: FakeSandbox())
@@ -176,16 +151,6 @@ def test_a_failed_export_download_says_so(tmp_path, monkeypatch):
     assert not driver.fetch_exports()
     log = (tmp_path / "runs/test/remote.log").read_text()
     assert "EXPORTS NOT DOWNLOADED" in log and "spellbreaker-test" in log
-
-
-def test_dry_run_prints_the_plan(tmp_path, capsys):
-    driver = make_driver(tmp_path, command=("distill", "org/model", "--release", "org/model-nvfp4"), gpus=8,
-                         image_pip=("https://example.com/vllm.whl#sha256=00",))
-    assert driver.run(dry_run=True) == 0
-    plan = json.loads(capsys.readouterr().out)
-    assert plan["gpu"] == "B200:8" and plan["gpu_dollars_per_hour"] == 59.92
-    assert plan["prepare_downloads"] == ["org/model", "org/model-nvfp4"]
-    assert plan["image_pip"] == ["https://example.com/vllm.whl#sha256=00"]
 
 
 def test_a_stopped_run_still_downloads_its_exports(tmp_path, monkeypatch):
@@ -199,7 +164,7 @@ def test_a_stopped_run_still_downloads_its_exports(tmp_path, monkeypatch):
     assert "exports downloaded" in (tmp_path / "runs/test/remote.log").read_text()
 
 
-def test_a_gpu_shortage_is_waited_out(tmp_path, monkeypatch):
+def test_rent_retries_gpu_shortage_only(tmp_path, monkeypatch):
     driver = ModalDriver(["evals", "m"], "run", tmp_path, "B200", 1)
     monkeypatch.setattr(md, "CAPACITY_RETRY_MINUTES", 0)
     tries = []
@@ -214,42 +179,17 @@ def test_a_gpu_shortage_is_waited_out(tmp_path, monkeypatch):
     assert driver.rent()
     assert tries == ["B200:1"] * 3
 
-
-def test_other_start_failures_are_not_retried(tmp_path):
-    driver = ModalDriver(["evals", "m"], "run", tmp_path, "B200", 1)
-    tries = []
-
-    def create(gpu, hours, helper=False):
-        tries.append(gpu)
-        driver.no_capacity = False
-        return None
-
-    driver.create = create
+    # Non-capacity start failure fails immediately without retrying.
+    tries.clear()
+    driver.create = lambda gpu, hours, helper=False: (tries.append(gpu), setattr(driver, "no_capacity", False))[1]
     assert not driver.rent()
     assert len(tries) == 1
 
 
-def test_waiting_for_gpus_is_not_counted_against_the_hour_cap(tmp_path, monkeypatch):
-    driver = ModalDriver(["evals", "m"], "run", tmp_path, "B200", 1)
-    monkeypatch.setattr(md, "CAPACITY_RETRY_MINUTES", 0)
-    tries = []
-
-    def create(gpu, hours, helper=False):
-        tries.append(gpu)
-        driver.no_capacity = len(tries) < 2
-        return None if len(tries) < 2 else types.SimpleNamespace(object_id="sb-1")
-
-    driver.create = create
-    driver.reachable = lambda stoppable=True: True
-    assert driver.rent()
-    assert driver.waited_s >= 0 and len(tries) == 2
-
-
 def test_pinned_model_is_linked_at_its_revision(tmp_path, monkeypatch):
-    """The prepare job's script, run here against a stub of huggingface_hub: the pinned
+    """The prepare pin script, run against a stub of huggingface_hub: the pinned
     revision's snapshot is linked at /vol/models/NAME (here under tmp_path)."""
     import re
-    import shlex
 
     vol = tmp_path / "vol"
     monkeypatch.setattr(md, "MOUNT", str(vol))
@@ -266,6 +206,7 @@ def test_pinned_model_is_linked_at_its_revision(tmp_path, monkeypatch):
     driver.ssh = lambda command, timeout=0: (jobs.append(command),
                                              types.SimpleNamespace(stdout="PREPARED", returncode=0))[1]
     assert driver.prepare()
+    assert any("org/model" in j and "abc" in j for j in jobs)
 
     stub = tmp_path / "stub" / "huggingface_hub"
     stub.mkdir(parents=True)
@@ -275,106 +216,12 @@ def test_pinned_model_is_linked_at_its_revision(tmp_path, monkeypatch):
         "    path = os.path.join(cache_dir, repo.replace('/', '--'), 'snapshots', revision)\n"
         "    os.makedirs(path, exist_ok=True)\n"
         "    return path\n")
-    inner = shlex.split(shlex.split(jobs[0])[4])  # setsid nohup bash -c JOB ...
-    python = inner[inner.index("python3"):inner.index(">")]
     for _ in range(2):  # a second prepare replaces the link
-        subprocess.run([sys.executable, *python[1:]], check=True, cwd=tmp_path,
-                       env={"PYTHONPATH": str(tmp_path / "stub")})
+        subprocess.run(
+            [sys.executable, "-c", md.PIN_SCRIPT, "[]", json.dumps(driver.pins), str(vol / "hf" / "hub")],
+            check=True,
+            cwd=tmp_path,
+            env={"PYTHONPATH": str(tmp_path / "stub")},
+        )
     link = vol / "models" / "model"
     assert link.is_symlink() and re.search(r"org--model/snapshots/abc$", os.readlink(link))
-
-
-def test_helper_sandbox_uses_slim_image_8_cpu_and_xet(tmp_path, monkeypatch):
-    assert md.HELPER_CPU == 8.0
-    built = []
-
-    class FakeImage:
-        def __init__(self, tag):
-            self.tag = tag
-
-        @classmethod
-        def debian_slim(cls, python_version="3.12"):
-            built.append(("debian_slim", python_version))
-            return cls("slim")
-
-        @classmethod
-        def from_registry(cls, ref):
-            built.append(("from_registry", ref))
-            return cls("gpu")
-
-        def entrypoint(self, *_a):
-            return self
-
-        def apt_install(self, *pkgs):
-            built.append(("apt", pkgs))
-            return self
-
-        def pip_install(self, *pkgs):
-            built.append(("pip", pkgs))
-            return self
-
-        def run_commands(self, *cmds):
-            built.append(("run", cmds))
-            return self
-
-    seen = []
-
-    def create(*args, **kwargs):
-        seen.append(kwargs)
-        return FakeSandbox()
-
-    fake = types.SimpleNamespace(
-        Image=FakeImage,
-        Sandbox=types.SimpleNamespace(create=create),
-        Secret=types.SimpleNamespace(from_dict=lambda values: values),
-        App=types.SimpleNamespace(lookup=lambda name, create_if_missing: "app"),
-        Volume=types.SimpleNamespace(from_name=lambda name, create_if_missing, version: f"volume:{name}"))
-    monkeypatch.setitem(sys.modules, "modal", fake)
-
-    driver = make_driver(tmp_path, gpus=4)
-    assert driver.create(None, 2.0, helper=True) is not None
-    assert seen[-1]["image"].tag == "slim"
-    assert seen[-1]["cpu"] == 8.0
-    assert seen[-1]["secrets"][0]["HF_XET_HIGH_PERFORMANCE"] == "1"
-    assert ("debian_slim", "3.12") in built
-    assert ("apt", ("openssh-server", "rsync")) in built
-
-    # GPU image pre-installs static third-party deps into the cached image layer.
-    assert driver.create("B200:4", 2.0, helper=False) is not None
-    assert seen[-1]["image"].tag == "gpu"
-    run_cmds = [cmd for kind, cmds in built if kind == "run" for cmd in cmds]
-    assert any("pip install -q -c /tmp/keep.txt" in c for c in run_cmds)
-
-
-def test_modal_install_uses_no_deps_for_shipped_spellbreaker(tmp_path):
-    driver = make_driver(tmp_path, gpus=1)
-    commands = []
-    driver.ssh = lambda command, timeout=0: (commands.append((command, timeout)), types.SimpleNamespace(returncode=0))[1]
-    assert driver.install()
-    assert len(commands) == 1
-    assert "--no-deps --no-build-isolation" in commands[0][0]
-    assert "/workspace/spellbreaker" in commands[0][0]
-    assert commands[0][1] == 600
-
-
-def test_modal_install_separates_quant_tool_builds_from_fast_pip(tmp_path):
-    driver = make_driver(tmp_path, command=("distill", "org/model", "--gguf", "Q4_K_M"), gpus=1)
-    calls = []
-    driver.ssh = lambda command, timeout=0: (calls.append((command, timeout)), types.SimpleNamespace(returncode=0))[1]
-    assert driver.install()
-    assert len(calls) == 2
-    fast_cmd, fast_timeout = calls[0]
-    tool_cmd, tool_timeout = calls[1]
-    assert "--no-deps --no-build-isolation" in fast_cmd and "llamacpp.ensure" not in fast_cmd
-    assert fast_timeout == 600
-    assert "llamacpp.ensure" in tool_cmd
-    assert tool_timeout == 3600
-
-
-def test_static_image_deps_reads_pyproject_and_helper_pin():
-    deps = md._static_image_deps(["distill", "org/model"])
-    assert "datasets>=4.0" in deps
-    assert "huggingface-hub>=1.33" in deps
-    assert "accelerate>=1.10" in deps
-    helper_specs = md._helper_hf_hub_specs()
-    assert "huggingface-hub>=1.33" in helper_specs

@@ -2,9 +2,14 @@
 """BFCL tool calling: reading calls from answers, the schema BFCL's functions are sent in, scoring."""
 
 
+import contextlib
+import json
+import sys
+import types
+
 import pytest
 
-from spellbreaker.evals import bfcl
+from spellbreaker.evals import bfcl, bfcl_mt
 
 
 def test_calls_read_inklings_json_and_openai_style():
@@ -327,18 +332,94 @@ def test_tally_counts_misses_where_no_function_fits_apart():
     assert t["correct"] == 2 and t["no_answer"] == 1
 
 
-def test_run_bfcl_forwards_speculative_config(tmp_path, monkeypatch):
-    from spellbreaker.evals import generate
+def test_bfcl_mt_load_and_parse_tools():
+    pytest.importorskip("bfcl_eval")
+    entries = bfcl_mt.load_entries(limit_per_category=2)
+    assert len(entries) == 8
+    doc_map = bfcl_mt._func_doc_map()
+    assert "GorillaFileSystem" in doc_map
+    # Verify missed_function holdout splits cleanly
+    miss_entry = next(e for e in entries if e["category"] == "multi_turn_miss_func")
+    init_f, holdout = bfcl_mt._functions_for_entry(miss_entry, doc_map)
+    assert len(init_f) > 0
+    assert len(holdout) > 0
+    init_names = {f["name"] for f in init_f}
+    for h_list in holdout.values():
+        for fn in h_list:
+            assert fn["name"] not in init_names
 
-    seen = []
-    monkeypatch.setattr(bfcl, "load", lambda *a, **k: [
-        {"id": "irr_1", "category": "irrelevance", "messages": [{"role": "user", "content": "hi"}],
-         "functions": [], "answer": None},
-    ])
-    monkeypatch.setattr(bfcl, "_checker", lambda: (lambda row, made: {"valid": True, "error": []}))
-    monkeypatch.setattr(generate, "generate_vllm", lambda model, texts, **kw: (seen.append(kw), [
-        {"response": "No tool needed.", "finish": "stop", "answered": True, "degenerate": False}
-    ])[1])
-    spec = {"method": "dspark", "num_speculative_tokens": 7}
-    bfcl.run_bfcl("m", tmp_path / "bfcl", speculative_config=spec)
-    assert len(seen) == 1 and seen[0]["speculative_config"] == spec
+    parsed = bfcl_mt._parse_tool_calls_from_message({
+        "tool_calls": [{"id": "c1", "function": {"name": "cd", "arguments": '{"folder": "temp"}'}}]
+    })
+    assert parsed == [("c1", "cd", {"folder": "temp"})]
+    assert bfcl_mt._to_python_call_str("cd", {"folder": "temp"}) == "cd(folder='temp')"
+
+
+def test_bfcl_mt_check_multi_turn_empty_turn_prior_results():
+    pytest.importorskip("bfcl_eval")
+    entries = {e["id"]: e for e in bfcl_mt.load_entries(categories=("multi_turn_base",), limit_per_category=50)}
+    e39 = entries["multi_turn_base_39"]
+
+    # Model called ls() at end of turn 1 and answered turn 2 from context ([]) -> must pass.
+    traj_ok = [
+        [["mkdir(dir_name='WebDevProjects')"]],
+        [
+            ["cd(folder='WebDevProjects')"],
+            ["touch(file_name='styles.css')", "touch(file_name='index.html')", "touch(file_name='script.js')"],
+            [
+                "echo(content='Hello World!', file_name='styles.css')",
+                "echo(content='Hi World!', file_name='index.html')",
+                "echo(content='Halo World!', file_name='script.js')",
+            ],
+            ["ls()"],
+        ],
+        [],
+        [["cat(file_name='styles.css')"]],
+    ]
+    res_ok = bfcl_mt.check_multi_turn(traj_ok, e39["ground_truth"], e39, "multi_turn_base", "unit_ok")
+    assert res_ok["valid"] is True
+
+    # Same trajectory without ls() in turn 1 -> must fail with empty_turn_model_response.
+    traj_missing = [traj_ok[0], traj_ok[1][:-1], [], traj_ok[3]]
+    res_miss = bfcl_mt.check_multi_turn(traj_missing, e39["ground_truth"], e39, "multi_turn_base", "unit_miss")
+    assert res_miss["valid"] is False
+    assert res_miss["error_type"] == "multi_turn:empty_turn_model_response"
+
+    # Empty turn 0 (skipped mkdir) -> must fail with empty_turn_model_response.
+    res_empty0 = bfcl_mt.check_multi_turn(
+        [[], traj_ok[1], [["ls()"]], traj_ok[3]], e39["ground_truth"], e39, "multi_turn_base", "unit_e0",
+    )
+    assert res_empty0["valid"] is False
+    assert res_empty0["error_type"] == "multi_turn:empty_turn_model_response"
+
+
+def test_bfcl_mt_retries_rows_whose_requests_failed(tmp_path, monkeypatch):
+    entries = [{"id": i, "category": "multi_turn_base"} for i in ("ok", "failed", "stops")]
+    monkeypatch.setitem(sys.modules, "httpx", types.SimpleNamespace(
+        Limits=lambda **kw: kw, Client=lambda **kw: contextlib.nullcontext(kw)))
+    monkeypatch.setattr(bfcl_mt, "_func_doc_map", dict)
+    monkeypatch.setattr(bfcl_mt, "load_entries", lambda **_kw: entries)
+    ran = []
+
+    def evaluate(entry, *_a, **_kw):
+        ran.append(entry["id"])
+        if entry["id"] == "stops" and len(ran) == 3:
+            raise KeyboardInterrupt
+        errors = ["turn 0: ReadTimeout"] if entry["id"] == "failed" and len(ran) < 3 else []
+        return {**entry, "valid": not errors, "thinking_chars": 0, "runtime_errors": errors}
+
+    monkeypatch.setattr(bfcl_mt, "_eval_one_entry", evaluate)
+    run = lambda: bfcl_mt.run_bfcl_mt("m", tmp_path, base_url="http://x", workers=1)  # noqa: E731
+    with pytest.raises(KeyboardInterrupt):
+        run()
+    partial = tmp_path / ".bfcl_mt.partial.jsonl"
+    assert [json.loads(line)["id"] for line in partial.read_text().splitlines()] == ["ok"]
+    with partial.open("a") as f:  # a row an older version saved
+        f.write(json.dumps({"id": "failed", "category": "multi_turn_base", "valid": False,
+                            "thinking_chars": 0, "runtime_errors": ["x"]}) + "\n")
+    ran.clear()
+    monkeypatch.setattr(bfcl_mt, "_eval_one_entry", lambda e, *_a, **_kw: ran.append(e["id"]) or {
+        **e, "valid": True, "thinking_chars": 0, "runtime_errors": []})
+    summary = run()
+    assert ran == ["failed", "stops"]
+    assert (summary["passed"], summary["runtime_errors"]) == (3, 0)

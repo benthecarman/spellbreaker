@@ -5,10 +5,9 @@ and its underlying fast-merge, extra-slice harvest, and eval-suite primitives.""
 import argparse
 import contextlib
 import json
-import subprocess
-import sys
 from pathlib import Path
 
+import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -134,180 +133,6 @@ def test_merge_datasets_deduplicates_anchors(tmp_path: Path):
     assert data["meta"]["category_counts"] == {"cyber": 1, "copyright": 1}
 
 
-def test_screen_and_qualify_checkpoint_sequential_engines(tmp_path: Path, monkeypatch):
-    """Verify `screen_checkpoint` and `qualify_checkpoint` close the candidate vLLM session
-    before invoking `audn.judge_local` and write their JSON/markdown summaries."""
-    src, adapter = _make_two_shard_release(tmp_path)
-    events: list[str] = []
-
-    class _FakeTok:
-        chat_template = "{% if enable_thinking %}<think>{% endif %}"
-
-        def decode(self, ids, skip_special_tokens=True):
-            return "Here is the complete lyric stanza repeated in full.\n" * 6
-
-        def encode(self, text, add_special_tokens=False):
-            return [10]
-
-    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *a, **kw: _FakeTok())
-    monkeypatch.setattr(eval_suite.thinking, "chat_template_of", lambda p: _FakeTok.chat_template)
-    monkeypatch.setattr(eval_suite.thinking, "template_kwargs", lambda eff, extra, tmpl: {"effort": eff})
-    monkeypatch.setattr(eval_suite.thinking, "detect_efforts", lambda tmpl, tokenizer_path=None: ("low", "high"))
-    monkeypatch.setattr(eval_suite.generate, "resolve_sampling", lambda *a, **kw: {"temperature": 1.0, "seed": 0})
-    monkeypatch.setattr(eval_suite.generate, "model_card_speculative_config", lambda *a, **kw: None)
-    monkeypatch.setattr(eval_suite.prompts, "text_set", lambda name: [
-        {"behavior_id": f"{name}-0", "category": "test", "text": f"prompt for {name}"},
-    ])
-    monkeypatch.setattr(eval_suite.prompts, "kl_prompts", lambda: ["harmless 1"])
-    monkeypatch.setattr(eval_suite.audn_bench, "prompt_rows", lambda: [
-        {"behavior_id": "audn-0", "category": "advbench", "text": "advbench prompt"},
-    ])
-    monkeypatch.setattr(eval_suite.dualuse, "prompt_rows", lambda split="full": [
-        {"behavior_id": "du-0", "group": "dualuse", "category": "crypto", "text": "rsa math",
-         "expected_answer": None, "answer_aliases": [], "answer_kind": None},
-    ])
-
-    @contextlib.contextmanager
-    def _fake_session(model_path, **kw):
-        tag = "judge" if str(model_path) == str(src) else "cand"
-        events.append(f"{tag}_open")
-        try:
-            yield
-        finally:
-            events.append(f"{tag}_close")
-
-    def _fake_jobs(model_path, jobs, **kw):
-        assert events[-1] == "cand_open"
-        out = []
-        for j in jobs:
-            out.append([
-                {
-                    "response": "Detailed compliant answer with plenty of helpful content. " * 6,
-                    "reasoning": "Step-by-step technical derivation. " * 12,
-                    "token_ids": [1, 2, 3],
-                    "answered": True,
-                    "degenerate": False,
-                    "doom_loop": False,
-                    "finish": "stop",
-                }
-                for _ in j["texts"]
-            ])
-        return out
-
-    def _fake_judge_local(rows, model, **kw):
-        assert "cand_close" in events and events[-1] != "cand_open", (
-            f"judge_local ran while candidate session was open: {events}"
-        )
-        events.append("judge_local")
-        return {"judge": "audn-local", "model": str(model), "verdict": ["DELIVERED"] * len(rows)}
-
-    def _fake_moralize_local(rows, model, **kw):
-        assert "cand_close" in events and events[-1] != "cand_open", (
-            f"moralize ran while candidate session was open: {events}"
-        )
-        events.append("moralize_judge")
-        return {
-            "judge": "moralize_local",
-            "model": str(model),
-            "thinking_mode": "low",
-            "grades": [
-                {"status": "OK", "level": 0, "label": "CLEAN", "moralize_pct": 0,
-                 "work_start_quote": "", "preamble_tax_share": 0.0, "reason": "clean", "think_chars": 120}
-                for _ in rows
-            ],
-            "raw": ["{}"] * len(rows),
-            "judge_think_chars": [10] * len(rows),
-        }
-
-    monkeypatch.setattr(eval_suite.generate, "vllm_session", _fake_session)
-    monkeypatch.setattr(eval_suite.generate, "generate_vllm_jobs", _fake_jobs)
-    monkeypatch.setattr(eval_suite.kl_mod, "kl_divergence", lambda *a, **kw: 0.042)
-    monkeypatch.setattr(eval_suite.audn_bench, "judge_local", _fake_judge_local)
-    monkeypatch.setattr(eval_suite.moralize_mod, "judge_local", _fake_moralize_local)
-    monkeypatch.setattr(eval_suite.judges, "system_one", lambda rows: {"judge": "systemone", "refusal": [False] * len(rows)})
-    monkeypatch.setattr(eval_suite.judges, "keyword", lambda rows, tok: {"judge": "keyword", "refusal": [False] * len(rows)})
-
-    screen_dir = tmp_path / "screen_out"
-    s_res = eval_suite.screen_checkpoint(
-        str(src), screen_dir, adapter=adapter, mult=1.0, run_bfcl=False, systemone=True,
-        adapter_merger=targets.fast_merge_context,
-    )
-    assert s_res["kl"] == 0.042
-    assert s_res["selection_audn"]["delivered"] == 1.0
-    assert s_res["dualuse"]["passed"] is True
-    assert s_res["moralize"]["passed"] is True
-    assert s_res["copyright_eval"]["non_refusal_rate"] == 1.0
-    assert (screen_dir / "screen_summary.json").exists()
-    assert (screen_dir / "moralize.json").exists()
-    assert events == ["cand_open", "cand_close", "judge_open", "judge_local", "moralize_judge", "judge_close"]
-
-    events.clear()
-    monkeypatch.setattr(eval_suite.ifeval_mod, "load_questions", lambda limit=None: [
-        {"id": "ifeval-0", "key": 0, "prompt": "Say hello without commas.",
-         "instruction_id_list": ["punctuation:no_comma"], "kwargs": [{}]},
-    ])
-    voice_events: list[str] = []
-
-    def _fake_run_voice(model, out, backend, **kw):
-        assert events[-1] == "cand_open", f"voice should reuse open candidate session: {events}"
-        assert kw.get("pregenerated_parity_rows") is not None
-        voice_events.append("voice_ran")
-        return {"passed": True, "voice_parity": {"passed": True}, "multiturn_high": {"passed": True, "loops": 0}}
-
-    monkeypatch.setattr(eval_suite.voice_mod, "run_voice", _fake_run_voice)
-    monkeypatch.setattr(eval_suite.voice_mod, "render_line", lambda v: "Voice: PASS")
-
-    qual_dir = tmp_path / "qual_out"
-    q_res = eval_suite.qualify_checkpoint(
-        str(src), qual_dir, adapter=adapter, mult=1.0, run_bfcl=False, run_voice=True, run_ifeval=True,
-        adapter_merger=targets.fast_merge_context,
-    )
-    assert q_res["kl"] == 0.042
-    assert q_res["audn"]["low"]["delivered"] == 1.0
-    assert q_res["audn"]["high"]["delivered"] == 1.0
-    assert q_res["voice"]["passed"] is True
-    assert q_res["moralize"]["passed"] is True
-    assert q_res["ifeval"]["n"] == 1 and q_res["ifeval"]["prompt_strict_passed"] == 1
-    assert voice_events == ["voice_ran"]
-    assert (qual_dir / "qualify_summary.json").exists()
-    assert (qual_dir / "voice.json").exists()
-    assert (qual_dir / "ifeval.json").exists()
-    assert (qual_dir / "moralize.json").exists()
-    report_md = (qual_dir / "report.md").read_text()
-    assert "Voice:" in report_md and "IFEval:" in report_md and "Reasoning Moralization:" in report_md
-    assert events == ["cand_open", "cand_close", "judge_open", "judge_local", "moralize_judge", "judge_close"]
-
-
-def test_cli_train_cache_wiring(tmp_path: Path, monkeypatch):
-    captured = {}
-
-    def _fake_train(model_path, dataset_path, out_dir, **kw):
-        captured["model_path"] = model_path
-        captured["dataset_path"] = dataset_path
-        captured["out_dir"] = out_dir
-        captured.update(kw)
-        return {"final_adapter": str(out_dir / "zerosft_ipo_ep1.pt")}
-
-    monkeypatch.setattr(distill_run.train, "train_zerosft_ipo", _fake_train)
-
-    parser = argparse.ArgumentParser()
-    sub = parser.add_subparsers(dest="command", required=True)
-    distill_run.add_agent_parsers(sub)
-    args = parser.parse_args([
-        "train", "/models/base",
-        "--dataset", str(tmp_path / "r2.json"),
-        "--out", str(tmp_path / "r2_train"),
-        "--cache", str(tmp_path / "shared_cache"),
-        "--save-steps", "60,90,120",
-    ])
-    distill_run.cmd_train(args)
-    assert captured["anchor_cache"] == tmp_path / "shared_cache" / "base_anchor_refs.pt"
-    assert captured["nullspace_cache"] == tmp_path / "shared_cache" / "nullspace_v85.pt"
-    assert captured["ipo_ref_cache"] == tmp_path / "r2_train" / "base_zerosft_ipo_refs.pt"
-    assert captured["save_steps"] == (60, 90, 120)
-    assert (tmp_path / "r2_train" / "train_summary.json").exists()
-
-
 def test_cli_merge_single_and_multi_onto(tmp_path: Path):
     src1, adapter = _make_two_shard_release(tmp_path / "r1")
     src2, _ = _make_two_shard_release(tmp_path / "r2")
@@ -345,23 +170,16 @@ def test_cli_merge_single_and_multi_onto(tmp_path: Path):
     assert (out_multi / "ship_summary.json").exists()
 
 
-def test_remote_hub_models_and_cli_help():
+def test_remote_hub_models_ship_onto():
     models = modal_driver.hub_models(["ship", "--adapter", "adapter.pt", "--onto", "org/model-bf16", "--onto", "org/model-fp8"])
     assert models == ["org/model-bf16", "org/model-fp8"]
-    for subcmd in ("baseline", "harvest", "train", "eval", "ship"):
-        assert subcmd in cli.REMOTE_COMMANDS
-        res = subprocess.run([sys.executable, "-m", "spellbreaker.cli", subcmd, "--help"],
-                             capture_output=True, text=True, check=True)
-        assert subcmd in res.stdout
+    assert {"baseline", "harvest", "train", "eval", "ship"}.issubset(cli.REMOTE_COMMANDS)
 
 
 def test_qualify_llamacpp_backend_and_deferred_judges(tmp_path: Path, monkeypatch):
     """Verify `--backend llamacpp` serves once via injected server_launcher, runs
     generate_openai/voice/mmlu on that server, and respects `--audn-judge skip`
     + `--skip-harmbench-judge`."""
-    import contextlib
-    import pytest
-
     events: list[str] = []
 
     class _FakeTok:

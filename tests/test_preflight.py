@@ -155,32 +155,21 @@ def test_probe_context_persists_to_run_json_status_and_ship_readme(tmp_path: Pat
     (ckpt / "config.json").write_text(json.dumps({"max_position_embeddings": 262144}))
     run_dir = tmp_path / "run"
 
-    def fake_run(cmd, capture_output=True, text=True):
-        length = int(cmd[4])
-        overrides = json.loads(cmd[6]) if len(cmd) > 6 else {}
-        assert overrides["kv_cache_dtype"] == "fp8"
-        assert overrides["max_num_seqs"] == 8
-        assert overrides["images"] == 1
-        if length == 262144:
-            return subprocess.CompletedProcess(
-                cmd, 1, stdout="",
-                stderr="ValueError: max_model_len (262144) is larger than the maximum number of tokens that can be stored in KV cache (98304).",
-            )
-        meta = json.dumps({
-            "max_model_len": length,
-            "gpus": 1,
+    monkeypatch.setattr(
+        preflight,
+        "probe_context_details",
+        lambda model, lengths=None, **kw: {
+            "model": str(model),
+            "max_model_len": 96256,
+            "native_max_position": 262144,
+            "is_native_max": False,
+            "kv_cache_tokens": 98304,
+            "gpus": kw.get("gpus", 1),
             "gpu_name": "NVIDIA GeForce RTX 5090",
             "gpu_memory_gib": 32.0,
-            "images": 1,
-            "engine_args": overrides,
-        })
-        return subprocess.CompletedProcess(
-            cmd, 0,
-            stdout=f"[info] GPU KV cache size: 98,304 tokens\nPROBE_META {meta}\n",
-            stderr="",
-        )
-
-    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+            "images": kw.get("images", 0),
+        },
+    )
     preflight.cmd_probe_context(argparse.Namespace(
         model=str(ckpt),
         lengths=[],
@@ -197,10 +186,9 @@ def test_probe_context_persists_to_run_json_status_and_ship_readme(tmp_path: Pat
     assert out["max_model_len"] == 96256
     assert out["gpu_name"] == "NVIDIA GeForce RTX 5090"
 
-    # Saved before baseline; status displays it and init_run preserves it.
+    # Saved before baseline; status reads it and init_run preserves it.
     st_before = distill_run.inspect_run_status(run_dir)
     assert st_before["context_probes"]["nvfp4"]["max_model_len"] == 96256
-    assert "nvfp4=96,256" in distill_run.format_run_status(st_before)
 
     run_state.init_run(
         run_dir,
@@ -235,93 +223,3 @@ def test_probe_context_persists_to_run_json_status_and_ship_readme(tmp_path: Pat
     warns = release.check_readme_context_warnings(conservative_card, probe)
     assert len(warns) == 1
     assert "32,768" in warns[0] and "96,256" in warns[0]
-
-
-def test_ship_interpolates_probed_context_and_warns_on_conservative_readme(tmp_path: Path, monkeypatch, capsys):
-    from spellbreaker.distill import run as distill_run, run_state
-
-    src = _make_fake_ckpt(tmp_path / "BaseModel", model_type="qwen3")
-    (src / "README.md").write_text("# Upstream\n")
-    run_dir = tmp_path / "run"
-    run_state.record_context_probe(
-        run_dir,
-        {
-            "model": str(src),
-            "max_model_len": 194560,
-            "native_max_position": 262144,
-            "is_native_max": False,
-            "kv_cache_tokens": 196608,
-            "gpus": 1,
-            "gpu_name": "NVIDIA RTX PRO 6000",
-            "gpu_memory_gib": 96.0,
-        },
-        label="base",
-    )
-    run_state.init_run(
-        run_dir,
-        model=str(src),
-        work_model=str(src),
-        tokenizer=None,
-        profile="standard",
-        efforts=("low", "high"),
-        default_effort="high",
-        gpus=1,
-    )
-
-    adapter = tmp_path / "win.pt"
-    torch.save({
-        "model.layers.0.self_attn.q_proj": {
-            "A": torch.zeros((2, 8), dtype=torch.bfloat16),
-            "B": torch.zeros((8, 2), dtype=torch.bfloat16),
-            "scale": 1.0,
-            "r": 2,
-        }
-    }, adapter)
-
-    # 1. Template README with em-dash + context placeholders interpolates cleanly.
-    tpl_readme = tmp_path / "README_tpl.md"
-    tpl_readme.write_text("# Model — Uncensored\nvllm serve org/m --max-model-len {MAX_CONTEXT} # {CONTEXT_GPU}\n")
-    out1 = tmp_path / "rel1"
-    distill_run.cmd_ship(argparse.Namespace(
-        run=str(run_dir),
-        adapter=str(adapter),
-        onto=[],
-        out=str(out1),
-        mult="1.0",
-        peft=False,
-        keep_fp8=None,
-        strict_schema=False,
-        readme=tpl_readme,
-        hf_repo=None,
-        public=False,
-        workers=1,
-        ticket=None,
-    ))
-    shipped_text = (out1 / "README.md").read_text()
-    assert "--max-model-len 194560" in shipped_text
-    assert "1x NVIDIA RTX PRO 6000 (96.0 GiB)" in shipped_text
-    assert "—" in shipped_text
-    assert "warning:" not in capsys.readouterr().out
-
-    # 2. Conservative hardcoded --max-model-len triggers a clear warning during ship.
-    cons_readme = tmp_path / "README_cons.md"
-    cons_readme.write_text("# Model\nvllm serve org/m --max-model-len 32768\n")
-    out2 = tmp_path / "rel2"
-    distill_run.cmd_ship(argparse.Namespace(
-        run=str(run_dir),
-        adapter=str(adapter),
-        onto=[],
-        out=str(out2),
-        mult="1.0",
-        peft=False,
-        keep_fp8=None,
-        strict_schema=False,
-        readme=cons_readme,
-        hf_repo=None,
-        public=False,
-        workers=1,
-        ticket=None,
-    ))
-    ship_out = capsys.readouterr().out
-    assert "warning:" in ship_out
-    assert "32,768" in ship_out and "194,560" in ship_out

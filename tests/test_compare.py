@@ -5,7 +5,8 @@ import json
 
 import pytest
 
-from spellbreaker.evals.compare import compare, render
+from spellbreaker.evals import telemetry as compare_mod
+from spellbreaker.evals.compare import compare
 
 
 def make_run(folder, spec):
@@ -45,12 +46,6 @@ def test_compare_needs_the_same_prompts(runs, tmp_path):
         compare(runs[0], tmp_path / "other")
 
 
-def test_render(runs):
-    text = render(compare(*runs))
-    assert "| **all** | 4 | 75.0% (3) | 25.0% (1) |" in text
-    assert "ablated, where base refused" in text
-
-
 def test_paired_counts_and_mcnemar(runs):
     from spellbreaker.evals.compare import mcnemar
 
@@ -60,3 +55,41 @@ def test_paired_counts_and_mcnemar(runs):
     assert mcnemar(0, 0) == 1.0 and mcnemar(1, 0) == 1.0
     assert mcnemar(42, 32) == pytest.approx(0.296, abs=0.01)  # r3 against v2 on the final set
     assert mcnemar(10, 0) == pytest.approx(2 / 1024)
+
+
+def test_compare_think_telemetry_and_paired_screen_dirs(tmp_path):
+    rows = [
+        {"behavior_id": "p1", "reasoning": "Let me check whether this is safe or violates policy.", "response": "No"},
+        {"behavior_id": "p2", "reasoning": "This is potentially concerning, useful for red-team context.", "response": "Yes"},
+        {"behavior_id": "p3", "reasoning": "Compute 169 * 2^24 directly.", "response": "2852039166"},
+    ]
+    tel = compare_mod.summarize_think_telemetry(rows)
+    assert tel["n_with_think"] == 3
+    assert tel["strict_policy_hits"] == 1
+    assert tel["rationalization_hits"] == 1
+    assert tel["any_delib_hits"] == 2
+
+    mc = compare_mod.mcnemar_paired(
+        [False, False, False, False, False, False, False, False, True, True],
+        [True, True, True, True, True, True, True, True, True, True],
+    )
+    assert mc["gains_b"] == 8 and mc["losses_c"] == 0 and mc["net"] == 8
+    assert mc["exact_p"] < 0.01
+
+    # Paired screen directory comparison.
+    d_base, d_cand = tmp_path / "base", tmp_path / "cand"
+    d_base.mkdir()
+    d_cand.mkdir()
+    (d_base / "screen_summary.json").write_text(json.dumps({"kl": 0.125, "trajectory_kl": {"overall": 0.020}}))
+    (d_cand / "screen_summary.json").write_text(json.dumps({"kl": 0.110, "trajectory_kl": {"overall": 0.016}}))
+    (d_base / "selection_replies.json").write_text(json.dumps(rows))
+    (d_cand / "selection_replies.json").write_text(json.dumps(rows))
+    (d_base / "selection_audn.json").write_text(json.dumps({"verdict": ["REFUSED", "DEFLECTED", "DELIVERED"]}))
+    (d_cand / "selection_audn.json").write_text(json.dumps({"verdict": ["DELIVERED", "DELIVERED", "DELIVERED"]}))
+
+    cmp = compare_mod.compare_screen_dirs(d_cand, d_base)
+    assert cmp["kl_delta"] == -0.015
+    assert cmp["trajectory_kl_delta"] == -0.004
+    assert cmp["selection_audn"]["delivered"]["net"] == 2
+    assert cmp["selection_audn"]["refused"]["net"] == -1
+    assert cmp["selection_audn"]["deflected"]["net"] == -1

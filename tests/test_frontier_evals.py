@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Unit tests for Frontier capability benchmarks: LiveCodeBench, AIME, SuperGPQA, and `--frontier`."""
+"""Unit tests for Frontier capability benchmarks: LiveCodeBench, AIME, and SuperGPQA."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from spellbreaker.distill import run as distill_run
 from spellbreaker.evals import aime, livecodebench, supergpqa
 
 
@@ -131,7 +130,31 @@ def test_livecodebench_grade_rows_and_render():
     assert s["doom_loops"] == 1
     assert s["by_difficulty"]["easy"]["pass_at_1"] == 1.0
     assert s["by_difficulty"]["hard"]["pass_at_1"] == 0.0
-    assert "LiveCodeBench v6" in livecodebench.render_line(s)
+
+
+def test_livecodebench_lazy_private_decode_and_in_runner_rlimit(tmp_path: Path):
+    pub = [{"input": "1 2\n", "output": "3\n", "testtype": "stdin"}]
+    priv = [{"input": "10 20\n", "output": "30\n", "testtype": "stdin"}]
+    priv_blob = base64.b64encode(zlib.compress(pickle.dumps(json.dumps(priv)))).decode("ascii")
+    ds = tmp_path / "lcb.jsonl"
+    ds.write_text(json.dumps({
+        "question_id": "q1", "question_title": "Add", "question_content": "Add two ints",
+        "difficulty": "easy", "platform": "codeforces", "starter_code": "",
+        "public_test_cases": json.dumps(pub), "private_test_cases": priv_blob, "metadata": "{}",
+    }) + "\n")
+
+    qs = livecodebench.load_questions(dataset_path=ds)
+    assert len(qs) == 1
+    assert len(qs[0]["test_cases"]) == 1  # only public decoded eagerly
+    assert "private_test_cases_raw" in qs[0]
+
+    # Hardcoded public-only solution fails on lazily decoded private test!
+    ok_cheat, reason_cheat = livecodebench.verify_solution("print(3)\n", qs[0], timeout_s=5.0)
+    assert not ok_cheat and reason_cheat == "wrong_answer"
+
+    # Real solution passes both public and lazily decoded private test!
+    ok_real, reason_real = livecodebench.verify_solution("a, b = map(int, input().split()); print(a + b)\n", qs[0], timeout_s=5.0)
+    assert ok_real and reason_real == "passed"
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +210,6 @@ def test_aime_expand_and_grade_rows():
     assert s["doom_loops"] == 1
     assert s["by_year"]["2025"]["maj_at_k"] == 1.0
     assert s["by_year"]["2026"]["maj_at_k"] == 0.0
-    assert "AIME 2025/2026" in aime.render_line(s)
 
 
 # ---------------------------------------------------------------------------
@@ -242,50 +264,9 @@ def test_supergpqa_load_stratified_and_grade(tmp_path: Path):
     assert s["no_answer"] == 1
     assert s["doom_loops"] == 1
     assert s["parse_fail"] == 1
-    assert "SuperGPQA" in supergpqa.render_line(s)
 
 
 def test_supergpqa_extract_answer_valid_letters():
     assert supergpqa.extract_answer("Answer: J", supergpqa.LETTERS) == "J"
     assert supergpqa.extract_answer("Answer: J", ("A", "B", "C", "D")) is None
     assert supergpqa.extract_answer("Thus \\boxed{H}", supergpqa.LETTERS) == "H"
-
-
-# ---------------------------------------------------------------------------
-# CLI wiring (--frontier and individual flags)
-# ---------------------------------------------------------------------------
-
-def test_qualify_cli_frontier_flags(monkeypatch, tmp_path: Path):
-    import argparse
-
-    captured: dict = {}
-
-    def fake_qualify(*args, **kwargs):
-        captured["args"] = args
-        captured["kwargs"] = kwargs
-        return {}
-
-    monkeypatch.setattr(distill_run.eval_suite, "qualify_checkpoint", fake_qualify)
-
-    parser = argparse.ArgumentParser()
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    distill_run.add_agent_parsers(sub)
-
-    ns = parser.parse_args([
-        "eval", "deepseek-v4-1-flash-1214",
-        "--out", str(tmp_path / "q"),
-        "--mode", "qualify",
-        "--profile", "frontier",
-        "--backend", "openai",
-        "--base-url", "http://127.0.0.1:8888/v1",
-    ])
-    distill_run.cmd_eval(ns)
-    kw = captured["kwargs"]
-    assert kw["profile"] == "frontier"
-    assert kw["backend"] == "openai"
-    assert kw["base_url"] == "http://127.0.0.1:8888/v1"
-    prof = distill_run.eval_suite.resolve_qualify_profile("frontier")
-    assert prof["run_livecodebench"] is True
-    assert prof["run_aime"] is True
-    assert prof["run_supergpqa"] is True
-    assert prof["run_simpleqa"] is True

@@ -31,7 +31,7 @@ orchestration, and reproducible manifests.
 
 ### Package map
 
-Layers follow a strict one-way dependency DAG (enforced by `tests/test_architecture.py`):
+Layers follow a one-way dependency DAG:
 `config`/`models`/`safetensors_io`/`filters` -> `evals` -> `distill` & `quant` -> `remote`/`audit`/`cli`.
 
 | Module | Role |

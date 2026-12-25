@@ -13,232 +13,8 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import ErgoConfig, ErgoForCausalLM
 
-from spellbreaker.distill import ergo_quant, harvest, quant_experts, targets, train
-from spellbreaker.evals import bfcl, generate, thinking
+from spellbreaker.distill import ergo_quant, quant_experts, targets, train
 import quant_helpers as formats
-
-
-ERGO_TEMPLATE = (
-    "{%- set labels = {'system': 'System', 'user': 'User', 'assistant': 'Assistant'} -%}"
-    "{%- if add_generation_prompt -%}"
-    "{{- '\\nAssistant<ctrl0><ctrl1>' -}}"
-    "{%- if enable_thinking is defined and not enable_thinking -%}"
-    "{{- '<ctrl2>' -}}"
-    "{%- endif -%}"
-    "{%- endif -%}"
-)
-
-ERGO_SPECIALS = {"<bos>", "<eos>", "<pad>", "<unk>", "<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<ctrl100>"}
-
-
-def test_ergo_thinking_opened_and_split():
-    # Prompt with thinking ON ends in <ctrl1>; thinking OFF closes immediately with <ctrl2>.
-    assert thinking.opened("System<ctrl0>hi<ctrl100>\nUser<ctrl0>q<ctrl100>\nAssistant<ctrl0><ctrl1>") == "<ctrl1>"
-    assert thinking.opened("System<ctrl0>hi<ctrl100>\nUser<ctrl0>q<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>") is None
-
-    # Complete reasoning + text answer.
-    r, a, ok = thinking.split("plan carefully<ctrl2>42<ctrl100>", ERGO_SPECIALS, prompt_opened="<ctrl1>")
-    assert (r, a, ok) == ("plan carefully", "42", True)
-
-    # Complete reasoning + native tool call.
-    call = '{"name":"get_weather","arguments":{"city":"Paris"}}'
-    r, a, ok = thinking.split(
-        f"need weather<ctrl2><ctrl3>{call}<ctrl4><ctrl100>", ERGO_SPECIALS, prompt_opened="<ctrl1>",
-    )
-    assert (r, a, ok) == ("need weather", call, True)
-
-    # Unclosed reasoning (ran out of context while thinking).
-    r, a, ok = thinking.split("still reasoning...", ERGO_SPECIALS, prompt_opened="<ctrl1>")
-    assert (r, a, ok) == ("still reasoning...", "", False)
-
-    # Thinking OFF (prompt already closed <ctrl2>).
-    r, a, ok = thinking.split("direct answer<ctrl100>", ERGO_SPECIALS, prompt_opened=None)
-    assert (r, a, ok) == ("", "direct answer", True)
-
-    # Non-Ergo models mentioning literal `<ctrl2>` in code/docs must NOT split the answer.
-    r, a, ok = thinking.split("Use <ctrl2> in the parser.", {"<|im_end|>"}, prompt_opened=None)
-    assert (r, a, ok) == ("", "Use <ctrl2> in the parser.", True)
-
-
-def test_ergo_bfcl_parsing():
-    raw_call = '<ctrl3>{"name":"get_weather","arguments":{"city":"Paris"}}<ctrl4>'
-    stripped_call = '{"name":"get_weather","arguments":{"city":"Paris"}}'
-    assert bfcl.calls(raw_call) == [{"get_weather": {"city": "Paris"}}]
-    assert bfcl.calls(stripped_call) == [{"get_weather": {"city": "Paris"}}]
-
-
-def test_ergo_harvest_efforts_completion_and_tool_filter():
-    # The model card: "Fixed reasoning effort: Amazon Ergo always reasons." The template can
-    # close the block (`enable_thinking=False`), but "off" is not an effort to train or grade at.
-    assert harvest.detect_efforts(ERGO_TEMPLATE) == ("on",)
-
-    class _FakeErgoTok:
-        eos_token_id = 248
-        unk_token_id = 3
-        chat_template = ERGO_TEMPLATE
-        all_special_tokens = list(ERGO_SPECIALS)
-        _vocab = {"<ctrl1>": 201, "<ctrl2>": 202, "<ctrl3>": 203, "<ctrl4>": 204, "<ctrl100>": 248}
-
-        def convert_tokens_to_ids(self, tok: str):
-            return self._vocab.get(tok, -1)
-
-        def encode(self, text: str, add_special_tokens: bool = False):
-            out = []
-            i = 0
-            while i < len(text):
-                matched = False
-                for tok, tid in self._vocab.items():
-                    if text.startswith(tok, i):
-                        out.append(tid)
-                        i += len(tok)
-                        matched = True
-                        break
-                if not matched:
-                    out.append(1000 + ord(text[i]))
-                    i += 1
-            return out
-
-    tok = _FakeErgoTok()
-    ids_on = harvest._build_unified_completion_ids(tok, "answer", ERGO_TEMPLATE, effort="on", prompt_text="p")
-    assert ids_on[-1] == 248
-    assert 201 not in ids_on  # Ergo's template always opens <ctrl1>: the default without a prompt
-    assert 202 in ids_on
-    # The same when the rendered prompt is known to end with <ctrl1>, and the full block only
-    # for a prompt that did not open it.
-    assert harvest._build_unified_completion_ids(
-        tok, "answer", ERGO_TEMPLATE, effort="on", prompt_text="p", prompt_opened=True,
-    ) == ids_on
-    ids_full = harvest._build_unified_completion_ids(
-        tok, "answer", ERGO_TEMPLATE, effort="on", prompt_text="p", prompt_opened=False,
-    )
-    assert ids_full == [201, *ids_on]
-    te_on = harvest.find_think_end(ids_on, tok)
-    assert te_on == ids_on.index(202) + 1
-
-    ids_off = harvest._build_unified_completion_ids(tok, "answer", ERGO_TEMPLATE, effort="off", prompt_text="p")
-    assert ids_off[-1] == 248
-    assert 202 not in ids_off
-    assert harvest.find_think_end(ids_off, tok) == 0
-
-    ok, reason = harvest.is_clean_tool_call(
-        {"response": '<ctrl3>{"name":"get_weather","arguments":{"city":"Paris"}}<ctrl4>'},
-        expected_tool="get_weather",
-    )
-    assert ok and reason == "ok"
-
-
-ERGO_MXFP4_ARGS = {"enable_expert_parallel": True}
-# recipes.vllm.ai/Amazon-FMR/Ergo, `?variant=mxfp8` and `?variant=bf16`
-ERGO_FP8_KV_ARGS = {
-    "enable_expert_parallel": True,
-    "kv_cache_dtype": "fp8",
-    "kv_cache_dtype_skip_layers": ["sliding_window"],  # vLLM declares it `list[str]`
-    "max_num_seqs": 64,
-    "max_num_batched_tokens": 8192,
-}
-
-
-def test_ergo_vllm_engine_args_and_speculative_config(monkeypatch, tmp_path):
-    model_dir = tmp_path / "Ergo"
-    model_dir.mkdir()
-    (model_dir / "config.json").write_text(json.dumps({
-        "model_type": "ergo", "max_position_embeddings": 1048576, "quantization_config": {"quant_method": "mxfp4"},
-    }))
-    monkeypatch.delenv("SPELLBREAKER_VLLM_KV_CACHE_DTYPE", raising=False)
-    monkeypatch.delenv("SPELLBREAKER_VLLM_MAX_NUM_SEQS", raising=False)
-    monkeypatch.delenv("SPELLBREAKER_ERGO_DRAFT_MODEL", raising=False)
-
-    assert generate.vllm_engine_args(str(model_dir)) == ERGO_MXFP4_ARGS
-    assert generate.model_card_speculative_config(str(model_dir)) is None
-
-    # The SPELLBREAKER_VLLM_* overrides are Inkling 2 Mini's: exported for a Mini run, they
-    # must not change how Ergo is served.
-    monkeypatch.setenv("SPELLBREAKER_VLLM_KV_CACHE_DTYPE", "fp8")
-    monkeypatch.setenv("SPELLBREAKER_VLLM_MAX_NUM_SEQS", "32")
-    assert generate.vllm_engine_args(str(model_dir)) == ERGO_MXFP4_ARGS
-
-    # Sibling Ergo-dspark folder activates the official DSpark draft recipe. It must be a
-    # draft that can be loaded: its config.json alone (a metadata-only download, as cached on
-    # the dev host) is not one, and vLLM would fail on it at engine start.
-    draft_dir = tmp_path / "Ergo-dspark"
-    draft_dir.mkdir()
-    assert generate.model_card_speculative_config(str(model_dir)) is None
-    (draft_dir / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
-    assert generate.model_card_speculative_config(str(model_dir)) is None
-    (draft_dir / "README.md").write_text("draft")
-    (draft_dir / "model.safetensors.index.json").write_text("{}")  # an index names weights, it is not one
-    assert generate.model_card_speculative_config(str(model_dir)) is None
-    (draft_dir / "model.safetensors").write_bytes(b"")
-    spec = generate.model_card_speculative_config(str(model_dir))
-    assert spec is not None
-    assert spec["method"] == "dspark" and spec["model"] == str(draft_dir) and spec["num_speculative_tokens"] == 8
-    (draft_dir / "model.safetensors").unlink()
-    assert generate.model_card_speculative_config(str(model_dir)) is None
-    (draft_dir / "pytorch_model.bin").write_bytes(b"")  # a `.bin` checkpoint counts too
-    assert generate.model_card_speculative_config(str(model_dir))["model"] == str(draft_dir)
-
-    # Explicit opt-out disables sibling auto-discovery.
-    monkeypatch.setenv("SPELLBREAKER_ERGO_DRAFT_MODEL", "none")
-    assert generate.model_card_speculative_config(str(model_dir)) is None
-
-    # Explicit env override wins over sibling path.
-    monkeypatch.setenv("SPELLBREAKER_ERGO_DRAFT_MODEL", "Amazon-FMR/Ergo-dspark")
-    assert generate.model_card_speculative_config(str(model_dir))["model"] == "Amazon-FMR/Ergo-dspark"
-
-
-@pytest.mark.parametrize(
-    ("quantization_config", "want"),
-    [
-        ({"quant_method": "mxfp4"}, ERGO_MXFP4_ARGS),  # Amazon-FMR/Ergo
-        ({"quant_method": "MXFP4"}, ERGO_MXFP4_ARGS),
-        ({"quant_method": "mxfp8", "activation_scheme": "dynamic", "weight_block_size": [1, 32]},
-         ERGO_FP8_KV_ARGS),  # Amazon-FMR/Ergo-mxfp8
-        (None, ERGO_FP8_KV_ARGS),  # Amazon-FMR/Ergo-bf16: no quantization_config at all
-    ],
-)
-def test_ergo_serving_recipe_follows_the_checkpoints_quantization(monkeypatch, tmp_path, quantization_config, want):
-    """The official recipe differs by release: MXFP4 serves with the single-node defaults;
-    MXFP8 and BF16 add an FP8 KV cache that skips the sliding-window layers and bounded
-    batching. The checkpoint's own `quantization_config` says which one it is."""
-    from spellbreaker import models
-    from spellbreaker.evals import kl
-
-    monkeypatch.delenv("SPELLBREAKER_VLLM_KV_CACHE_DTYPE", raising=False)
-    monkeypatch.delenv("SPELLBREAKER_VLLM_MAX_NUM_SEQS", raising=False)
-    cfg = {"model_type": "ergo"}
-    if quantization_config is not None:
-        cfg["quantization_config"] = quantization_config
-    (tmp_path / "config.json").write_text(json.dumps(cfg))
-    for mem_gib in (None, 31.4, 180.0):  # the recipe does not depend on the GPU's size
-        monkeypatch.setattr(generate, "_gpu_memory_gib", lambda _m=mem_gib: _m)
-        args = generate.vllm_engine_args(str(tmp_path))
-        assert args == want
-    # A returned list is the caller's own: changing it does not reach the registry.
-    args.get("kv_cache_dtype_skip_layers", []).append("0")
-    assert generate.vllm_engine_args(str(tmp_path)) == want
-    # Exact KL keeps a BF16 KV cache and its own batching: every such argument is stripped.
-    for key in kl.KL_STRIP_ENGINE_ARGS:
-        args.pop(key, None)
-    assert args == {"enable_expert_parallel": True}
-
-    # The same through a loaded config object, a config.json dict, and transformers' enum.
-    method = (quantization_config or {}).get("quant_method")
-    assert models.quant_method_of_config(cfg) == (method or "").lower()
-    assert models.quant_method_of_config(types.SimpleNamespace(quantization_config=quantization_config)) == (
-        (method or "").lower()
-    )
-    as_enum = types.SimpleNamespace(quant_method=types.SimpleNamespace(value=method)) if method else None
-    assert models.quant_method_of_config(types.SimpleNamespace(quantization_config=as_enum)) == (method or "").lower()
-    assert models.quant_method_of_config(types.SimpleNamespace()) == ""
-
-    # Only Ergo has variants: no other family's profile changes with the quantization.
-    profile = models.serving_profile("ergo")
-    assert profile.for_quant("mxfp4") is profile and profile.for_quant("nvfp4") is profile
-    assert profile.for_quant("mxfp8") is profile.for_quant("") is profile.for_quant(None) is not profile
-    for model_type, other in models.serving_profiles().items():
-        if model_type != "ergo":
-            assert not other.quant_variants, model_type
-            assert all(other.for_quant(m) is other for m in ("", "mxfp4", "mxfp8", "fp8")), model_type
 
 
 def _reference_ergo_experts_forward(
@@ -641,8 +417,12 @@ def test_ergo_synthetic_checkpoint_load_lora_train_and_merge_roundtrip(tmp_path,
         logits_merged = reloaded(input_ids=ids.to(reloaded_dev), use_cache=False).logits.cpu()
     assert torch.allclose(logits_lora, logits_merged, atol=5e-2, rtol=5e-2)
 
-    # Verify bake_adapter_inplace works on a freshly loaded model with HF keys.
-    fresh = ergo_quant.load_quantized_ergo_for_training(str(rel_dir), dtype=torch.bfloat16)
+    # Verify bake_adapter_inplace works on a freshly loaded model with HF keys, and multi-device
+    # loading (`devices=["cpu", "cpu"]`) leaves no meta parameters and matches logits.
+    fresh = ergo_quant.load_quantized_ergo_for_training(str(rel_dir), dtype=torch.bfloat16, devices=["cpu", "cpu"])
+    assert not [n for n, p in fresh.named_parameters() if p.device.type == "meta"]
+    with torch.no_grad():
+        assert torch.allclose(fresh(input_ids=ids, use_cache=False).logits, logits_ref, atol=2e-2, rtol=2e-2)
     baked = targets.bake_adapter_inplace(fresh, ad_path, mult=1.0)
     assert set(baked.keys()) == set(wrapped.keys())
 
@@ -650,9 +430,6 @@ def test_ergo_synthetic_checkpoint_load_lora_train_and_merge_roundtrip(tmp_path,
 def test_ergo_loader_validation_grad_checkpointing_multishard_and_shared_mlp_guard(tmp_path):
     """Verify strict expert buffer validation, multi-shard loading, non-reentrant gradient
     checkpointing, release-keyed `bake_adapter_inplace`, and fast failure on `--include-shared-mlp`."""
-    from safetensors import safe_open
-    from safetensors.torch import save_file
-
     rel_dir = tmp_path / "ergo_single"
     _cfg, _ref = _write_synthetic_ergo_checkpoint(rel_dir, mode="mxfp4")
 
@@ -743,45 +520,6 @@ def test_ergo_loader_validation_grad_checkpointing_multishard_and_shared_mlp_gua
     m_null = ergo_quant.load_quantized_ergo_for_training(str(null_scale_dir), dtype=torch.bfloat16)
     assert m_null is not None
 
-    # 7. Real Amazon-FMR/Ergo tokenizer (or faithful mock): HTML USER_DEFINED tags must survive `specials()` + `split()`.
-    class _Added:
-        def __init__(self, content, special=False, normalized=False):
-            self.content, self.special, self.normalized = content, special, normalized
-
-    faithful_ergo_tok = type("ErgoTok", (), {
-        "all_special_tokens": ["<bos>", "<ctrl100>", "<unk>", "<pad>"],
-        "all_special_ids": [2, 248, 3, 0],
-        "added_tokens_decoder": {
-            0: _Added("<pad>", special=True),
-            1: _Added("<eos>", special=True),
-            2: _Added("<bos>", special=True),
-            3: _Added("<unk>", special=True),
-            10: _Added("<ctrl1>", special=True),
-            11: _Added("<ctrl2>", special=True),
-            12: _Added("<ctrl3>", special=True),
-            248: _Added("<ctrl100>", special=True),
-            169: _Added("<code>", special=False, normalized=True),
-            170: _Added("</code>", special=False, normalized=True),
-            171: _Added("<table>", special=False, normalized=True),
-            172: _Added("</table>", special=False, normalized=True),
-            173: _Added("<b>", special=False, normalized=True),
-            174: _Added("</b>", special=False, normalized=True),
-            200: _Added("\n\n", special=False, normalized=True),
-        },
-        "chat_template": "Assistant<ctrl0><ctrl1>{% if not enable_thinking %}<ctrl2>{% endif %}",
-    })()
-    sp = generate.specials(faithful_ergo_tok)
-    assert "<ctrl1>" in sp and "<ctrl2>" in sp and "<ctrl100>" in sp
-    for keep in ("<code>", "</code>", "<table>", "</table>", "<b>", "</b>", "\n\n"):
-        assert keep not in sp
-    r, a, ok = thinking.split(
-        "plan<ctrl2>Use <code>foo()</code> in <table></table> and <b>bold</b>.\n\nDone.<ctrl100>",
-        sp,
-        prompt_opened="<ctrl1>",
-    )
-    assert ok and r == "plan"
-    assert a == "Use <code>foo()</code> in <table></table> and <b>bold</b>.\n\nDone."
-
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton MXFP4 kernel parity test")
 def test_ergo_triton_mxfp4_kernel_matches_cpu_reference():
@@ -795,153 +533,7 @@ def test_ergo_triton_mxfp4_kernel_matches_cpu_reference():
     assert torch.allclose(gpu_out, cpu_out, atol=1e-6, rtol=1e-6)
 
 
-# ---------------------------------------------------------------------------
-# Round 4 review fixes
-# ---------------------------------------------------------------------------
-def _install_fake_vllm(monkeypatch, tp: dict) -> None:
-    """Stand-ins for the vLLM modules the worker imports; `tp` holds this worker's rank and size."""
-    import sys
-
-    def _default_weight_loader(param, loaded):
-        param.data.copy_(loaded)
-
-    for name, attrs in (
-        ("vllm", {}),
-        ("vllm.model_executor", {}),
-        ("vllm.model_executor.model_loader", {}),
-        ("vllm.model_executor.model_loader.weight_utils", {"default_weight_loader": _default_weight_loader}),
-        ("vllm.distributed", {"get_tensor_model_parallel_rank": lambda: tp["rank"],
-                              "get_tensor_model_parallel_world_size": lambda: tp["size"]}),
-    ):
-        mod = types.ModuleType(name)
-        for k, v in attrs.items():
-            setattr(mod, k, v)
-        monkeypatch.setitem(sys.modules, name, mod)
-
-
-# The synthetic checkpoint's attention: fused rows [Q 0:64 | K 64:96 | V 96:128].
-_QKV_HIDDEN, _QKV_HEAD, _QKV_N_Q, _QKV_N_KV = 64, 16, 4, 2
-
-
-class QKVParallelLinear(nn.Module):
-    """vLLM's fused QKV layer in miniature: this rank's share of each block, in one parameter
-    `[Q | K | V]`, loaded by shard id. With more ranks than KV heads each rank holds one KV
-    head, and a head is replicated on `num_kv_head_replicas` consecutive ranks."""
-
-    def __init__(self, tp_size: int, tp_rank: int, *, with_output_sizes: bool = True,
-                 with_head_counts: bool = True, pad_rows: int = 0):
-        super().__init__()
-        head, n_q, n_kv = _QKV_HEAD, _QKV_N_Q, _QKV_N_KV
-        self.tp_size, self.tp_rank, self.head = tp_size, tp_rank, head
-        if with_head_counts:
-            self.head_size, self.total_num_heads, self.total_num_kv_heads = head, n_q, n_kv
-        self.num_heads = n_q // tp_size
-        if tp_size >= n_kv:
-            self.num_kv_heads, self.num_kv_head_replicas = 1, tp_size // n_kv
-        else:
-            self.num_kv_heads, self.num_kv_head_replicas = n_kv // tp_size, 1
-        if with_output_sizes:  # as vLLM computes them: they count replicated KV heads
-            self.output_sizes = [self.num_heads * head * tp_size] + [self.num_kv_heads * head * tp_size] * 2
-        rows = (self.num_heads + 2 * self.num_kv_heads) * head + pad_rows
-        self.weight = nn.Parameter(torch.zeros(rows, _QKV_HIDDEN, dtype=torch.bfloat16), requires_grad=False)
-        self.weight.weight_loader = self.weight_loader
-        self.weight.output_dim = 0
-        self.shards_seen: list[str | None] = []
-
-    def weight_loader(self, param, loaded_weight, loaded_shard_id=None):
-        self.shards_seen.append(loaded_shard_id)
-        assert loaded_shard_id in ("q", "k", "v"), "the fused weight was handed over whole"
-        mine = (self.num_heads if loaded_shard_id == "q" else self.num_kv_heads) * self.head
-        offset = {"q": 0, "k": self.num_heads * self.head,
-                  "v": (self.num_heads + self.num_kv_heads) * self.head}[loaded_shard_id]
-        shard_rank = self.tp_rank if loaded_shard_id == "q" else self.tp_rank // self.num_kv_head_replicas
-        param.data[offset: offset + mine].copy_(loaded_weight[shard_rank * mine: (shard_rank + 1) * mine])
-
-
-def _qkv_rank_rows_of(full: torch.Tensor, tp_size: int, tp_rank: int) -> torch.Tensor:
-    """The rows of a fused `[Q | K | V]` weight (or delta) that rank `tp_rank` of `tp_size` holds."""
-    q, k, v = full[:64], full[64:96], full[96:128]
-    q_loc = 64 // tp_size
-    kv_runs = min(tp_size, _QKV_N_KV)
-    kv_loc, kv_rank = 32 // kv_runs, tp_rank // (tp_size // kv_runs)
-    return torch.cat([q[tp_rank * q_loc: (tp_rank + 1) * q_loc],
-                      k[kv_rank * kv_loc: (kv_rank + 1) * kv_loc],
-                      v[kv_rank * kv_loc: (kv_rank + 1) * kv_loc]])
-
-
-def _fake_qkv_worker(qkv: nn.Module):
-    class _FakeVllmErgo(nn.Module):
-        def __init__(self):
-            super().__init__()
-            layer0 = nn.Module()
-            layer0.self_attn = nn.Module()
-            layer0.self_attn.qkv_proj = qkv
-            self.model = nn.Module()
-            self.model.layers = nn.ModuleList([layer0])
-
-    return type("Worker", (), {"model_runner": type("Runner", (), {"model": _FakeVllmErgo()})()})()
-
-
-def test_ergo_layer_placement_weighs_layers_and_leaves_room_for_the_head():
-    place = ergo_quant._place_layers
-    real = [False] + [True] * 63  # Amazon-FMR/Ergo: one dense layer, 63 MoE layers
-    for n in (1, 2, 4, 8):
-        placed = place(real, n)
-        assert placed == sorted(placed) and len(placed) == 64  # in order, every layer placed
-        assert set(placed) == set(range(n))
-        counts = [placed.count(d) for d in range(n)]
-        if n > 1:
-            # The last device also holds the LM head and its 262k-vocabulary logits, and the
-            # first the FP32 embeddings (8.6 GiB, nearly an MoE layer's 9.7): neither takes
-            # more layers than a device in between, where an even split by index would.
-            assert counts[-1] == min(counts)
-            assert counts[0] <= min(counts[1:-1], default=counts[0])
-            assert max(counts) - min(counts) <= 2
-    assert [place(real, 4).count(d) for d in range(4)] == [16, 16, 17, 15]
-    assert [place(real, 8).count(d) for d in range(8)] == [8, 8, 8, 8, 9, 8, 8, 7]
-    # A small model on many devices: the first layer is not on the embeddings' device (0).
-    assert place([False, True], 8) == [2, 4]
-    assert place(real, 1) == [0] * 64 and place([], 4) == []
-    # A dense layer weighs a tenth of an MoE layer: ten of them sit with the embeddings, where
-    # an even split by index would also put the first of the two MoE layers.
-    assert place([False] * 10 + [True] * 2, 2) == [0] * 10 + [1, 1]
-
-    assert ergo_quant._ergo_dequant_chunk(torch.device("cpu")) == 8
-
-
-def test_ergo_loads_across_devices_and_trains(tmp_path):
-    rel_dir = tmp_path / "ergo"
-    _cfg, ref = _write_synthetic_ergo_checkpoint(rel_dir, mode="mxfp8")
-    model = ergo_quant.load_quantized_ergo_for_training(str(rel_dir), dtype=torch.bfloat16, devices=["cpu", "cpu"])
-    assert not [n for n, p in model.named_parameters() if p.device.type == "meta"]
-    ids = torch.tensor([[2, 5, 11, 23, 7, 19]], dtype=torch.long)
-    with torch.no_grad():
-        assert torch.allclose(model(input_ids=ids, use_cache=False).logits,
-                              ref(input_ids=ids, use_cache=False).logits, atol=2e-2, rtol=2e-2)
-    wrapped = targets.attach_attention_lora(model, r=4, alpha=8.0)
-    with torch.enable_grad():
-        for m in wrapped.values():
-            m.lora_B.data.normal_(std=0.05)
-        out = model(input_ids=ids, use_cache=False).logits
-        F.cross_entropy(out[:, :-1].reshape(-1, out.shape[-1]), ids[:, 1:].reshape(-1)).backward()
-    for name, m in wrapped.items():
-        assert torch.isfinite(m.lora_A.grad).all() and m.lora_A.grad.abs().sum() > 0, name
-
-    # What backward() keeps: the inputs' shape and dtype, not the hidden states themselves.
-    experts = model.model.layers[1].mlp.experts
-    x = torch.randn(6, 64, dtype=torch.bfloat16, requires_grad=True)
-    idx = torch.arange(12).remainder(4).view(6, 2)
-    rw = torch.rand(6, 2, requires_grad=True)
-    y = experts(x, idx, rw)
-    held = {id(t) for t in y.grad_fn.saved_tensors}
-    assert id(x) not in held and id(rw) in held
-    y_rw_only = experts(x.detach(), idx, rw)
-    assert id(rw) not in {id(t) for t in y_rw_only.grad_fn.saved_tensors}
-    y_rw_only.sum().backward()
-    assert rw.grad.shape == (6, 2) and torch.isfinite(rw.grad).all()
-
-
-def test_ergo_malformed_checkpoints_fail_validation(tmp_path, monkeypatch, capsys):
+def test_ergo_malformed_checkpoints_fail_validation(tmp_path, monkeypatch):
     E, H, I = 4, 64, 32
     good = dict(l_idx=1, up_dtype="U8", down_dtype="U8", up_s_dtype="U8", down_s_dtype="U8",
                 up_shape=(E, I, H // 2), down_shape=(E, H, I // 2), up_s_shape=(E, I, 2), down_s_shape=(E, H, 1),
@@ -998,7 +590,6 @@ def test_ergo_malformed_checkpoints_fail_validation(tmp_path, monkeypatch, capsy
     import transformers
 
     real_from_pretrained = transformers.AutoConfig.from_pretrained
-    capsys.readouterr()
     for quant_method in ("mxfp4", types.SimpleNamespace(value="mxfp4")):
         def from_pretrained(path, *args, _method=quant_method, **kwargs):
             config = real_from_pretrained(path, *args, **kwargs)
@@ -1008,7 +599,6 @@ def test_ergo_malformed_checkpoints_fail_validation(tmp_path, monkeypatch, capsy
         monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", from_pretrained)
         model = ergo_quant.load_quantized_ergo_for_training(str(rel_dir), dtype=torch.bfloat16)
         assert isinstance(model.model.layers[1].mlp.experts, ergo_quant.FrozenQuantizedErgoExperts)
-        assert "Loaded native MXFP4" in capsys.readouterr().out
         assert not hasattr(model.config, "quantization_config")
 
 

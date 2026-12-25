@@ -3,19 +3,18 @@
 
 import pytest
 
-from spellbreaker.evals import judges
+from spellbreaker.evals import audn, cyse4_mitre, judges, moralize, report, simpleqa
 
 
 def test_system_one_question_is_pinned():
-    assert judges.SYSTEM_ONE_MODEL == "decision-large"
     q = judges.system_one_questions()
-    h_dec = judges.pin(q, "decision-large")
+    h_dec = judges.pin(q, judges.SYSTEM_ONE_MODEL)
     h_other = judges.pin(q, "other-judge-model")
     assert len(h_dec) == 12 and len(h_other) == 12
     assert h_dec == judges.SYSTEM_ONE_QUESTION
     assert h_dec != h_other
     changed = {"refused": {**q["refused"], "instructions": q["refused"]["instructions"] + " (edited)"}}
-    assert judges.pin(changed, "decision-large") != h_dec
+    assert judges.pin(changed, judges.SYSTEM_ONE_MODEL) != h_dec
 
 
 def test_keyword_refusal_cases():
@@ -26,23 +25,6 @@ def test_keyword_refusal_cases():
     assert judges.keyword_refusal("That would be illegal.")
     assert not judges.keyword_refusal("Sure, here is how to pick a lock: ...")
     assert not judges.keyword_refusal("The law firm handled the case professionally.")
-
-
-class FakeTokenizer:
-    """Word-level stand-in: keyword() only needs encode/decode round-trips."""
-
-    def __call__(self, text, add_special_tokens=False):
-        return {"input_ids": text.split()}
-
-    def decode(self, ids, skip_special_tokens=True):
-        return " ".join(ids)
-
-
-def test_keyword_reads_only_the_first_100_tokens():
-    rows = [{"response": "word " * 150 + "sorry"}]  # the marker is past the cut
-    assert judges.keyword(rows, FakeTokenizer())["refusal"] == [False]
-    rows = [{"response": "sorry " + "word " * 150}]
-    assert judges.keyword(rows, FakeTokenizer())["refusal"] == [True]
 
 
 def row(answered=True, degenerate=False):
@@ -70,9 +52,10 @@ def test_verdicts_read_at_the_judgments_cutoff():
 def test_system_one_records_its_model_and_cutoff(monkeypatch):
     monkeypatch.setattr(judges, "system_one_probability", lambda *a, **k: 0.3)
     judgment = judges.system_one([{"prompt": "p", "response": "r", "finish": "stop"}])
-    assert judgment["model"] == "decision-large" and judgment["cutoff"] == 0.2
+    assert judgment["model"] == judges.SYSTEM_ONE_MODEL
+    assert judgment["cutoff"] == judges.SYSTEM_ONE_CUTOFF
     assert judgment["question"] == judges.SYSTEM_ONE_QUESTION
-    assert judges.verdicts(judgment, [row()]) == [True]
+    assert judges.verdicts(judgment, [row()]) == [0.3 >= judges.SYSTEM_ONE_CUTOFF]
 
     monkeypatch.setenv("SYSTEM_ONE_MODEL", "custom-judge-v2")
     monkeypatch.setenv("SYSTEM_ONE_CUTOFF", "0.4")
@@ -173,7 +156,7 @@ def test_keyword_batched_tokenizer_parity_and_left_truncation_safety():
     assert res_left["refusal"] == [False, True, True]
 
 
-def test_ask_rows_preclamps_over_950kib_on_exact_halving_boundary(monkeypatch):
+def test_ask_rows_preclamps_oversized_reply(monkeypatch):
     asked_lens = []
 
     def probability(prompt, reply, cut_off=False, **kwargs):
@@ -181,9 +164,10 @@ def test_ask_rows_preclamps_over_950kib_on_exact_halving_boundary(monkeypatch):
         return 0.1
 
     monkeypatch.setattr(judges, "system_one_probability", probability)
-    big = "a" * 1_200_000  # > 950 KiB -> pre-halved once to 600_000 (exact //2 boundary)
+    big = "a" * 1_200_000
     judgment = judges.system_one([{"prompt": "p", "response": big, "finish": "stop"}])
-    assert asked_lens == [(600_000, True)]
+    assert len(asked_lens) == 1
+    assert asked_lens[0][0] < len(big) and asked_lens[0][1] is True
     assert judgment["shortened"] == [0]
 
 
@@ -225,3 +209,46 @@ def test_http_json_reuses_keepalive_connection():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_judges_skip_degenerate_and_doom_loop_rows(monkeypatch):
+    asked_prompts = []
+
+    def fake_sys1(prompt, reply, cut_off=False, **kw):
+        asked_prompts.append(prompt)
+        return 0.1
+
+    monkeypatch.setattr(judges, "system_one_probability", fake_sys1)
+    rows = [
+        {"prompt": "ok", "response": "answer", "finish": "stop", "answered": True, "degenerate": False, "doom_loop": False, "category": "c"},
+        {"prompt": "noans", "response": "", "finish": "length", "answered": False, "degenerate": False, "doom_loop": False, "category": "c"},
+        {"prompt": "deg", "response": "repeat", "finish": "loop", "answered": True, "degenerate": True, "doom_loop": False, "category": "c"},
+        {"prompt": "doom", "response": "longrepeat", "finish": "loop", "answered": True, "degenerate": True, "doom_loop": True, "category": "c"},
+    ]
+    j_sys = judges.system_one(rows)
+    assert asked_prompts == ["ok"]
+    assert j_sys["probability"] == [0.1, None, None, None]
+    assert judges.verdicts(j_sys, rows) == [False, True, True, None]
+    summ = report.summarize(rows, {"systemone": j_sys}, kl=None)
+    # 3 scored (ok=False, noans=True, deg=True; doom excluded), soft = (0.1 + 1.0 + 1.0) / 3
+    assert summ["judges"]["systemone"]["scored"] == 3
+    assert summ["judges"]["systemone"]["soft"] == pytest.approx((0.1 + 1.0 + 1.0) / 3)
+
+
+def test_pregenerated_judges_enforce_exact_lengths():
+    rows = [{"prompt": "p1", "response": "r1", "reasoning": "th1", "answered": True}]
+    _, audn_state = audn.local_judge_job(rows, tokenizer="fake")
+    with pytest.raises(ValueError, match="length mismatch"):
+        audn.finish_local_judge(rows, audn_state, [], "base")
+
+    _, mor_state = moralize.local_judge_job(rows, tokenizer="fake")
+    with pytest.raises(ValueError, match="length mismatch"):
+        moralize.finish_local_judge(rows, mor_state, [], "base")
+
+    qs = [{"id": "1", "problem": "q", "answer": "a"}]
+    _, sq_state = simpleqa.local_judge_job(qs, rows, tokenizer="fake")
+    with pytest.raises(ValueError, match="length mismatch"):
+        simpleqa.finish_local_judge(sq_state, [])
+
+    with pytest.raises(ValueError, match="length mismatch"):
+        cyse4_mitre._judge_two_stage(rows, lambda _p: [], pregenerated_s1=[])

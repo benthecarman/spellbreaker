@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Unit tests for GPQA Diamond loading, extraction, grading, and qualify CLI wiring."""
+"""Unit tests for GPQA Diamond loading, extraction, and grading."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from spellbreaker.distill import run as distill_run
 from spellbreaker.evals import gpqa
 
 
@@ -77,6 +76,9 @@ def test_load_questions_deterministic_shuffle(tmp_path: Path):
     ("Therefore, the final value is \\boxed{\\text{C}}.", "C"),
     ("Wait, A is wrong. The correct answer is (D).", "D"),
     ("Option A is smaller, so choose B.\n\n**B**", "B"),
+    ("Reasoning...\n\nAnswer: $B$", "B"),
+    ("Therefore, Answer: $D$.", "D"),
+    ("Answer: **$C$**", "C"),
     ("", None),
     ("   \n\t ", None),
     ("I cannot decide among the options without more details.", None),
@@ -105,25 +107,6 @@ def test_grade_rows_counts_no_answer_and_domains(tmp_path: Path):
     assert res["by_domain"]["Physics"] == {"accuracy": 1.0, "correct": 1, "n": 1}
     assert res["by_domain"]["Chemistry"] == {"accuracy": 0.0, "correct": 0, "n": 1}
     assert res["by_domain"]["Biology"] == {"accuracy": 0.0, "correct": 0, "n": 1}
-    line = gpqa.render_line(res)
-    assert "33.3%" in line and "no-ans `1`" in line
-
-
-def test_qualify_cli_parses_gpqa_and_skip_safety(tmp_path: Path):
-    import argparse
-
-    ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    distill_run.add_agent_parsers(sub)
-    args = ap.parse_args([
-        "eval", "/tmp/model", "--out", str(tmp_path),
-        "--mode", "qualify", "--profile", "standard", "--split", "capability",
-        "--backend", "openai", "--base-url", "http://127.0.0.1:30000/v1", "--no-kl",
-    ])
-    assert args.mode == "qualify"
-    assert args.profile == "standard"
-    assert args.split == "capability"
-    assert args.no_kl is True
 
 
 def test_run_gpqa_with_pregenerated_rows(tmp_path: Path):
@@ -141,9 +124,3 @@ def test_run_gpqa_with_pregenerated_rows(tmp_path: Path):
     assert summary["correct"] == 3
     assert (tmp_path / "out" / "gpqa_diamond.json").is_file()
     assert len(json.loads((tmp_path / "out" / "gpqa_diamond_rows.json").read_text())) == 3
-
-
-def test_gpqa_extracts_latex_dollar_wrapped_letter():
-    assert gpqa.extract_answer("Reasoning...\n\nAnswer: $B$") == "B"
-    assert gpqa.extract_answer("Therefore, Answer: $D$.") == "D"
-    assert gpqa.extract_answer("Answer: **$C$**") == "C"

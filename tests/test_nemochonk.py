@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Synthetic CPU unit tests for Mistral 5 / NemoChonk (`mistral_large5`):
-  - `params.json` + `tekken.json` detection, serving profile, thinking spec, sampling (`min_p`), MTP
-  - `MistralTekkenTokenizer` exact Tekken v15 BPE + special/control tokens + chat templating
+  - `MistralTekkenTokenizer` exact Tekken v15 BPE, Rust batch parity, templating, and routing
   - `nemochonk_quant` frozen-MXFP4 loader (GDP + Sparse MQA + Dense FFN + Latent Shortcut MoE)
   - `discover_attention_linears(..., exclude_gate=True)` freezing `wo_gate` and excluding `indexer`/MoE
   - 1-step forward + backward under gradient checkpointing with finite non-zero LoRA grads
@@ -20,9 +19,10 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from spellbreaker import models, safetensors_io
+from spellbreaker import models
 from spellbreaker.distill import nemochonk_quant, targets, train
-from spellbreaker.evals import bfcl, generate, thinking
+from spellbreaker.evals import generate, thinking
+from spellbreaker.evals.generate.mistral_tok import MistralTekkenTokenizer
 
 
 def _build_synthetic_tekken(path: Path) -> None:
@@ -277,44 +277,21 @@ def _build_synthetic_nemochonk_checkpoint(root: Path) -> Path:
     return root
 
 
-def test_nemochonk_registry_tokenizer_efforts_sampling_and_tools(tmp_path):
+def test_nemochonk_tokenizer_templating_efforts_and_routing(tmp_path):
+    from spellbreaker.evals.generate.vllm import _vllm_prompt_request
+
     ckpt = _build_synthetic_nemochonk_checkpoint(tmp_path / "NemoChonk-Nano")
-
-    assert models.model_type_of_path(ckpt) == "mistral_large5"
-    assert models.read_checkpoint_config(ckpt)["model_type"] == "mistral_large5"
-    assert safetensors_io.find_index_file(ckpt) == ckpt / "consolidated.safetensors.index.json"
-    fam = models.family_for_path(ckpt)
-    assert fam is not None and fam.name == "mistral"
-    assert fam.tokenizer_loader == "spellbreaker.evals.generate.mistral_tok"
-    assert "wo_gate" in fam.weights.gate_leaf_names
-    assert "mtp_layers" in fam.weights.excluded_segments
-    assert fam.is_quantized_release(str(ckpt)) is True
-
     tok = generate.load_tokenizer(ckpt)
     assert getattr(tok, "requires_prompt_token_ids", False) is True
     spec = models.thinking_spec_for_tokenizer(tok)
-    assert spec is not None
-    assert spec.open_tag == "[THINK]"
-    assert spec.close_tags == ("[/THINK]",)
-    assert spec.efforts == ("low", "high", "max")
-    assert spec.always_reasons is True
+    assert spec is not None and spec.always_reasons is True
     assert thinking.detect_efforts(tok.chat_template, tokenizer_path=ckpt) == ("low", "high", "max")
 
     strip = models.strip_tokens_for_tokenizer(tok)
     assert "\n" not in strip and "<code>" not in strip
     assert "[INST]" in strip and "</s>" in strip
 
-    sampling = generate.resolve_sampling(str(ckpt), "auto", seed=0)
-    assert sampling == {"temperature": 1.0, "seed": 0, "min_p": 0.005}
-
-    eng = generate.vllm_engine_args(str(ckpt))
-    assert eng["tokenizer_mode"] == "mistral"
-    assert eng["config_format"] == "mistral"
-    assert eng["load_format"] == "mistral"
-    assert eng["limit_mm_per_prompt"] == {"image": 0, "video": 0}
-    assert generate.model_card_speculative_config(str(ckpt)) == {"method": "mtp", "num_speculative_tokens": 3}
-
-    # Probe B: thinking split & completion roundtrip across every effort (plus off->low fallback).
+    # Thinking split & encode/decode roundtrip across every effort (plus off->low fallback).
     for eff in ("low", "high", "max"):
         kw = thinking.template_kwargs(eff, {}, tok.chat_template)
         prompt = tok.apply_chat_template(
@@ -341,25 +318,80 @@ def test_nemochonk_registry_tokenizer_efforts_sampling_and_tools(tmp_path):
     )
     assert off_prompt == '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]Say hi[/INST]'
 
-    # Probe C: native Mistral tool call parsing.
-    sample = '[TOOL_CALLS]get_weather[ARGS]{"city": "Austin"}'
-    assert bfcl.calls(sample, tool_spec=models.tool_spec_for_path(ckpt)) == [{"get_weather": {"city": "Austin"}}]
-
-    # Verify vLLM request routing passes pre-tokenized `prompt_token_ids` for MistralTekkenTokenizer
+    # vLLM request routing passes pre-tokenized `prompt_token_ids` for MistralTekkenTokenizer
     # so vLLM `tokenizer_mode="mistral"` never re-splits control markers as plain text.
-    from spellbreaker.evals.generate.vllm import _vllm_prompt_request
-
     rendered = tok.apply_chat_template([{"role": "user", "content": "Hi"}], add_generation_prompt=True, tokenize=False)
     req = _vllm_prompt_request(tok, rendered)
     assert isinstance(req, dict) and req["prompt_token_ids"] == tok.encode(rendered, add_special_tokens=False)
     assert req["prompt_token_ids"][0] == tok.bos_token_id and req["prompt_token_ids"][-1] == tok.convert_tokens_to_ids("[/INST]")
     assert _vllm_prompt_request(object(), rendered) == rendered
 
-    # BatchEncoding `.to(device)` and `padding_side="left"` (used by `evals/kl.py`).
+    # BatchEncoding supports attribute access, `.to(device)`, and `padding_side="left"` (used by `evals/kl.py`).
+    enc = tok(["hi", "hello"], add_special_tokens=False)
+    assert enc.input_ids == enc["input_ids"]
+    assert enc.attention_mask == enc["attention_mask"]
+    try:
+        _ = enc.nonexistent_attr
+        raise AssertionError("expected AttributeError")
+    except AttributeError:
+        pass
     tok.padding_side = "left"
     batch = tok(["hi", "hello world"], return_tensors="pt", padding=True, add_special_tokens=False).to("cpu")
     assert batch["input_ids"].shape == batch["attention_mask"].shape
     assert batch["input_ids"].shape[0] == 2 and batch["attention_mask"][0, 0].item() == 0
+
+    # OpenAI chat-completions effort fields: Mistral uses top-level `reasoning_effort`
+    # instead of `chat_template_kwargs` (which vLLM rejects with HTTP 400).
+    assert models.uses_openai_reasoning_param(ckpt) is True
+    assert thinking.openai_effort_request_fields("low", model_path=ckpt) == {"reasoning_effort": "low"}
+    assert thinking.openai_effort_request_fields("off", model_path=ckpt) == {"reasoning_effort": "low"}
+    assert thinking.openai_effort_request_fields("low", model_path=None) == {
+        "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"}
+    }
+
+
+def test_mistral_tekken_rust_batch_encode_and_decode_exact_parity(tmp_path):
+    # Build minimal valid Tekken v15 JSON with byte-level vocab + special tokens.
+    vocab = [
+        {"rank": i, "token_bytes": base64.b64encode(bytes([i])).decode("ascii"), "token_str": chr(i) if 32 <= i < 127 else None}
+        for i in range(256)
+    ]
+    specials = [
+        {"rank": 0, "token_str": "<unk>", "is_control": True},
+        {"rank": 1, "token_str": "<s>", "is_control": True},
+        {"rank": 2, "token_str": "</s>", "is_control": True},
+        {"rank": 3, "token_str": "[THINK]", "is_control": True},
+        {"rank": 4, "token_str": "[/THINK]", "is_control": True},
+        {"rank": 11, "token_str": "<pad>", "is_control": True},
+    ]
+    tekken_p = tmp_path / "tekken.json"
+    tekken_p.write_text(json.dumps({
+        "config": {
+            "pattern": r"[^\r\n]",
+            "default_num_special_tokens": 16,
+            "default_vocab_size": 272,
+        },
+        "vocab": vocab,
+        "special_tokens": specials,
+    }))
+    tok = MistralTekkenTokenizer(tekken_p)
+    texts = [
+        "Hello, world!",
+        "[THINK]step 1 -> step 2[/THINK]Final answer: 42",
+        "UTF-8 café 🚀 [THINK]ok[/THINK]",
+    ]
+    single_enc = [tok.encode(t, add_special_tokens=False) for t in texts]
+    batch_enc = tok(texts, add_special_tokens=False)["input_ids"]
+    assert batch_enc == single_enc
+
+    single_dec_keep = [tok.decode(ids, skip_special_tokens=False) for ids in batch_enc]
+    batch_dec_keep = tok.batch_decode(batch_enc, skip_special_tokens=False)
+    assert batch_dec_keep == single_dec_keep == texts
+
+    single_dec_skip = [tok.decode(ids, skip_special_tokens=True) for ids in batch_enc]
+    batch_dec_skip = tok.batch_decode(batch_enc, skip_special_tokens=True)
+    assert batch_dec_skip == single_dec_skip
+    assert batch_dec_skip[1] == "step 1 -> step 2Final answer: 42"
 
 
 def test_nemochonk_loader_grad_merge_peft_fast_merge_and_decouple(tmp_path):
@@ -514,122 +546,4 @@ def test_nemochonk_native_abliterate_extract_and_bake(tmp_path, monkeypatch):
         qs = f_dst.get_tensor("layers.3.attention.wo.qscale_weight")
         assert qs.dtype == torch.float32
         assert torch.all((qs.view(torch.int32) & 0x807FFFFF) == 0)
-
-
-def test_nemochonk_lm_eval_uncapped_patch_and_batch_encoding(tmp_path, monkeypatch):
-    import sys
-    from types import ModuleType, SimpleNamespace
-
-    from transformers import AutoConfig
-
-    from spellbreaker.evals import lm_eval_uncapped
-
-    ckpt = _build_synthetic_nemochonk_checkpoint(tmp_path / "NemoChonk-Nano")
-    tok = generate.load_tokenizer(ckpt)
-
-    # _BatchEncoding supports both dict indexing and HF `.input_ids` attribute access.
-    enc = tok(["hi", "hello"], add_special_tokens=False)
-    assert enc.input_ids == enc["input_ids"]
-    assert enc.attention_mask == enc["attention_mask"]
-    try:
-        _ = enc.nonexistent_attr
-        raise AssertionError("expected AttributeError")
-    except AttributeError:
-        pass
-
-    # Exercise `lm_eval_uncapped.patch()` against stub `lm_eval.models.{utils,vllm_causallms}`.
-    lm_eval_pkg = ModuleType("lm_eval")
-    lm_models_pkg = ModuleType("lm_eval.models")
-    lm_utils = ModuleType("lm_eval.models.utils")
-    lm_vllm = ModuleType("lm_eval.models.vllm_causallms")
-
-    lm_utils.maybe_truncate = lambda *a, **kw: (a, kw)
-    lm_utils.postprocess_generated_text = lambda g, stop, tok_end: g.split(tok_end)[-1].lstrip() if tok_end else g
-
-    class _StubSamplingParams:
-        def __init__(self, max_tokens=None, stop=None, skip_special_tokens=False, **kw):
-            self.max_tokens = max_tokens
-            self.stop = stop
-            self.skip_special_tokens = skip_special_tokens
-            self.extra = kw
-
-    class _StubVLLM:
-        def __init__(self):
-            self._max_length = -1
-            self.data_parallel_size = 1
-            self.lora_request = None
-            self.model = None
-            self.tokenizer = tok
-
-        @property
-        def max_length(self):
-            return self._max_length
-
-        def _model_generate(self, requests=None, generate=False, sampling_params=None):
-            return []
-
-    lm_vllm.VLLM = _StubVLLM
-    lm_vllm.SamplingParams = _StubSamplingParams
-    lm_vllm.get_tokenizer = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should use custom tokenizer"))
-    lm_vllm.resolve_hf_chat_template = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should skip hf tpl"))
-    lm_models_pkg.utils = lm_utils
-    lm_models_pkg.vllm_causallms = lm_vllm
-    lm_eval_pkg.models = lm_models_pkg
-
-    monkeypatch.setitem(sys.modules, "lm_eval", lm_eval_pkg)
-    monkeypatch.setitem(sys.modules, "lm_eval.models", lm_models_pkg)
-    monkeypatch.setitem(sys.modules, "lm_eval.models.utils", lm_utils)
-    monkeypatch.setitem(sys.modules, "lm_eval.models.vllm_causallms", lm_vllm)
-    orig_from_pretrained = AutoConfig.from_pretrained
-    monkeypatch.setattr(AutoConfig, "from_pretrained", orig_from_pretrained)
-
-    lm_eval_uncapped.patch()
-
-    cfg = AutoConfig.from_pretrained(str(ckpt))
-    assert cfg.model_type == "mistral_large5"
-    loaded_tok = lm_vllm.get_tokenizer(str(ckpt), tokenizer_mode="mistral")
-    assert getattr(loaded_tok, "requires_prompt_token_ids", False) is True
-    assert lm_vllm.resolve_hf_chat_template(tokenizer=loaded_tok, chat_template=None) is None
-
-    # Verify `_model_generate_with_loops` handles lm-eval 0.4.13's `sampling_params` list.
-    class _FakeEngine:
-        def __init__(self):
-            self.reqs = []
-            self.done = False
-
-        def add_request(self, req_id, payload, params):
-            self.reqs.append((req_id, payload, params))
-
-        def has_unfinished_requests(self):
-            return not self.done
-
-        def step(self):
-            self.done = True
-            return [
-                SimpleNamespace(
-                    request_id=rid,
-                    finished=True,
-                    outputs=[SimpleNamespace(text="[THINK]ok[/THINK]\n(B)", token_ids=[34, 42, 35, 43], finish_reason="stop")],
-                )
-                for rid, _, _ in self.reqs
-            ]
-
-        def abort_request(self, ids):
-            pass
-
-    v = _StubVLLM()
-    v.model = SimpleNamespace(llm_engine=_FakeEngine(), get_tokenizer=lambda: loaded_tok)
-    sp = [_StubSamplingParams(max_tokens=64, stop=["</s>"], skip_special_tokens=False)]
-    res = v._model_generate(requests=[[1, 3, 4]], generate=True, sampling_params=sp)
-    assert res[0].outputs[0].text == "[THINK]ok[/THINK]\n(B)"
-    assert lm_vllm.postprocess_generated_text(res[0].outputs[0].text, ["</s>"], "[/THINK]") == "(B)"
-
-    # OpenAI chat-completions effort fields: Mistral uses top-level `reasoning_effort`
-    # instead of `chat_template_kwargs` (which vLLM rejects with HTTP 400).
-    assert models.uses_openai_reasoning_param(ckpt) is True
-    assert thinking.openai_effort_request_fields("low", model_path=ckpt) == {"reasoning_effort": "low"}
-    assert thinking.openai_effort_request_fields("off", model_path=ckpt) == {"reasoning_effort": "low"}
-    assert thinking.openai_effort_request_fields("low", model_path=None) == {
-        "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"}
-    }
 

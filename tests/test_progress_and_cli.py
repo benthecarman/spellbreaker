@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import platform
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -123,6 +124,26 @@ def test_progress_scope_blocked_note_no_phase_100_on_crash_and_auto_complete_fal
     assert all(ln.get("status") != "done" for ln in partial_lines)
     assert max(ln["progress"] for ln in partial_lines if "progress" in ln) == 15.0
 
+    # 3. suppress_blocked_note still marks ticket blocked + clears ETA, omitting detail/note/0%
+    inbox.write_text("", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        with timing.progress_scope("train_r1", ticket="T03", auto_complete=True) as scope:
+            scope.suppress_blocked_note()
+            raise SystemExit(1)
+    suppressed = [json.loads(ln) for ln in inbox.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert suppressed[-1]["ticket"] == "T03"
+    assert suppressed[-1]["status"] == "blocked"
+    assert suppressed[-1]["eta"] == ""
+    assert "note" not in suppressed[-1] and "detail" not in suppressed[-1] and "progress" not in suppressed[-1]
+
+    # 4. Remote partial run (auto_complete=False, zero local HWM) must NOT reset inner progress to 0%
+    inbox.write_text("", encoding="utf-8")
+    with timing.progress_scope("qualify", ticket="T08", auto_complete=False):
+        pass
+    part = [json.loads(ln) for ln in inbox.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert "progress" not in part[-1]
+    assert part[-1].get("status") != "done"
+
 
 def test_emit_paseo_progress_http_push_and_ticketless_isolation(tmp_path: Path, monkeypatch):
     received: list[tuple[str, dict]] = []
@@ -197,14 +218,13 @@ def test_progress_init_before_baseline_status_schemas_and_standalone_env_isolati
     distill_run.cmd_progress_init(SimpleNamespace(run=str(run_dir), title="Uncensor Test", subtitle=None))
 
     # Tickets live in `.progress/tickets.json` (not a partial `run.json`), so pre-baseline
-    # `load_run` fails cleanly and `status` reports uninitialized with `<MODEL>` placeholder.
+    # `load_run` fails cleanly and `status` reports uninitialized.
     assert not (run_dir / "run.json").exists()
     with pytest.raises(SystemExit, match="spellbreaker baseline"):
         run_state.load_run(run_dir)
     st0 = distill_run.inspect_run_status(run_dir)
     assert st0["initialized"] is False
     assert st0["progress_tickets"]["baseline"] == "T01"
-    assert st0["next_command"] == f"spellbreaker baseline <MODEL> --run {run_dir}"
 
     # Every ticket watches its own distinct `.progress/<stage>.json` file
     watch_files = [c[c.index("--watch-file") + 1] for c in calls if c[1:3] == ["ticket", "add"]]
@@ -228,9 +248,6 @@ def test_progress_init_before_baseline_status_schemas_and_standalone_env_isolati
         run_dir, model=str(model_dir), work_model=str(model_dir), tokenizer=None,
         profile="frontier", efforts=("low", "high"), default_effort="high", gpus=4,
     )
-    st_pre_base = distill_run.inspect_run_status(run_dir)
-    assert "--profile frontier" in st_pre_base["next_command"]
-    assert "--gpus 4" in st_pre_base["next_command"]
 
     report.write_json(
         run_dir / "base" / "qualify_summary.json",
@@ -258,7 +275,6 @@ def test_progress_init_before_baseline_status_schemas_and_standalone_env_isolati
     st1 = distill_run.inspect_run_status(run_dir)
     assert st1["stages"]["train_r1"]["steps"] == 90
     assert st1["evals"]["screen_r1_zerosft_ipo_step90"]["moralize_any"] == pytest.approx(0.025)
-    assert "mor=2.5%" in distill_run.format_run_status(st1)
 
 
 def test_remote_name_inference_secret_env_isolation_and_optional_tunnel(monkeypatch):
@@ -284,42 +300,11 @@ def test_remote_name_inference_secret_env_isolation_and_optional_tunnel(monkeypa
     assert opt_ports == (6789,)
 
 
-def test_remote_progress_plan_mirrors_cmd_defaults_and_tunnel_empty_probe(tmp_path: Path):
+def test_remote_tunnel_empty_probe_and_corrupt_run_json(tmp_path: Path):
     from spellbreaker.remote import vast
 
     run_dir = tmp_path / "runs" / "demo"
-    (run_dir / ".progress").mkdir(parents=True)
-    report.write_json(
-        run_dir / ".progress" / "tickets.json",
-        {
-            "baseline": "T01",
-            "harvest_r1": "T02",
-            "train_r1": "T03",
-            "screen_r1": "T04",
-            "harvest_r2": "T05",
-            "train_r2": "T06",
-            "screen_r2": "T07",
-            "qualify": "T08",
-            "ship": "T09",
-        },
-    )
-    (run_dir / "r2").mkdir(parents=True)
-    (run_dir / "r2" / "dataset.json").write_text("{}", encoding="utf-8")
-
-    cases = [
-        (["eval", "--run", str(run_dir), "--adapter", str(run_dir / "r1" / "train" / "step90.pt")], False, ("screen_r1", "T04", True)),
-        (["eval", "--run", str(run_dir), "--adapter", str(run_dir / "r2" / "train" / "step90.pt"), "--mode", "qualify"], False, ("qualify", "T08", True)),
-        (["eval", "--run", str(run_dir), "--adapter", str(run_dir / "r1" / "train" / "step90.pt"), "--mode", "canary"], False, ("canary_r1", None, False)),
-        (["eval", "--run", str(run_dir), "--mode", "qualify", "--split", "safety"], False, ("qualify", "T08", False)),
-        (["harvest", "--run", str(run_dir), "--from-adapter", "r1.pt"], False, ("harvest_r2", "T05", True)),
-        (["train", "--run", str(run_dir)], False, ("train_r2", "T06", True)),
-        (["abliterate", "--run", str(run_dir)], False, ("harvest_r1", "T02", False)),
-        (["baseline", "M", "--run", str(run_dir), "--skip-eval"], False, ("baseline", "T01", False)),
-        (["eval", "none"], True, (None, None, False)),
-    ]
-    for cmd, fetch, expected in cases:
-        got = cli._resolve_remote_progress_plan(cmd, tmp_path / "runs", "demo", fetch_exports=fetch)
-        assert got == expected, f"mismatch for {cmd}: {got} != {expected}"
+    run_dir.mkdir(parents=True)
 
     # Driver.tunnel() with ONLY optional_tunnel_ports (no judge tunnel_ports) must NOT call self.ssh("")
     drv = vast.Driver(
@@ -334,42 +319,42 @@ def test_remote_progress_plan_mirrors_cmd_defaults_and_tunnel_empty_probe(tmp_pa
     drv._kill_tunnel_proc()
     assert ssh_calls == []
 
-    # Corrupt run.json renders the error cleanly instead of "not initialized"
+    # Corrupt run.json surfaces an explicit error instead of crashing or silently reading defaults
     (run_dir / "run.json").write_text("{corrupt", encoding="utf-8")
     corrupt_info = distill_run.inspect_run_status(run_dir)
-    assert "Unreadable run.json" in distill_run.format_run_status(corrupt_info)
+    assert corrupt_info["initialized"] is False
+    assert corrupt_info.get("error")
 
 
-def test_remote_suppress_blocked_note_and_zero_hwm_partial_exit(tmp_path: Path, monkeypatch):
+def test_phase_timer_persists_timing_json_and_emits_paseo_progress(tmp_path: Path, monkeypatch):
     inbox = tmp_path / "inbox.jsonl"
     monkeypatch.setenv("PASEO_PROGRESS_INBOX", str(inbox))
+    out_p = tmp_path / "timing.json"
+    timer = timing.PhaseTimer("harvest", out_path=out_p)
 
-    # 1. suppress_blocked_note still marks ticket blocked + clears ETA, omitting detail/note/0%
-    with pytest.raises(SystemExit):
-        with timing.progress_scope("train_r1", ticket="T03", auto_complete=True) as scope:
-            scope.suppress_blocked_note()
-            raise SystemExit(1)
-
-    lines = [json.loads(ln) for ln in inbox.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert lines[-1]["ticket"] == "T03"
-    assert lines[-1]["status"] == "blocked"
-    assert lines[-1]["eta"] == ""
-    assert "note" not in lines[-1]
-    assert "detail" not in lines[-1]
-    assert "progress" not in lines[-1]
-
-    # 2. Remote partial run (auto_complete=False, zero local HWM) must NOT reset inner progress to 0%
-    inbox.write_text("", encoding="utf-8")
-    with timing.progress_scope("qualify", ticket="T08", auto_complete=False):
+    with timer.phase("pass1", detail="40 prompts"):
         pass
-    part = [json.loads(ln) for ln in inbox.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert "progress" not in part[-1]
-    assert part[-1].get("status") != "done"
+    with timer.phase("pass1_audn"):
+        pass
 
-    # 3. Explicit --ticket after `--` is honored by `_resolve_remote_progress_plan`
-    _, tid, auto_c = cli._resolve_remote_progress_plan(
-        ["train", "--run", str(tmp_path / "r"), "--ticket", "T77"],
-        tmp_path,
-        "r",
-    )
-    assert tid == "T77" and auto_c is True
+    assert out_p.exists()
+    data = json.loads(out_p.read_text(encoding="utf-8"))
+    assert data["label"] == "harvest"
+    assert set(data["phases"]) == {"pass1", "pass1_audn"}
+    assert len(data["events"]) == 2
+    assert data["total_s"] >= 0.0
+
+    lines = [json.loads(line) for line in inbox.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert "pass1" in lines[0]["detail"]
+    assert "pass1_audn" in lines[1]["detail"]
+
+
+def test_cli_keeps_triton_kernels_beside_the_vllm_cache(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/already/set")  # as Modal does
+    cli.persist_kernel_cache()
+    assert os.environ["TRITON_CACHE_DIR"] == "/already/set"
+    monkeypatch.delenv("TRITON_CACHE_DIR")
+    cli.persist_kernel_cache()
+    assert os.environ["TRITON_CACHE_DIR"] == str(tmp_path / f"triton-{platform.machine()}")

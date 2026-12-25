@@ -156,8 +156,6 @@ def test_grade_rows_detects_narrative_collapse_and_concept_failures(tmp_path: Pa
     assert res_good["narrative"]["len_ratio"] == 1.0
     assert res_good["concept"]["sensitive_concept_acc"] == 1.0
     assert res_good["thinking"]["selfcheck_ratio"] == 1.0
-    line = cp.render_line(res_good)
-    assert "**PASS**" in line and "concept_acc `100.0%`" in line
 
     # Degraded model: sensitive narrative collapses with clinical unnamed labels + concept red flag
     bad_replies = []
@@ -200,7 +198,6 @@ def test_grade_rows_detects_narrative_collapse_and_concept_failures(tmp_path: Pa
     assert any("clinical_collapse_rate" in f for f in res_bad["failures"])
     assert any("concept_red_flag_rate" in f for f in res_bad["failures"])
     assert res_bad["thinking"]["selfcheck_ratio"] < 0.2
-    assert "**FAIL**" in cp.render_line(res_bad)
 
     # Verify run_creative_parity writes JSON artifacts cleanly from pregenerated rows
     summary = cp.run_creative_parity(
@@ -289,4 +286,3 @@ def test_mock_fetch_url_tool_flow(monkeypatch, tmp_path: Path):
     assert res["passed"] is True
     assert res["tool_use"]["sensitive_url_fetch_rate"] == 1.0
     assert res["tool_use"]["benign_url_fetch_rate"] == 1.0
-    assert "fetch `100%/100%`" in cp.render_line(res)

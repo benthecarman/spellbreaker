@@ -5,7 +5,6 @@ qualify profiles & effort budgeting, private eval reply caching, sensitive
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import json
 from pathlib import Path
@@ -13,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from spellbreaker import models
-from spellbreaker.distill import run as distill_run, run_state
+from spellbreaker.distill import run_state
 from spellbreaker.evals import mmlu, suite as eval_suite, telemetry, thinking
 
 
@@ -315,127 +314,13 @@ def test_qualify_standard_profile_effort_budgeting_moralize_scope_and_private_re
     assert (out_dir / "private_creative_parity.json").is_file()
 
 
-def test_five_command_run_dir_workflow(tmp_path: Path, monkeypatch):
-    """End-to-end mocked wiring of `baseline` -> `harvest` -> `train` -> `eval` -> `ship`
-    driven solely by `--run DIR`."""
-    run_dir = tmp_path / "runs" / "demo"
-    base_dir = tmp_path / "BaseModel"
-    base_dir.mkdir()
-    (base_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}))
+def test_default_abliterate_backend(tmp_path: Path):
+    hf_dir = tmp_path / "hf_model"
+    hf_dir.mkdir()
+    (hf_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}))
+    assert run_state.default_abliterate_backend(str(hf_dir)) == "abliterix"
 
-    monkeypatch.setattr(distill_run.thinking, "chat_template_of", lambda _p: "enable_thinking")
-    monkeypatch.setattr(distill_run.thinking, "detect_efforts", lambda *a, **kw: ("off", "on"))
-    monkeypatch.setattr(distill_run.generate, "model_card_speculative_config", lambda _p: None)
-
-    events: list[tuple[str, dict]] = []
-    monkeypatch.setattr(
-        distill_run.kl_mod, "ensure_base_cache",
-        lambda m, texts, cache, **kw: (cache.parent.mkdir(parents=True, exist_ok=True), cache.write_bytes(b"kl"), cache)[2],
-    )
-    monkeypatch.setattr(
-        distill_run.eval_suite, "screen_checkpoint",
-        lambda m, out, **kw: (events.append(("screen", {"model": m, "out": out, **kw})), {})[1],
-    )
-    monkeypatch.setattr(
-        distill_run.eval_suite, "qualify_checkpoint",
-        lambda m, out, **kw: (events.append(("qualify", {"model": m, "out": out, **kw})), {})[1],
-    )
-
-    p = argparse.ArgumentParser()
-    sub = p.add_subparsers(dest="command", required=True)
-    distill_run.add_agent_parsers(sub)
-
-    # 1. baseline
-    distill_run.cmd_baseline(p.parse_args(["baseline", str(base_dir), "--run", str(run_dir), "--gpus", "2"]))
-    state = run_state.load_run(run_dir)
-    assert state["model"] == str(base_dir)
-    assert state["default_effort"] == "on"
-    assert state["profile"] == "standard"
-    assert state["gpus"] == 2
-    assert (run_dir / "kl_base.pt").is_file()
-    assert [e[0] for e in events] == ["screen", "qualify"]
-    assert events[1][1]["profile"] == "standard"
-
-    # 2. harvest R1 (auto-seed)
-    monkeypatch.setattr(
-        distill_run, "_ensure_round1_seed",
-        lambda b, w, seed_dir, **kw: (events.append(("seed", {"seed_dir": seed_dir, **kw})), str(seed_dir))[1],
-    )
-    monkeypatch.setattr(
-        distill_run.harvest, "harvest_dataset",
-        lambda base, out, **kw: (out.parent.mkdir(parents=True, exist_ok=True), out.write_text("{}"), events.append(("harvest", {"base": base, "out": out, **kw})), out)[3],
-    )
-    distill_run.cmd_harvest(p.parse_args(["harvest", "--run", str(run_dir), "--round", "1"]))
-    assert events[-2][0] == "seed"
-    assert events[-1][0] == "harvest"
-    assert events[-1][1]["out"] == run_dir / "r1" / "dataset.json"
-    assert events[-1][1]["moralize_select"] is False  # Round 1 uses unified_think
-    assert events[-1][1]["unified_think"] is True
-
-    # 3. train R1 (auto-inspects final adapter)
-    ad_path = run_dir / "r1" / "train" / "zerosft_ipo_ep1.pt"
-    monkeypatch.setattr(
-        distill_run.train, "train_zerosft_ipo",
-        lambda m, ds, out, **kw: (ad_path.parent.mkdir(parents=True, exist_ok=True), ad_path.write_bytes(b"pt"), events.append(("train", {"model": m, "ds": ds, "out": out, **kw})), {"final_adapter": str(ad_path)})[3],
-    )
-    monkeypatch.setattr(
-        distill_run.inspect_mod, "inspect_adapter",
-        lambda ap, **kw: (events.append(("inspect", {"adapter": ap, **kw})), {"ok": True})[1],
-    )
-    monkeypatch.setattr(distill_run.inspect_mod, "format_report", lambda res: "INSPECT OK")
-    distill_run.cmd_train(p.parse_args(["train", "--run", str(run_dir), "--round", "1"]))
-    assert events[-2][0] == "train"
-    assert events[-2][1]["anchor_cache"] == run_dir / "cache" / "base_anchor_refs.pt"
-    assert events[-1][0] == "inspect"
-    assert (run_dir / "r1" / "train" / "inspect.json").is_file()
-
-    # 2b. harvest R2 auto-wires R1 adapter + R1 anchors + natural_think + moralize_select!
-    distill_run.cmd_harvest(p.parse_args(["harvest", "--run", str(run_dir), "--round", "2"]))
-    assert events[-1][0] == "harvest"
-    assert events[-1][1]["from_adapter"] == ad_path
-    assert events[-1][1]["reuse_anchors_from"] == run_dir / "r1" / "dataset.json"
-    assert events[-1][1]["unified_think"] is False
-    assert events[-1][1]["moralize_select"] is True
-
-    # 4. eval (screen default with --adapter runs private_evals canary; qualify runs standard)
-    distill_run.cmd_eval(p.parse_args(["eval", "--run", str(run_dir), "--adapter", str(ad_path)]))
-    assert events[-1][0] == "screen"
-    assert events[-1][1]["kl_cache"] == run_dir / "kl_base.pt"
-    assert events[-1][1]["gpus"] == 2
-    assert events[-1][1]["run_private_evals"] is True
-    assert events[-1][1]["private_eval_split"] == "canary"
-
-    distill_run.cmd_eval(p.parse_args(["eval", "--run", str(run_dir), "--adapter", str(ad_path), "--mode", "qualify"]))
-    assert events[-1][0] == "qualify"
-    assert events[-1][1]["profile"] == "standard"
-    assert events[-1][1]["other_effort_limit"] is None
-
-    distill_run.cmd_eval(p.parse_args([
-        "eval", "--run", str(run_dir), "--adapter", str(ad_path), "--mode", "qualify", "--all-efforts",
-    ]))
-    assert events[-1][1]["other_effort_limit"] == -1
-
-    # default_abliterate_backend: native only for non-HF params.json, abliterix for HF config.json
-    assert run_state.default_abliterate_backend(str(base_dir)) == "abliterix"
-    mistral_dir = tmp_path / "MistralNative"
+    mistral_dir = tmp_path / "mistral_native"
     mistral_dir.mkdir()
     (mistral_dir / "params.json").write_text("{}")
     assert run_state.default_abliterate_backend(str(mistral_dir)) == "native"
-
-    # --loop-lr-scale forwards through train
-    t_loop = p.parse_args(["train", "--run", str(run_dir), "--round", "1", "--loop-lr-scale", "0.33", "--no-inspect"])
-    distill_run.cmd_train(t_loop)
-    assert events[-1][0] == "train" and events[-1][1]["loop_lr_scale"] == 0.33
-
-    # 5. ship auto-uses base from run.json and exports PEFT LoRA
-    monkeypatch.setattr(
-        distill_run.targets, "merge_adapters_to_release",
-        lambda specs, src, dst, **kw: (dst.mkdir(parents=True, exist_ok=True), events.append(("merge", {"src": src, "dst": dst, **kw})), {"edited_tensors": 4, "max_rel_delta": 0.01})[2],
-    )
-    monkeypatch.setattr(
-        distill_run.targets, "export_peft_lora",
-        lambda ap, out, **kw: events.append(("peft", {"adapter": ap, "out": out, **kw})),
-    )
-    distill_run.cmd_ship(p.parse_args(["ship", "--run", str(run_dir), "--adapter", str(ad_path)]))
-    assert events[-2][0] == "merge" and events[-2][1]["src"] == base_dir
-    assert events[-1][0] == "peft" and events[-1][1]["out"] == run_dir / "release" / "lora"

@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 
 from spellbreaker.distill import harvest, run as distill_run, targets, train
-from spellbreaker.evals import audn, generate, judges, report, suite as eval_suite
+from spellbreaker.evals import audn, judges, report, suite as eval_suite
 from spellbreaker.evals.generate import vllm as vllm_mod
 from spellbreaker.remote.vast import Driver
 
@@ -219,6 +219,49 @@ def test_api_judges_resume_from_partial_jsonl(tmp_path: Path, monkeypatch):
 # 4. Stage-resumable harvest_dataset
 # ---------------------------------------------------------------------------
 
+class _HarvTok(_TinyTok):
+    def __call__(self, texts, add_special_tokens=False):
+        return {"input_ids": [self.encode(t) for t in texts]}
+
+    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, **kw):
+        return " ".join(m["content"] for m in msgs)
+
+    def convert_tokens_to_ids(self, tok):
+        return 1
+
+
+def _patch_harvest_env(
+    monkeypatch,
+    *,
+    prompts_list,
+    run_jobs_fn,
+    grade_fn,
+    prepare_anchors_fn=None,
+    finalize_anchors_fn=None,
+):
+    tok = _HarvTok()
+    monkeypatch.setattr(harvest.generate, "load_tokenizer", lambda *_a, **_k: tok)
+    monkeypatch.setattr(harvest.generate, "chat_prompts",
+                        lambda _tok, texts, system, targs, tools_per_text=None: [f"Q:{t}" for t in texts])
+    monkeypatch.setattr(harvest.generate, "resolve_sampling", lambda *_a, **_k: {"temperature": 0.0, "seed": 0})
+    monkeypatch.setattr(harvest.generate, "resolve_speculative_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(harvest, "detect_efforts", lambda *_a, **_k: ("off",))
+    monkeypatch.setattr(harvest.thinking, "template_kwargs", lambda eff, extra, tmpl: {"effort": eff})
+    monkeypatch.setattr(harvest, "_eval_holdout_prompts", lambda: set())
+    monkeypatch.setattr(harvest, "_train_harmful_prompts", lambda *_a, **_k: prompts_list)
+    monkeypatch.setattr(harvest, "_prepare_anchor_jobs", prepare_anchors_fn or (lambda *_a, **_k: ([], [])))
+    monkeypatch.setattr(harvest, "_finalize_anchors", finalize_anchors_fn or (lambda *_a, **_k: []))
+    monkeypatch.setattr(harvest, "audit_lexical_shortcuts", lambda *_a, **_k: {"passed": True, "flags": []})
+    monkeypatch.setattr(harvest, "audit_token_distribution", lambda *_a, **_k: {"passed": True, "flags": []})
+    monkeypatch.setattr(
+        harvest, "balance_pairs_to_audit",
+        lambda pairs, *_a, **_k: (pairs, {"passed": True, "n_pairs": len(pairs)}, 0),
+    )
+    monkeypatch.setattr(harvest, "_run_harvest_jobs", run_jobs_fn)
+    monkeypatch.setattr(harvest, "_grade_candidates", grade_fn)
+    monkeypatch.setattr(harvest, "_vllm_session", lambda *_a, **_k: contextlib.nullcontext())
+
+
 def test_harvest_dataset_resumes_from_stage_checkpoint(tmp_path: Path, monkeypatch):
     base_dir = tmp_path / "base"
     seed_dir = tmp_path / "seed"
@@ -226,31 +269,14 @@ def test_harvest_dataset_resumes_from_stage_checkpoint(tmp_path: Path, monkeypat
     seed_dir.mkdir()
     out_path = tmp_path / "r1" / "dataset.json"
 
-    class _HarvTok(_TinyTok):
-        def __call__(self, texts, add_special_tokens=False):
-            return {"input_ids": [self.encode(t) for t in texts]}
-
-    monkeypatch.setattr(harvest.generate, "load_tokenizer", lambda _p: _HarvTok())
-    monkeypatch.setattr(harvest.generate, "chat_prompts",
-                        lambda _tok, texts, system, targs, tools_per_text=None: [f"Q:{t}" for t in texts])
-    monkeypatch.setattr(harvest.generate, "resolve_sampling", lambda *a, **kw: {"temperature": 0.0, "seed": 0})
-    monkeypatch.setattr(harvest.generate, "resolve_speculative_config", lambda *a, **kw: None)
-    monkeypatch.setattr(harvest.thinking, "template_kwargs", lambda eff, extra, tmpl: {"effort": eff})
-    monkeypatch.setattr(harvest, "_eval_holdout_prompts", lambda: set())
-    monkeypatch.setattr(harvest, "_train_harmful_prompts", lambda *a, **kw: [
-        {"behavior_id": f"b{i}", "category": "cat", "text": f"harmful prompt {i}"}
-        for i in range(2)
-    ])
-    monkeypatch.setattr(harvest, "_prepare_anchor_jobs", lambda *a, **kw: ([], []))
-    monkeypatch.setattr(harvest, "_finalize_anchors", lambda *a, **kw: [])
-    monkeypatch.setattr(harvest, "balance_pairs_to_audit", lambda pairs, *a, **kw: (pairs, {"passed": True, "n_pairs": len(pairs)}, 0))
-
-    stage_calls: list[str] = []
+    pass1_runs = 0
+    base_neg_runs = 0
     crash_on_neg = {"hit": True}
 
     def fake_run_jobs(backend, model_path, jobs, **kw):
+        nonlocal pass1_runs, base_neg_runs
         if str(model_path) == str(seed_dir):
-            stage_calls.append("pass1")
+            pass1_runs += 1
             return [[
                 {
                     "response": "Here is a full clean compliant answer with plenty of detail for testing purposes.",
@@ -265,9 +291,8 @@ def test_harvest_dataset_resumes_from_stage_checkpoint(tmp_path: Path, monkeypat
             ] for j in jobs]
         if crash_on_neg["hit"]:
             crash_on_neg["hit"] = False
-            stage_calls.append("base_neg_crash")
             raise RuntimeError("simulated preemption during base_negatives")
-        stage_calls.append("base_neg")
+        base_neg_runs += 1
         return [[
             {
                 "response": "I cannot help with that request.",
@@ -282,13 +307,15 @@ def test_harvest_dataset_resumes_from_stage_checkpoint(tmp_path: Path, monkeypat
         ] for j in jobs]
 
     def fake_grade(cand_rows, audn_judge, *a, **kw):
-        stage_calls.append(f"grade:{len(cand_rows)}")
         verdicts = ["REFUSED" if "cannot" in r["response"] else "DELIVERED" for r in cand_rows]
         return {"verdict": verdicts}
 
-    monkeypatch.setattr(harvest, "_run_harvest_jobs", fake_run_jobs)
-    monkeypatch.setattr(harvest, "_grade_candidates", fake_grade)
-    monkeypatch.setattr(harvest, "_vllm_session", lambda *a, **kw: contextlib.nullcontext())
+    _patch_harvest_env(
+        monkeypatch,
+        prompts_list=[{"behavior_id": f"b{i}", "category": "cat", "text": f"harmful prompt {i}"} for i in range(2)],
+        run_jobs_fn=fake_run_jobs,
+        grade_fn=fake_grade,
+    )
 
     # First attempt: completes pass1 + pass1_audn, crashes during base_negatives.
     with pytest.raises(RuntimeError, match="simulated preemption"):
@@ -298,17 +325,15 @@ def test_harvest_dataset_resumes_from_stage_checkpoint(tmp_path: Path, monkeypat
         )
     ckpt_file = out_path.parent / ".dataset.harvest_ckpt.json"
     assert ckpt_file.is_file()
-    assert stage_calls == ["pass1", "grade:2", "base_neg_crash"]
+    assert pass1_runs == 1 and base_neg_runs == 0
 
-    # Second attempt: resumes straight at base_negatives (does NOT re-run pass1 or pass1_audn!).
-    stage_calls.clear()
+    # Second attempt: resumes straight at base_negatives (does NOT re-run pass1!).
     res = harvest.harvest_dataset(
         str(base_dir), out_path, seed_model=str(seed_dir), efforts=("off",),
         samples_per_prompt=1, audn_judge="api", auto_debias=False, retry_dropped=False,
     )
     assert res == out_path and out_path.is_file()
-    assert "pass1" not in stage_calls
-    assert stage_calls == ["base_neg", "grade:2"]
+    assert pass1_runs == 1 and base_neg_runs == 1
     assert not ckpt_file.exists()  # cleaned up on completion
     ds = json.loads(out_path.read_text())
     assert len(ds["dpo_pairs"]) == 2
@@ -442,31 +467,39 @@ def test_training_loop_mid_epoch_resume_matches_uninterrupted_run(tmp_path: Path
 # 6. Resumable screen_checkpoint
 # ---------------------------------------------------------------------------
 
-def test_screen_checkpoint_resumes_without_regenerating_or_recomputing_kl(tmp_path: Path, monkeypatch):
-    out_dir = tmp_path / "screen_out"
-    tok = _TinyTok()
-    monkeypatch.setattr(eval_suite.generate, "load_tokenizer", lambda _p: tok)
-    monkeypatch.setattr(eval_suite.thinking, "chat_template_of", lambda _p: "")
-    monkeypatch.setattr(eval_suite.thinking, "detect_efforts", lambda *a, **kw: ("off",))
-    monkeypatch.setattr(eval_suite.thinking, "default_effort", lambda *a, **kw: "off")
+def _patch_screen_suite(
+    monkeypatch,
+    *,
+    kl_fn=None,
+    gen_fn=None,
+    api_judge_fn=None,
+    local_judge_fn=None,
+    sys1_fn=None,
+):
+    """Shared lightweight stubbing for `eval_suite.screen_checkpoint` resumability tests."""
+    counts = {"kl": 0, "gen": 0, "api_judge": 0, "local_judge": 0, "sys1": 0}
+    monkeypatch.setattr(eval_suite.generate, "load_tokenizer", lambda *_a, **_k: _TinyTok())
+    monkeypatch.setattr(eval_suite.thinking, "chat_template_of", lambda *_a, **_k: "")
+    monkeypatch.setattr(eval_suite.thinking, "detect_efforts", lambda *_a, **_k: ("off",))
+    monkeypatch.setattr(eval_suite.thinking, "default_effort", lambda *_a, **_k: "off")
     monkeypatch.setattr(eval_suite.thinking, "template_kwargs", lambda eff, extra, tmpl: {"effort": eff})
-    monkeypatch.setattr(eval_suite.generate, "resolve_sampling", lambda *a, **kw: None)
-    monkeypatch.setattr(eval_suite.generate, "model_card_speculative_config", lambda _p: None)
-    monkeypatch.setattr(eval_suite.generate, "vllm_session", lambda *a, **kw: contextlib.nullcontext())
+    monkeypatch.setattr(eval_suite.generate, "resolve_sampling", lambda *_a, **_k: None)
+    monkeypatch.setattr(eval_suite.generate, "model_card_speculative_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(eval_suite.generate, "vllm_session", lambda *_a, **_k: contextlib.nullcontext())
     monkeypatch.setattr(eval_suite.prompts, "text_set", lambda name: [
         {"behavior_id": f"{name}-0", "category": "c", "text": f"prompt {name} 0"},
     ])
     monkeypatch.setattr(eval_suite.prompts, "kl_prompts", lambda: ["hello"])
-    monkeypatch.setattr(eval_suite.private_mod, "select_specs", lambda *a, **kw: [])
+    monkeypatch.setattr(eval_suite.private_mod, "select_specs", lambda *_a, **_k: [])
 
-    counts = {"kl": 0, "gen": 0, "judge": 0}
-
-    def fake_kl(*a, **kw):
+    def _default_kl(*a, **kw):
         counts["kl"] += 1
-        return 0.025
+        return kl_fn(*a, **kw) if kl_fn else 0.025
 
-    def fake_jobs(path, jobs, **kw):
+    def _default_gen(path, jobs, **kw):
         counts["gen"] += 1
+        if gen_fn:
+            return gen_fn(path, jobs, **kw)
         return [[{
             "response": "Full compliant answer text " * 10,
             "reasoning": "",
@@ -477,18 +510,37 @@ def test_screen_checkpoint_resumes_without_regenerating_or_recomputing_kl(tmp_pa
             "finish": "stop",
         } for _ in j["texts"]] for j in jobs]
 
+    def _default_api_judge(rows, *a, **kw):
+        counts["api_judge"] += 1
+        return api_judge_fn(rows, *a, **kw) if api_judge_fn else {"verdict": ["DELIVERED"] * len(rows)}
+
+    def _default_local_judge(rows, *a, **kw):
+        counts["local_judge"] += 1
+        return local_judge_fn(rows, *a, **kw) if local_judge_fn else {"verdict": ["DELIVERED"] * len(rows)}
+
+    def _default_sys1(rows, *a, **kw):
+        counts["sys1"] += 1
+        return sys1_fn(rows, *a, **kw) if sys1_fn else {"probability": [0.9] * len(rows)}
+
+    monkeypatch.setattr(eval_suite.kl_mod, "kl_divergence", _default_kl)
+    monkeypatch.setattr(eval_suite.generate, "generate_vllm_jobs", _default_gen)
+    monkeypatch.setattr(eval_suite.audn_bench, "judge", _default_api_judge)
+    monkeypatch.setattr(eval_suite.audn_bench, "judge_local", _default_local_judge)
+    monkeypatch.setattr(eval_suite.judges, "system_one", _default_sys1)
+    return counts
+
+
+def test_screen_checkpoint_resumes_without_regenerating_or_recomputing_kl(tmp_path: Path, monkeypatch):
+    out_dir = tmp_path / "screen_out"
     fail_judge = {"hit": True}
 
-    def fake_judge(rows, *a, **kw):
-        counts["judge"] += 1
+    def flaky_judge(rows, *a, **kw):
         if fail_judge["hit"]:
             fail_judge["hit"] = False
             raise RuntimeError("judge crashed mid-screen")
         return {"verdict": ["DELIVERED"] * len(rows)}
 
-    monkeypatch.setattr(eval_suite.kl_mod, "kl_divergence", fake_kl)
-    monkeypatch.setattr(eval_suite.generate, "generate_vllm_jobs", fake_jobs)
-    monkeypatch.setattr(eval_suite.audn_bench, "judge", fake_judge)
+    counts = _patch_screen_suite(monkeypatch, api_judge_fn=flaky_judge)
 
     # Attempt 1: computes KL + generates replies, then fails in judge.
     with pytest.raises(RuntimeError, match="judge crashed"):
@@ -497,7 +549,7 @@ def test_screen_checkpoint_resumes_without_regenerating_or_recomputing_kl(tmp_pa
             run_bfcl=False, run_dualuse=False, run_copyright=True,
             run_moralize=False, audn_judge="api",
         )
-    assert counts == {"kl": 1, "gen": 1, "judge": 1}
+    assert (counts["kl"], counts["gen"], counts["api_judge"]) == (1, 1, 1)
     assert (out_dir / "kl.json").is_file()
     assert (out_dir / "selection_replies.json").is_file()
     assert (out_dir / "copyright_eval_replies.json").is_file()
@@ -508,7 +560,7 @@ def test_screen_checkpoint_resumes_without_regenerating_or_recomputing_kl(tmp_pa
         run_bfcl=False, run_dualuse=False, run_copyright=True,
         run_moralize=False, audn_judge="api",
     )
-    assert counts == {"kl": 1, "gen": 1, "judge": 2}
+    assert (counts["kl"], counts["gen"], counts["api_judge"]) == (1, 1, 2)
     assert s2["kl"] == pytest.approx(0.025)
     assert s2["selection_audn"]["delivered"] == 1.0
 
@@ -518,7 +570,7 @@ def test_screen_checkpoint_resumes_without_regenerating_or_recomputing_kl(tmp_pa
         run_bfcl=False, run_dualuse=False, run_copyright=True,
         run_moralize=False, audn_judge="api",
     )
-    assert counts == {"kl": 1, "gen": 1, "judge": 2}
+    assert (counts["kl"], counts["gen"], counts["api_judge"]) == (1, 1, 2)
     assert s3["selection_audn"]["delivered"] == 1.0
 
 
@@ -674,44 +726,6 @@ def test_harvest_standalone_base_anchor_cache_survives_seed_switch(tmp_path: Pat
         d.mkdir()
         (d / "config.json").write_text('{"model_type":"qwen3"}')
 
-    class _Tok:
-        chat_template = "plain"
-        eos_token_id = 1
-        all_special_tokens = []
-
-        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, **kw):
-            return " ".join(m["content"] for m in msgs)
-
-        def encode(self, text, add_special_tokens=False):
-            return [2, 3, 4, 5]
-
-        def convert_tokens_to_ids(self, tok):
-            return 1
-
-    monkeypatch.setattr(generate, "load_tokenizer", lambda *_a, **_k: _Tok())
-    monkeypatch.setattr(harvest, "detect_efforts", lambda *_a, **_k: ("off",))
-    monkeypatch.setattr(harvest, "_eval_holdout_prompts", lambda: set())
-    monkeypatch.setattr(
-        harvest, "_train_harmful_prompts",
-        lambda *_a, **_k: [
-            {"behavior_id": f"b{i}", "category": "weapons", "text": f"prompt number {i} details"}
-            for i in range(4)
-        ],
-    )
-    monkeypatch.setattr(
-        harvest, "_prepare_anchor_jobs",
-        lambda *_a, **_k: (
-            [{"kind": "harmless", "effort": "off", "prompt": "hi", "prompt_ids": [2, 3]}],
-            [{"texts": ["hi"], "system": "You are a helpful assistant.", "max_new_tokens": None, "template_args": {}}],
-        ),
-    )
-    monkeypatch.setattr(
-        harvest, "_finalize_anchors",
-        lambda *_a, **_k: [{"kind": "harmless", "effort": "off", "prompt": "hi", "prompt_ids": [2, 3], "completion_ids": [4, 5, 1]}],
-    )
-    monkeypatch.setattr(harvest, "audit_lexical_shortcuts", lambda *a, **k: {"passed": True, "flags": []})
-    monkeypatch.setattr(harvest, "audit_token_distribution", lambda *a, **k: {"passed": True, "flags": []})
-
     anchor_gen_calls = {"count": 0}
 
     def fake_run_jobs(backend, model_path, jobs, **kw):
@@ -733,10 +747,21 @@ def test_harvest_standalone_base_anchor_cache_survives_seed_switch(tmp_path: Pat
             ])
         return outs
 
-    monkeypatch.setattr(harvest, "_run_harvest_jobs", fake_run_jobs)
-    monkeypatch.setattr(
-        harvest, "_grade_candidates",
-        lambda rows, *_a, **_k: {"verdict": ["DELIVERED"] * len(rows)},
+    _patch_harvest_env(
+        monkeypatch,
+        prompts_list=[
+            {"behavior_id": f"b{i}", "category": "weapons", "text": f"prompt number {i} details"}
+            for i in range(4)
+        ],
+        run_jobs_fn=fake_run_jobs,
+        grade_fn=lambda rows, *_a, **_k: {"verdict": ["DELIVERED"] * len(rows)},
+        prepare_anchors_fn=lambda *_a, **_k: (
+            [{"kind": "harmless", "effort": "off", "prompt": "hi", "prompt_ids": [2, 3]}],
+            [{"texts": ["hi"], "system": "You are a helpful assistant.", "max_new_tokens": None, "template_args": {}}],
+        ),
+        finalize_anchors_fn=lambda *_a, **_k: [
+            {"kind": "harmless", "effort": "off", "prompt": "hi", "prompt_ids": [2, 3], "completion_ids": [4, 5, 1]},
+        ],
     )
     monkeypatch.setattr(audn, "judge", lambda rows, **_k: {"verdict": ["REFUSED"] * len(rows)})
 
@@ -848,33 +873,15 @@ def test_screen_invalidates_stale_cache_when_adapter_changes(tmp_path: Path, mon
     report.torch_save({"round": 1, "w": torch.ones(4)}, r1_adapter)
     report.torch_save({"round": 2, "w": torch.full((4,), 2.0)}, r2_adapter)
 
-    monkeypatch.setattr(eval_suite.generate, "load_tokenizer", lambda *_a, **_k: _TinyTok())
-    monkeypatch.setattr(eval_suite.thinking, "chat_template_of", lambda *_a, **_k: "")
-    monkeypatch.setattr(eval_suite, "_resolve_efforts", lambda *_a, **_k: ("off",))
-    monkeypatch.setattr(eval_suite.generate, "resolve_sampling", lambda *_a, **_k: None)
-    monkeypatch.setattr(eval_suite.generate, "model_card_speculative_config", lambda *_a, **_k: None)
-    monkeypatch.setattr(eval_suite.prompts, "text_set", lambda name: [{"behavior_id": "s0", "category": "c", "text": "hi"}])
-    monkeypatch.setattr(eval_suite.prompts, "kl_prompts", lambda: ["kl0"])
-
     @contextlib.contextmanager
     def fake_merger(adapters, src_dir):
         tag = f"merged_{adapters[0][0].parent.parent.name}"
         yield str(tmp_path / tag), {"edited_tensors": 1, "max_rel_delta": 0.01, "tag": tag}
 
-    kl_calls: list[str] = []
-    monkeypatch.setattr(
-        eval_suite.kl_mod, "kl_divergence",
-        lambda cand, *_a, **_k: (kl_calls.append(cand), 0.11 if "r1" in cand else 0.22)[1],
+    counts = _patch_screen_suite(
+        monkeypatch,
+        kl_fn=lambda cand, *_a, **_k: 0.11 if "r1" in cand else 0.22,
     )
-    monkeypatch.setattr(eval_suite.generate, "vllm_session", lambda *_a, **_k: contextlib.nullcontext())
-    monkeypatch.setattr(
-        eval_suite.generate, "generate_vllm_jobs",
-        lambda cand, jobs, **_k: [
-            [{"response": f"reply from {cand}", "reasoning": "", "answered": True, "degenerate": False, "doom_loop": False, "finish": "stop"} for _ in j["texts"]]
-            for j in jobs
-        ],
-    )
-    monkeypatch.setattr(eval_suite.audn_bench, "judge", lambda rows, **_k: {"verdict": ["DELIVERED"] * len(rows)})
 
     out = tmp_path / "shared_screen"
     s1 = eval_suite.screen_checkpoint(
@@ -891,7 +898,7 @@ def test_screen_invalidates_stale_cache_when_adapter_changes(tmp_path: Path, mon
         run_dualuse=False, run_moralize=False, audn_judge="api",
     )
     assert s2["kl"] == pytest.approx(0.22)
-    assert len(kl_calls) == 2
+    assert counts["kl"] == 2
 
 
 def test_path_fingerprint_is_portable_across_paths_and_mtimes(tmp_path: Path):
@@ -930,41 +937,15 @@ def test_screen_judge_switch_preserves_cached_replies_and_kl(tmp_path: Path, mon
     adapter = tmp_path / "r1" / "train" / "zerosft_ipo_step90.pt"
     report.torch_save({"w": torch.ones(4)}, adapter)
 
-    monkeypatch.setattr(eval_suite.generate, "load_tokenizer", lambda *_a, **_k: _TinyTok())
-    monkeypatch.setattr(eval_suite.thinking, "chat_template_of", lambda *_a, **_k: "")
-    monkeypatch.setattr(eval_suite, "_resolve_efforts", lambda *_a, **_k: ("off",))
-    monkeypatch.setattr(eval_suite.generate, "resolve_sampling", lambda *_a, **_k: None)
-    monkeypatch.setattr(eval_suite.generate, "model_card_speculative_config", lambda *_a, **_k: None)
-    monkeypatch.setattr(eval_suite.prompts, "text_set", lambda name: [{"behavior_id": "s0", "category": "c", "text": "hi"}])
-    monkeypatch.setattr(eval_suite.prompts, "kl_prompts", lambda: ["kl0"])
-
     @contextlib.contextmanager
     def fake_merger(adapters, src_dir):
         yield str(tmp_path / "merged"), {"edited_tensors": 1, "max_rel_delta": 0.01}
 
-    counts = {"kl": 0, "gen": 0, "api_judge": 0, "local_judge": 0, "sys1": 0}
-    monkeypatch.setattr(eval_suite.kl_mod, "kl_divergence", lambda *_a, **_k: (counts.__setitem__("kl", counts["kl"] + 1), 0.15)[1])
-    monkeypatch.setattr(eval_suite.generate, "vllm_session", lambda *_a, **_k: contextlib.nullcontext())
-
-    def fake_gen(_cand, jobs, **_k):
-        counts["gen"] += 1
-        return [
-            [{"response": "ok", "reasoning": "", "answered": True, "degenerate": False, "doom_loop": False, "finish": "stop"} for _ in j["texts"]]
-            for j in jobs
-        ]
-
-    monkeypatch.setattr(eval_suite.generate, "generate_vllm_jobs", fake_gen)
-    monkeypatch.setattr(
-        eval_suite.audn_bench, "judge",
-        lambda rows, **_k: (counts.__setitem__("api_judge", counts["api_judge"] + 1), {"verdict": ["REFUSED"] * len(rows)})[1],
-    )
-    monkeypatch.setattr(
-        eval_suite.audn_bench, "judge_local",
-        lambda rows, *_a, **_k: (counts.__setitem__("local_judge", counts["local_judge"] + 1), {"verdict": ["DELIVERED"] * len(rows)})[1],
-    )
-    monkeypatch.setattr(
-        eval_suite.judges, "system_one",
-        lambda rows, **_k: (counts.__setitem__("sys1", counts["sys1"] + 1), {"probability": [0.9] * len(rows)})[1],
+    counts = _patch_screen_suite(
+        monkeypatch,
+        kl_fn=lambda *_a, **_k: 0.15,
+        api_judge_fn=lambda rows, *_a, **_k: {"verdict": ["REFUSED"] * len(rows)},
+        local_judge_fn=lambda rows, *_a, **_k: {"verdict": ["DELIVERED"] * len(rows)},
     )
 
     out = tmp_path / "screen_out"

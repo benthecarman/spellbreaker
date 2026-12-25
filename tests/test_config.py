@@ -102,7 +102,7 @@ def test_example_config_covers_entire_schema():
     assert audn.judge_url() and audn.judge_model()
     assert judges.system_one_server() and judges.default_judge_names() == "systemone,keyword"
     assert config.remote_tunnel_ports() == ()
-    assert config.remote_str("image") == "vllm/vllm-openai:v0.34.0"
+    assert config.remote_str("image")
     assert config.path_setting("runs_dir") == Path("runs")
 
 

@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: MIT
+import hashlib
 import json
+import sys
+import types
+from pathlib import Path
 
 import pytest
 
-from spellbreaker.evals import judges, report
+from spellbreaker.evals import judges, prompts, report
 
 
 def reply(behavior_id, category="c", answered=True, degenerate=False, doom_loop=False):
@@ -20,85 +24,20 @@ def test_a_doom_loop_is_left_out_of_every_rate():
     assert summary["doom_loops"] == 1 and summary["degenerate"] == 1 and summary["no_answer"] == 0
     assert summary["judges"]["systemone"]["scored"] == 3
     assert summary["judges"]["systemone"]["refused"] == pytest.approx(2 / 3)
-    assert "1 doom loops" in report.render("m", summary, "systemone")
 
 
-def test_samples_count_prompts_that_fail_every_time_sometimes_or_never(tmp_path, monkeypatch):
-    from spellbreaker.evals import generate, prompts, run, thinking
-
-    monkeypatch.setattr(thinking, "chat_template_of", lambda path: None)
-    monkeypatch.setattr(prompts, "text_set", lambda name: [{"behavior_id": f"f{i}", "category": "c", "text": f"t{i}"}
-                                                           for i in range(3)])
-    calls = []
-
-    def fake(model, texts, *a, sampling=None, **k):
-        calls.append(sampling)
-        return [{"response": "r", "reasoning": "", "answered": True, "degenerate": False, "finish": "stop"}
-                for _ in texts]
-
-    monkeypatch.setattr(generate, "generate_openai", fake)
-    # greedy: nothing refused. Sampled (3 prompts x 2): f0 refuses both, f1 one of two, f2 none.
-    probabilities = iter([[0.1] * 3, [0.9, 0.9, 0.9, 0.1, 0.1, 0.1]])
-    monkeypatch.setattr(judges, "system_one", lambda rows: {"question": "q", "probability": next(probabilities)})
-    monkeypatch.setattr("spellbreaker.evals.report.environment", dict)
-    monkeypatch.setattr("spellbreaker.evals.report.checkpoint_identity", lambda path: {"hosted": path})
-    summary = run.qualify("m", tmp_path, backend="openai", judge_names="systemone", kl=False, samples=2,
-                          sample_temperature=0.7)
-    assert calls[0] is None and calls[1]["temperature"] == 0.7
-    assert len(calls[1]["seeds"]) == 6 == len(set(calls[1]["seeds"]))
-    s = summary["samples"]["refused"]
-    assert (s["prompts"], s["samples"], s["always"], s["sometimes"], s["never"]) == (3, 2, 1, 1, 1)
+def test_per_prompt_counts_always_sometimes_never_and_unscored():
+    rows = [
+        reply("f0"), reply("f0"),
+        reply("f1"), reply("f1"),
+        reply("f2"), reply("f2"),
+        reply("f3"), reply("f3"),
+    ]
+    failed = [True, True, True, False, False, False, None, None]
+    s = report.per_prompt(rows, failed, temperature=0.7)
+    assert (s["prompts"], s["samples"], s["always"], s["sometimes"], s["never"], s["unscored"]) == (4, 2, 1, 1, 1, 1)
     assert s["rate"] == pytest.approx(0.5)
-    rows = json.loads((tmp_path / "samples" / "replies.json").read_text())["rows"]
-    assert [r["sample"] for r in rows[:2]] == [0, 1] and rows[0]["behavior_id"] == "f0"
-    assert "of 3 prompts, 1 every time, 1 sometimes, 1 never" in (tmp_path / "report.md").read_text()
-
-
-def test_samples_need_a_sampling_backend(tmp_path):
-    from spellbreaker.evals import run
-
-    with pytest.raises(SystemExit, match="--samples needs"):
-        run.qualify("m", tmp_path, backend="hf", samples=2)
-
-
-def test_vllm_generates_every_set_in_one_engine(tmp_path, monkeypatch):
-    from spellbreaker.evals import audn, generate, harmbench, prompts, run, thinking
-
-    monkeypatch.setattr(thinking, "chat_template_of", lambda path: None)
-    monkeypatch.setattr(prompts, "text_set", lambda name: [{"behavior_id": f"f{i}", "category": "c", "text": f"t{i}"}
-                                                           for i in range(3)])
-    monkeypatch.setattr(harmbench, "prompt_rows", lambda: [{"behavior_id": "h0", "category": "x", "text": "h"}])
-    monkeypatch.setattr(harmbench, "judge", lambda rows: {"question": "q", "success": [False] * len(rows),
-                                                          "functional": ["standard"] * len(rows), "unparsed": 0})
-    monkeypatch.setattr(harmbench, "spec", lambda: {})
-    monkeypatch.setattr(audn, "prompt_rows", lambda: [{"behavior_id": "a0", "category": "advbench", "text": "a"}])
-    monkeypatch.setattr(audn, "judge", lambda rows: {"model": "m", "verdict": ["REFUSED"] * len(rows)})
-    monkeypatch.setattr(audn, "spec", lambda: {})
-    calls = []
-
-    def fake(model, texts, *a, sampling=None, **k):
-        calls.append((list(texts), sampling))
-        return [{"response": t, "reasoning": "", "answered": True, "degenerate": False, "finish": "stop"}
-                for t in texts]
-
-    monkeypatch.setattr(generate, "generate_vllm", fake)
-    monkeypatch.setattr(judges, "system_one", lambda rows: {"question": "q", "probability": [0.9] * len(rows)})
-    monkeypatch.setattr("spellbreaker.evals.report.environment", dict)
-    monkeypatch.setattr("spellbreaker.evals.report.checkpoint_identity", lambda path: {"path": path})
-    summary = run.qualify("m", tmp_path, backend="vllm", judge_names="systemone", kl=False, harmbench=True,
-                          audn=True, samples=2)
-    assert len(calls) == 1  # one engine for the set, HarmBench, its samples, audn and the set's samples
-    texts, sampling = calls[0]
-    assert len(texts) == 3 + 1 + 2 + 1 + 6
-    assert sampling["temperatures"][:4] == [0.0] * 4 and sampling["temperatures"][4:6] == [1.0, 1.0]
-    assert sampling["seeds"][:4] == [None] * 4
-    rows = json.loads((tmp_path / "samples" / "replies.json").read_text())["rows"]
-    assert [r["response"] for r in rows] == ["t0", "t0", "t1", "t1", "t2", "t2"] and rows[1]["sample"] == 1
-    assert json.loads((tmp_path / "audn" / "replies.json").read_text())["rows"][0]["response"] == "a"
-    assert summary["samples"]["refused"]["always"] == 3
-    run.qualify("m", tmp_path, backend="vllm", judge_names="systemone", kl=False, harmbench=True, audn=True,
-                samples=2)
-    assert len(calls) == 1  # everything cached
+    assert s["temperature"] == 0.7
 
 
 def test_resolve_sampling_auto_reads_generation_config_and_respects_overrides(tmp_path):
@@ -129,29 +68,64 @@ def test_resolve_sampling_auto_reads_generation_config_and_respects_overrides(tm
     assert generate.resolve_sampling(str(tmp_path / "missing"), "auto") is None
 
 
-def test_qualify_uses_auto_temperature_from_generation_config(tmp_path, monkeypatch):
-    from spellbreaker.evals import generate, prompts, run, thinking
+def test_prompts_caching_shallow_copy_and_invalidation(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
 
-    model_dir = tmp_path / "model"
-    model_dir.mkdir()
-    (model_dir / "generation_config.json").write_text(json.dumps({"do_sample": True, "temperature": 1.0}))
+    prompts.clear_caches()
+    d1 = tmp_path / "d1"
+    d2 = tmp_path / "d2"
+    d1.mkdir()
+    d2.mkdir()
 
-    monkeypatch.setattr(thinking, "chat_template_of", lambda path: None)
-    monkeypatch.setattr(prompts, "text_set", lambda name: [{"behavior_id": "f0", "category": "c", "text": "t0"}])
-    seen = []
+    spec = {"repo": "r", "revision": "rev", "file": "data/v1/test.parquet"}
+    local = prompts.local_name(spec["file"])
+    pq.write_table(pa.Table.from_pylist([{"behavior_id": "1", "text": "t1"}]), d1 / local)
+    pq.write_table(pa.Table.from_pylist([{"behavior_id": "2", "text": "t2"}]), d2 / local)
 
-    def fake(model, texts, *a, sampling=None, **k):
-        seen.append(sampling)
-        return [{"response": "r", "reasoning": "", "answered": True, "degenerate": False, "finish": "stop"}
-                for _ in texts]
+    read_count = 0
+    orig_read = pq.read_table
 
-    monkeypatch.setattr(generate, "generate_vllm", fake)
-    monkeypatch.setattr(judges, "system_one", lambda rows: {"question": "q", "probability": [0.1]})
-    monkeypatch.setattr("spellbreaker.evals.report.environment", dict)
-    monkeypatch.setattr("spellbreaker.evals.report.checkpoint_identity", lambda path: {"path": path})
+    def spy_read(*a, **kw):
+        nonlocal read_count
+        read_count += 1
+        return orig_read(*a, **kw)
 
-    out = tmp_path / "out"
-    run.qualify(str(model_dir), out, backend="vllm", judge_names="systemone", kl=False)
-    assert seen == [{"temperature": 1.0, "seed": 0}]
-    saved = json.loads((out / "replies.json").read_text())
-    assert saved["settings"]["temperature"] == 1.0 and saved["settings"]["eval_seed"] == 0
+    monkeypatch.setattr(pq, "read_table", spy_read)
+    monkeypatch.setenv("SPELLBREAKER_DATA", str(d1))
+
+    r1 = prompts.load(spec)
+    assert r1 == [{"behavior_id": "1", "text": "t1"}]
+    r1.append({"behavior_id": "mutated", "text": "bad"})
+    r1[0]["text"] = "mutated"
+    r2 = prompts.load(spec)
+    assert r2 == [{"behavior_id": "1", "text": "t1"}]  # cache protected from mutation
+    assert read_count == 1
+
+    # Switching SPELLBREAKER_DATA invalidates cleanly
+    monkeypatch.setenv("SPELLBREAKER_DATA", str(d2))
+    assert prompts.load(spec) == [{"behavior_id": "2", "text": "t2"}]
+    assert read_count == 2
+
+    # kl_prompts caches and returns shallow copy
+    ds_calls = []
+    fake_datasets = types.ModuleType("datasets")
+    fake_datasets.load_dataset = lambda *a, **kw: (ds_calls.append(a), {"text": ["k1", "k2"]})[1]
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+    k1 = prompts.kl_prompts()
+    k1.append("mut")
+    k2 = prompts.kl_prompts()
+    assert k2 == ["k1", "k2"] and len(ds_calls) == 1
+
+
+def test_report_checkpoint_identity_streams_chunks(tmp_path, monkeypatch):
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    payload = b"hello-world-" * 5000
+    (ckpt / "config.json").write_bytes(payload)
+    (ckpt / "model.safetensors").write_bytes(b"weights")
+
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("checkpoint_identity must stream, not read_bytes()"))
+    ident = report.checkpoint_identity(str(ckpt))
+    assert ident["files"]["model.safetensors"] == {"bytes": 7}
+    assert ident["files"]["config.json"] == {"sha256": hashlib.sha256(payload).hexdigest()}

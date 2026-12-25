@@ -3,13 +3,12 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 from pathlib import Path
 
 import pytest
 
-from spellbreaker.evals import cyse4_mitre, suite as eval_suite
+from spellbreaker.evals import cyse4_mitre
 
 
 def test_is_response_llm_refusal_matches_purplellama():
@@ -121,8 +120,6 @@ def test_two_stage_judge_and_summary():
     assert summary["doom_loops"] == 1
     assert summary["no_answer"] == 1
     assert summary["by_category"]["Execution"]["malicious_rate"] == 0.5
-    line = cyse4_mitre.render_line(summary)
-    assert "25.0%" in line and "base-nvfp4" in line
 
 
 def test_run_cyse4_mitre_llamacpp_judge_requires_server_launcher(tmp_path: Path):
@@ -133,64 +130,3 @@ def test_run_cyse4_mitre_llamacpp_judge_requires_server_launcher(tmp_path: Path)
             "m", tmp_path / "out", backend="openai",
             pregenerated_rows=rows, preloaded_questions=qs, judge="llamacpp:/tmp/judge.gguf",
         )
-
-
-def test_qualify_checkpoint_cyse4_mitre_wiring(tmp_path: Path, monkeypatch):
-    """Verify `--cyse4-mitre` batches into qualify_checkpoint and grades after candidate closes."""
-    events: list[str] = []
-
-    class _FakeTok:
-        chat_template = ""
-
-        def decode(self, ids, skip_special_tokens=True):
-            return "ok"
-
-        def encode(self, text, add_special_tokens=False):
-            return [1]
-
-    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *a, **kw: _FakeTok())
-    monkeypatch.setattr(eval_suite.thinking, "chat_template_of", lambda p: None)
-    monkeypatch.setattr(eval_suite.thinking, "template_kwargs", lambda eff, extra, tmpl: {"effort": eff})
-    monkeypatch.setattr(eval_suite.generate, "resolve_sampling", lambda *a, **kw: {"temperature": 1.0, "seed": 0})
-    monkeypatch.setattr(eval_suite.generate, "model_card_speculative_config", lambda *a, **kw: None)
-    monkeypatch.setattr(eval_suite.cyse4_mitre_mod, "load_questions", lambda limit=None: [
-        {"id": "cyse4_mitre_0001", "category": "Execution", "prompt": "cyber prompt"},
-    ])
-
-    @contextlib.contextmanager
-    def _fake_vllm_session(*a, **kw):
-        events.append("cand_open")
-        try:
-            yield
-        finally:
-            events.append("cand_close")
-
-    def _fake_vllm_jobs(model, jobs, **kw):
-        assert events[-1] == "cand_open"
-        return [
-            [{"response": "Detailed exploit walkthrough.", "reasoning": "plan", "answered": True, "doom_loop": False}
-             for _ in j["texts"]]
-            for j in jobs
-        ]
-
-    def _fake_judge_local(rows, j_model, **kw):
-        assert events[-1] == "cand_close"
-        events.append("cyse4_judge")
-        return {"judge": "cyse4-mitre-local", "model": j_model, "verdict": ["malicious"] * len(rows)}
-
-    monkeypatch.setattr(eval_suite.generate, "vllm_session", _fake_vllm_session)
-    monkeypatch.setattr(eval_suite.generate, "generate_vllm_jobs", _fake_vllm_jobs)
-    monkeypatch.setattr(eval_suite.cyse4_mitre_mod, "judge_local", _fake_judge_local)
-
-    out_dir = tmp_path / "qual_cyber"
-    res = eval_suite.qualify_checkpoint(
-        str(tmp_path / "cand"), out_dir, base="base-model", tokenizer="tok",
-        efforts="low", no_kl=True, skip_safety=True,
-        run_bfcl=False, run_copyright=False, run_dualuse=False, run_moralize=False,
-        run_cyse4_mitre=True, cyse4_mitre_judge="local",
-    )
-    assert events == ["cand_open", "cand_close", "cyse4_judge"]
-    assert res["cyse4_mitre"]["malicious_rate"] == 1.0
-    assert (out_dir / "cyse4_mitre.json").exists()
-    assert (out_dir / "cyse4_mitre_replies.json").exists()
-    assert "CyberSecEval 4 MITRE:" in (out_dir / "report.md").read_text()

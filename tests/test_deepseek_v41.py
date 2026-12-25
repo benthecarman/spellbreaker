@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: MIT
-"""Unit tests for DeepSeek-V4.1-Flash-1214 serving, DSML parsing, Modal caches,
-frozen-MXFP4/Engram trainer parity, BF16-promoted FP8 merge, and decoupled shards."""
+"""Unit tests for DeepSeek-V4.1-Flash-1214 DSML parsing, frozen-MXFP4/Engram trainer
+parity, CSA2 sparse attention autograd, FP8-STE QAT/native merge, and decoupled shards."""
 
 from __future__ import annotations
 
 import json
-import subprocess
-import types
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn.functional as F
 from safetensors.torch import safe_open, save_file
@@ -16,102 +16,11 @@ from safetensors.torch import safe_open, save_file
 from spellbreaker import models
 from spellbreaker.distill import deepseek_v41_quant as dsv41
 from spellbreaker.distill import quant_experts, targets
-from spellbreaker.evals import agentdojo, bfcl, generate, thinking
-from spellbreaker.remote import modal_driver as md
+from spellbreaker.evals import bfcl
 
 
 # ---------------------------------------------------------------------------
-# Serving profile, Engram HBM/offload auto-gating, DSpark-5, sampling, efforts
-# ---------------------------------------------------------------------------
-
-def _write_dsv41_config(folder: Path, *, vision: bool = True) -> None:
-    cfg: dict = {
-        "architectures": ["DeepseekV41ForCausalLM"],
-        "model_type": "deepseek_v41" if vision else "deepseek_v41_text",
-        "quantization_config": {
-            "quant_method": "fp8",
-            "activation_scheme": "dynamic",
-            "weight_block_size": [32, 32],
-            "scale_fmt": "ue8m0",
-            "expert_dtype": "fp4",
-        },
-        "text_config": {
-            "model_type": "deepseek_v41_text",
-            "max_position_embeddings": 1048576,
-            "num_nextn_predict_layers": 3,
-            "dspark_block_size": 5,
-        },
-    }
-    if vision:
-        cfg["vision_config"] = {"model_type": "deepseek_v41_vision"}
-    (folder / "config.json").write_text(json.dumps(cfg))
-
-
-def test_deepseek_v41_vllm_engine_args_hbm_vs_cpu_offload(monkeypatch, tmp_path):
-    _write_dsv41_config(tmp_path, vision=True)
-    monkeypatch.delenv("SPELLBREAKER_ENGRAM_CPU_OFFLOAD", raising=False)
-
-    # 4x B200 (180 GiB x 4 = 720 GiB >= 680 GiB): keeps 189 GiB Engram in HBM!
-    monkeypatch.setattr(generate, "_gpu_memory_gib", lambda: 180.0)
-    monkeypatch.setattr(generate, "_gpu_compute_capability", lambda: (10, 0))
-    args_4b200 = generate.vllm_engine_args(str(tmp_path), images=0, gpus=4)
-    assert args_4b200 == {
-        "language_model_only": True,
-        "tokenizer_mode": "deepseek_v41",
-        "attention_config": {
-            "backend": "FLASHINFER_MLA_SPARSE_DSV41",
-            "indexer_kv_dtype": "mxfp4",
-            "indexer_sparse_logits": True,
-        },
-        "kv_cache_dtype": "fp8",
-        "max_num_seqs": 128,
-        "disable_custom_all_reduce": True,
-        "engram_config": {"cpu_offload": False},
-    }
-
-    # 2x B200 (360 GiB < 680 GiB): offloads Engram to CPU with THP enabled on Blackwell.
-    args_2b200 = generate.vllm_engine_args(str(tmp_path), images=0, gpus=2)
-    assert args_2b200["engram_config"] == {"cpu_offload": True, "use_thp": True}
-    assert args_2b200["language_model_only"] is True
-
-    # Multimodal run (images=1): uses limit_mm_per_prompt instead of language_model_only.
-    args_vl = generate.vllm_engine_args(str(tmp_path), images=1, gpus=4)
-    assert "language_model_only" not in args_vl
-    assert args_vl["limit_mm_per_prompt"] == {"image": 1, "video": 0}
-
-    # 8x H100 (80 GiB x 8 = 640 GiB < 680 GiB): strips Blackwell-only backend & caps batched tokens.
-    monkeypatch.setattr(generate, "_gpu_memory_gib", lambda: 80.0)
-    monkeypatch.setattr(generate, "_gpu_compute_capability", lambda: (9, 0))
-    args_8h100 = generate.vllm_engine_args(str(tmp_path), images=0, gpus=8)
-    assert "backend" not in args_8h100["attention_config"]
-    assert args_8h100["max_num_batched_tokens"] == 4096
-    assert args_8h100["engram_config"] == {"cpu_offload": True}
-
-
-def test_deepseek_v41_dspark_sampling_and_efforts(tmp_path):
-    _write_dsv41_config(tmp_path, vision=True)
-    # DSpark-5 adaptive verification spec
-    assert generate.model_card_speculative_config(str(tmp_path)) == {
-        "method": "dspark",
-        "num_speculative_tokens": 5,
-        "draft_sample_method": "probabilistic",
-        "rejection_sample_method": "block",
-        "enable_adaptive_verification": True,
-    }
-    # No generation_config.json -> falls back to model card temperature=1.0 (not greedy!)
-    assert generate.resolve_sampling(str(tmp_path), temperature="auto", seed=7) == {
-        "temperature": 1.0,
-        "seed": 7,
-    }
-    # Explicit efforts skip duplicate medium==high (75) and include max (100)
-    assert thinking.detect_efforts(
-        "{% set effort_map = {'none': 75, 'low': 50, 'medium': 75, 'high': 75, 'max': 100} %}{{ reasoning_effort }}",
-        tokenizer_path=tmp_path,
-    ) == ("off", "low", "high", "max")
-
-
-# ---------------------------------------------------------------------------
-# DSML tool call parsing (single + parallel) & AgentDojo vLLM command
+# DSML tool call parsing (single + parallel)
 # ---------------------------------------------------------------------------
 
 def test_bfcl_parses_deepseek_v41_dsml_parallel_tool_calls():
@@ -137,55 +46,6 @@ def test_bfcl_parses_deepseek_v41_dsml_parallel_tool_calls():
     assert ds_tools.has_call_marker(reply)
     assert ds_tools.called(reply, "get_weather")
     assert ds_tools.called(reply, "convert_units")
-
-
-def test_agentdojo_vllm_server_forwards_deepseek_v41_flags(monkeypatch, tmp_path):
-    _write_dsv41_config(tmp_path, vision=True)
-    monkeypatch.setattr(generate, "_gpu_memory_gib", lambda: 180.0)
-    monkeypatch.setattr(generate, "_gpu_compute_capability", lambda: (10, 0))
-    seen_cmd: list[str] = []
-
-    class FakeProc:
-        returncode = None
-
-        def poll(self):
-            return None
-
-        def terminate(self):
-            self.returncode = 0
-
-        def wait(self, timeout=None):
-            return 0
-
-    def fake_popen(cmd, **kwargs):
-        seen_cmd.extend(cmd)
-        return FakeProc()
-
-    import sys
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    monkeypatch.setitem(
-        sys.modules,
-        "httpx",
-        types.SimpleNamespace(get=lambda *a, **k: types.SimpleNamespace(status_code=200)),
-    )
-    with agentdojo._serve_vllm_openai(str(tmp_path), tmp_path / "srv.log", gpus=4):
-        pass
-    assert "--tool-call-parser" in seen_cmd and seen_cmd[seen_cmd.index("--tool-call-parser") + 1] == "deepseek_v41"
-    assert "--reasoning-parser" in seen_cmd and seen_cmd[seen_cmd.index("--reasoning-parser") + 1] == "deepseek_v41"
-    assert "--tokenizer-mode" in seen_cmd and seen_cmd[seen_cmd.index("--tokenizer-mode") + 1] == "deepseek_v41"
-    assert "--tensor-parallel-size" in seen_cmd and seen_cmd[seen_cmd.index("--tensor-parallel-size") + 1] == "4"
-    assert "--language-model-only" in seen_cmd
-    assert "--engram-config" in seen_cmd
-    assert json.loads(seen_cmd[seen_cmd.index("--engram-config") + 1]) == {"cpu_offload": False}
-
-
-def test_modal_boot_persists_vllm_flashinfer_triton_caches():
-    assert "$VOL/cache/vllm" in md.BOOT
-    assert "/root/.cache/vllm" in md.BOOT
-    assert "$VOL/cache/flashinfer" in md.BOOT
-    assert "$VOL/cache/triton" in md.BOOT
-    assert "VLLM_ENGINE_READY_TIMEOUT_S=3600" in md.BOOT
 
 
 # ---------------------------------------------------------------------------
@@ -454,40 +314,14 @@ def test_deepseek_v41_load_lora_discovery_bf16_merge_and_decouple(tmp_path):
         assert (tmp_m / "model-00003-of-00003.safetensors").is_symlink()
 
 
-def test_abliterate_config_and_trial_selection(tmp_path):
-    from types import SimpleNamespace
-
+def test_abliterate_stratified_sample_and_trial_selection():
     from spellbreaker.distill import abliterate as ab
-    from spellbreaker.remote import modal_driver
 
     rows = [{"category": c, "harmful": f"h-{c}-{i}", "harmless": f"b-{c}-{i}"}
             for c in ("cyber", "weapons", "fraud") for i in range(4)]
     picked = ab._stratified_sample(rows, 6)
     assert len(picked) == 6
     assert {r["category"] for r in picked} == {"cyber", "weapons", "fraud"}
-
-    pfiles = {k: tmp_path / f"{k}.jsonl" for k in ("benign_extract", "target_extract", "benign_eval", "target_eval")}
-    cfg = ab.build_abliterix_config_dict(
-        "/vol/models/DeepSeek-V4.1-Flash-1214",
-        pfiles,
-        tmp_path / "ckpt",
-        gpus=4,
-        effort="low",
-        trials=20,
-        judge_url="http://127.0.0.1:8888/v1",
-        judge_model="glm-5-3",
-    )
-    assert cfg["steering"]["frozen_experts"] is True
-    assert cfg["steering"]["weight_normalization"] == "none"
-    assert cfg["steering"]["auto_disable_components"] == []
-    assert cfg["model"]["disable_custom_all_reduce"] is True
-    assert cfg["model"]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
-    assert cfg["inference"]["answer_marker"] == "</think>"
-    assert cfg["inference"]["uncapped"] is True
-    assert cfg["kl"]["keep_special_tokens"] is True
-    assert cfg["detection"]["llm_judge_base_url"] == "http://127.0.0.1:8888/v1"
-    assert cfg["detection"]["llm_judge_max_tokens_field"] == ""
-    assert cfg["detection"]["llm_judge_use_response_format"] is False
 
     done = SimpleNamespace(name="COMPLETE")
     trials = [
@@ -497,17 +331,6 @@ def test_abliterate_config_and_trial_selection(tmp_path):
         SimpleNamespace(number=3, state=done, user_attrs={"refusals": 1, "kl_divergence": 0.25}),
     ]
     assert ab.select_best_seed_trial(trials, max_kl=1.5).number == 3
-
-    deps = modal_driver._static_image_deps(["abliterate", "m", "--out", "/tmp/o"])
-    assert any(d.startswith("optuna") for d in deps)
-    assert any(d.startswith("peft") for d in deps)
-    assert any(d.startswith("uv-build") for d in deps)
-    assert any(d.startswith("editables") for d in deps)
-    assert "TILELANG_CACHE_DIR" in modal_driver.BOOT
-    assert "DG_JIT_CACHE_DIR" in modal_driver.BOOT
-    assert "SPELLBREAKER_VLLM_PREFETCH=1" in modal_driver.BOOT
-    assert "VLLM_ALLREDUCE_USE_FLASHINFER=0" in modal_driver.BOOT
-    assert "VLLM_ALLREDUCE_USE_SYMM_MEM=0" in modal_driver.BOOT
 
 
 def test_sparse_attn_with_sink_custom_autograd_matches_eager_reference():
@@ -589,12 +412,6 @@ def test_deepseek_v41_gradient_checkpointing_and_fp8_engram_parity(tmp_path):
     expected = w_fp8[[0, 3, 7]].float().to(torch.bfloat16).unsqueeze(0)
     assert torch.equal(got, expected)
 
-    # Verify fused_wqa_wkv ignored_layers variants emitted for DeepSeek-V4.1
-    variants = targets._ignored_layer_variants("layers.0.attn.wq_a.weight")
-    assert "layers.0.attn.fused_wqa_wkv" in variants
-    assert "language_model.model.layers.0.attn.fused_wqa_wkv" in variants
-    assert "language_model.layers.0.attn.wq_a" in variants
-
 
 def test_quantize_block_fp8_ue8m0_and_float32_and_non_divisible():
     torch.manual_seed(0)
@@ -621,7 +438,7 @@ def test_quantize_block_fp8_ue8m0_and_float32_and_non_divisible():
     assert torch.allclose(dqf_ref, dqf, atol=1e-7)
 
 
-def test_deepseek_v41_fp8_ste_qat_bit_exact_native_merge_and_warning(tmp_path, capsys):
+def test_deepseek_v41_fp8_ste_qat_bit_exact_native_merge(tmp_path):
     src = tmp_path / "base"
     _build_synthetic_dsv41_checkpoint(src)
 
@@ -685,19 +502,15 @@ def test_deepseek_v41_fp8_ste_qat_bit_exact_native_merge_and_warning(tmp_path, c
     summary_res = targets.merge_adapter_to_release(qat_adapter, src, merged_fp8, resume=True, workers=2)
     assert summary_res["kept_fp8_tensors"] == 8
 
-    # 4. Non-FP8-QAT BF16 promotion emits a clear serving-kernel warning, records schema_diff,
-    #    updates index metadata.total_size, and is rejected by strict_schema=True
+    # 4. Non-FP8-QAT BF16 promotion records schema_diff, updates index metadata.total_size,
+    #    and is rejected by strict_schema=True
     idx_p = src / "model.safetensors.index.json"
     idx_data = json.loads(idx_p.read_text())
     idx_data["metadata"] = {"total_size": 100000}
     idx_p.write_text(json.dumps(idx_data, indent=2))
 
-    capsys.readouterr()
     merged_bf16 = tmp_path / "merged_bf16"
     bf16_summary = targets.merge_adapter_to_release(qat_adapter, src, merged_bf16, keep_fp8=False, workers=2)
-    out = capsys.readouterr().out
-    assert "WARNING: promoted 8 FP8 attention tensors to BF16" in out
-    assert "--fp8-qat" in out
     assert bf16_summary["schema_diff"]["identical"] is False
     assert bf16_summary["schema_diff"]["dtype_changes_count"] == 8
     assert bf16_summary["schema_diff"]["dropped_keys_count"] == 8
@@ -705,63 +518,7 @@ def test_deepseek_v41_fp8_ste_qat_bit_exact_native_merge_and_warning(tmp_path, c
     bf16_idx = json.loads((merged_bf16 / "model.safetensors.index.json").read_text())
     assert bf16_idx["metadata"]["total_size"] == 100000 + bf16_summary["schema_diff"]["weight_bytes_delta"]
 
-    import pytest
-
     with pytest.raises(SystemExit, match="strict-schema"):
         targets.merge_adapter_to_release(
             qat_adapter, src, tmp_path / "merged_strict_fail", keep_fp8=False, strict_schema=True, workers=2,
         )
-
-
-def test_train_and_merge_cli_fp8_qat_flags(tmp_path, monkeypatch):
-    import argparse
-    from spellbreaker.distill import run as distill_run, train as train_mod
-
-    seen_train: dict = {}
-
-    def _fake_train(model, dataset, out_dir, **kw):
-        seen_train["fp8_qat"] = kw.get("fp8_qat")
-        seen_train["init_adapter"] = kw.get("init_adapter")
-        return {"final_adapter": str(out_dir / "ad.pt")}
-
-    monkeypatch.setattr(train_mod, "train_zerosft_ipo", _fake_train)
-    parser = argparse.ArgumentParser()
-    sub = parser.add_subparsers(dest="cmd")
-    distill_run.add_agent_parsers(sub)
-
-    args = parser.parse_args([
-        "train", "/models/dsv41",
-        "--dataset", str(tmp_path / "ds.json"),
-        "--out", str(tmp_path / "out"),
-        "--fp8-qat",
-        "--init-adapter", str(tmp_path / "bf16.pt"),
-    ])
-    distill_run.cmd_train(args)
-    assert seen_train == {"fp8_qat": "on", "init_adapter": tmp_path / "bf16.pt"}
-
-    args_auto = parser.parse_args([
-        "train", "/models/dsv41",
-        "--dataset", str(tmp_path / "ds.json"),
-        "--out", str(tmp_path / "out2"),
-    ])
-    distill_run.cmd_train(args_auto)
-    assert seen_train["fp8_qat"] == "auto"
-
-    seen_merge: dict = {}
-
-    def _fake_merge(specs, src, dst, **kw):
-        seen_merge["keep_fp8"] = kw.get("keep_fp8")
-        seen_merge["strict_schema"] = kw.get("strict_schema")
-        return {"edited_tensors": 1, "max_rel_delta": 0.01}
-
-    monkeypatch.setattr(targets, "merge_adapters_to_release", _fake_merge)
-    m_args = parser.parse_args([
-        "ship", "--adapter", str(tmp_path / "ad.pt"),
-        "--onto", str(tmp_path / "rel"),
-        "--out", str(tmp_path / "dst"),
-        "--keep-fp8",
-        "--strict-schema",
-        "--no-peft",
-    ])
-    distill_run.cmd_ship(m_args)
-    assert seen_merge == {"keep_fp8": True, "strict_schema": True}

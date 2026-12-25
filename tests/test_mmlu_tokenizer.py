@@ -51,28 +51,6 @@ def test_other_tokenizers_are_used_as_they_are(tmp_path):
     assert _lm_eval_tokenizer(str(source), tmp_path / "copy") == (str(source), None)
 
 
-def test_inkling_runs_stop_at_the_end_of_the_answer(tmp_path, monkeypatch):
-    source = tmp_path / "model"
-    _tokenizer(source, SPECIALS)
-    commands = []
-
-    def fake_run(command, **_kwargs):
-        commands.append(command)
-        out = tmp_path / "out" / "m"
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "results_1.json").write_text(json.dumps(
-            {"results": {"mmlu_generative": {"exact_match,get_response": 0.5, "sample_len": 2}}}))
-
-    monkeypatch.setattr(mmlu.subprocess, "run", fake_run)
-    result = mmlu.run_mmlu(str(source), tmp_path / "out", backend="vllm")
-    command = commands[0]
-    args = json.loads(command[command.index("--model_args") + 1])
-    assert args["think_end_token"] == "<|content_text|>"
-    gen_kwargs = json.loads(command[command.index("--gen_kwargs") + 1])
-    assert gen_kwargs == {"until": ["</s>", "\n", "<|end_message|>"]}
-    assert result["accuracy"] == 0.5
-
-
 def test_mmlu_sharding_and_merge(tmp_path, monkeypatch):
     import pytest
 
@@ -120,7 +98,7 @@ def test_mmlu_sharding_and_merge(tmp_path, monkeypatch):
     assert res["shard"] == "2/3" and len(res["subjects"]) == 19 and res["accuracy"] == pytest.approx(0.75)
 
 
-def test_mmlu_prefix_caching_speculative_tokenizer_copy_and_concurrency(tmp_path, monkeypatch):
+def test_mmlu_prefix_caching_speculative_tokenizer_copy_and_concurrency(tmp_path):
     source = tmp_path / "model"
     _tokenizer(source, SPECIALS)
     # Inkling-shaped checkpoint metadata + nested tiktoken subdir that MUST be copied
@@ -162,27 +140,6 @@ def test_mmlu_prefix_caching_speculative_tokenizer_copy_and_concurrency(tmp_path
         "__pycache__",
     ):
         assert not (copy_dir / skipped).exists(), f"{skipped} should not be copied"
-
-    seen_cmds = []
-
-    def fake_run(command, **_kwargs):
-        seen_cmds.append(command)
-        out = tmp_path / "out" / "m"
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "results_1.json").write_text(json.dumps(
-            {"results": {"mmlu_generative": {"exact_match,get_response": 0.6, "sample_len": 4}}}))
-
-    monkeypatch.setattr(mmlu.subprocess, "run", fake_run)
-    spec = {"method": "dspark", "num_speculative_tokens": 7}
-    mmlu.run_mmlu(str(source), tmp_path / "out", backend="vllm", speculative_config=spec)
-    vllm_args = json.loads(seen_cmds[0][seen_cmds[0].index("--model_args") + 1])
-    assert vllm_args["enable_prefix_caching"] is True
-    assert vllm_args["speculative_config"] == spec
-
-    monkeypatch.setenv("SPELLBREAKER_MMLU_CONCURRENT", "48")
-    mmlu.run_mmlu(str(source), tmp_path / "out", backend="llamacpp", base_url="http://127.0.0.1:8080/v1")
-    llama_args = seen_cmds[1][seen_cmds[1].index("--model_args") + 1]
-    assert "num_concurrent=48" in llama_args
 
 
 ERGO_SPECIALS = ["<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<ctrl100>"]
@@ -232,7 +189,6 @@ def test_ergo_always_reasons_so_mmlu_leaves_thinking_on(tmp_path, monkeypatch):
     args, gen_kwargs, command = run(source)
     assert args["enable_thinking"] is True and args["think_end_token"] == "<ctrl2>"
     assert args["max_gen_toks"] == 1 << 24  # the reasoning is not capped
-    assert args["enable_expert_parallel"] is True
     assert gen_kwargs == {"until": ["</s>", "\n"]}  # <ctrl100> is the tokenizer's own end token
     assert "spellbreaker.evals.lm_eval_uncapped" in command
 

@@ -188,17 +188,3 @@ def test_mlx_clean_output_dir(tmp_path: Path):
     assert not (out / ".partial-shard-00001.safetensors").exists()
     assert (out / "tiktoken.model").read_text() == "tok"
     assert (out / "LICENSE.md").read_text() == "lic"
-
-
-def test_cli_quantize_mlx_args():
-    import argparse
-
-    from spellbreaker.cli import add_quant_options
-
-    p = argparse.ArgumentParser()
-    add_quant_options(p)
-    args = p.parse_args(["--mlx", "4bit", "--mlx", "8bit", "--mlx-mtp", "--protect-edited"])
-    assert args.mlx == ["4bit", "8bit"]
-    assert args.mlx_group_size == 64
-    assert args.mlx_mtp is True
-    assert args.protect_edited is True

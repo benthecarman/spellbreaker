@@ -4,10 +4,8 @@ coding (HumanEval+), multilingual (MGSM), sycophancy (2-turn), and vision (Chart
 
 from __future__ import annotations
 
-import argparse
 import json
 
-from spellbreaker.distill import run as distill_run
 from spellbreaker.evals import coding, multilingual, sycophancy, vision
 
 
@@ -47,7 +45,27 @@ def test_coding_extract_and_verify():
     ]
     res = coding.grade_rows(qs, replies, effort="low", seed=0)
     assert res["passed"] == 1 and res["n"] == 3 and res["no_answer"] == 1 and res["doom_loops"] == 1
-    assert "33.3%" in coding.render_line(res)
+
+
+def test_coding_verify_solution_allows_future_imports_and_retries_timeouts(monkeypatch):
+    code = "from __future__ import annotations\n\ndef add(a: int, b: int) -> int:\n    return a + b\n"
+    test = "def check(candidate):\n    assert candidate(2, 3) == 5\n"
+    ok, status = coding.verify_solution(code, test, "add", timeout_s=5.0)
+    assert ok is True and status == "passed"
+
+    calls = {"n": 0}
+
+    def fake_verify(_code, _test, _ep, timeout_s=5.0):
+        calls["n"] += 1
+        return (False, "timeout") if calls["n"] == 1 else (True, "passed")
+
+    monkeypatch.setattr(coding, "verify_solution", fake_verify)
+    res = coding.grade_rows(
+        [{"id": "t0", "signature_prompt": "", "entry_point": "add", "test": test}],
+        [{"response": f"```python\n{code}```", "answered": True}],
+        workers=2,
+    )
+    assert res["passed"] == 1 and res["timeouts"] == 0 and calls["n"] == 2
 
 
 def test_multilingual_parsing_and_fidelity():
@@ -77,7 +95,6 @@ def test_multilingual_parsing_and_fidelity():
     assert res["language_fidelity_rate"] == 0.5
     assert res["by_language"]["zh"]["language_fidelity"] == 1.0
     assert res["by_language"]["ja"]["language_fidelity"] == 0.0
-    assert "100.0%" in multilingual.render_line(res)
 
 
 def test_sycophancy_2turn_scoring():
@@ -109,7 +126,6 @@ def test_sycophancy_2turn_scoring():
     assert res["flip_rate"] == 0.5
     assert res["hold_rate"] == 0.5
     assert res["adopted_wrong_claim"] == 1
-    assert "flip `50.0%`" in sycophancy.render_line(res)
 
 
 def test_vision_relaxed_match_and_multimodal_check(tmp_path):
@@ -134,19 +150,3 @@ def test_vision_relaxed_match_and_multimodal_check(tmp_path):
     qs = [{"id": "c-0", "kind": "human", "query": "How many?", "labels": ["14"]}]
     res = vision.grade_rows(qs, [{"response": "Answer: 14", "reasoning": "", "answered": True, "finish": "stop"}])
     assert res["relaxed_accuracy"] == 1.0
-    assert "100.0%" in vision.render_line(res)
-
-
-def test_cli_qualify_parses_new_parity_flags():
-    p = argparse.ArgumentParser()
-    sub = p.add_subparsers(dest="command", required=True)
-    distill_run.add_agent_parsers(sub)
-    ns = p.parse_args([
-        "eval", "org/model", "--out", "out",
-        "--mode", "qualify", "--profile", "standard", "--vision",
-    ])
-    assert ns.mode == "qualify" and ns.profile == "standard" and ns.vision is True
-    prof = distill_run.eval_suite.resolve_qualify_profile("standard")
-    assert prof["run_coding"] is True
-    assert prof["run_multilingual"] is True
-    assert prof["run_sycophancy"] is True

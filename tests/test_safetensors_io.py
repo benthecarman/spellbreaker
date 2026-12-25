@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Tests for `spellbreaker.safetensors_io` (`StreamingWriter`, `read_safetensors_header`, `stored_order`)."""
 
+import errno
 import io
 import os
 
@@ -53,15 +54,22 @@ def test_streaming_writer_write_raw_from_file_sendfile_and_fallback(tmp_path, mo
     with safe_open(dst2, "pt") as f:
         assert torch.equal(f.get_tensor("t1"), t1) and torch.equal(f.get_tensor("t2"), t2)
 
-    # Fallback on sendfile OSError(EINVAL)
+    # Fallback when copy_file_range and sendfile both fail with OSError(EINVAL)
     dst3 = tmp_path / "dst3.safetensors"
+    if hasattr(os, "copy_file_range"):
+        monkeypatch.setattr(
+            os, "copy_file_range", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EINVAL, "EINVAL"))
+        )
     if hasattr(os, "sendfile"):
-        monkeypatch.setattr(os, "sendfile", lambda *a, **k: (_ for _ in ()).throw(OSError(22, "EINVAL")))
+        monkeypatch.setattr(
+            os, "sendfile", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EINVAL, "EINVAL"))
+        )
     with open(src, "rb") as raw_fp:
         w = StreamingWriter(dst3, [("t1", t1.dtype, [6, 4]), ("t2", t2.dtype, [5, 3])])
         for name in ("t1", "t2"):
             s0, s1 = header[name]["data_offsets"]
             w.write_raw_from_file(raw_fp, data_start + s0, s1 - s0, 17)
         w.close()
+    assert not w._copy_range_ok and not w._sendfile_ok
     with safe_open(dst3, "pt") as f:
         assert torch.equal(f.get_tensor("t1"), t1) and torch.equal(f.get_tensor("t2"), t2)

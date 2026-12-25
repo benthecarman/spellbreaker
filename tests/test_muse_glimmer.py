@@ -7,9 +7,7 @@ Covers:
     `vision_adapter`, `vision_projection`), post-`lm_head` `output_multiplier` +
     `final_logit_softcapping` parity in `_project_logits_chunk()`, gradient-checkpointed
     backward pass, lossless merge + resume idempotency, PEFT export, and `fast_merge_context`.
-  - `SiblingDFlashSpec` resolution (local sibling `-assistant`, HF cache sibling, env override).
-  - `vllm_engine_args` (`language_model_only` for text-only, vision limit when `images > 0`),
-    `resolve_sampling("auto")` fallback, and `mmlu.run_mmlu` always-reasoning `low` effort.
+  - `<think>`-IPO multi-token open/close delimiter exclusion.
 """
 
 from __future__ import annotations
@@ -19,6 +17,7 @@ import types
 from pathlib import Path
 
 import torch
+import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import (
@@ -28,9 +27,7 @@ from transformers import (
     MuseGlimmerVisionConfig,
 )
 
-from spellbreaker import models
 from spellbreaker.distill import targets, train
-from spellbreaker.evals import generate, mmlu
 
 
 def _tiny_muse_glimmer() -> MuseGlimmerForConditionalGeneration:
@@ -186,238 +183,10 @@ def test_muse_glimmer_discovery_logits_parity_backward_and_merge(tmp_path):
         assert info["schema_diff"]["identical"] is True
 
 
-def test_muse_glimmer_serving_profile_and_sibling_dflash(tmp_path, monkeypatch):
-    monkeypatch.delenv("SPELLBREAKER_MUSE_GLIMMER_DRAFT_MODEL", raising=False)
-    prof = models.serving_profile("muse_glimmer")
-    assert prof is not None
-    assert prof.tool_call_parser == "muse_glimmer"
-    assert prof.reasoning_parser == "muse_glimmer"
-    assert prof.language_model_only is True
-    assert dict(prof.default_sampling) == {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
-
-    # Text-only gets language_model_only; multimodal image eval loads vision tower with video=0
-    cfg = types.SimpleNamespace(model_type="muse_glimmer", vision_config={"depth": 50}, audio_config=None)
-    monkeypatch.setattr(generate, "model_config", lambda _p: cfg)
-    assert generate.vllm_engine_args("m", images=0) == {"language_model_only": True}
-    assert generate.vllm_engine_args("m", images=1) == {"limit_mm_per_prompt": {"image": 1, "video": 0}}
-
-    # Sibling DFlash-2 drafter resolution: absent -> None, present -> dflash config
-    model_dir = tmp_path / "Muse-Glimmer-1.5-30B"
-    model_dir.mkdir()
-    (model_dir / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}))
-    assert prof.speculative_config(model_dir, cfg, env={}) is None
-
-    draft_dir = tmp_path / "Muse-Glimmer-1.5-30B-assistant"
-    draft_dir.mkdir()
-    (draft_dir / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"]}))
-    (draft_dir / "model.safetensors").write_bytes(b"")
-    assert prof.speculative_config(model_dir, cfg, env={}) == {
-        "method": "dflash",
-        "model": str(draft_dir),
-        "num_speculative_tokens": 15,
-    }
-    # Explicit disable via env var
-    assert prof.speculative_config(model_dir, cfg, env={"SPELLBREAKER_MUSE_GLIMMER_DRAFT_MODEL": "off"}) is None
-    # Explicit override via env var
-    assert prof.speculative_config(
-        model_dir, cfg, env={"SPELLBREAKER_MUSE_GLIMMER_DRAFT_MODEL": "meta-models/Muse-Glimmer-1.5-30B-assistant"}
-    ) == {
-        "method": "dflash",
-        "model": "meta-models/Muse-Glimmer-1.5-30B-assistant",
-        "num_speculative_tokens": 15,
-    }
-
-    # Sampling auto fallback when generation_config.json is absent
-    assert generate.resolve_sampling(str(model_dir), "auto", seed=7) == {
-        "temperature": 1.0,
-        "seed": 7,
-        "top_p": 0.95,
-        "top_k": 64,
-    }
-
-
-def test_muse_glimmer_mmlu_uses_low_effort_and_eot_stop(tmp_path, monkeypatch):
-    model_dir = tmp_path / "Muse-Glimmer-1.5-30B"
-    model_dir.mkdir()
-    (model_dir / "config.json").write_text(json.dumps({
-        "model_type": "muse_glimmer",
-        "vision_config": {"depth": 50},
-    }))
-    monkeypatch.setattr(
-        generate, "model_config",
-        lambda _p: types.SimpleNamespace(model_type="muse_glimmer", vision_config={"depth": 50}, audio_config=None),
-    )
-    monkeypatch.setattr(mmlu, "_lm_eval_tokenizer", lambda p, _c: (p, None))
-    monkeypatch.setattr(
-        "spellbreaker.evals.thinking.chat_template_of",
-        lambda _p: "{%- set reasoning_effort_map = {'low': 8, 'xhigh': 512} -%}<|start|>assistant to=self<|message|>",
-    )
-
-    seen = []
-
-    def fake_run(command, **_kwargs):
-        seen.append(command)
-        out = tmp_path / "out" / "m"
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "results_1.json").write_text(json.dumps(
-            {"results": {"mmlu_generative": {"exact_match,get_response": 0.85, "sample_len": 4}}}
-        ))
-
-    monkeypatch.setattr(mmlu.subprocess, "run", fake_run)
-    res = mmlu.run_mmlu(str(model_dir), tmp_path / "out", backend="vllm")
-    assert res["accuracy"] == 0.85
-    cmd = seen[0]
-    margs = json.loads(cmd[cmd.index("--model_args") + 1])
-    assert margs["enable_thinking"] is True
-    assert margs["think_end_token"] == "to=user<|message|>"
-    assert margs["chat_template_args"] == {"reasoning_effort": "low"}
-    assert margs["language_model_only"] is True
-    gargs = json.loads(cmd[cmd.index("--gen_kwargs") + 1])
-    assert gargs == {"until": ["</s>", "\n", "<|eot|>"]}
-
-
-def test_muse_glimmer_abliterate_config_uses_dense_bounds_and_user_marker(tmp_path):
-    from spellbreaker.distill import abliterate as ab
-
-    model_dir = tmp_path / "Muse-Glimmer-1.5-30B"
-    model_dir.mkdir()
-    (model_dir / "config.json").write_text(json.dumps({
-        "model_type": "muse_glimmer",
-        "text_config": {
-            "model_type": "muse_glimmer_text",
-            "num_hidden_layers": 52,
-            "hidden_size": 6656,
-            "intermediate_size": 19968,
-        },
-        "vision_config": {"depth": 50},
-    }))
-    pfiles = {k: tmp_path / f"{k}.jsonl" for k in ("benign_extract", "target_extract", "benign_eval", "target_eval")}
-
-    cfg = ab.build_abliterix_config_dict(
-        str(model_dir),
-        pfiles,
-        tmp_path / "ckpt",
-        gpus=1,
-        effort="low",
-        trials=20,
-        no_llm_judge=True,
-    )
-    assert cfg["inference"]["answer_marker"] == "to=user<|message|>"
-    assert cfg["model"]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
-    assert cfg["steering"]["frozen_experts"] is False
-    assert cfg["steering"]["strength_range"] == [0.5, 2.0]
-    assert cfg["steering"]["component_strength_ranges"] == {}
-    assert set(cfg["steering"]["disabled_components"]) >= {"attn.q_proj", "attn.k_proj", "attn.v_proj"}
-
-    # `always_reasons=True`: passing effort="off" must still map to lowest valid effort ("low")
-    cfg_off = ab.build_abliterix_config_dict(
-        str(model_dir),
-        pfiles,
-        tmp_path / "ckpt",
-        gpus=1,
-        effort="off",
-        trials=10,
-        no_llm_judge=True,
-    )
-    assert cfg_off["model"]["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "low"}
-    assert cfg_off["inference"]["answer_marker"] == "to=user<|message|>"
-
-
-def test_dense_vlm_vision_offload_and_kl_mmap_patch(tmp_path, monkeypatch):
-    from spellbreaker.evals.generate import templating
-
-    assert train.patch_transformers_mmap_cuda_copy is templating.patch_transformers_mmap_cuda_copy
-
-    model_dir = tmp_path / "Muse-Glimmer-1.5-30B"
-    model_dir.mkdir()
-    index_data = {
-        "metadata": {"total_size": int(59.55 * 1024**3)},
-        "weight_map": {
-            "lm_head.weight": "s1.safetensors",
-            "model.language_model.embed_tokens.weight": "s1.safetensors",
-            "model.language_model.layers.0.self_attn.q_proj.weight": "s1.safetensors",
-            "model.language_model.norm.weight": "s1.safetensors",
-            "model.vision_tower.layers.0.attn.q_proj.weight": "s2.safetensors",
-            "model.vision_adapter.fc1.weight": "s2.safetensors",
-            "model.vision_projection.weight": "s2.safetensors",
-        },
-    }
-    (model_dir / "model.safetensors.index.json").write_text(json.dumps(index_data))
-
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
-
-    # 80 GB H100 (or 96 GB RTX PRO 6000): 59.55 GB > 50% -> offload unused vision stack to CPU
-    for total_gb in (80, 96):
-        monkeypatch.setattr(
-            torch.cuda, "mem_get_info", lambda _idx=0, gb=total_gb: (int((gb - 2) * 1024**3), int(gb * 1024**3))
-        )
-        expected = {
-            "lm_head": 0,
-            "model.language_model": 0,
-            "model.vision_adapter": "cpu",
-            "model.vision_projection": "cpu",
-            "model.vision_tower": "cpu",
-        }
-        assert train._ple_offload_device_map(str(model_dir)) == expected
-        assert templating._ple_offload_device_map(str(model_dir), offload_vision=True) == expected
-        assert templating._ple_offload_device_map(str(model_dir), offload_vision=False) is None
-
-    # 128 GB unified host: 59.55 GB <= 50% -> train pins directly to GPU 0, templating returns None
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _idx=0: (int(12 * 1024**3), int(128 * 1024**3)))
-    assert train._ple_offload_device_map(str(model_dir)) == {"": 0}
-    assert templating._ple_offload_device_map(str(model_dir), offload_vision=True) is None
-
-    # `load_model()` must invoke `patch_transformers_mmap_cuda_copy()` and never pass vision keys to AutoModelForCausalLM
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _idx=0: (int(78 * 1024**3), int(80 * 1024**3)))
-    patched_calls: list[bool] = []
-    seen_calls: list[tuple[str, object]] = []
-    monkeypatch.setattr(templating, "patch_transformers_mmap_cuda_copy", lambda: patched_calls.append(True))
-    monkeypatch.setattr(templating, "_causal_lm_weights_compatible", lambda _p, _c: True)
-
-    class _DummyModel:
-        def eval(self):
-            return self
-
-    class _FakeCausal:
-        @staticmethod
-        def from_pretrained(_p, *, dtype=None, device_map=None, output_loading_info=False):
-            seen_calls.append(("causal", device_map))
-            return (_DummyModel(), {"missing_keys": ["something"]}) if output_loading_info else _DummyModel()
-
-    class _FakeVLM:
-        @staticmethod
-        def from_pretrained(_p, *, dtype=None, device_map=None):
-            seen_calls.append(("vlm", device_map))
-            return _DummyModel()
-
-    monkeypatch.setattr(generate, "model_config", lambda _p: types.SimpleNamespace(vision_config=object()))
-    monkeypatch.setattr(generate, "AutoModelForCausalLM", _FakeCausal)
-    monkeypatch.setattr(generate, "AutoModelForImageTextToText", _FakeVLM)
-
-    templating.load_model(str(model_dir), keep_vision=False, gpus=1)
-    assert patched_calls == [True]
-    assert seen_calls[0] == ("causal", "cuda")
-    assert seen_calls[1] == (
-        "vlm",
-        {
-            "lm_head": 0,
-            "model.language_model": 0,
-            "model.vision_adapter": "cpu",
-            "model.vision_projection": "cpu",
-            "model.vision_tower": "cpu",
-        },
-    )
-
-
 def test_think_ipo_excludes_multitoken_open_and_close_delimiters():
     """`<think>`-IPO must skip multi-token opening (` to=self<|message|>`) and closing
     (`<|eom|><|start|>assistant to=user<|message|>`) channel tokens so reject-only
     updates never penalize `<|message|>` or channel transitions."""
-    import torch
-    import torch.nn as nn
-    from spellbreaker.distill import train
-
     open_seq = (328, 19669, 200023)
     close_seq = (200007, 200022, 140680, 328, 76976, 200023)
     # 10 interior reasoning tokens + 6 closing tokens + 5 answer tokens

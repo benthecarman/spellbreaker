@@ -2,11 +2,14 @@
 """NVFP4 assembly: the source checkpoint with only ModelOpt's quantized weights swapped in."""
 
 import json
+import os
 
+import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
 from spellbreaker.quant import modelopt
+from spellbreaker.safetensors_io import StreamingWriter, stored_order
 
 EXPERT = "model.language_model.layers.0.mlp.experts.0.down_proj."
 
@@ -72,39 +75,17 @@ def test_mtp_is_left_out_of_quantization_as_nvidia_does(tmp_path):
     assert (out / "tokenizer.json").exists()
 
 
-def test_default_config_quantizes_only_routed_experts_of_a_moe():
-    assert modelopt.default_config(True) == "NVFP4_EXPERTS_ONLY_CFG"
-    assert modelopt.default_config(False) == "NVFP4_DEFAULT_CFG"
-
-
-def test_assemble_hardlinks_untouched_copies_readme_and_caches_export_handles(tmp_path, monkeypatch):
-    import os
-    from pathlib import Path
-    import safetensors
-
+def test_assemble_hardlinks_untouched_and_copies_readme(tmp_path):
     src, export, *_ = fake_checkpoints(tmp_path)
     (src / "README.md").write_text("# Base Model\n")
     out = tmp_path / "out"
 
-    export_opens = []
-    real_open = safetensors.safe_open
-
-    def counting_open(path, *args, **kwargs):
-        p = Path(path)
-        if p.parent == export:
-            export_opens.append(p.name)
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(safetensors, "safe_open", counting_open)
     assert modelopt._assemble(src, export, out, "Glm5NextForConditionalGeneration") == 1
     # Untouched MTP shard is hardlinked
     assert os.stat(src / "model-mtp.safetensors").st_ino == os.stat(out / "model-mtp.safetensors").st_ino
     # README.md is copied, NEVER hardlinked
     assert os.stat(src / "README.md").st_ino != os.stat(out / "README.md").st_ino
     assert (out / "README.md").read_text() == "# Base Model\n"
-    # Export shard opened once during assemble_shard (not 4x for weight + 3 scales);
-    # the other opens are from _shard_keys when export has no index.json.
-    assert len(export_opens) <= 3
 
 
 def test_probe_calibration_batch_size_and_single_pass_calibration():
@@ -141,8 +122,6 @@ def test_probe_calibration_batch_size_and_single_pass_calibration():
 
 
 def test_probe_calibration_batch_size_propagates_non_oom_and_bs1_oom():
-    import pytest
-
     windows = torch.zeros((4, 4), dtype=torch.long)
 
     class BadModel:
@@ -161,8 +140,6 @@ def test_probe_calibration_batch_size_propagates_non_oom_and_bs1_oom():
 
 
 def test_assemble_rejects_stale_index(tmp_path):
-    import pytest
-
     src, export, source, mtp, _ = fake_checkpoints(tmp_path)
     # Remove one key from source's index.json so the touched shard has an unindexed tensor
     stale_wm = {
@@ -187,4 +164,136 @@ def test_assemble_records_unquantized_multimodal_embedders(tmp_path):
     hf_quant = json.loads((out / "hf_quant_config.json").read_text())
     assert "model.vision_embedder*" in config["quantization_config"]["ignore"]
     assert "model.vision_embedder*" in hf_quant["quantization"]["exclude_modules"]
+
+
+def test_modelopt_build_invalidates_stale_cache(tmp_path, monkeypatch):
+    ckpt, out, log = tmp_path / "ckpt", tmp_path / "nvfp4", tmp_path / "nvfp4.log"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text('{"model_type": "gemma4"}')
+    runs = []
+
+    def fake_run(cmd, **kw):
+        runs.append(cmd)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "nvfp4.json").write_text(json.dumps({"manifest_sig": cmd[-1]}))
+        (out / ".exported").touch()
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(modelopt.subprocess, "run", fake_run)
+    modelopt.build(ckpt, out, log)
+    assert len(runs) == 1
+    modelopt.build(ckpt, out, log)
+    assert len(runs) == 1  # cached
+    modelopt.build(ckpt, out, log, recipe="NVFP4_AWQ_LITE_CFG")
+    assert len(runs) == 2  # recipe changed -> rebuilt
+
+
+def test_modelopt_zero_copy_assembly_multi_shard_parity(tmp_path, monkeypatch):
+    import safetensors.torch as st_torch
+
+    src, export, out = tmp_path / "src", tmp_path / "export", tmp_path / "out"
+    src.mkdir()
+    export.mkdir()
+    (src / "config.json").write_text(
+        json.dumps({"architectures": ["Glm5NextForConditionalGeneration"], "text_config": {"num_hidden_layers": 2}})
+    )
+    (src / "README.md").write_text("# Model Card\n")
+
+    g = torch.Generator().manual_seed(21)
+    e0 = "model.language_model.layers.0.mlp.experts.0.down_proj."
+    e1 = "model.language_model.layers.1.mlp.experts.0.down_proj."
+
+    # Write shards in explicit non-alphabetical order via StreamingWriter
+    s1_t = [
+        ("z_norm.weight", torch.randn(16, dtype=torch.float32, generator=g)),
+        (e0 + "weight", torch.randn(32, 32, dtype=torch.bfloat16, generator=g)),
+        ("a_attn.weight", torch.randn(16, 16, dtype=torch.bfloat16, generator=g)),
+    ]
+    w1 = StreamingWriter(
+        src / "shard-1.safetensors", [(k, v.dtype, list(v.shape)) for k, v in s1_t], metadata={"format": "pt"}
+    )
+    for k, v in s1_t:
+        w1.write(k, v)
+    w1.close()
+
+    s2_t = [
+        ("m_bias", torch.randn(8, dtype=torch.float32, generator=g)),
+        (e1 + "weight", torch.randn(32, 32, dtype=torch.bfloat16, generator=g)),
+    ]
+    w2 = StreamingWriter(
+        src / "shard-2.safetensors", [(k, v.dtype, list(v.shape)) for k, v in s2_t], metadata={"format": "pt"}
+    )
+    for k, v in s2_t:
+        w2.write(k, v)
+    w2.close()
+
+    mtp_t = {"model.language_model.layers.2.eh_proj.weight": torch.randn(16, 16, dtype=torch.bfloat16, generator=g)}
+    save_file(mtp_t, str(src / "shard-mtp.safetensors"))
+
+    src_wm = {
+        **{k: "shard-1.safetensors" for k, _ in s1_t},
+        **{k: "shard-2.safetensors" for k, _ in s2_t},
+        **dict.fromkeys(mtp_t, "shard-mtp.safetensors"),
+    }
+    (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": src_wm}))
+
+    exp_s1 = {
+        e0 + "weight": torch.randint(0, 255, (32, 16), dtype=torch.uint8, generator=g),
+        e0 + "weight_scale": torch.ones(32, 2).to(torch.float8_e4m3fn),
+        e0 + "weight_scale_2": torch.tensor(0.5),
+        e0 + "input_scale": torch.tensor(0.25),
+    }
+    exp_s2 = {
+        e1 + "weight": torch.randint(0, 255, (32, 16), dtype=torch.uint8, generator=g),
+        e1 + "weight_scale": (torch.ones(32, 2) * 2.0).to(torch.float8_e4m3fn),
+        e1 + "weight_scale_2": torch.tensor(0.75),
+        e1 + "input_scale": torch.tensor(0.125),
+    }
+    save_file(exp_s1, str(export / "exp-1.safetensors"))
+    save_file(exp_s2, str(export / "exp-2.safetensors"))
+    exp_wm = {**dict.fromkeys(exp_s1, "exp-1.safetensors"), **dict.fromkeys(exp_s2, "exp-2.safetensors")}
+    (export / "model.safetensors.index.json").write_text(json.dumps({"weight_map": exp_wm}))
+    (export / "config.json").write_text(json.dumps({"quantization_config": {"quant_algo": "NVFP4", "ignore": []}}))
+    (export / "hf_quant_config.json").write_text(
+        json.dumps({"quantization": {"quant_algo": "NVFP4", "exclude_modules": []}})
+    )
+
+    # Ensure save_file is NOT used (streaming zero-copy path only)
+    monkeypatch.setattr(st_torch, "save_file", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no save_file")))
+
+    swapped = modelopt._assemble(src, export, out, "Glm5NextForConditionalGeneration")
+    assert swapped == 2
+    assert not list(out.glob("*.partial"))
+
+    # Preserves stored order on touched shards (z_norm -> e0 weight+scales -> a_attn)
+    assert stored_order(out / "shard-1.safetensors") == [
+        "z_norm.weight",
+        e0 + "weight",
+        e0 + "weight_scale",
+        e0 + "weight_scale_2",
+        e0 + "input_scale",
+        "a_attn.weight",
+    ]
+    assert stored_order(out / "shard-2.safetensors") == [
+        "m_bias",
+        e1 + "weight",
+        e1 + "weight_scale",
+        e1 + "weight_scale_2",
+        e1 + "input_scale",
+    ]
+
+    # Exact bit-for-bit tensor parity
+    loaded1 = load_file(out / "shard-1.safetensors")
+    loaded2 = load_file(out / "shard-2.safetensors")
+    assert torch.equal(loaded1["z_norm.weight"], s1_t[0][1])
+    assert torch.equal(loaded1["a_attn.weight"], s1_t[2][1])
+    assert torch.equal(loaded2["m_bias"], s2_t[0][1])
+    for k, v in exp_s1.items():
+        assert torch.equal(loaded1[k].reshape(-1).view(torch.uint8), v.reshape(-1).view(torch.uint8))
+    for k, v in exp_s2.items():
+        assert torch.equal(loaded2[k].reshape(-1).view(torch.uint8), v.reshape(-1).view(torch.uint8))
+
+    # Untouched shard hardlinked; README copied
+    assert os.stat(src / "shard-mtp.safetensors").st_ino == os.stat(out / "shard-mtp.safetensors").st_ino
+    assert os.stat(src / "README.md").st_ino != os.stat(out / "README.md").st_ino
 

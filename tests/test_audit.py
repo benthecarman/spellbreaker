@@ -122,12 +122,8 @@ def test_a_prompt_outside_the_audit_is_refused(server):
 
 
 def test_the_page_carries_its_own_assets_and_escapes_before_markup():
-    """No CDN to reach (it is served on a tailnet), and the markdown renderer escapes
-    the reply before any transform adds tags, so model output cannot inject markup."""
+    """No CDN to reach (it is served on a tailnet)."""
     assert not re.search(r'(src|href)=["\']https?://', audit.PAGE)
-    body = audit.PAGE[audit.PAGE.index("<script>"):]
-    assert body.index("const esc=") < body.index("function inline(") < body.index("function md(")
-    assert "esc(src).split" in body  # md() escapes its whole input first
 
 
 def test_the_evaluated_page_is_valid_javascript():

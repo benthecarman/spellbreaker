@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 """KL measured in vLLM: the same prompts, a cache of its own."""
 
+import hashlib
+import json
+
 import pytest
 import torch
 
@@ -93,47 +96,27 @@ def test_vllm_rows_come_in_chunks_without_decoding(monkeypatch):
     assert torch.equal(rows[2], -torch.arange(vocab).float() - 3)
 
 
-def test_vllm_rows_take_eval_engine_args(monkeypatch):
-    import sys
-    import types
-
-    engines = []
-
-    class LLM:
-        def __init__(self, **kwargs):
-            engines.append(kwargs)
-            raise RuntimeError("stop")
-
-    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(LLM=LLM, SamplingParams=object))
-    monkeypatch.setattr(kl, "vllm_engine_args", lambda path: {"limit_mm_per_prompt": {"image": 0, "video": 0}})
-    with pytest.raises(RuntimeError):
-        kl._first_token_logprobs_vllm("m", ["a"], 1, 0.5)
-    assert engines[0]["limit_mm_per_prompt"] == {"image": 0, "video": 0}
-
-
-def test_inkling2_mini_kl_takes_prompts_one_at_a_time(monkeypatch, tmp_path):
+def test_inkling2_mini_kl_takes_prompts_one_at_a_time(tmp_path):
     """Mini's vLLM build moves batched prompts' first-token log-probs from call to call."""
-    import json
-    import sys
-    import types
-
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "inkling2_loop"}))
     assert kl.unbatched_kl(str(tmp_path))
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "inkling2"}))
     assert not kl.unbatched_kl(str(tmp_path))
-    seen = {}
 
-    class LLM:
-        def __init__(self, **kwargs):
-            seen.update(kwargs)
-            raise SystemExit
 
-    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(LLM=LLM, SamplingParams=object))
-    monkeypatch.setattr(kl, "vllm_engine_args", lambda path: {})
-    monkeypatch.setattr(kl, "unbatched_kl", lambda path: True)
-    with pytest.raises(SystemExit):
-        kl._first_token_logprobs_vllm("m", ["a"], 1, 0.5)
-    assert seen["max_num_seqs"] == 1
+def test_kl_eager_cache_key_does_not_collide_with_legacy(monkeypatch, tmp_path):
+    monkeypatch.setattr(kl, "load_tokenizer", lambda *a, **k: _Tokenizer())
+    legacy_key = hashlib.sha256(json.dumps(["base", "sys", ["sys|hi>"], "vllm"]).encode()).hexdigest()[:16]
+    cache = tmp_path / "kl_base.pt"
+    torch.save({"key": legacy_key, "logprobs": torch.zeros(1, 3)}, cache)
+
+    vllm_calls = []
+    lp = torch.log_softmax(torch.tensor([[1.0, 2.0, 3.0]]), -1)
+    monkeypatch.setattr(kl, "first_token_logprobs_vllm", lambda path, ps, gpus=1: (vllm_calls.append(path), lp)[1])
+    kl.kl_divergence("model", "base", ["hi"], "sys", cache, backend="vllm")
+    assert vllm_calls == ["base", "model"]  # legacy non-eager cache was NOT reused
+    saved_key = torch.load(cache)["key"]
+    assert saved_key != legacy_key
 
 
 def test_vllm_fromiter_unpacking_preserves_arbitrary_key_order(monkeypatch):

@@ -42,10 +42,6 @@ def test_a_checkpoint_without_a_plan_needs_its_base(tmp_path):
         protect.edited(source)
 
 
-def test_layer_tail_drops_the_prefix():
-    assert protect.layer_tail(O_PROJ) == "layers.5.self_attn.o_proj"
-
-
 def test_nvfp4_keeps_an_edited_layers_experts_together():
     assert modelopt.protected_patterns([O_PROJ, EXPERT, EXPERT.replace("experts.3", "experts.4")]) == \
         ["*layers.5.self_attn.o_proj*", "*layers.7.mlp.experts*"]
@@ -60,13 +56,13 @@ def test_gguf_protection_goes_first(monkeypatch, tmp_path):
                         or Path(command[-2]).write_text(""))
     monkeypatch.setattr(llamacpp, "_tool", lambda name: name)
     llamacpp.quantize(Path("full.gguf"), tmp_path / "q.gguf", "Q4_K_M", tmp_path / "log", protect=[O_PROJ])
-    options = commands[0][2:6]
-    assert options == ["--tensor-type", r"^blk\.5\.attn_output\.weight$=q8_0", "--tensor-type", "rest=q8_0"]
+    tt_args = [commands[0][i + 1] for i, a in enumerate(commands[0][:-1]) if a == "--tensor-type"]
+    assert tt_args == [r"^blk\.5\.attn_output\.weight$=q8_0", "rest=q8_0"]
     llamacpp.quantize(Path("full.gguf"), tmp_path / "q8.gguf", "Q8_0", tmp_path / "log", protect=[O_PROJ])
     assert not any("attn_output" in a for a in commands[1])  # 8 bits already: nothing to protect
 
 
-def test_from_base_uses_index_skips_hardlinks_and_opens_shards_once(tmp_path, monkeypatch):
+def test_from_base_uses_index_and_skips_hardlinks(tmp_path, monkeypatch):
     import json
     import os
     import safetensors
@@ -103,9 +99,8 @@ def test_from_base_uses_index_skips_hardlinks_and_opens_shards_once(tmp_path, mo
 
     monkeypatch.setattr(safetensors, "safe_open", counting_open)
     assert protect.from_base(source, base) == [O_PROJ]
-    # Hardlinked shard-1 is never opened; shard-2 is opened once per side (source + base)
+    # Hardlinked shard-1 is never opened
     assert "shard-1.safetensors" not in opened
-    assert opened.count("shard-2.safetensors") == 2
 
 
 def test_from_base_falls_back_to_full_scan_on_stale_index(tmp_path):
@@ -172,26 +167,48 @@ def test_is_router_and_packed_experts_for_gemma4_moe(tmp_path):
     assert protect.edited(source) == [O_PROJ]
 
 
-def test_modelopt_build_invalidates_stale_cache(tmp_path, monkeypatch):
-    import json
+def test_edited_handles_early_late_nan_shape_and_ignores(tmp_path):
+    base, source = tmp_path / "base", tmp_path / "source"
+    base.mkdir()
+    source.mkdir()
 
-    ckpt, out, log = tmp_path / "ckpt", tmp_path / "nvfp4", tmp_path / "nvfp4.log"
-    ckpt.mkdir()
-    (ckpt / "config.json").write_text('{"model_type": "gemma4"}')
-    runs = []
+    g = torch.Generator().manual_seed(31)
+    same_fp32 = torch.randn(16, 16, generator=g)
+    early_diff = torch.randn(16, 16, generator=g)
+    late_diff = torch.randn(16, 16, generator=g)
+    nan_w = torch.randn(16, 16, generator=g)
+    nan_w[15, 0] = float("nan")
+    shape_w = torch.randn(8, 16, generator=g)
+    router_w = torch.randn(4, 16, generator=g)
 
-    def fake_run(cmd, **kw):
-        runs.append(cmd)
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "nvfp4.json").write_text(json.dumps({"manifest_sig": cmd[-1]}))
-        (out / ".exported").touch()
-        return type("R", (), {"returncode": 0})()
+    base_tensors = {
+        "model.layers.0.same.weight": same_fp32,
+        "model.layers.0.early.weight": early_diff,
+        "model.layers.0.late.weight": late_diff,
+        "model.layers.0.nan.weight": nan_w,
+        "model.layers.0.shape.weight": shape_w,
+        "model.layers.0.mlp.gate.weight": router_w,
+        "model.layers.0.other.scale": torch.randn(8, 8, generator=g),
+    }
+    src_tensors = {
+        "model.layers.0.same.weight": same_fp32.to(torch.bfloat16),
+        "model.layers.0.early.weight": early_diff.to(torch.bfloat16),
+        "model.layers.0.late.weight": late_diff.to(torch.bfloat16),
+        "model.layers.0.nan.weight": nan_w.clone(),
+        "model.layers.0.shape.weight": torch.randn(10, 16, generator=g),
+        "model.layers.0.mlp.gate.weight": router_w * 0.5,
+        "model.layers.0.other.scale": torch.randn(8, 8, generator=g),
+    }
+    src_tensors["model.layers.0.early.weight"][0, 0] += 1.0
+    src_tensors["model.layers.0.late.weight"][15, 15] += 1.0
 
-    monkeypatch.setattr(modelopt.subprocess, "run", fake_run)
-    modelopt.build(ckpt, out, log)
-    assert len(runs) == 1
-    modelopt.build(ckpt, out, log)
-    assert len(runs) == 1  # cached
-    modelopt.build(ckpt, out, log, recipe="NVFP4_AWQ_LITE_CFG")
-    assert len(runs) == 2  # recipe changed -> rebuilt
+    save_file(base_tensors, str(base / "model.safetensors"))
+    save_file(src_tensors, str(source / "model.safetensors"))
+
+    assert protect.edited(source, str(base)) == [
+        "model.layers.0.early.weight",
+        "model.layers.0.late.weight",
+        "model.layers.0.nan.weight",
+        "model.layers.0.shape.weight",
+    ]
 

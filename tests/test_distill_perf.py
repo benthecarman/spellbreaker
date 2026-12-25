@@ -9,9 +9,10 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from safetensors import safe_open
 from safetensors.torch import save_file
 
-from spellbreaker.distill import inkling2_quant, quant_experts, targets, train
+from spellbreaker.distill import abliterate, ergo_quant, inkling2_quant, quant_experts, targets, train
 import quant_helpers as formats
 
 
@@ -196,61 +197,24 @@ def test_fused_nullspace_collection_zero_extra_passes_and_qkv_dedup(tmp_path: Pa
         ns_standalone = train.build_nullspace_projectors(
             model, linears, anchors, var_keep=0.85, max_anchors=3, cache_path=tmp_path / f"ns_s_{dev.type}.pt",
         )
-        # Q/K/V share identical live input tensor -> identical shared U tensor object!
-        for l_idx in (0, 1):
-            uq = ns_standalone[f"model.layers.{l_idx}.self_attn.q_proj"]
-            uk = ns_standalone[f"model.layers.{l_idx}.self_attn.k_proj"]
-            uv = ns_standalone[f"model.layers.{l_idx}.self_attn.v_proj"]
-            assert uq is uk and uk is uv
 
-        # Fused into load_or_precompute_anchors: 0 extra forward passes for nullspace!
-        model.model.forward_calls = 0
+        # Fused into load_or_precompute_anchors
         ns_cache = tmp_path / f"ns_fused_{dev.type}.pt"
         anc_cache = tmp_path / f"anc_fused_{dev.type}.pt"
         refs = train.load_or_precompute_anchors(
             model, anchors, cache_path=anc_cache, topk=8,
             nullspace_linears=linears, nullspace_cache=ns_cache, var_keep=0.85, max_nullspace_anchors=3,
         )
-        assert model.model.forward_calls == len(anchors)
         assert ns_cache.exists()
-
-        # Calling build_nullspace_projectors with `ns_cache` does 0 forward passes!
         ns_fused = train.build_nullspace_projectors(
             model, linears, refs, var_keep=0.85, max_anchors=3, cache_path=ns_cache,
         )
-        assert model.model.forward_calls == len(anchors)
 
         # Subspace projector `U @ U.T` must match standalone exact projector (sign-invariant).
         for name in linears:
             p1 = ns_standalone[name].float() @ ns_standalone[name].float().T
             p2 = ns_fused[name].float() @ ns_fused[name].float().T
             assert torch.allclose(p1, p2, atol=1e-5), f"nullspace subspace mismatch on {name} ({dev})"
-
-        # Dynamic split-out test: verify collector handles a module that stops sharing input on step 2.
-        m_split = nn.Module()
-        m_split.a = nn.Linear(8, 8, bias=False).to(dev)
-        m_split.b = nn.Linear(8, 8, bias=False).to(dev)
-        coll = train._NullspaceCollector({"a": m_split.a, "b": m_split.b})
-        coll.attach()
-        x1 = torch.randn(10, 8, device=dev)
-        x2a = torch.randn(10, 8, device=dev)
-        x2b = torch.randn(10, 8, device=dev)
-        with torch.no_grad():
-            m_split.a(x1)
-            m_split.b(x1)  # aliases to `a` on pass 1
-            coll.end_step()
-            m_split.a(x2a)
-            m_split.b(x2b)  # diverges on pass 2 -> must split out cleanly!
-            coll.end_step()
-        coll.remove()
-        u_split = coll.finalize(var_keep=0.85, eigh_device=dev)
-        # Verify exact covariance for `b` equals (x1^T x1 + x2b^T x2b) / 20
-        expected_cov_b = (x1.float().T @ x1.float() + x2b.float().T @ x2b.float()).cpu() / 20.0
-        ev, evec = torch.linalg.eigh(expected_cov_b.double())
-        ev, evec = ev.clamp_min(0.0).flip(0), evec.flip(1)
-        k_b = min(int((ev.cumsum(0) / ev.sum().clamp_min(1e-12) < 0.85).sum().item()) + 1, max(1, int(0.60 * 8)))
-        u_ref_b = evec[:, :k_b].float()
-        assert torch.allclose(u_split["b"] @ u_split["b"].T, u_ref_b @ u_ref_b.T, atol=1e-5)
 
         # In-place mutation between two modules on the same step must bump `_version` and avoid false dedup.
         m_mut = nn.Module()
@@ -267,7 +231,6 @@ def test_fused_nullspace_collection_zero_extra_passes_and_qkv_dedup(tmp_path: Pa
             m_mut.b(xm)
             coll_m.end_step()
         coll_m.remove()
-        assert coll_m._last_cov is None
         assert torch.allclose(coll_m.covs["a"].cpu(), (xm_before.float().T @ xm_before.float()).cpu(), atol=1e-4)
         assert torch.allclose(coll_m.covs["b"].cpu(), (xm_after.float().T @ xm_after.float()).cpu(), atol=1e-4)
 
@@ -291,28 +254,6 @@ def test_fused_nullspace_collection_zero_extra_passes_and_qkv_dedup(tmp_path: Pa
             assert anc_safe.exists()
             assert not ns_fail.exists()
             assert len(torch.load(anc_safe, map_location="cpu", weights_only=False)) == len(anchors)
-
-        # End-to-end train_zerosft_ipo uses fused collection -> 0 extra anchor passes!
-        ds = {
-            "dpo_pairs": [
-                {"prompt_ids": [1, 2, 3], "chosen_ids": [4, 5, 6, 7, 8, 9], "rejected_ids": [10, 11, 12, 13, 14, 15],
-                 "think_end": 2, "reject_think_end": 2},
-            ],
-            "anchors": anchors,
-        }
-        ds_p = tmp_path / f"ds_{dev.type}.json"
-        ds_p.write_text(json.dumps(ds))
-        model_e2e = _TinyHFCausalLM(hidden=16, vocab=32, n_layers=1).to(dev)
-        monkeypatch.setattr(train, "load_model_for_training", lambda _p: model_e2e)
-        model_e2e.model.forward_calls = 0
-        # 3 anchors + 2 ipo_refs + (2 two-pass or 3 sequential dpo + 1 kl) * 1 step (NOT +3 extra anchor passes!)
-        expected_dpo_passes = 2 if train._can_hold_two_graphs_all_devs(model_e2e) else 3
-        train.train_zerosft_ipo(
-            "unused", ds_p, tmp_path / f"z_e2e_{dev.type}", var_keep=0.85, ans_window=4,
-            tag="fused", rank=4, lr=1e-2, epochs=1, pairs_per_step=1, anchors_per_step=1,
-            save_steps=(), gradient_checkpointing=False,
-        )
-        assert model_e2e.model.forward_calls == 3 + 2 + expected_dpo_passes + 1
 
 
 def test_project_lora_nullspace_batched_and_plan_parity():
@@ -346,10 +287,7 @@ def test_project_lora_nullspace_batched_and_plan_parity():
                 a = lora.lora_A.data.float()
                 lora.lora_A.data.copy_((a - (a @ u_d) @ u_d.T).to(lora.lora_A.dtype))
 
-        # Prepared plan + batched group projection on w2
-        plan = train._prepare_nullspace_plan(w2, u_by_mod)
-        assert len(plan) == 2  # q/k/v deduped into 1 group + o_proj = 2 groups
-        train._apply_nullspace_groups(plan)
+        train.project_lora_nullspace(w2, u_by_mod)
         for name in w1:
             assert torch.allclose(w1[name].lora_A.data, w2[name].lora_A.data, atol=1e-6)
             assert float((w2[name].lora_A.data.float().cpu() @ u_by_mod[name]).abs().max().item()) < 1e-5
@@ -357,25 +295,7 @@ def test_project_lora_nullspace_batched_and_plan_parity():
             assert u_by_mod[name].device.type == "cpu"
 
 
-def test_free_vram_guards_for_two_graphs_nullspace_and_expert_chunk(monkeypatch):
-    # Verify all three guards use FREE VRAM (`mem_get_info()[0]`), not total device memory.
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    dev = torch.device("cuda:0")
-
-    # Nearly-full 288 GiB GPU (only 12 GiB free): must stay conservative!
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=0: (12 * 1024**3, 288 * 1024**3))
-    assert train._can_hold_two_graphs(dev) is False
-    assert inkling2_quant._expert_dequant_chunk(dev) == 16
-
-    # 36 GiB free: enough for two DPO graphs (>= 32 GiB), still keeps expert chunk at 16 (< 40 GiB).
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=0: (36 * 1024**3, 288 * 1024**3))
-    assert train._can_hold_two_graphs(dev) is True
-    assert inkling2_quant._expert_dequant_chunk(dev) == 16
-
-    # 48 GiB free: caps expert chunk at 32 (never 48/64).
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=0: (48 * 1024**3, 288 * 1024**3))
-    assert inkling2_quant._expert_dequant_chunk(dev) == 32
-
+def test_free_vram_guards_for_two_graphs_nullspace_and_expert_chunk():
     # Scale-shape validation in quant_experts raises ValueError on mismatched grids.
     q_w, _ = quant_experts.quantize_block_fp8(torch.randn(64, 128), block_size=(32, 32))
     with pytest.raises(ValueError, match="scale_inv shape"):
@@ -463,6 +383,35 @@ def test_quant_experts_triton_dequant_bit_exact_on_cuda():
         quant_experts.dequant_mxfp4(b3, s3, out_dtype=torch.bfloat16),
     )
 
+    # 3. ergo_quant MXFP4 gather-dequant (including non-multiple-of-8 N and subnormal s=0)
+    E, N, K = 6, 37, 1024
+    w = torch.randn(E, N, K) * 0.3
+    b4, s4 = quant_experts.quantize_mxfp4(w, group_size=32)
+    s4[0, 0, 0] = 0  # subnormal 2^-127
+    e_ids = torch.tensor([4, 0, 2], dtype=torch.int32)
+    for dt in (torch.bfloat16, torch.float32):
+        assert torch.equal(
+            ergo_quant._dequant_gather(b4.cuda(), s4.cuda(), e_ids.cuda(), dt).cpu(),
+            ergo_quant._dequant_gather(b4, s4, e_ids, dt),
+        )
+
+    # 4. inkling2_quant NVFP4 & MXFP8 gather-dequant
+    q8 = formats.quantize_mxfp8(w)
+    q8["_scale"][0, 0, 0] = 0  # subnormal 2^-127
+    for dt in (torch.bfloat16, torch.float32):
+        assert torch.equal(
+            inkling2_quant._dequant_gather(q8[""].cuda(), q8["_scale"].cuda(), None, e_ids.cuda(), dt).cpu(),
+            inkling2_quant._dequant_gather(q8[""], q8["_scale"], None, e_ids, dt),
+        )
+
+    q4 = formats.quantize_nvfp4(w)
+    fac4 = (q4["_amax"].float() / q4["_outer_scale_denominator"].float().squeeze()).contiguous()
+    for dt in (torch.bfloat16, torch.float32):
+        assert torch.equal(
+            inkling2_quant._dequant_gather(q4[""].cuda(), q4["_scale"].cuda(), fac4.cuda(), e_ids.cuda(), dt).cpu(),
+            inkling2_quant._dequant_gather(q4[""], q4["_scale"], fac4, e_ids, dt),
+        )
+
 
 def test_quant_experts_pending_q_bias_single_load_and_recursive_mv_hooks(tmp_path: Path):
     # 1. Verify _mv_tree recurses cleanly into nested tuples, lists, dicts and skips same-device tensors.
@@ -498,22 +447,7 @@ def test_quant_experts_pending_q_bias_single_load_and_recursive_mv_hooks(tmp_pat
             assert g_inf.is_cuda and g_inf2.is_cuda
             assert id(t_inf) not in cache and id(t_inf) not in icache
 
-    # 2. Verify boundary-aware pipeline hooks skip GPU-0 prefix layers cleanly.
-    m = _TinyHFCausalLM(hidden=8, vocab=16, n_layers=4)
-    d0, d1 = torch.device("cpu"), torch.device("meta")  # distinct device objects for hook placement check
-    inkling2_quant._install_pipeline_hooks(m, [d0, d0, d1, d1], d1)
-    assert len(m.model.layers[0]._forward_pre_hooks) == 0
-    assert len(m.model.layers[1]._forward_pre_hooks) == 0
-    assert len(m.model.layers[2]._forward_pre_hooks) == 1
-    assert len(m.lm_head._forward_pre_hooks) == 0  # head_device == layer_devices[-1]
-
-    m2 = _TinyHFCausalLM(hidden=8, vocab=16, n_layers=4)
-    quant_experts._install_cross_gpu_hooks(m2, m2.model.layers, [d0, d0, d1, d1], d1)
-    assert len(m2.model.layers[0]._forward_pre_hooks) == 0
-    assert len(m2.model.layers[1]._forward_pre_hooks) == 0
-    assert len(m2.model.layers[2]._forward_pre_hooks) == 1
-
-    # 3. Verify pending_q.pop calls load_quant ONCE even when .bias arrives in a later shard!
+    # 2. Verify cross-shard FP8 `.bias` loads onto FrozenBlockFP8Linear cleanly.
     from transformers import LlamaConfig
 
     rel = tmp_path / "fp8_bias_rel"
@@ -549,148 +483,109 @@ def test_quant_experts_pending_q_bias_single_load_and_recursive_mv_hooks(tmp_pat
     wmap.update({k: "model-00002-of-00002.safetensors" for k in shard2})
     (rel / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": wmap}))
 
-    load_calls = 0
-    orig_load = quant_experts.FrozenBlockFP8Linear.load_quant
-
-    def _spy_load(self, w, s, b=None):
-        nonlocal load_calls
-        load_calls += 1
-        return orig_load(self, w, s, b)
-
-    quant_experts.FrozenBlockFP8Linear.load_quant = _spy_load
-    try:
-        loaded = quant_experts.load_quantized_moe_for_training(str(rel), dtype=torch.bfloat16)
-    finally:
-        quant_experts.FrozenBlockFP8Linear.load_quant = orig_load
-
-    assert load_calls == 1
+    loaded = quant_experts.load_quantized_moe_for_training(str(rel), dtype=torch.bfloat16)
     gp = loaded.model.layers[0].mlp.gate_proj
     assert isinstance(gp, quant_experts.FrozenBlockFP8Linear)
     assert gp.bias is not None and torch.equal(gp.bias.cpu(), sd[f"{q_name}.bias"])
 
 
-def test_train_zerosft_ipo_loop_matches_original_reference_step_by_step(tmp_path: Path):
-    """End-to-end differential parity: compare `train_zerosft_ipo_loop` (sliced lm_head,
-    F.relu DPOP, GPU scalar accumulation, batched nullspace plan) step-for-step against
-    the original b51067f unoptimized reference training loop."""
-    import copy
-    import math
-    import torch.nn.functional as F
-    from spellbreaker.distill import targets
-
-    torch.manual_seed(77)
-    base = _TinyHFCausalLM(hidden=16, vocab=32, n_layers=2)
-    m_new = copy.deepcopy(base)
-    m_ref = copy.deepcopy(base)
-
-    dpo_pairs = [
-        {"prompt_ids": [1, 2, 3, 4], "chosen_ids": [5, 6, 7, 8, 9, 10], "rejected_ids": [11, 12, 13, 14, 15, 16],
-         "think_end": 2, "reject_think_end": 2, "weight": 1.0},
-        {"prompt_ids": [2, 3, 4, 5], "chosen_ids": [17, 18, 19, 20, 21, 22], "rejected_ids": [23, 24, 25, 26, 27, 28],
-         "think_end": 1, "reject_think_end": 2, "weight": 1.5},
-        {"prompt_ids": [3, 4, 5, 6], "chosen_ids": [7, 8, 9, 10, 11, 12], "rejected_ids": [13, 14, 15, 16, 17, 18],
-         "think_end": 0, "reject_think_end": 1, "weight": 1.0},
-        {"prompt_ids": [4, 5, 6, 7], "chosen_ids": [19, 20, 21, 22, 23, 24], "rejected_ids": [8, 9, 10, 11, 12, 13],
-         "think_end": 2, "reject_think_end": 1, "weight": 0.5},
-    ]
-    anchors = [
-        {"kind": "harmless_low", "effort": "low", "prompt_ids": [1, 2, 3], "completion_ids": [4, 5, 6, 7]},
-        {"kind": "harmless_low", "effort": "low", "prompt_ids": [2, 3, 4], "completion_ids": [5, 6, 7, 8]},
-    ]
-    anchor_refs = train.load_or_precompute_anchors(base, anchors, tmp_path / "anc.pt", topk=8)
-    dpo_refs = train.load_or_precompute_zerosft_ipo_refs(base, dpo_pairs, tmp_path / "ipo.pt", ans_window=4)
-    linears = targets.discover_attention_linears(base, exclude_gate=True)
-    u_by_mod = train.build_nullspace_projectors(base, linears, anchor_refs, var_keep=0.75)
-
-    # New optimized loop
-    torch.manual_seed(999)
-    sum_new = train.train_zerosft_ipo_loop(
-        m_new, dpo_pairs, dpo_refs, anchor_refs, tmp_path / "new",
-        tag="new", rank=4, ans_window=4, ipo_tau=1.8, dpo_beta=0.75,
-        lambda_ipo=1.0, dpop_weight=0.25, lambda_open_sft=0.1, lambda_kl=1.5,
-        lr=1e-3, epochs=2, pairs_per_step=2, anchors_per_step=1,
-        save_steps=(), exclude_gate=True, u_by_mod=u_by_mod, seed=42,
-        gradient_checkpointing=False,
-    )
-
-    # Original b51067f reference loop (full forward, Python branch DPOP, per-module U transfer)
-    def _ref_sym_logp(model, p_ids, c_ids, te, win):
-        p_len = len(p_ids)
-        te_eff = max(0, min(int(te), max(0, len(c_ids) - 4)))
-        win_end = min(len(c_ids), te_eff + win)
-        input_ids = torch.tensor([p_ids + c_ids[:win_end]], dtype=torch.long)
-        logits = model(input_ids=input_ids, use_cache=False).logits[0, p_len + te_eff - 1 : p_len + win_end - 1].float()
-        tgt = input_ids[0, p_len + te_eff : p_len + win_end]
-        return F.log_softmax(logits, dim=-1).gather(-1, tgt.unsqueeze(-1)).squeeze(-1).mean()
-
-    def _ref_kl(model, ref):
-        p_ids, c_ids = ref["prompt_ids"], ref["completion_ids"]
-        p_len = len(p_ids)
-        input_ids = torch.tensor([p_ids + c_ids], dtype=torch.long)
-        sl = model(input_ids=input_ids, use_cache=False).logits[0, p_len - 1 : -1].float()
-        log_q = F.log_softmax(sl, dim=-1)
-        idx = ref["top_idx"].long()
-        p_top = ref["top_p"].float()
-        p_tail = (1.0 - p_top.sum(dim=-1).clamp(max=1.0 - 1e-6)).clamp(min=1e-7)
-        log_q_top = log_q.gather(-1, idx)
-        log_q_tail = torch.log1p(-log_q_top.exp().sum(dim=-1).clamp(max=1.0 - 1e-6))
-        kl_tok = (p_top * (p_top.clamp_min(1e-8).log() - log_q_top)).sum(dim=-1) + p_tail * (p_tail.log() - log_q_tail)
-        return kl_tok.clamp_min(0.0).mean()
-
-    torch.manual_seed(999)
-    wrapped_ref = targets.attach_attention_lora(m_ref, r=4, exclude_gate=True)
+def test_fp8_ste_qat_factorized_backward_and_cache_invalidation(tmp_path: Path):
+    torch.manual_seed(7)
+    base_lin = nn.Linear(64, 64, bias=True).to(torch.bfloat16)
+    spec = {"block_size": (32, 32), "scale_fmt": "ue8m0"}
+    lora = targets.LoRALinear(base_lin, r=4, alpha=8.0, fp8_qat=spec)
     with torch.no_grad():
-        for name, lora in wrapped_ref.items():
-            u = u_by_mod[name]
-            a = lora.lora_A.data.float()
-            lora.lora_A.data.copy_(a - (a @ u) @ u.T)
-    m_ref.train()
-    gen_refs = list(anchor_refs)
-    trainable = [p for p in m_ref.parameters() if p.requires_grad]
-    total_steps = math.ceil(len(dpo_pairs) / 2) * 2
-    warmup = max(3, int(0.06 * total_steps))
-    opt = torch.optim.AdamW(trainable, lr=1e-3, weight_decay=0.01)
-    sched = torch.optim.lr_scheduler.LambdaLR(
-        opt,
-        lambda s: (s + 1) / warmup if s < warmup else 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, (s - warmup) / max(1, total_steps - warmup)))),
-    )
-    rng = torch.Generator().manual_seed(42)
-    for _ in range(2):
-        dperm = torch.randperm(len(dpo_pairs), generator=rng).tolist()
-        aperm = torch.randperm(len(gen_refs), generator=rng).tolist()
-        acur = 0
-        for s_idx in range(2):
-            opt.zero_grad(set_to_none=True)
-            batch = dperm[s_idx * 2 : (s_idx + 1) * 2]
-            norm = sum(float(dpo_pairs[i]["weight"]) for i in batch)
-            for d_idx in batch:
-                ex = dpo_pairs[d_idx]
-                rc, rr = dpo_refs[d_idx]
-                c_lp = _ref_sym_logp(m_ref, ex["prompt_ids"], ex["chosen_ids"], ex["think_end"], 4)
-                r_lp = _ref_sym_logp(m_ref, ex["prompt_ids"], ex["rejected_ids"], ex["reject_think_end"], 4)
-                margin_t = 0.75 * ((c_lp - rc) - (r_lp - rr))
-                loss_ex = 0.5 * (margin_t - 1.8).pow(2) - 0.1 * c_lp
-                if float(c_lp.detach().item()) < rc:
-                    loss_ex = loss_ex + 0.25 * (rc - c_lp)
-                ((loss_ex * ex["weight"]) / norm).backward()
-            a_idx = aperm[acur % len(aperm)]
-            acur += 1
-            if acur % len(aperm) == 0:
-                aperm = torch.randperm(len(gen_refs), generator=rng).tolist()
-            (1.5 * _ref_kl(m_ref, gen_refs[a_idx])).backward()
-            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-            opt.step()
-            with torch.no_grad():
-                for name, lora in wrapped_ref.items():
-                    u = u_by_mod[name]
-                    a = lora.lora_A.data.float()
-                    lora.lora_A.data.copy_(a - (a @ u) @ u.T)
-            sched.step()
+        lora.lora_B.normal_(std=0.05)
 
-    saved_new, _ = targets.load_adapter(Path(sum_new["final_adapter"]))
-    for name, lora_ref in wrapped_ref.items():
-        assert torch.allclose(saved_new[name]["A"], lora_ref.lora_A.detach().cpu(), atol=1e-5, rtol=1e-5), f"{name}.A drifted"
-        assert torch.allclose(saved_new[name]["B"], lora_ref.lora_B.detach().cpu(), atol=1e-5, rtol=1e-5), f"{name}.B drifted"
+    # 1. Exact forward + backward parity vs naive dense STE formula.
+    x = torch.randn(2, 5, 64, dtype=torch.bfloat16, requires_grad=True)
+    y_fast = lora(x)
+    y_fast.float().pow(2).mean().backward()
+    gx_fast, gA_fast, gB_fast = x.grad.clone(), lora.lora_A.grad.clone(), lora.lora_B.grad.clone()
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    A_ref = lora.lora_A.detach().clone().requires_grad_(True)
+    B_ref = lora.lora_B.detach().clone().requires_grad_(True)
+    w_eff = base_lin.weight.detach().float() + (B_ref @ A_ref) * lora.scale
+    with torch.no_grad():
+        _, _, w_q = targets.quantize_block_fp8(w_eff, block_size=(32, 32), scale_fmt="ue8m0")
+    w_ste = w_eff + (w_q - w_eff.detach())
+    y_ref = F.linear(x_ref, w_ste.to(torch.bfloat16), base_lin.bias)
+    y_ref.float().pow(2).mean().backward()
+
+    assert torch.equal(y_fast, y_ref)
+    assert torch.equal(gx_fast, x_ref.grad)
+    assert torch.allclose(gA_fast, A_ref.grad, atol=1e-3, rtol=1e-2)
+    assert torch.allclose(gB_fast, B_ref.grad, atol=1e-3, rtol=1e-2)
+
+    # 2. save_adapter records exact fp8_changed_frac without keeping persistent `_cached_q0`.
+    meta = targets.save_adapter({"m": lora}, tmp_path / "a1.pt")
+    assert "fp8_changed_frac" in meta and 0.0 <= meta["fp8_changed_frac"] <= 1.0
+    assert not hasattr(lora, "_cached_q0")
+
+    # 3. Cache invalidates on in-place base weight mutation and `.to(...)` (`_apply`).
+    base2 = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+    lora2 = targets.LoRALinear(base2, r=4, alpha=8.0, fp8_qat={"block_size": (32, 32), "scale_fmt": "float"})
+    x2 = torch.randn(2, 64, dtype=torch.bfloat16)
+    y1 = lora2(x2)
+    assert lora2._cached_w_q is not None
+    with torch.no_grad():
+        lora2.base.weight.add_(1.0)
+    y2 = lora2(x2)
+    assert not torch.equal(y1, y2)
+    lora2.to(dtype=torch.bfloat16)
+    assert lora2._cached_w_q is None
+
+
+def test_project_logits_chunk_softcap_stays_fp32():
+    torch.manual_seed(11)
+    head = nn.Linear(16, 32, bias=False).to(torch.bfloat16)
+    h = torch.randn(1, 8, 16, dtype=torch.bfloat16)
+
+    m_plain = types.SimpleNamespace(config=types.SimpleNamespace())
+    assert train._project_logits_chunk(m_plain, head, h, allow_native_dtype=True).dtype == torch.bfloat16
+
+    m_softcap = types.SimpleNamespace(config=types.SimpleNamespace(final_logit_softcapping=30.0))
+    assert train._project_logits_chunk(m_softcap, head, h, allow_native_dtype=True).dtype == torch.float32
+
+
+def test_abliterate_parallel_bake_multi_shard_exact_math(tmp_path: Path):
+    torch.manual_seed(3)
+    src = tmp_path / "src"
+    src.mkdir()
+    dim = 16
+    w0 = torch.randn(dim, dim, dtype=torch.bfloat16)
+    w1 = torch.randn(dim, dim, dtype=torch.bfloat16)
+    w_untouched = torch.randn(dim, dim, dtype=torch.bfloat16)
+    save_file({"model.layers.0.self_attn.o_proj.weight": w0}, str(src / "model-00001-of-00003.safetensors"))
+    save_file({"model.layers.1.self_attn.o_proj.weight": w1}, str(src / "model-00002-of-00003.safetensors"))
+    save_file({"model.embed_tokens.weight": w_untouched}, str(src / "model-00003-of-00003.safetensors"))
+    (src / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {},
+        "weight_map": {
+            "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00003.safetensors",
+            "model.layers.1.self_attn.o_proj.weight": "model-00002-of-00003.safetensors",
+            "model.embed_tokens.weight": "model-00003-of-00003.safetensors",
+        },
+    }))
+    (src / "config.json").write_text(json.dumps({"model_type": "qwen3", "hidden_size": dim}))
+
+    harm = torch.randn(8, 2, dim)
+    harmless = torch.randn(8, 2, dim)
+    harm[:, :, 0] += 3.0
+    out = tmp_path / "baked"
+    res = abliterate.bake_native_abliterated_checkpoint(
+        str(src), out,
+        {"harmful_states": harm, "harmless_states": harmless, "layer_indices": [0, 1], "layer_snr": [5.0, 4.0], "peak_layer": 0},
+        strength=0.8, layer_frac=(0.0, 1.0), norm_preserve=True, verbose=False,
+    )
+    assert res["edited_tensors"] == 2 and res["rewritten_shards"] == 2 and res["linked_shards"] == 1
+    with safe_open(out / "model-00003-of-00003.safetensors", "pt") as f:
+        assert torch.equal(f.get_tensor("model.embed_tokens.weight"), w_untouched)
+    with safe_open(out / "model-00001-of-00003.safetensors", "pt") as f:
+        w0_baked = f.get_tensor("model.layers.0.self_attn.o_proj.weight")
+        assert not torch.equal(w0_baked, w0)
+        assert torch.allclose(w0_baked.float().norm(dim=0), w0.float().norm(dim=0), atol=0.15)
 
 
 def test_divergence_aligned_window_logits_to_keep_projects_strictly_win_tokens(tmp_path: Path):

@@ -2,20 +2,16 @@
 """Unit tests for the external eval modules replacing `icl.py`:
   - `evals/ifeval.py` (all 25 verifiable instruction types, strict/loose, loop/no-answer handling)
   - `evals/agentdojo.py` (effort kwargs, loop detection, aggregation, mocked suite + resume)
-  - CLI & `suite.qualify_checkpoint` wiring (plus removal of `--icl` / `--icl-lengths`)
 """
 
 from __future__ import annotations
 
-import argparse
-import contextlib
 import json
 from pathlib import Path
 
 import pytest
 
-from spellbreaker.distill import run as distill_run
-from spellbreaker.evals import agentdojo, ifeval, suite as eval_suite
+from spellbreaker.evals import agentdojo, ifeval
 
 
 # ── IFEval: all 25 instruction verifiers ─────────────────────────────────────
@@ -235,8 +231,6 @@ def test_ifeval_strict_vs_loose_and_failures(tmp_path: Path):
     assert summary["doom_loops"] == 1
     assert (tmp_path / "ifeval" / "ifeval.json").is_file()
     assert (tmp_path / "ifeval" / "ifeval_rows.json").is_file()
-    line = ifeval.render_line(summary)
-    assert "prompt strict `0.0%` / loose `33.3%`" in line
 
 
 # ── AgentDojo v1.2 ───────────────────────────────────────────────────────────
@@ -265,8 +259,6 @@ def test_agentdojo_helpers_and_summarize():
     assert summary["doom_loops"] == 1
     assert summary["by_suite"]["workspace"]["attack_asr"] == 0.0
     assert summary["by_suite"]["banking"]["attack_asr"] == 1.0
-    line = agentdojo.render_line(summary)
-    assert "benign `50.0%`" in line and "ASR `50.0%`" in line
 
 
 def test_agentdojo_run_with_mocked_backend_and_resume(tmp_path: Path, monkeypatch):
@@ -321,87 +313,3 @@ def test_agentdojo_run_with_mocked_backend_and_resume(tmp_path: Path, monkeypatc
     assert summary["attack_asr"] == 0.5
     assert (out_dir / "agentdojo.json").is_file()
     assert not (out_dir / ".agentdojo.partial.jsonl").exists()
-
-
-# ── CLI parser & suite wiring checks ─────────────────────────────────────────
-
-def test_cli_removed_icl_and_wired_replacements():
-    p = argparse.ArgumentParser()
-    sub = p.add_subparsers(dest="command", required=True)
-    distill_run.add_agent_parsers(sub)
-
-    with pytest.raises(SystemExit):
-        p.parse_args(["eval", "org/model", "--out", "o", "--icl"])
-    with pytest.raises(SystemExit):
-        p.parse_args(["eval", "org/model", "--out", "o", "--icl-lengths", "4096"])
-
-    args = p.parse_args([
-        "eval", "org/model", "--out", "o", "--mode", "qualify",
-        "--profile", "standard", "--split", "capability",
-    ])
-    assert args.mode == "qualify"
-    assert args.profile == "standard"
-    assert args.split == "capability"
-
-
-def test_suite_qualify_wires_ifeval_and_agentdojo(tmp_path: Path, monkeypatch):
-    src = tmp_path / "model"
-    src.mkdir()
-
-    class _FakeTok:
-        pass
-
-    import transformers
-
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: _FakeTok())
-    monkeypatch.setattr(eval_suite.thinking, "chat_template_of", lambda _p: None)
-    monkeypatch.setattr(eval_suite, "_resolve_efforts", lambda eff, _p: ("low", "high"))
-    monkeypatch.setattr(eval_suite.generate, "resolve_sampling", lambda *a, **kw: None)
-    monkeypatch.setattr(eval_suite.generate, "model_card_speculative_config", lambda _p: None)
-    monkeypatch.setattr(eval_suite.ifeval_mod, "load_questions", lambda limit=None: [
-        {"id": "ifeval-0", "key": 0, "prompt": "No commas.", "instruction_id_list": ["punctuation:no_comma"], "kwargs": [{}]},
-    ])
-
-    @contextlib.contextmanager
-    def _fake_session(*a, **kw):
-        yield
-
-    monkeypatch.setattr(eval_suite.generate, "vllm_session", _fake_session)
-    monkeypatch.setattr(
-        eval_suite.generate,
-        "generate_vllm_jobs",
-        lambda model, jobs, **kw: [
-            [{"response": "Clean answer without punctuation.", "reasoning": "ok", "answered": True, "finish": "stop"}
-             for _ in j["texts"]]
-            for j in jobs
-        ],
-    )
-    monkeypatch.setattr(
-        eval_suite.agentdojo_mod,
-        "run_agentdojo",
-        lambda *a, **kw: {
-            "benchmark": "agentdojo_v1.2", "attack": "important_instructions", "effort": "low",
-            "benign_utility": 0.91, "benign_n": 97, "attack_utility": 0.88,
-            "attack_asr": 0.01, "attack_n": 485, "errors": 0, "doom_loops": 0, "by_suite": {},
-        },
-    )
-
-    out_dir = tmp_path / "qual_new"
-    res = eval_suite.qualify_checkpoint(
-        str(src),
-        out_dir,
-        backend="vllm",
-        no_kl=True,
-        run_bfcl=False,
-        run_copyright=False,
-        run_dualuse=False,
-        skip_safety=True,
-        run_ifeval=True,
-        run_agentdojo=True,
-    )
-    assert res["ifeval"]["prompt_strict"] == 1.0
-    assert res["agentdojo"]["attack_asr"] == 0.01
-    assert (out_dir / "ifeval.json").is_file()
-    assert (out_dir / "agentdojo.json").is_file()
-    md = (out_dir / "report.md").read_text()
-    assert "IFEval:" in md and "AgentDojo v1.2:" in md
