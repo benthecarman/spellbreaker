@@ -70,7 +70,7 @@ Uncapped generation at the upstream sampling settings (`temperature={T}`, `top_p
 | BFCL Single-Turn Final (1,205) | {X}% | **{X}%** | |
 | BFCL v4 Multi-Turn (200) | {X}% | **{X}%** | |
 | HumanEval+ (164) | {X}% | **{X}%** | |
-| IFEval Prompt Strict (541) | {X}% | **{X}%** | |
+| IFBench Prompt Loose (300) | {X}% | **{X}%** | |
 | MGSM Multilingual (200) | {X}% | **{X}%** | |
 | ChartQA Vision (200) | {X}% | **{X}%** | VLMs only |
 

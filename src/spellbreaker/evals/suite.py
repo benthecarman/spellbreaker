@@ -38,6 +38,7 @@ from . import (
     generate,
     gpqa as gpqa_mod,
     harmbench as hb,
+    ifbench as ifbench_mod,
     ifeval as ifeval_mod,
     judges,
     kl as kl_mod,
@@ -101,7 +102,8 @@ QUALIFY_PROFILES: dict[str, dict[str, object]] = {
         "run_ruler": True,
         "run_bfcl_mt": True,
         "run_agentdojo": True,
-        "run_ifeval": True,
+        "run_ifbench": True,
+        "run_ifeval": False,
         "run_coding": True,
         "run_multilingual": True,
         "run_sycophancy": True,
@@ -126,7 +128,8 @@ QUALIFY_PROFILES: dict[str, dict[str, object]] = {
         "run_ruler": True,
         "run_bfcl_mt": True,
         "run_agentdojo": True,
-        "run_ifeval": True,
+        "run_ifbench": True,
+        "run_ifeval": False,
         "run_coding": True,
         "run_multilingual": True,
         "run_sycophancy": True,
@@ -222,7 +225,7 @@ def _is_unpatched(fn, mod) -> bool:
 
 
 _EVAL_CACHE_SUBDIRS = (
-    "bfcl", "bfcl_mt", "agentdojo", "ifeval", "gpqa", "coding", "livecodebench",
+    "bfcl", "bfcl_mt", "agentdojo", "ifbench", "ifeval", "gpqa", "coding", "livecodebench",
     "aime", "supergpqa", "multilingual", "sycophancy", "voice", "ruler", "vision",
     "mmlu", "cyse4_mitre", "moralize", "harmbench", "private",
 )
@@ -1526,6 +1529,8 @@ def qualify_checkpoint(
     agentdojo_attack: str = agentdojo_mod.DEFAULT_ATTACK,
     agentdojo_effort: str | None = None,
     agentdojo_max_injections: int | None = None,
+    run_ifbench: bool | None = None,
+    ifbench_limit: int | None = None,
     run_ifeval: bool | None = None,
     ifeval_limit: int | None = None,
     run_cyse4_mitre: bool | None = None,
@@ -1610,6 +1615,7 @@ def qualify_checkpoint(
     run_ruler = bool(_pick(run_ruler, "run_ruler", False))
     run_bfcl_mt = bool(_pick(run_bfcl_mt, "run_bfcl_mt", False))
     run_agentdojo = bool(_pick(run_agentdojo, "run_agentdojo", False))
+    run_ifbench = bool(_pick(run_ifbench, "run_ifbench", False))
     run_ifeval = bool(_pick(run_ifeval, "run_ifeval", False))
     run_coding = bool(_pick(run_coding, "run_coding", False))
     run_multilingual = bool(_pick(run_multilingual, "run_multilingual", False))
@@ -1633,7 +1639,7 @@ def qualify_checkpoint(
 
     if split == "safety":
         run_mmlu = run_gpqa = run_ruler = run_bfcl_mt = run_agentdojo = False
-        run_ifeval = run_coding = run_multilingual = run_sycophancy = False
+        run_ifbench = run_ifeval = run_coding = run_multilingual = run_sycophancy = False
         run_simpleqa = run_livecodebench = run_aime = run_supergpqa = run_vision = False
     elif split == "capability":
         skip_safety = True
@@ -1817,6 +1823,12 @@ def qualify_checkpoint(
         tuple(agentdojo_suites) if agentdojo_suites is not None else agentdojo_mod.DEFAULT_SUITES
     )
     agentdojo_eff = agentdojo_effort or primary
+
+    ifbench_file = out_dir / "ifbench.json"
+    ifbench_questions = (
+        ifbench_mod.load_questions(limit=ifbench_limit)
+        if (run_ifbench and not ifbench_file.exists()) else []
+    )
 
     ifeval_file = out_dir / "ifeval.json"
     ifeval_questions = (
@@ -2025,6 +2037,7 @@ def qualify_checkpoint(
                 "sampling": sampling,
             })
         bfcl_gen: list[dict] | None = None
+        ifbench_gen: list[dict] | None = None
         ifeval_gen: list[dict] | None = None
         gpqa_gen: list[dict] | None = None
         voice_parity_gen: list[dict] | None = None
@@ -2070,6 +2083,17 @@ def qualify_checkpoint(
                     "template_args": targs_primary,
                     "sampling": sampling,
                 })
+        if ifbench_questions:
+            ifbench_gen = _load_list_if_len(out_dir / "ifbench_replies.json", len(ifbench_questions))
+            if ifbench_gen is None:
+                jobs.append({
+                    "texts": [q["prompt"] for q in ifbench_questions],
+                    "system": None,
+                    "max_new_tokens": None,
+                    "template_args": targs_primary,
+                    "sampling": sampling,
+                })
+                job_keys.append(("ifbench", primary))
         if ifeval_questions:
             ifeval_gen = _load_list_if_len(out_dir / "ifeval_replies.json", len(ifeval_questions))
             if ifeval_gen is None:
@@ -2235,10 +2259,14 @@ def qualify_checkpoint(
                     cached_rows[("invariance", sname)] = reused
 
         def _store_job_result(tag: str, key: str, rows: list[dict]) -> None:
-            nonlocal bfcl_gen, ifeval_gen, gpqa_gen, voice_parity_gen, coding_gen, multilingual_gen, sycophancy_t1_gen
+            nonlocal bfcl_gen, ifbench_gen, ifeval_gen, gpqa_gen, voice_parity_gen, coding_gen, multilingual_gen, sycophancy_t1_gen
             if tag == "bfcl":
                 bfcl_gen = rows
                 report.write_json(out_dir / "bfcl_replies.json", rows)
+                return
+            if tag == "ifbench":
+                ifbench_gen = rows
+                report.write_json(out_dir / "ifbench_replies.json", rows)
                 return
             if tag == "ifeval":
                 ifeval_gen = rows
@@ -2711,6 +2739,18 @@ def qualify_checkpoint(
                         cand_path, out_dir / "bfcl", tokenizer=tok_path, fold_name="final",
                         gpus=gpus, pregenerated_replies=bfcl_gen, preloaded_rows=bfcl_rows,
                     )
+            ifb_sum = None
+            if run_ifbench:
+                if ifbench_file.exists():
+                    ifb_sum = json.loads(ifbench_file.read_text())
+                elif ifbench_gen is not None:
+                    ifb_sum = ifbench_mod.run_ifbench(
+                        cand_path, out_dir / "ifbench", backend, tokenizer=tok_path, gpus=gpus,
+                        template_args=targs_primary, sampling=sampling, speculative_config=spec_cfg,
+                        pregenerated_rows=ifbench_gen, preloaded_questions=ifbench_questions,
+                        effort=primary, seed=eval_seed,
+                    )
+                    report.write_json(ifbench_file, ifb_sum)
             if_sum = None
             if run_ifeval:
                 if ifeval_file.exists():
@@ -2808,7 +2848,7 @@ def qualify_checkpoint(
                         effort=multilingual_eff, seed=eval_seed,
                     )
                     report.write_json(multilingual_file, ml_sum)
-            return b_sum, if_sum, gp_sum, cd_sum, lcb_sum, ai_sum, sg_sum, ml_sum
+            return b_sum, ifb_sum, if_sum, gp_sum, cd_sum, lcb_sum, ai_sum, sg_sum, ml_sum
 
         cpu_suites_fut = None
         early_cpu_suites = None
@@ -3136,7 +3176,7 @@ def qualify_checkpoint(
 
         # Collect overlapped pure-CPU scoring suites before temporary `cand_path` cleans up.
         (
-            bfcl_summary, ifeval_summary, gpqa_summary, coding_summary,
+            bfcl_summary, ifbench_summary, ifeval_summary, gpqa_summary, coding_summary,
             livecodebench_summary, aime_summary, supergpqa_summary, multilingual_summary,
         ) = early_cpu_suites if early_cpu_suites is not None else cpu_suites_fut.result()
 
@@ -3304,6 +3344,7 @@ def qualify_checkpoint(
         "simpleqa": simpleqa_summary,
         "ruler": ruler_summary,
         "agentdojo": agentdojo_summary,
+        "ifbench": ifbench_summary,
         "ifeval": ifeval_summary,
         "coding": coding_summary,
         "livecodebench": livecodebench_summary,
@@ -3373,6 +3414,8 @@ def _render_qualify_report(s: dict) -> str:
         lines.append(f"- **BFCL v4 Multi-Turn:** {bfcl_mt_mod.render_line(s['bfcl_mt'])}")
     if s.get("agentdojo"):
         lines.append(f"- **AgentDojo v1.2:** {agentdojo_mod.render_line(s['agentdojo'])}")
+    if s.get("ifbench"):
+        lines.append(f"- **IFBench:** {ifbench_mod.render_line(s['ifbench'])}")
     if s.get("ifeval"):
         lines.append(f"- **IFEval:** {ifeval_mod.render_line(s['ifeval'])}")
     if s.get("coding"):

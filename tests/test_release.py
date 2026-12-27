@@ -161,6 +161,7 @@ def test_emit_eval_results_writes_valid_hub_yaml(tmp_path: Path):
     summary = {
         "primary_effort": "high",
         "gpqa_diamond": {"accuracy": 0.7612, "effort": "max"},
+        "ifbench": {"prompt_loose": 0.5833, "effort": "high"},
         "aime": {"effort": "high", "by_year": {"2026": {"avg_at_k": 0.8333, "pass_at_k": 0.9}}},
     }
     written = release.emit_eval_results(
@@ -169,12 +170,16 @@ def test_emit_eval_results_writes_valid_hub_yaml(tmp_path: Path):
         repo_id="spellbreak/Model-30B-uncensored",
         eval_date="2026-12-27",
     )
-    assert [p.name for p in written] == ["gpqa_diamond.yaml", "aime_2026.yaml"]
+    assert [p.name for p in written] == ["gpqa_diamond.yaml", "ifbench.yaml", "aime_2026.yaml"]
     gpqa_rows = yaml.safe_load((tmp_path / ".eval_results" / "gpqa_diamond.yaml").read_text())
     assert gpqa_rows[0]["dataset"] == {"id": "Idavidrein/gpqa", "task_id": "diamond"}
     assert gpqa_rows[0]["value"] == pytest.approx(76.12)
     assert gpqa_rows[0]["date"] == "2026-12-27"
     assert gpqa_rows[0]["source"]["url"] == "https://huggingface.co/spellbreak/Model-30B-uncensored"
+
+    ifb_rows = yaml.safe_load((tmp_path / ".eval_results" / "ifbench.yaml").read_text())
+    assert ifb_rows[0]["dataset"] == {"id": "allenai/IFBench_test", "task_id": "prompt_level_loose"}
+    assert ifb_rows[0]["value"] == pytest.approx(58.33)
 
     aime_rows = yaml.safe_load((tmp_path / ".eval_results" / "aime_2026.yaml").read_text())
     assert aime_rows[0]["dataset"] == {"id": "MathArena/aime_2026", "task_id": "MathArena/aime_2026"}

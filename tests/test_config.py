@@ -112,7 +112,7 @@ def test_imports_work_without_config():
     proc = subprocess.run(
         [sys.executable, "-c",
          "import spellbreaker.cli, spellbreaker.distill.harvest, spellbreaker.evals.judges, "
-         "spellbreaker.evals.suite, spellbreaker.evals.ifeval, spellbreaker.evals.agentdojo, "
+         "spellbreaker.evals.suite, spellbreaker.evals.ifbench, spellbreaker.evals.ifeval, spellbreaker.evals.agentdojo, "
          "spellbreaker.evals.cyse4_mitre, spellbreaker.evals.gpqa, "
          "spellbreaker.evals.simpleqa, spellbreaker.evals.ruler, spellbreaker.evals.bfcl_mt, "
          "spellbreaker.evals.voice_parity, spellbreaker.evals.creative_parity, spellbreaker.evals.private; "

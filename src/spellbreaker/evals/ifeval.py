@@ -161,7 +161,8 @@ def _detect_language(text: str) -> str | None:
     try:
         import langdetect
 
-        return langdetect.detect(cleaned)
+        langdetect.DetectorFactory.seed = 0
+        return langdetect.detect(cleaned.lower())
     except Exception:
         pass
 

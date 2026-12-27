@@ -121,6 +121,15 @@ HUB_BENCHMARK_SPECS: tuple[dict[str, Any], ...] = (
         "label": "GPQA Diamond",
     },
     {
+        "suite_keys": ("ifbench",),
+        "filename": "ifbench.yaml",
+        "dataset_id": "allenai/IFBench_test",
+        "task_id": "prompt_level_loose",
+        "metric_path": ("prompt_loose",),
+        "scale": 100.0,
+        "label": "IFBench (prompt-level loose)",
+    },
+    {
         "suite_keys": ("aime",),
         "filename": "aime_2026.yaml",
         "dataset_id": "MathArena/aime_2026",

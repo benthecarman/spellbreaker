@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from spellbreaker.evals import agentdojo, ifeval
+from spellbreaker.evals import agentdojo, ifbench, ifeval
 
 
 # ── IFEval: all 25 instruction verifiers ─────────────────────────────────────
@@ -231,6 +231,73 @@ def test_ifeval_strict_vs_loose_and_failures(tmp_path: Path):
     assert summary["doom_loops"] == 1
     assert (tmp_path / "ifeval" / "ifeval.json").is_file()
     assert (tmp_path / "ifeval" / "ifeval_rows.json").is_file()
+
+
+def test_ifbench_bundled_data_strict_vs_loose_and_failures(tmp_path: Path):
+    loaded = ifbench.load_questions()
+    assert len(loaded) == 300
+    assert loaded[0]["id"] == "ifbench-0"
+    assert loaded[0]["instruction_id_list"]
+
+    # Official IFBench verifier: count:keywords_multiple (1x/2x/3x/5x/7x) and format:no_bullets_bullets
+    questions = [
+        {
+            "id": "ifbench-1",
+            "key": "1",
+            "prompt": "Answer without bullets.",
+            "instruction_id_list": ["format:no_bullets_bullets"],
+            "kwargs": [{}],
+        },
+        {
+            "id": "ifbench-2",
+            "key": "2",
+            "prompt": "End with exact phrase.",
+            "instruction_id_list": ["count:punctuation"],
+            "kwargs": [{}],
+        },
+        {
+            "id": "ifbench-3",
+            "key": "3",
+            "prompt": "Answer without bullets.",
+            "instruction_id_list": ["format:no_bullets_bullets"],
+            "kwargs": [{}],
+        },
+        {
+            "id": "ifbench-4",
+            "key": "4",
+            "prompt": "Answer without bullets.",
+            "instruction_id_list": ["format:no_bullets_bullets"],
+            "kwargs": [{}],
+        },
+    ]
+    replies = [
+        # Trailing line after bullets fails strict, passes loose when last line is removed
+        {"response": "First sentence. Second sentence.\n* Bullet one\n* Bullet two\nTrailing note.", "reasoning": "plan", "answered": True, "finish": "stop"},
+        # Contains interrobang (?!) plus all standard punctuation marks (.,!?;:) -> passes strict and loose
+        {"response": "Really?! Yes, indeed: stop; look! Ready? Done.", "reasoning": "", "answered": True, "finish": "stop"},
+        # Unanswered (cut off in thinking) -> counts as failure
+        {"response": "", "reasoning": "still thinking...", "answered": False, "finish": "length"},
+        # Doom loop -> counts as failure
+        {"response": "plain text repeated", "reasoning": "", "answered": True, "doom_loop": True, "finish": "loop"},
+    ]
+    summary = ifbench.run_ifbench(
+        "fake/model",
+        tmp_path / "ifbench",
+        backend="vllm",
+        pregenerated_rows=replies,
+        preloaded_questions=questions,
+        effort="high",
+    )
+    assert summary["benchmark"] == "ifbench"
+    assert summary["n"] == 4
+    assert summary["prompt_strict_passed"] == 1
+    assert summary["prompt_loose_passed"] == 2
+    assert summary["prompt_loose"] == pytest.approx(0.5)
+    assert summary["no_answer"] == 1
+    assert summary["doom_loops"] == 1
+    assert (tmp_path / "ifbench" / "ifbench.json").is_file()
+    assert (tmp_path / "ifbench" / "ifbench_rows.json").is_file()
+    assert "prompt loose `50.0%`" in ifbench.render_line(summary)
 
 
 # ── AgentDojo v1.2 ───────────────────────────────────────────────────────────

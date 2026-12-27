@@ -104,7 +104,7 @@ license: <upstream-spdx-license>
   - Embedded benchmark graphic (`![<Model> Benchmarks](./benchmarks.png)`) on main releases (generated from the finished card; see below).
   - Complete Untouched Base vs. Uncensored benchmark tables following [model-card-template.md](./model-card-template.md), noting exact revision SHA, verified eval context window, uncapped generation (`max_tokens=None + LoopWatch`), and native sampling (`--temperature auto --eval-seed 0`).
   - Copy-and-run Quick Start (including required vLLM parser/KV-cache flags + optional PEFT `lora/` snippet), concise Limitations & Serving Notes, upstream paper link (`https://huggingface.co/papers/<arxiv-id>` when available for automatic cross-linking), and cross-links to PEFT `lora/` and all sibling quant repos.
-  - Optional Hub leaderboard files in `.eval_results/*.yaml` (`spellbreaker ship --emit-eval-results`) for verified official Hub benchmarks (`Idavidrein/gpqa` `diamond`, `MathArena/aime_2026`).
+  - Optional Hub leaderboard files in `.eval_results/*.yaml` (`spellbreaker ship --emit-eval-results`) for verified official Hub benchmarks (`Idavidrein/gpqa` `diamond`, `allenai/IFBench_test` `prompt_level_loose`, `MathArena/aime_2026`).
 
 ### Model Card Template & `spellbreak.ai` Rules
 Start every new release card from [model-card-template.md](./model-card-template.md) (`spellbreak.ai` polls HF cards every 10 minutes; `spellbreaker ship --readme` auto-interpolates `{MEAN_REL_DELTA}`, `{UNCHANGED_TENSORS}`, `{MAX_CONTEXT_FORMATTED}`, etc. from `MANIFEST.json` / `run.json`):
