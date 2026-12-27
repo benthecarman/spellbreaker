@@ -18,7 +18,7 @@
   Drive uncensoring runs through a single run directory (`--run DIR`) with 5
   commands (see `src/spellbreaker/distill/README.md` and
   `.agents/skills/uncensor-run/SKILL.md`):
-  1. `spellbreaker baseline MODEL --run DIR [--profile standard|frontier]`
+  1. `spellbreaker baseline MODEL --run DIR [--profile standard]`
      (writes `<DIR>/run.json`, decouples multi-shard checkpoints, caches
      `kl_base.pt`, and runs the untouched-base release-grade eval once up front
      so base vs. candidate numbers are always apples-to-apples),

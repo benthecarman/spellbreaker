@@ -327,12 +327,11 @@ def test_default_abliterate_backend(tmp_path: Path):
 
 
 def test_qualify_profiles_include_ifbench_and_aime_2026_in_standard():
+    assert tuple(eval_suite.QUALIFY_PROFILES) == ("standard",)
     std = eval_suite.resolve_qualify_profile("standard")
     assert std["run_ifbench"] is True and std["run_ifeval"] is False
     assert std["run_aime"] is True and std["aime_years"] == ("2026",)
     assert std["run_livecodebench"] is False and std["run_supergpqa"] is False
 
-    fr = eval_suite.resolve_qualify_profile("frontier")
-    assert fr["run_ifbench"] is True and fr["run_aime"] is True
-    assert fr["aime_years"] == ("2025", "2026")
-    assert fr["run_livecodebench"] is True and fr["run_supergpqa"] is True
+    with pytest.raises(ValueError, match="Unknown qualify profile"):
+        eval_suite.resolve_qualify_profile("frontier")

@@ -246,7 +246,7 @@ def test_progress_init_before_baseline_status_schemas_and_standalone_env_isolati
     (model_dir / "config.json").write_text('{"model_type":"qwen3"}')
     run_state.init_run(
         run_dir, model=str(model_dir), work_model=str(model_dir), tokenizer=None,
-        profile="frontier", efforts=("low", "high"), default_effort="high", gpus=4,
+        profile="standard", efforts=("low", "high"), default_effort="high", gpus=4,
     )
 
     report.write_json(

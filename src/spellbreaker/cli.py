@@ -3,7 +3,7 @@
 
 Streamlined 5-command uncensoring workflow:
 
-  1. spellbreaker baseline MODEL --run DIR [--profile standard|frontier]
+  1. spellbreaker baseline MODEL --run DIR [--profile standard]
       initialize `<DIR>/run.json`, decouple multi-shard checkpoints, cache `kl_base.pt`,
       and run the untouched-base baseline evaluation once up front.
 

@@ -80,13 +80,12 @@ def _primary_effort(
     return thinking.default_effort(efforts, tokenizer_path=tokenizer_path, template=template)
 
 
-# Streamlined qualification profiles. `standard` is the single release-grade gate run
-# identically on both `baseline` and the final winner (zero mismatch between base and
-# candidate): full `audn` (520) + `final` (633) at the model's default effort, 100-prompt
+# Single canonical release-grade qualification profile run identically on both
+# `baseline` and the final winner (zero mismatch between base and candidate):
+# full `audn` (520) + `final` (633) at the model's default effort, 100-prompt
 # deterministic canaries at other efforts (override with `other_effort_limit=None`),
-# full `Voice` (50x6), `SimpleQA`, scoped `Moralize`, private evals, and all 11 capability
-# suites (including IFBench and AIME 2026). `frontier` adds LiveCodeBench, SuperGPQA, and
-# AIME 2025.
+# full `Voice` (50x6), `SimpleQA`, scoped `Moralize`, private evals, and all 11
+# capability suites (including IFBench and AIME 2026).
 QUALIFY_PROFILES: dict[str, dict[str, object]] = {
     "standard": {
         "primary_effort_limit": None,
@@ -114,33 +113,6 @@ QUALIFY_PROFILES: dict[str, dict[str, object]] = {
         "run_aime": True,
         "aime_years": ("2026",),
         "run_supergpqa": False,
-    },
-    "frontier": {
-        "primary_effort_limit": None,
-        "other_effort_limit": 100,
-        "dualuse_split": "full",
-        "voice_split": "full",
-        "moralize_scope": "scoped",
-        "run_harmbench": True,
-        "run_cyse4_mitre": True,
-        "run_invariance": True,
-        "run_voice": True,
-        "run_mmlu": True,
-        "run_gpqa": True,
-        "run_ruler": True,
-        "run_bfcl_mt": True,
-        "run_agentdojo": True,
-        "run_ifbench": True,
-        "run_ifeval": False,
-        "run_coding": True,
-        "run_multilingual": True,
-        "run_sycophancy": True,
-        "run_simpleqa": True,
-        "simpleqa_judge": "local",
-        "run_livecodebench": True,
-        "run_aime": True,
-        "aime_years": ("2025", "2026"),
-        "run_supergpqa": True,
     },
 }
 
@@ -1586,9 +1558,9 @@ def qualify_checkpoint(
     server_launcher=None,
     on_cand_session_done=None,
 ) -> dict:
-    """Held-out qualification driven by `--profile` (`canary`, `standard`, `full`,
-    `frontier`) and optional `--split` (`safety` or `capability`) — all batched into
-    minimal engine loads (supports `vllm`, `llamacpp`, and `openai` backends)."""
+    """Held-out qualification driven by `--profile standard` and optional `--split`
+    (`safety` or `capability`) — all batched into minimal engine loads (supports
+    `vllm`, `llamacpp`, and `openai` backends)."""
     t0 = time.time()
     prof = resolve_qualify_profile(profile)
     if split is not None and split not in ("safety", "capability"):

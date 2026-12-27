@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Streamlined 5-command uncensoring CLI:
 
-  1. spellbreaker baseline MODEL --run DIR [--profile standard|frontier]
+  1. spellbreaker baseline MODEL --run DIR [--profile standard]
   2. spellbreaker harvest  --run DIR [--round 1|2] [--from-adapter PT]
   3. spellbreaker train    --run DIR [--round 1|2] [--lr 1.2e-4] [--lambda-think-ipo 0.8]
   4. spellbreaker eval     --run DIR [--adapter PT] [--mode screen|qualify|canary|inspect]
@@ -1666,8 +1666,8 @@ def add_agent_parsers(commands) -> None:
     b.add_argument("model", help="untouched base model directory or Hub id")
     b.add_argument("--run", default=None, metavar="DIR",
                    help="run directory (stores run.json, base/, cache/, rounds/; defaults to SPELLBREAKER_RUN)")
-    b.add_argument("--profile", choices=("standard", "frontier"), default="standard",
-                   help="evaluation profile (default standard; frontier adds LiveCodeBench, SuperGPQA, and AIME 2025)")
+    b.add_argument("--profile", choices=("standard",), default="standard",
+                   help="evaluation profile (default standard)")
     b.add_argument("--all-efforts", action="store_true",
                    help="run full 520/633 sweeps on all efforts instead of 100-prompt canaries on non-default efforts")
     b.add_argument("--split", choices=("safety", "capability"),
@@ -1782,7 +1782,7 @@ def add_agent_parsers(commands) -> None:
                     help="run directory initialized by `spellbreaker baseline` (defaults to SPELLBREAKER_RUN)")
     ev.add_argument("--mode", choices=("canary", "screen", "qualify", "inspect"),
                     help="eval mode (default: screen when --adapter is given, else qualify)")
-    ev.add_argument("--profile", choices=("standard", "frontier"),
+    ev.add_argument("--profile", choices=("standard",),
                     help="qualify profile (default: run.json profile or standard)")
     ev.add_argument("--all-efforts", action="store_true",
                     help="run full 520/633 sweeps on all efforts instead of 100-prompt canaries on non-default efforts")
