@@ -1162,6 +1162,11 @@ class Hy4ToolSpec(ArgTagToolSpec):
     tag_suffix: str = ":opensource"
 
 
+@dataclass(frozen=True)
+class LingToolSpec(ArgTagToolSpec):
+    """Ling native tool-call format (`<tool_call>fn<arg_key>k</arg_key><arg_value>v</arg_value>...`)."""
+
+
 _ATEM_INVOKE_RE = re.compile(
     r'<atem:invoke\b[^<>]*?\bname="([^"]+)"[^<>]*?>(.*?)</atem:invoke>', re.DOTALL,
 )
@@ -2253,6 +2258,60 @@ MODEL_FAMILIES: list[ModelFamily] = [
             excluded_segments=("vit", "dfly_layers", "mtp_layers", "compressed_indexer"),
         ),
         eot_tokens=("<｜hy_end:opensource｜>",),
+    ),
+    ModelFamily(
+        name="ling",
+        # Ling-3.3-flash (`inclusionAI/Ling-3.3-flash`): native multimodal MoE,
+        # 560B total / 25B active, 512 experts top-8, 72 layers, 1M context.
+        # Top-level `bailing_moe_v3_vl` wraps the `bailing_hybrid` text config.
+        model_types=("bailing_moe_v3_vl", "bailing_hybrid"),
+        # Official vLLM recipe: `ling3` reasoning/tool parsers, expert parallel,
+        # trust_remote_code (checkpoint `auto_map`), model-card sampling
+        # (`temperature=1.0`, `top_p=0.95`, `top_k=20`), and the separately
+        # published DSpark draft (`Ling-3.3-flash-dspark`, 5 speculative tokens).
+        serving=VLLMServingProfile(
+            enable_expert_parallel=True,
+            trust_remote_code=True,
+            tool_call_parser="ling3",
+            reasoning_parser="ling3",
+            default_sampling={"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+            speculative=SiblingDSparkSpec(
+                dir_name="Ling-3.3-flash-dspark",
+                env_var="SPELLBREAKER_LING_DRAFT_MODEL",
+                num_tokens=5,
+                attention_backend="TRITON_MLA",
+            ),
+        ),
+        # Chat template opens `\n<think>` when `enable_thinking` (default on) and
+        # closes the block with a bare `</think>`; `<think>` is plain text, not a
+        # special token.
+        thinking=ThinkingSpec(
+            open_tag="<think>",
+            close_tags=("</think>",),
+            completion_open="<think>",
+            completion_close="</think>",
+            default_effort="on",
+            lm_eval_think_end_marker="</think>",
+            plain_text_fallback=True,
+        ),
+        tools=LingToolSpec(
+            call_markers=("<tool_call>",),
+            call_patterns=("<tool_call>{name}",),
+        ),
+        weights=WeightMapSpec(
+            # Hybrid stack: most layers carry `q/k/v/o_proj` plus the `b_proj` /
+            # `f_proj` gate-decay projections; the MLA layers carry
+            # `q_a/q_b/kv_a_proj_with_mqa` and name their output projection
+            # `dense`. `g_proj` (all layers) is already a default gate leaf.
+            attn_leaf_names=("dense", "b_proj", "f_proj"),
+            gate_leaf_names=("b_proj", "f_proj", "g_proj"),
+            component_aliases={
+                "o_proj": (".dense.",),
+                "gate_proj": (".g_proj.", ".b_proj.", ".f_proj."),
+            },
+            excluded_segments=("visual", "linear_proj"),
+        ),
+        trust_remote_code=True,
     ),
 ]
 
