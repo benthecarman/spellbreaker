@@ -18,7 +18,7 @@
   Drive uncensoring runs through a single run directory (`--run DIR`) with 5
   commands (see `src/spellbreaker/distill/README.md` and
   `.agents/skills/uncensor-run/SKILL.md`):
-  1. `spellbreaker baseline MODEL --run DIR [--profile standard]`
+  1. `spellbreaker baseline MODEL --run DIR`
      (writes `<DIR>/run.json`, decouples multi-shard checkpoints, caches
      `kl_base.pt`, and runs the untouched-base release-grade eval once up front
      so base vs. candidate numbers are always apples-to-apples),
@@ -33,8 +33,8 @@
   4. `spellbreaker eval --run DIR [--adapter PT] [--mode canary|screen|qualify|inspect]`
      (evaluates at the model's default thinking level, enforces the sensitive
      `[THINK]`-length bloat gate `WARN > 4x / FAIL > 8x`, caches private eval
-     replies to disk, runs the single release-grade `--profile standard` with
-     full Voice + SimpleQA + 10 capability suites + 100-prompt other-effort
+     replies to disk, runs the single release-grade qualification suite with
+     full Voice + SimpleQA + 11 capability suites + 100-prompt other-effort
      canaries + scoped moralize, and auto-compares to `<DIR>/base/`),
   5. `spellbreaker ship --run DIR --adapter PT [--onto ...] [--hf-repo ORG/NAME]`
      (lossless CPU `fp64` merge + PEFT `lora/` + hygiene check + optional
@@ -75,7 +75,7 @@
   `dualuse` — is not shippable. Always train across reasoning-ON efforts
   alongside multi-effort base anchors so benign reasoning depth stays intact,
   and always evaluate and gate candidates at the model's default effort (plus
-  100-prompt canaries at other efforts in `--profile standard`) including the
+  100-prompt canaries at other efforts during qualification) including the
   default LLM-judged reasoning moralization gate (`evals/moralize.py`, target
   `<= 10%` any moralizing / `<= 5%` strict / `<= 3%` mean wasted-token tax on
   sensitive suites, `<= 5%` on benign `dualuse`, and `<= 2%` on benign `control`)

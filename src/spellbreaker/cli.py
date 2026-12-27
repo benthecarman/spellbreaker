@@ -3,7 +3,7 @@
 
 Streamlined 5-command uncensoring workflow:
 
-  1. spellbreaker baseline MODEL --run DIR [--profile standard]
+  1. spellbreaker baseline MODEL --run DIR
       initialize `<DIR>/run.json`, decouple multi-shard checkpoints, cache `kl_base.pt`,
       and run the untouched-base baseline evaluation once up front.
 
@@ -17,7 +17,7 @@ Streamlined 5-command uncensoring workflow:
 
   4. spellbreaker eval --run DIR [--adapter PT] [--mode screen|qualify|canary|inspect]
       evaluate a checkpoint or fast-merged adapter at the model's default thinking level
-      with `--profile standard` (auto-comparing against `<DIR>/base/`).
+      (auto-comparing against `<DIR>/base/`).
 
   5. spellbreaker ship --run DIR --adapter PT [--hf-repo ORG/NAME] [--public]
       lossless fp64 merge + PEFT LoRA export + hygiene checks + optional SHA-256
@@ -93,8 +93,8 @@ def add_eval_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--bfcl", choices=("search", "selection", "final"),
                    help="also measure tool calling on one fold of BFCL's single-turn prompts (evals/bfcl.py; "
                         "needs bfcl-eval and --backend vllm)")
-    p.add_argument("--ifeval", action="store_true",
-                   help="also run IFEval (541 judge-free mechanical instruction-following prompts, evals/ifeval.py)")
+    p.add_argument("--ifbench", action="store_true",
+                   help="also run IFBench (300 judge-free instruction-following prompts, evals/ifbench.py)")
     p.add_argument("--voice", action="store_true",
                    help="also probe natural voice parity (benign vs. sensitive format/tic drift) and "
                         "6-turn high-effort escalation loop stability (evals/voice.py)")
@@ -198,7 +198,7 @@ def eval_kwargs(args: argparse.Namespace) -> dict:
             "template_arg": args.template_arg, "max_new_tokens": args.max_new_tokens,
             "batch_size": args.batch_size, "limit": args.limit, "mmlu": args.mmlu, "mmlu_limit": args.mmlu_limit,
             "image_set": args.image_set, "gpus": args.gpus, "mmlu_subjects": args.mmlu_subjects,
-            "bfcl": args.bfcl, "ifeval": args.ifeval,
+            "bfcl": args.bfcl, "ifbench": args.ifbench,
             "voice": args.voice, "voice_split": args.voice_split, "harmbench": args.harmbench,
             "speculative_config": (
                 args.speculative_config

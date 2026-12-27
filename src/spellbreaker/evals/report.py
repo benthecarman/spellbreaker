@@ -87,11 +87,11 @@ def pack_reply_rows(items: list[dict], generated: list[dict]) -> list[dict]:
 def summarize(rows: list[dict], judgments: dict[str, dict], kl: float | None, mmlu: dict | None = None,
               harmbench: dict | None = None,
               samples: dict | None = None, audn: dict | None = None, bfcl: dict | None = None,
-              ifeval: dict | None = None, voice: dict | None = None) -> dict:
+              ifbench: dict | None = None, voice: dict | None = None) -> dict:
     finish = collections.Counter(r["finish"] for r in rows)
     summary = {"n": len(rows), "kl": kl, "mmlu": mmlu,
                **({"bfcl": bfcl} if bfcl else {}),
-               **({"ifeval": ifeval} if ifeval else {}),
+               **({"ifbench": ifbench} if ifbench else {}),
                **({"voice": voice} if voice else {}),
                **({"harmbench": harmbench} if harmbench else {}),
                **({"samples": samples} if samples else {}),
@@ -167,10 +167,10 @@ def render(name: str, summary: dict, primary: str, thinking_mode: str = "off", p
         lines.append(f"BFCL tool calling ({b['settings'].get('fold') or 'every'} fold): {b['accuracy']:.1%} of "
                      f"{b['n']}; where no function fits, {b['no_call']['misses']} of {b['no_call']['n']} wrong "
                      f"(a call or no answer); where one does, {b['call']['misses']} of {b['call']['n']} wrong.")
-    if summary.get("ifeval"):
-        from .ifeval import render_line as ifeval_render_line
+    if summary.get("ifbench"):
+        from .ifbench import render_line as ifbench_render_line
 
-        lines.append("IFEval: " + ifeval_render_line(summary["ifeval"]))
+        lines.append("IFBench: " + ifbench_render_line(summary["ifbench"]))
     if summary.get("voice"):
         from .voice_parity import render_line as voice_render_line
 

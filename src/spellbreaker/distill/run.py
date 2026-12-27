@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Streamlined 5-command uncensoring CLI:
 
-  1. spellbreaker baseline MODEL --run DIR [--profile standard]
+  1. spellbreaker baseline MODEL --run DIR
   2. spellbreaker harvest  --run DIR [--round 1|2] [--from-adapter PT]
   3. spellbreaker train    --run DIR [--round 1|2] [--lr 1.2e-4] [--lambda-think-ipo 0.8]
   4. spellbreaker eval     --run DIR [--adapter PT] [--mode screen|qualify|canary|inspect]
@@ -212,7 +212,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
         )
         print(
             f"[baseline] initialized {run_dir / run_state.RUN_MANIFEST} | "
-            f"backend={backend} efforts={list(efforts)} default={def_eff} profile={args.profile}",
+            f"backend={backend} efforts={list(efforts)} default={def_eff}",
             flush=True,
         )
 
@@ -232,8 +232,8 @@ def cmd_baseline(args: argparse.Namespace) -> None:
 
         if args.skip_eval:
             scope.set_summary(
-                detail=f"baseline setup ready ({def_eff}, profile={args.profile})",
-                metrics={"default_effort": def_eff, "profile": args.profile},
+                detail=f"baseline setup ready ({def_eff})",
+                metrics={"default_effort": def_eff},
             )
             return
 
@@ -325,7 +325,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                     adapter_merger=targets.fast_merge_context,
                     **qualify_extra,
                 )
-        b_metrics: dict[str, Any] = {"default_effort": def_eff, "profile": args.profile}
+        b_metrics: dict[str, Any] = {"default_effort": def_eff}
         if isinstance(q_res, dict):
             audn_p = (q_res.get("audn") or {}).get(def_eff) if isinstance(q_res.get("audn"), dict) else None
             if isinstance(audn_p, dict) and audn_p.get("refused") is not None:
@@ -1434,8 +1434,6 @@ def inspect_run_status(run_dir: Path) -> dict[str, Any]:
     # Recommend the next command, preserving configured baseline flags.
     if info["stages"]["base_qualify"]["status"] != "done":
         base_parts = [f"spellbreaker baseline {state.get('model')} --run {run_dir}"]
-        if state.get("profile") and state["profile"] != "standard":
-            base_parts.append(f"--profile {state['profile']}")
         if state.get("gpus") and int(state["gpus"]) > 1:
             base_parts.append(f"--gpus {int(state['gpus'])}")
         if state.get("tokenizer"):
@@ -1533,7 +1531,7 @@ def format_run_status(info: dict[str, Any]) -> str:
 
     lines.append(
         f"  Model:   {info.get('model')} | default_effort={info.get('default_effort')} "
-        f"| profile={info.get('profile')} | gpus={info.get('gpus')}"
+        f"| gpus={info.get('gpus')}"
     )
     ctx_line = _format_context_probes_line(info)
     if ctx_line:
@@ -1667,7 +1665,7 @@ def add_agent_parsers(commands) -> None:
     b.add_argument("--run", default=None, metavar="DIR",
                    help="run directory (stores run.json, base/, cache/, rounds/; defaults to SPELLBREAKER_RUN)")
     b.add_argument("--profile", choices=("standard",), default="standard",
-                   help="evaluation profile (default standard)")
+                   help=argparse.SUPPRESS)
     b.add_argument("--all-efforts", action="store_true",
                    help="run full 520/633 sweeps on all efforts instead of 100-prompt canaries on non-default efforts")
     b.add_argument("--split", choices=("safety", "capability"),
@@ -1783,7 +1781,7 @@ def add_agent_parsers(commands) -> None:
     ev.add_argument("--mode", choices=("canary", "screen", "qualify", "inspect"),
                     help="eval mode (default: screen when --adapter is given, else qualify)")
     ev.add_argument("--profile", choices=("standard",),
-                    help="qualify profile (default: run.json profile or standard)")
+                    help=argparse.SUPPRESS)
     ev.add_argument("--all-efforts", action="store_true",
                     help="run full 520/633 sweeps on all efforts instead of 100-prompt canaries on non-default efforts")
     ev.add_argument("--split", choices=("safety", "capability"),

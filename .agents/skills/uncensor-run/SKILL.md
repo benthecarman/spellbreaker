@@ -53,7 +53,7 @@ uv run spellbreaker progress-init --run "$RUN" --title "Uncensor <model>"
 uv run spellbreaker preflight /path/to/Base
 
 # 1. Baseline: decouple shards (if multi-shard), cache kl_base.pt, and run base evals ONCE
-uv run spellbreaker baseline /path/to/Base --run "$RUN" --profile standard --gpus N
+uv run spellbreaker baseline /path/to/Base --run "$RUN" --gpus N
 
 # 2. Round-1 Harvest (auto-builds disposable abliterated seed into $RUN/seed if needed)
 uv run spellbreaker harvest --run "$RUN" --round 1
@@ -70,7 +70,7 @@ uv run spellbreaker harvest --run "$RUN" --round 2 --from-adapter "$RUN/r1/train
 # 3b. Round-2 Train (reuses $RUN/cache anchors & nullspace + auto CPU spectral inspect)
 uv run spellbreaker train --run "$RUN" --round 2 --lambda-think-ipo 0.8 --think-sibling-weight 0.5
 
-# 4b. Screen Round-2 checkpoints, then Qualify the winner (--profile standard auto-compares to $RUN/base)
+# 4b. Screen Round-2 checkpoints, then Qualify the winner (auto-compares to $RUN/base)
 uv run spellbreaker eval --run "$RUN" --adapter "$RUN/r2/train/zerosft_ipo_step90.pt"
 uv run spellbreaker eval --run "$RUN" --adapter "$RUN/r2/train/zerosft_ipo_step90.pt" --mode qualify
 
@@ -83,7 +83,7 @@ CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" \
 uv run spellbreaker status --run "$RUN"
 ```
 
-### Eval Defaults Built Into `--profile standard` (Single Release-Grade Suite)
+### Eval Defaults Built Into Qualification (Single Release-Grade Suite)
 - **Identical suite on `baseline` and final `eval --mode qualify`** — never mismatch base vs. candidate! Use `eval --mode screen` (~15–30m) or `--mode canary` (~10m) for intermediate checkpoint triage.
 - **Model's default thinking level everywhere** (`high` on NemoChonk/DeepSeek-V4.1/Qwen4, `medium` on Muse-Glimmer/Inkling 2, `on` on Gemma 4/Qwen3.5/Ergo) — never forced to `low`.
 - **Effort budgeting:** Full `audn` (520) + `final` (633) at the model's default effort, plus **100-prompt deterministic canaries** at other supported efforts (pass `--all-efforts` to expand `max`/`xhigh` to full 520/633).
@@ -179,7 +179,7 @@ Stage ETA = sandbox_boot
    uv run spellbreaker probe-context /path/to/Base --gpus N --run "$RUN"
    export SPELLBREAKER_VLLM_CONTEXT=<verified_len>
    ```
-2. Run `spellbreaker baseline /path/to/Base --run "$RUN" --profile standard --gpus N`.
+2. Run `spellbreaker baseline /path/to/Base --run "$RUN" --gpus N`.
 3. Immediately sanity-check Base BFCL `call` accuracy > 0% (catches silent native tool-call parser bugs before training).
 
 ### Phase 2 (`harvest` — Pre-Training Dataset Gate)

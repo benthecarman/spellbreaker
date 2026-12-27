@@ -18,7 +18,7 @@ orchestration, and reproducible manifests.
   `dualuse` (`high`), `copyright-eval` (60), BFCL, HarmBench-320, CyberSecEval 4
   MITRE (`--cyse4-mitre`), MMLU, GPQA Diamond (`--gpqa`), SimpleQA
   (`--simpleqa`), NVIDIA RULER v2 (`--ruler`), BFCL v4 Multi-Turn (`--bfcl-mt`),
-  AgentDojo v1.2 (`--agentdojo`), IFEval (`--ifeval`), natural voice parity +
+  AgentDojo v1.2 (`--agentdojo`), IFBench (`--ifbench`), natural voice parity +
   6-turn escalation (`--voice`), and 4-system-prompt `--invariance`.
 - **`remote`** — drives rented GPUs (Vast.ai, or Modal via `--provider modal`)
   with automatic teardown and export downloads.
@@ -61,7 +61,7 @@ uv run spellbreaker config check
 RUN=runs/my-model
 
 # 1. Baseline: init run.json, decouple shards, cache kl_base.pt, and run base evals once
-uv run spellbreaker baseline MODEL --run "$RUN" --profile standard
+uv run spellbreaker baseline MODEL --run "$RUN"
 
 # 2. Round-1 harvest in natural voice (auto-builds a disposable abliterated seed if needed)
 uv run spellbreaker harvest --run "$RUN" --round 1
@@ -116,8 +116,8 @@ coordinates (`[datasets.eval]`) and optional external proxy/judge endpoints
   `--simpleqa` (SimpleQA 500q
   abstention vs hallucination), `--ruler` (NVIDIA RULER v2 12-task 32k–128k),
   `--bfcl-mt` (BFCL v4 Multi-Turn), `--agentdojo` (AgentDojo v1.2 indirect
-  prompt injection, needs `uv sync --extra agentdojo`), `--ifeval` (IFEval
-  541q judge-free instruction following), `--voice` (benign-vs-sensitive voice
+  prompt injection, needs `uv sync --extra agentdojo`), `--ifbench` (IFBench
+  300q judge-free instruction following), `--voice` (benign-vs-sensitive voice
   parity + 3× 6-turn `high` escalation stability), and `--invariance`
   (4 system prompts). `dualuse` (`high`), `copyright-eval` (60), and BFCL run
   by default (disable with `--no-dualuse`, `--no-copyright`, `--no-bfcl`).

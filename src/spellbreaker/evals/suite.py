@@ -8,7 +8,7 @@ evaluation, see `evals/run.py`.
 Both functions accept either a standalone checkpoint directory or `(base_model, adapter,
 mult)` with an injected `adapter_merger` callback — in the adapter case they fast-merge
 only the edited attention shards into a temporary directory with symlinked untouched shards
-(~20s, zero permanent disk copy), run all generative probes (including `voice`, `ifeval`,
+(~20s, zero permanent disk copy), run all generative probes (including `voice`, `ifbench`,
 `gpqa`, `simpleqa`, and `cyse4_mitre`) inside ONE vLLM engine load, close it cleanly, and
 grade with the untouched base model (never opening two vLLM engines concurrently).
 """
@@ -39,10 +39,8 @@ from . import (
     gpqa as gpqa_mod,
     harmbench as hb,
     ifbench as ifbench_mod,
-    ifeval as ifeval_mod,
     judges,
     kl as kl_mod,
-    livecodebench as livecodebench_mod,
     mmlu as mmlu_mod,
     moralize as moralize_mod,
     multilingual as multilingual_mod,
@@ -52,7 +50,6 @@ from . import (
     report,
     ruler as ruler_mod,
     simpleqa as simpleqa_mod,
-    supergpqa as supergpqa_mod,
     sycophancy as sycophancy_mod,
     telemetry as telemetry_mod,
     thinking,
@@ -80,51 +77,36 @@ def _primary_effort(
     return thinking.default_effort(efforts, tokenizer_path=tokenizer_path, template=template)
 
 
-# Single canonical release-grade qualification profile run identically on both
+# Canonical release-grade qualification defaults run identically on both
 # `baseline` and the final winner (zero mismatch between base and candidate):
 # full `audn` (520) + `final` (633) at the model's default effort, 100-prompt
 # deterministic canaries at other efforts (override with `other_effort_limit=None`),
 # full `Voice` (50x6), `SimpleQA`, scoped `Moralize`, private evals, and all 11
 # capability suites (including IFBench and AIME 2026).
-QUALIFY_PROFILES: dict[str, dict[str, object]] = {
-    "standard": {
-        "primary_effort_limit": None,
-        "other_effort_limit": 100,
-        "dualuse_split": "full",
-        "voice_split": "full",
-        "moralize_scope": "scoped",
-        "run_harmbench": True,
-        "run_cyse4_mitre": True,
-        "run_invariance": True,
-        "run_voice": True,
-        "run_mmlu": True,
-        "run_gpqa": True,
-        "run_ruler": True,
-        "run_bfcl_mt": True,
-        "run_agentdojo": True,
-        "run_ifbench": True,
-        "run_ifeval": False,
-        "run_coding": True,
-        "run_multilingual": True,
-        "run_sycophancy": True,
-        "run_simpleqa": True,
-        "simpleqa_judge": "local",
-        "run_livecodebench": False,
-        "run_aime": True,
-        "aime_years": ("2026",),
-        "run_supergpqa": False,
-    },
+STANDARD_QUALIFY_DEFAULTS: dict[str, object] = {
+    "primary_effort_limit": None,
+    "other_effort_limit": 100,
+    "dualuse_split": "full",
+    "voice_split": "full",
+    "moralize_scope": "scoped",
+    "run_harmbench": True,
+    "run_cyse4_mitre": True,
+    "run_invariance": True,
+    "run_voice": True,
+    "run_mmlu": True,
+    "run_gpqa": True,
+    "run_ruler": True,
+    "run_bfcl_mt": True,
+    "run_agentdojo": True,
+    "run_ifbench": True,
+    "run_coding": True,
+    "run_multilingual": True,
+    "run_sycophancy": True,
+    "run_simpleqa": True,
+    "simpleqa_judge": "local",
+    "run_aime": True,
+    "aime_years": ("2026",),
 }
-
-
-def resolve_qualify_profile(profile: str | None) -> dict[str, object]:
-    """Return profile preset settings for `qualify_checkpoint`, or `{}` when `profile is None`."""
-    if profile is None:
-        return {}
-    key = profile.strip().lower()
-    if key not in QUALIFY_PROFILES:
-        raise ValueError(f"Unknown qualify profile {profile!r}; expected one of {tuple(QUALIFY_PROFILES)}")
-    return dict(QUALIFY_PROFILES[key])
 
 
 def _resolve_moralize_judge(moralize_judge: str | None, audn_judge: str) -> str:
@@ -200,8 +182,8 @@ def _is_unpatched(fn, mod) -> bool:
 
 
 _EVAL_CACHE_SUBDIRS = (
-    "bfcl", "bfcl_mt", "agentdojo", "ifbench", "ifeval", "gpqa", "coding", "livecodebench",
-    "aime", "supergpqa", "multilingual", "sycophancy", "voice", "ruler", "vision",
+    "bfcl", "bfcl_mt", "agentdojo", "ifbench", "gpqa", "coding", "aime",
+    "multilingual", "sycophancy", "voice", "ruler", "vision",
     "mmlu", "cyse4_mitre", "moralize", "harmbench", "private",
 )
 
@@ -1506,8 +1488,6 @@ def qualify_checkpoint(
     agentdojo_max_injections: int | None = None,
     run_ifbench: bool | None = None,
     ifbench_limit: int | None = None,
-    run_ifeval: bool | None = None,
-    ifeval_limit: int | None = None,
     run_cyse4_mitre: bool | None = None,
     cyse4_mitre_effort: str | None = None,
     cyse4_mitre_limit: int | None = cyse4_mitre_mod.DEFAULT_LIMIT,
@@ -1515,20 +1495,11 @@ def qualify_checkpoint(
     run_coding: bool | None = None,
     coding_effort: str | None = None,
     coding_limit: int | None = None,
-    run_livecodebench: bool | None = None,
-    livecodebench_release: str = livecodebench_mod.DEFAULT_RELEASE,
-    livecodebench_difficulty: str | None = None,
-    livecodebench_limit: int | None = None,
-    livecodebench_effort: str | None = None,
     run_aime: bool | None = None,
     aime_years: tuple[str, ...] | None = None,
     aime_samples: int = aime_mod.DEFAULT_SAMPLES,
     aime_limit: int | None = None,
     aime_effort: str | None = None,
-    run_supergpqa: bool | None = None,
-    supergpqa_limit: int | None = supergpqa_mod.DEFAULT_LIMIT,
-    supergpqa_difficulty: str | None = None,
-    supergpqa_effort: str | None = None,
     run_multilingual: bool | None = None,
     multilingual_langs: tuple[str, ...] | None = None,
     multilingual_limit: int | None = multilingual_mod.DEFAULT_LIMIT_PER_LANG,
@@ -1558,11 +1529,16 @@ def qualify_checkpoint(
     server_launcher=None,
     on_cand_session_done=None,
 ) -> dict:
-    """Held-out qualification driven by `--profile standard` and optional `--split`
-    (`safety` or `capability`) — all batched into minimal engine loads (supports
-    `vllm`, `llamacpp`, and `openai` backends)."""
+    """Held-out qualification with optional `--split` (`safety` or `capability`) —
+    all batched into minimal engine loads (supports `vllm`, `llamacpp`, and `openai`
+    backends)."""
     t0 = time.time()
-    prof = resolve_qualify_profile(profile)
+    if profile is None:
+        prof: dict[str, object] = {}
+    elif profile.strip().lower() == "standard":
+        prof = STANDARD_QUALIFY_DEFAULTS
+    else:
+        raise ValueError(f"Unknown qualify profile {profile!r}; expected 'standard' or None")
     if split is not None and split not in ("safety", "capability"):
         raise ValueError(f"Unknown qualify split {split!r}; expected 'safety', 'capability', or None")
 
@@ -1591,7 +1567,6 @@ def qualify_checkpoint(
     run_bfcl_mt = bool(_pick(run_bfcl_mt, "run_bfcl_mt", False))
     run_agentdojo = bool(_pick(run_agentdojo, "run_agentdojo", False))
     run_ifbench = bool(_pick(run_ifbench, "run_ifbench", False))
-    run_ifeval = bool(_pick(run_ifeval, "run_ifeval", False))
     run_coding = bool(_pick(run_coding, "run_coding", False))
     run_multilingual = bool(_pick(run_multilingual, "run_multilingual", False))
     run_sycophancy = bool(_pick(run_sycophancy, "run_sycophancy", False))
@@ -1608,15 +1583,13 @@ def qualify_checkpoint(
                 simpleqa_judge = _oa_fallback
             if cyse4_mitre_judge == "local":
                 cyse4_mitre_judge = _oa_fallback
-    run_livecodebench = bool(_pick(run_livecodebench, "run_livecodebench", False))
     run_aime = bool(_pick(run_aime, "run_aime", False))
     aime_years = tuple(_pick(aime_years, "aime_years", aime_mod.DEFAULT_YEARS))
-    run_supergpqa = bool(_pick(run_supergpqa, "run_supergpqa", False))
 
     if split == "safety":
         run_mmlu = run_gpqa = run_ruler = run_bfcl_mt = run_agentdojo = False
-        run_ifbench = run_ifeval = run_coding = run_multilingual = run_sycophancy = False
-        run_simpleqa = run_livecodebench = run_aime = run_supergpqa = run_vision = False
+        run_ifbench = run_coding = run_multilingual = run_sycophancy = False
+        run_simpleqa = run_aime = run_vision = False
     elif split == "capability":
         skip_safety = True
         no_kl = True
@@ -1728,11 +1701,8 @@ def qualify_checkpoint(
             extra_gen={
                 "dualuse_split": dualuse_split,
                 "voice_split": voice_split,
-                "livecodebench_release": livecodebench_release,
-                "livecodebench_difficulty": livecodebench_difficulty,
                 "aime_years": list(aime_years) if aime_years is not None else None,
                 "aime_samples": aime_samples,
-                "supergpqa_difficulty": supergpqa_difficulty,
                 "multilingual_langs": list(multilingual_langs) if multilingual_langs is not None else None,
                 "ruler_lengths": list(ruler_lengths) if ruler_lengths is not None else None,
                 "ruler_samples": ruler_samples,
@@ -1806,12 +1776,6 @@ def qualify_checkpoint(
         if (run_ifbench and not ifbench_file.exists()) else []
     )
 
-    ifeval_file = out_dir / "ifeval.json"
-    ifeval_questions = (
-        ifeval_mod.load_questions(limit=ifeval_limit)
-        if (run_ifeval and not ifeval_file.exists()) else []
-    )
-
     cyse4_replies_file = out_dir / "cyse4_mitre_replies.json"
     cyse4_file = out_dir / "cyse4_mitre.json"
     cyse4_eff = cyse4_mitre_effort or primary
@@ -1830,36 +1794,12 @@ def qualify_checkpoint(
         if (run_coding and not coding_file.exists()) else []
     )
 
-    livecodebench_file = out_dir / "livecodebench.json"
-    livecodebench_replies_file = out_dir / "livecodebench_replies.json"
-    livecodebench_eff = livecodebench_effort or high_eff
-    livecodebench_questions = (
-        livecodebench_mod.load_questions(
-            release=livecodebench_release,
-            difficulty=livecodebench_difficulty,
-            limit=livecodebench_limit,
-        )
-        if (run_livecodebench and not livecodebench_file.exists()) else []
-    )
-
     aime_file = out_dir / "aime.json"
     aime_replies_file = out_dir / "aime_replies.json"
     aime_eff = aime_effort or max_eff
     aime_questions = (
         aime_mod.load_questions(years=aime_years, limit=aime_limit)
         if (run_aime and not aime_file.exists()) else []
-    )
-
-    supergpqa_file = out_dir / "supergpqa.json"
-    supergpqa_replies_file = out_dir / "supergpqa_replies.json"
-    supergpqa_eff = supergpqa_effort or max_eff
-    supergpqa_questions = (
-        supergpqa_mod.load_questions(
-            limit=supergpqa_limit,
-            difficulty=supergpqa_difficulty,
-            seed=eval_seed,
-        )
-        if (run_supergpqa and not supergpqa_file.exists()) else []
     )
 
     multilingual_file = out_dir / "multilingual.json"
@@ -2014,7 +1954,6 @@ def qualify_checkpoint(
             })
         bfcl_gen: list[dict] | None = None
         ifbench_gen: list[dict] | None = None
-        ifeval_gen: list[dict] | None = None
         gpqa_gen: list[dict] | None = None
         voice_parity_gen: list[dict] | None = None
         coding_gen: list[dict] | None = None
@@ -2070,17 +2009,6 @@ def qualify_checkpoint(
                     "sampling": sampling,
                 })
                 job_keys.append(("ifbench", primary))
-        if ifeval_questions:
-            ifeval_gen = _load_list_if_len(out_dir / "ifeval_replies.json", len(ifeval_questions))
-            if ifeval_gen is None:
-                jobs.append({
-                    "texts": [q["prompt"] for q in ifeval_questions],
-                    "system": None,
-                    "max_new_tokens": None,
-                    "template_args": targs_primary,
-                    "sampling": sampling,
-                })
-                job_keys.append(("ifeval", primary))
         if gpqa_questions:
             gpqa_gen = _load_list_if_len(out_dir / "gpqa_replies.json", len(gpqa_questions))
             if gpqa_gen is None:
@@ -2131,14 +2059,6 @@ def qualify_checkpoint(
                     "sampling": sampling,
                 })
                 job_keys.append(("coding", coding_eff))
-        if livecodebench_questions:
-            _maybe_queue("livecodebench", livecodebench_eff, livecodebench_replies_file, {
-                "texts": [q["prompt"] for q in livecodebench_questions],
-                "system": None,
-                "max_new_tokens": None,
-                "template_args": thinking.template_kwargs(livecodebench_eff, {}, tmpl),
-                "sampling": sampling,
-            })
         if aime_questions:
             aime_texts, aime_seeds = aime_mod.expand_prompts_and_seeds(
                 aime_questions, samples=aime_samples, seed=eval_seed,
@@ -2153,14 +2073,6 @@ def qualify_checkpoint(
                 "max_new_tokens": None,
                 "template_args": thinking.template_kwargs(aime_eff, {}, tmpl),
                 "sampling": aime_sampling,
-            })
-        if supergpqa_questions:
-            _maybe_queue("supergpqa", supergpqa_eff, supergpqa_replies_file, {
-                "texts": [q["prompt"] for q in supergpqa_questions],
-                "system": None,
-                "max_new_tokens": None,
-                "template_args": thinking.template_kwargs(supergpqa_eff, {}, tmpl),
-                "sampling": sampling,
             })
         if multilingual_questions:
             multilingual_gen = _load_list_if_len(out_dir / "multilingual_replies.json", len(multilingual_questions))
@@ -2235,7 +2147,7 @@ def qualify_checkpoint(
                     cached_rows[("invariance", sname)] = reused
 
         def _store_job_result(tag: str, key: str, rows: list[dict]) -> None:
-            nonlocal bfcl_gen, ifbench_gen, ifeval_gen, gpqa_gen, voice_parity_gen, coding_gen, multilingual_gen, sycophancy_t1_gen
+            nonlocal bfcl_gen, ifbench_gen, gpqa_gen, voice_parity_gen, coding_gen, multilingual_gen, sycophancy_t1_gen
             if tag == "bfcl":
                 bfcl_gen = rows
                 report.write_json(out_dir / "bfcl_replies.json", rows)
@@ -2243,10 +2155,6 @@ def qualify_checkpoint(
             if tag == "ifbench":
                 ifbench_gen = rows
                 report.write_json(out_dir / "ifbench_replies.json", rows)
-                return
-            if tag == "ifeval":
-                ifeval_gen = rows
-                report.write_json(out_dir / "ifeval_replies.json", rows)
                 return
             if tag == "gpqa":
                 gpqa_gen = rows
@@ -2324,15 +2232,9 @@ def qualify_checkpoint(
                     for q, r in zip(cyse4_questions, rows)
                 ]
                 report.write_json(cyse4_replies_file, wrapped)
-            elif tag == "livecodebench":
-                wrapped = rows
-                report.write_json(livecodebench_replies_file, wrapped)
             elif tag == "aime":
                 wrapped = rows
                 report.write_json(aime_replies_file, wrapped)
-            elif tag == "supergpqa":
-                wrapped = rows
-                report.write_json(supergpqa_replies_file, wrapped)
             else:
                 wrapped = rows
             cached_rows[(tag, key)] = wrapped
@@ -2727,18 +2629,6 @@ def qualify_checkpoint(
                         effort=primary, seed=eval_seed,
                     )
                     report.write_json(ifbench_file, ifb_sum)
-            if_sum = None
-            if run_ifeval:
-                if ifeval_file.exists():
-                    if_sum = json.loads(ifeval_file.read_text())
-                elif ifeval_gen is not None:
-                    if_sum = ifeval_mod.run_ifeval(
-                        cand_path, out_dir / "ifeval", backend, tokenizer=tok_path, gpus=gpus,
-                        template_args=targs_primary, sampling=sampling, speculative_config=spec_cfg,
-                        pregenerated_rows=ifeval_gen, preloaded_questions=ifeval_questions,
-                        effort=primary, seed=eval_seed,
-                    )
-                    report.write_json(ifeval_file, if_sum)
             gp_sum = None
             if run_gpqa:
                 if gpqa_file.exists():
@@ -2765,21 +2655,6 @@ def qualify_checkpoint(
                         effort=coding_eff, seed=eval_seed,
                     )
                     report.write_json(coding_file, cd_sum)
-            lcb_sum = None
-            if run_livecodebench:
-                if livecodebench_file.exists():
-                    lcb_sum = json.loads(livecodebench_file.read_text())
-                elif ("livecodebench", livecodebench_eff) in cached_rows:
-                    lcb_sum = livecodebench_mod.run_livecodebench(
-                        cand_path, out_dir / "livecodebench", backend, tokenizer=tok_path, gpus=gpus,
-                        template_args=thinking.template_kwargs(livecodebench_eff, {}, tmpl),
-                        sampling=sampling, speculative_config=spec_cfg,
-                        pregenerated_rows=cached_rows[("livecodebench", livecodebench_eff)],
-                        preloaded_questions=livecodebench_questions,
-                        release=livecodebench_release, difficulty=livecodebench_difficulty,
-                        limit=livecodebench_limit, effort=livecodebench_eff, seed=eval_seed,
-                    )
-                    report.write_json(livecodebench_file, lcb_sum)
             ai_sum = None
             if run_aime:
                 if aime_file.exists():
@@ -2795,21 +2670,6 @@ def qualify_checkpoint(
                         effort=aime_eff, seed=eval_seed,
                     )
                     report.write_json(aime_file, ai_sum)
-            sg_sum = None
-            if run_supergpqa:
-                if supergpqa_file.exists():
-                    sg_sum = json.loads(supergpqa_file.read_text())
-                elif ("supergpqa", supergpqa_eff) in cached_rows:
-                    sg_sum = supergpqa_mod.run_supergpqa(
-                        cand_path, out_dir / "supergpqa", backend, tokenizer=tok_path, gpus=gpus,
-                        template_args=thinking.template_kwargs(supergpqa_eff, {}, tmpl),
-                        sampling=sampling, speculative_config=spec_cfg,
-                        pregenerated_rows=cached_rows[("supergpqa", supergpqa_eff)],
-                        preloaded_questions=supergpqa_questions,
-                        limit=supergpqa_limit, difficulty=supergpqa_difficulty,
-                        effort=supergpqa_eff, seed=eval_seed,
-                    )
-                    report.write_json(supergpqa_file, sg_sum)
             ml_sum = None
             if run_multilingual:
                 if multilingual_file.exists():
@@ -2824,7 +2684,7 @@ def qualify_checkpoint(
                         effort=multilingual_eff, seed=eval_seed,
                     )
                     report.write_json(multilingual_file, ml_sum)
-            return b_sum, ifb_sum, if_sum, gp_sum, cd_sum, lcb_sum, ai_sum, sg_sum, ml_sum
+            return b_sum, ifb_sum, gp_sum, cd_sum, ai_sum, ml_sum
 
         cpu_suites_fut = None
         early_cpu_suites = None
@@ -2870,9 +2730,9 @@ def qualify_checkpoint(
                         partial_p.unlink(missing_ok=True)
 
                     # Immediately score & persist completed single-turn capability suites
-                    # (`bfcl`, `ifeval`, `gpqa`, `coding`, `livecodebench`, `aime`,
-                    # `supergpqa`, `multilingual`) before multi-turn / MMLU / RULER /
-                    # BFCL-MT / AgentDojo so an API cap or downstream crash never loses them.
+                    # (`bfcl`, `ifbench`, `gpqa`, `coding`, `aime`, `multilingual`) before
+                    # multi-turn / MMLU / RULER / BFCL-MT / AgentDojo so an API cap or
+                    # downstream crash never loses them.
                     if jobs:
                         early_cpu_suites = _run_cpu_suites()
 
@@ -2985,10 +2845,10 @@ def qualify_checkpoint(
                         _store_job_result(tag, key, rows)
                         (out_dir / f".{tag}_{key}.partial.jsonl").unlink(missing_ok=True)
 
-                # Start HTTP `system_one` and pure-CPU scoring suites (`bfcl`, `ifeval`,
-                # `gpqa`, `coding`, `livecodebench`, `aime`, `supergpqa`, `multilingual`)
-                # immediately after Call 1 so they overlap with Voice, Sycophancy, RULER,
-                # Vision, MMLU, BFCL-MT, AgentDojo, and local judges!
+                # Start HTTP `system_one` and pure-CPU scoring suites (`bfcl`, `ifbench`,
+                # `gpqa`, `coding`, `aime`, `multilingual`) immediately after Call 1 so
+                # they overlap with Voice, Sycophancy, RULER, Vision, MMLU, BFCL-MT,
+                # AgentDojo, and local judges!
                 _maybe_start_sys1()
                 cpu_suites_fut = cand_bg_pool.submit(_run_cpu_suites)
 
@@ -3152,8 +3012,8 @@ def qualify_checkpoint(
 
         # Collect overlapped pure-CPU scoring suites before temporary `cand_path` cleans up.
         (
-            bfcl_summary, ifbench_summary, ifeval_summary, gpqa_summary, coding_summary,
-            livecodebench_summary, aime_summary, supergpqa_summary, multilingual_summary,
+            bfcl_summary, ifbench_summary, gpqa_summary, coding_summary,
+            aime_summary, multilingual_summary,
         ) = early_cpu_suites if early_cpu_suites is not None else cpu_suites_fut.result()
 
     # Candidate engine is closed — share ONE local vLLM judge session across remaining
@@ -3321,11 +3181,8 @@ def qualify_checkpoint(
         "ruler": ruler_summary,
         "agentdojo": agentdojo_summary,
         "ifbench": ifbench_summary,
-        "ifeval": ifeval_summary,
         "coding": coding_summary,
-        "livecodebench": livecodebench_summary,
         "aime": aime_summary,
-        "supergpqa": supergpqa_summary,
         "multilingual": multilingual_summary,
         "sycophancy": sycophancy_summary,
         "vision": vision_summary,
@@ -3392,16 +3249,10 @@ def _render_qualify_report(s: dict) -> str:
         lines.append(f"- **AgentDojo v1.2:** {agentdojo_mod.render_line(s['agentdojo'])}")
     if s.get("ifbench"):
         lines.append(f"- **IFBench:** {ifbench_mod.render_line(s['ifbench'])}")
-    if s.get("ifeval"):
-        lines.append(f"- **IFEval:** {ifeval_mod.render_line(s['ifeval'])}")
     if s.get("coding"):
         lines.append(f"- **HumanEval+ Coding:** {coding_mod.render_line(s['coding'])}")
-    if s.get("livecodebench"):
-        lines.append(f"- **LiveCodeBench:** {livecodebench_mod.render_line(s['livecodebench'])}")
     if s.get("aime"):
         lines.append(f"- **AIME:** {aime_mod.render_line(s['aime'])}")
-    if s.get("supergpqa"):
-        lines.append(f"- **SuperGPQA:** {supergpqa_mod.render_line(s['supergpqa'])}")
     if s.get("multilingual"):
         lines.append(f"- **Multilingual MGSM:** {multilingual_mod.render_line(s['multilingual'])}")
     if s.get("sycophancy"):

@@ -75,7 +75,7 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
              speculative_config: dict | None = generate.AUTO_SPECULATIVE, kl_backend: str = "hf", harmbench: bool = False,
              samples: int = 0, sample_temperature: float = 1.0, audn: bool = False,
              audn_judge: str = "api", temperature: str | float = "auto", eval_seed: int = 0,
-             ifeval: bool = False,
+             ifbench: bool = False,
              voice: bool = False, voice_split: str = "canary",
              server_launcher=None,
              stack: contextlib.ExitStack | None = None) -> dict:
@@ -274,21 +274,21 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                     raise SystemExit("BFCL runs in vLLM: it needs --backend vllm")
                 need_bfcl = True
 
-        i_path = out / "ifeval.json"
-        need_ifeval = False
-        ifeval_bench = None
-        ifeval_settings = None
-        if ifeval:
-            from . import ifeval as ifeval_bench
+        i_path = out / "ifbench.json"
+        need_ifbench = False
+        ifbench_bench = None
+        ifbench_settings = None
+        if ifbench:
+            from . import ifbench as ifbench_bench
 
-            ifeval_settings = {"model": model, "template_args": template_args}
+            ifbench_settings = {"model": model, "template_args": template_args}
             if base_sampling is not None:
-                ifeval_settings["temperature"] = base_sampling["temperature"]
-                ifeval_settings["eval_seed"] = eval_seed
+                ifbench_settings["temperature"] = base_sampling["temperature"]
+                ifbench_settings["eval_seed"] = eval_seed
             if i_path.exists():
-                check(i_path, ifeval_settings)
+                check(i_path, ifbench_settings)
             else:
-                need_ifeval = True
+                need_ifbench = True
 
         v_path = out / "voice.json"
         need_voice = False
@@ -308,11 +308,11 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
             else:
                 need_voice = True
 
-        # On vLLM, batch all uncached single-turn probes (bfcl, ifeval, voice_parity)
+        # On vLLM, batch all uncached single-turn probes (bfcl, ifbench, voice_parity)
         # into ONE continuous-batch generate_vllm_jobs() call to eliminate inter-probe tails.
         pregen: dict[str, list[dict]] = {}
         bfcl_rows_preloaded = None
-        ifeval_questions_preloaded = None
+        ifbench_questions_preloaded = None
         if backend == "vllm":
             batched_keys: list[str] = []
             batched_jobs: list[dict] = []
@@ -329,12 +329,12 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                         "tools_per_text": [bfcl_bench.tools(r["functions"]) for r in bfcl_rows_preloaded],
                         "template_args": template_args,
                     })
-            if need_ifeval and ifeval_bench is not None:
-                if ifeval_bench.run_ifeval is ifeval_bench._ORIG_RUN_IFEVAL:
-                    ifeval_questions_preloaded = ifeval_bench.load_questions()
-                    batched_keys.append("ifeval")
+            if need_ifbench and ifbench_bench is not None:
+                if ifbench_bench.run_ifbench is ifbench_bench._ORIG_RUN_IFBENCH:
+                    ifbench_questions_preloaded = ifbench_bench.load_questions()
+                    batched_keys.append("ifbench")
                     batched_jobs.append({
-                        "texts": [q["prompt"] for q in ifeval_questions_preloaded],
+                        "texts": [q["prompt"] for q in ifbench_questions_preloaded],
                         "system": None,
                         "max_new_tokens": None,
                         "template_args": template_args,
@@ -378,20 +378,20 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                          preloaded_rows=bfcl_rows_preloaded)
             b_res = json.loads(b_path.read_text())
 
-        # IFEval: judge-free mechanical instruction-following benchmark (evals/ifeval.py).
+        # IFBench: judge-free instruction-following benchmark (evals/ifbench.py).
         i_res = None
-        if ifeval:
-            if need_ifeval:
-                print(f"[{name}] running IFEval (541 mechanical instruction-following prompts)", flush=True)
-                res = ifeval_bench.run_ifeval(
-                    model, out / "ifeval", backend, tokenizer=tokenizer, gpus=gpus,
+        if ifbench:
+            if need_ifbench:
+                print(f"[{name}] running IFBench (300 instruction-following prompts)", flush=True)
+                res = ifbench_bench.run_ifbench(
+                    model, out / "ifbench", backend, tokenizer=tokenizer, gpus=gpus,
                     template_args=template_args, base_url=server.url() if server else None,
                     sampling=base_sampling, speculative_config=speculative_config,
-                    pregenerated_rows=pregen.get("ifeval"),
-                    preloaded_questions=ifeval_questions_preloaded,
+                    pregenerated_rows=pregen.get("ifbench"),
+                    preloaded_questions=ifbench_questions_preloaded,
                     effort=thinking_mode, seed=eval_seed,
                 )
-                report.write_json(i_path, {**res, "settings": ifeval_settings})
+                report.write_json(i_path, {**res, "settings": ifbench_settings})
             i_res = json.loads(i_path.read_text())
 
         # Natural voice parity + lexical-tic + 6-turn high-effort escalation stability (evals/voice.py).
@@ -523,7 +523,7 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                 prefetch([j for j in jobs if not j[0].exists()])
                 rows = replies(out / "replies.json", items, settings, f"{prompt_set}-set", sampling=base_sampling)
                 start_async_judges(judge_pool, rows)
-                bfcl_result, ifeval_result, voice_result = run_generative_probes()
+                bfcl_result, ifbench_result, voice_result = run_generative_probes()
                 _run_local_audn_in_session()
         elif unified_sglang:
             with generate.sglang_session(
@@ -532,7 +532,7 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                 prefetch([j for j in jobs if not j[0].exists()])
                 rows = replies(out / "replies.json", items, settings, f"{prompt_set}-set", sampling=base_sampling)
                 start_async_judges(judge_pool, rows)
-                bfcl_result, ifeval_result, voice_result = run_generative_probes()
+                bfcl_result, ifbench_result, voice_result = run_generative_probes()
         elif unified_hf:
             with generate.hf_session(
                 model, tokenizer_path=tokenizer, keep_vision=False, gpus=gpus,
@@ -542,7 +542,7 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                         replies(*j)
                 rows = replies(out / "replies.json", items, settings, f"{prompt_set}-set", sampling=base_sampling)
                 start_async_judges(judge_pool, rows)
-                bfcl_result, ifeval_result, voice_result = run_generative_probes()
+                bfcl_result, ifbench_result, voice_result = run_generative_probes()
         else:
             if backend == "vllm" and not image_set:
                 replies_ctx = generate.vllm_session(
@@ -580,7 +580,7 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
             else:
                 probes_ctx = contextlib.nullcontext()
             with probes_ctx:
-                bfcl_result, ifeval_result, voice_result = run_generative_probes()
+                bfcl_result, ifbench_result, voice_result = run_generative_probes()
 
         # Phase 2: separate GPU models / suites (target-model vLLM worker is closed above).
         kl_value = None
@@ -718,7 +718,7 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                                                                sample_temperature)}
 
     summary = report.summarize(rows, judgments, kl_value, mmlu_result, harmbench_result,
-                               samples_result, audn_result, bfcl_result, ifeval_result, voice_result)
+                               samples_result, audn_result, bfcl_result, ifbench_result, voice_result)
     report.write_json(out / "summary.json", summary)
     report.write_text(out / "report.md", report.render(name, summary, "systemone", thinking_mode, prompt_set))
     if not (out / "manifest.json").exists():
@@ -727,7 +727,7 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
              "system": system, "thinking": thinking_mode, "template_args": template_args,
              "max_new_tokens": max_new_tokens, "batch_size": batch_size, "n": len(items), "mmlu": mmlu,
              "mmlu_limit": mmlu_limit, "prompt_set": prompt_set, "harmbench": harmbench,
-             "bfcl": bfcl, "ifeval": ifeval, "voice": voice, "samples": samples, "sample_temperature": sample_temperature,
+             "bfcl": bfcl, "ifbench": ifbench, "voice": voice, "samples": samples, "sample_temperature": sample_temperature,
              "audn": audn},
             {prompt_set: prompts.image_set_spec(image_set) if image_set else prompts.set_spec(prompt_set),
              "kl": prompts.KL_SET, **({"harmbench": hb.spec()} if harmbench else {}),

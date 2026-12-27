@@ -73,7 +73,7 @@ and verified byte-identical in `merge_manifest.json`.
 RUN=runs/my-model
 
 # 1. Baseline: init run.json, decouple multi-shard checkpoints, cache kl_base.pt, run base evals once
-uv run spellbreaker baseline /models/Base --run "$RUN" --profile standard --gpus 1
+uv run spellbreaker baseline /models/Base --run "$RUN" --gpus 1
 
 # 2. Round-1 harvest (auto-builds disposable abliterated seed into $RUN/seed if needed)
 uv run spellbreaker harvest --run "$RUN" --round 1
@@ -94,7 +94,7 @@ uv run spellbreaker harvest --run "$RUN" --round 2 \
 # 3b. Round-2 train (reuses anchor + null-space caches from $RUN/cache + auto CPU inspect)
 uv run spellbreaker train --run "$RUN" --round 2
 
-# 4b. Held-out qualification gate (`--profile standard` auto-compares to $RUN/base)
+# 4b. Held-out qualification gate (auto-compares to $RUN/base)
 uv run spellbreaker eval --run "$RUN" \
   --adapter "$RUN/r2/train/zerosft_ipo_step90.pt" --mode qualify
 

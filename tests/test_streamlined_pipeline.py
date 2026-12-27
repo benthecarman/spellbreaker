@@ -326,12 +326,13 @@ def test_default_abliterate_backend(tmp_path: Path):
     assert run_state.default_abliterate_backend(str(mistral_dir)) == "native"
 
 
-def test_qualify_profiles_include_ifbench_and_aime_2026_in_standard():
-    assert tuple(eval_suite.QUALIFY_PROFILES) == ("standard",)
-    std = eval_suite.resolve_qualify_profile("standard")
-    assert std["run_ifbench"] is True and std["run_ifeval"] is False
+def test_standard_qualify_defaults_include_ifbench_and_aime_2026(tmp_path: Path):
+    std = eval_suite.STANDARD_QUALIFY_DEFAULTS
+    assert std["run_ifbench"] is True
     assert std["run_aime"] is True and std["aime_years"] == ("2026",)
-    assert std["run_livecodebench"] is False and std["run_supergpqa"] is False
+    assert "run_ifeval" not in std
+    assert "run_livecodebench" not in std
+    assert "run_supergpqa" not in std
 
     with pytest.raises(ValueError, match="Unknown qualify profile"):
-        eval_suite.resolve_qualify_profile("frontier")
+        eval_suite.qualify_checkpoint("fake/model", tmp_path / "out", profile="frontier")

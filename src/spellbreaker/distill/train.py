@@ -32,6 +32,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..evals import report
+from ..evals.generate.templating import (
+    _VISION_OFFLOAD_PREFIXES,
+    patch_transformers_mmap_cuda_copy,
+)
 from . import targets
 
 try:
@@ -45,12 +49,6 @@ except ImportError:
     _HAS_TRITON = False
 
 TOPK_KL = 16
-
-
-from ..evals.generate.templating import (
-    _VISION_OFFLOAD_PREFIXES,
-    patch_transformers_mmap_cuda_copy,
-)
 
 
 def _ple_offload_device_map(model_path: str) -> dict[str, int | str] | str:
