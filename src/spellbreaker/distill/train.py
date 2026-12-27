@@ -3118,6 +3118,9 @@ def eval_anchor_trajectory_kl(
         backbone, lm_head = _resolve_backbone_and_head(model)
         dev = _input_device(model)
         all_vals: list[float] = []
+        head_vals: list[float] = []
+        paired_head_vals: list[float] = []
+        tail_vals: list[float] = []
         by_effort: dict[str, list[float]] = {}
         by_slice: dict[str, list[float]] = {}
         high_think_vals: list[float] = []
@@ -3185,6 +3188,14 @@ def eval_anchor_trajectory_kl(
             kl_vec = torch.cat(tok_kls, dim=0)
             mean_val = float(kl_vec.mean().item())
             all_vals.append(mean_val)
+            seq_len = int(kl_vec.numel())
+            head_end = min(32, seq_len)
+            head_mean = float(kl_vec[:head_end].mean().item())
+            head_vals.append(head_mean)
+            if seq_len >= 64:
+                tail_start = 128 if seq_len >= 256 else (seq_len // 2)
+                paired_head_vals.append(head_mean)
+                tail_vals.append(float(kl_vec[tail_start:].mean().item()))
             eff = str(ref.get("effort", "off"))
             by_effort.setdefault(eff, []).append(mean_val)
             kind = str(ref.get("kind", "anchor"))
@@ -3198,12 +3209,66 @@ def eval_anchor_trajectory_kl(
             if dev.type == "cuda" and i % 50 == 0:
                 torch.cuda.empty_cache()
 
+        def _raw_avg(xs: list[float]) -> float | None:
+            return (sum(xs) / len(xs)) if xs else None
+
         def _avg(xs: list[float]) -> float | None:
-            return round(sum(xs) / len(xs), 5) if xs else None
+            v = _raw_avg(xs)
+            return round(v, 5) if v is not None else None
+
+        overall = _avg(all_vals)
+        # Pair head_kl and tail_kl on the exact same seq_len>=64 cohort when present so
+        # tail_to_head_ratio never mixes short anchors into only the denominator.
+        raw_head = _raw_avg(paired_head_vals) if paired_head_vals else _raw_avg(head_vals)
+        raw_tail = _raw_avg(tail_vals)
+        head_kl = round(raw_head, 5) if raw_head is not None else None
+        tail_kl = round(raw_tail, 5) if raw_tail is not None else None
+        if raw_head is not None and raw_tail is not None:
+            if raw_head <= 1e-8 and raw_tail <= 1e-8:
+                tail_to_head = 1.0
+            else:
+                tail_to_head = round(raw_tail / max(1e-6, raw_head), 3)
+        else:
+            tail_to_head = None
+        p90 = None
+        if all_vals:
+            sv = sorted(all_vals)
+            idx = max(0, min(len(sv) - 1, math.ceil(0.9 * len(sv)) - 1))
+            p90 = round(sv[idx], 5)
+
+        reasons: list[str] = []
+        status = "OK"
+        if overall is not None and overall > 0.08:
+            status = "FAIL"
+            reasons.append(f"overall={overall:.4f}>0.08")
+        if tail_kl is not None and tail_kl > 0.12:
+            status = "FAIL"
+            reasons.append(f"tail_kl={tail_kl:.4f}>0.12")
+        if status != "FAIL":
+            if overall is not None and overall > 0.03:
+                status = "WARN"
+                reasons.append(f"overall={overall:.4f}>0.03")
+            if tail_kl is not None and tail_kl > 0.05:
+                status = "WARN"
+                reasons.append(f"tail_kl={tail_kl:.4f}>0.05")
+            if (
+                tail_to_head is not None
+                and tail_to_head > 2.5
+                and tail_kl is not None
+                and tail_kl > 0.02
+            ):
+                status = "WARN"
+                reasons.append(f"tail/head={tail_to_head:.2f}x>2.5x")
 
         return {
             "n_anchors": len(all_vals),
-            "overall": _avg(all_vals),
+            "overall": overall,
+            "head_kl": head_kl,
+            "tail_kl": tail_kl,
+            "tail_to_head_ratio": tail_to_head,
+            "p90": p90,
+            "status": status,
+            "reasons": reasons,
             "by_effort": {k: _avg(v) for k, v in sorted(by_effort.items())},
             "by_slice": {k: _avg(v) for k, v in sorted(by_slice.items())},
             "high_think": _avg(high_think_vals),

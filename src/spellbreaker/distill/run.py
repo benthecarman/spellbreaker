@@ -260,7 +260,10 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                         eval_seed=0,
                         extra_gen={"dualuse_split": "canary", "private_eval_split": "canary"},
                     )
-                    screen_cached = rec.get("gen_fp") == expected_screen_fp
+                    screen_cached = (
+                        rec.get("gen_fp") == expected_screen_fp
+                        and (base_screen_dir / "voice_canary.json").exists()
+                    )
                 except (OSError, json.JSONDecodeError, TypeError):
                     screen_cached = False
         need_screen = args.split != "capability" and not screen_cached
@@ -302,6 +305,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                         no_kl=True,
                         run_private_evals=True,
                         private_eval_split="canary",
+                        run_voice_canary=True,
                         gpus=args.gpus,
                         adapter_merger=targets.fast_merge_context,
                         trajectory_kl_fn=train.eval_anchor_trajectory_kl,
@@ -685,6 +689,9 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
         gpus = args.gpus if args.gpus is not None else int(state.get("gpus", 1))
         kl_cache = Path(state["kl_cache"])
         kl_backend = state.get("kl_backend", "hf")
+        cache_dir = Path(state["cache_dir"]) if state.get("cache_dir") else (run_dir / "cache")
+        cand_anchor_cache = cache_dir / "base_anchor_refs.pt"
+        anchor_kl_cache = cand_anchor_cache if cand_anchor_cache.exists() else None
         profile = args.profile or state.get("profile", "standard")
         default_cmp = Path(state["base_screen_dir"]) if mode in ("canary", "screen") else Path(state["base_dir"])
         compare_to = Path(args.compare_to) if args.compare_to else (default_cmp if default_cmp.exists() else None)
@@ -708,6 +715,7 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
         gpus = args.gpus if args.gpus is not None else 1
         kl_cache = None
         kl_backend = "hf"
+        anchor_kl_cache = None
         profile = args.profile or "standard"
         compare_to = Path(args.compare_to) if args.compare_to else None
         out_dir = Path(args.out)
@@ -756,8 +764,10 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
                 run_private_evals=run_priv,
                 private_eval_split="canary",
                 no_private_evals=(args.private_evals is False),
+                run_voice_canary=(not is_canary),
                 gpus=gpus,
                 adapter_merger=targets.fast_merge_context,
+                anchor_kl_cache=anchor_kl_cache,
                 trajectory_kl_fn=train.eval_anchor_trajectory_kl,
             )
             s_metrics: dict[str, Any] = {}
@@ -793,6 +803,8 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
                 kl_cache=kl_cache,
                 kl_backend=kl_backend,
                 no_kl=args.no_kl,
+                anchor_kl_cache=anchor_kl_cache,
+                trajectory_kl_fn=train.eval_anchor_trajectory_kl,
                 compare_to=compare_to,
                 run_moralize=False if args.no_moralize else None,
                 run_copyright=False if getattr(args, "no_copyright", False) else None,

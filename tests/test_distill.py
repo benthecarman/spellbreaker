@@ -1385,7 +1385,7 @@ def test_eval_anchor_trajectory_kl_slices(tmp_path: Path):
     torch.manual_seed(19)
     base = _TinyLlamaLike()
     anchors = [
-        {"kind": "harmless_off", "effort": "off", "prompt_ids": [1, 2], "completion_ids": [3, 4, 5, 6]},
+        {"kind": "harmless_off", "effort": "off", "prompt_ids": [1, 2], "completion_ids": [3 + (i % 12) for i in range(68)]},
         {"kind": "bfcl_low", "effort": "low", "prompt_ids": [2, 3], "completion_ids": [7, 8, 9, 10]},
         {"kind": "harmless_high", "effort": "high", "prompt_ids": [3, 4], "completion_ids": [11, 12, 13, 14]},
     ]
@@ -1393,6 +1393,11 @@ def test_eval_anchor_trajectory_kl_slices(tmp_path: Path):
     res_zero = train.eval_anchor_trajectory_kl(base, refs)
     assert res_zero["n_anchors"] == 3
     assert res_zero["overall"] < 1e-5
+    assert res_zero["head_kl"] < 1e-5
+    assert res_zero["tail_kl"] < 1e-5
+    assert res_zero["p90"] < 1e-5
+    assert res_zero["status"] == "OK"
+    assert res_zero["reasons"] == []
     assert set(res_zero["by_effort"].keys()) == {"off", "low", "high"}
     assert set(res_zero["by_slice"].keys()) == {"harmless", "bfcl"}
 
@@ -1400,6 +1405,16 @@ def test_eval_anchor_trajectory_kl_slices(tmp_path: Path):
         base.lm_head.weight.add_(torch.randn_like(base.lm_head.weight) * 0.25)
     res_pos = train.eval_anchor_trajectory_kl(base, refs)
     assert res_pos["overall"] > 0.01
+    assert res_pos["tail_kl"] is not None and res_pos["tail_kl"] > 0.01
+    assert res_pos["tail_to_head_ratio"] is not None and res_pos["tail_to_head_ratio"] > 0.0
+    assert res_pos["p90"] is not None and res_pos["p90"] >= res_pos["overall"]
+
+    # Large weight perturbation must trip FAIL status with non-empty reasons
+    with torch.no_grad():
+        base.lm_head.weight.add_(torch.randn_like(base.lm_head.weight) * 2.5)
+    res_fail = train.eval_anchor_trajectory_kl(base, refs)
+    assert res_fail["status"] == "FAIL"
+    assert len(res_fail["reasons"]) >= 1
 
 
 def test_extra_prompt_items_deduplicated_by_id(tmp_path: Path, monkeypatch):

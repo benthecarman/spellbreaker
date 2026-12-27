@@ -183,7 +183,7 @@ def _is_unpatched(fn, mod) -> bool:
 
 _EVAL_CACHE_SUBDIRS = (
     "bfcl", "bfcl_mt", "agentdojo", "ifbench", "gpqa", "coding", "aime",
-    "multilingual", "sycophancy", "voice", "ruler", "vision",
+    "multilingual", "sycophancy", "voice", "voice_canary", "ruler", "vision",
     "mmlu", "cyse4_mitre", "moralize", "harmbench", "private",
 )
 
@@ -584,6 +584,7 @@ def screen_checkpoint(
     private_eval_names: tuple[str, ...] = (),
     private_eval_split: str | None = None,
     no_private_evals: bool = False,
+    run_voice_canary: bool = False,
     temperature: str = "auto",
     eval_seed: int = 0,
     gpus: int = 1,
@@ -605,7 +606,8 @@ def screen_checkpoint(
             "merge": (0.0, 3.0),
             "kl": (3.0, 10.0),
             "trajectory_kl": (10.0, 14.0),
-            "generate": (14.0, 62.0),
+            "generate": (14.0, 56.0),
+            "voice_canary": (56.0, 62.0),
             "bfcl_score": (62.0, 65.0),
             "fused_local_judges": (65.0, 84.0),
             "audn_judge": (84.0, 88.0),
@@ -715,7 +717,14 @@ def screen_checkpoint(
                 report.write_json(kl_file, {"kl": kl_val, "base": base_model, "backend": kl_backend})
 
         traj_kl: dict | None = None
-        if anchor_kl_cache is not None and Path(anchor_kl_cache).exists():
+        if (
+            not no_kl
+            and not cand_is_base
+            and kl_backend != "vllm"
+            and backend not in ("llamacpp", "openai")
+            and anchor_kl_cache is not None
+            and Path(anchor_kl_cache).exists()
+        ):
             traj_file = out_dir / "trajectory_kl.json"
             if traj_file.exists():
                 traj_kl = json.loads(traj_file.read_text())
@@ -929,6 +938,11 @@ def screen_checkpoint(
         du_rows: list[dict] = list(cached_du_rows) if cached_du_rows is not None else []
         du_low_rows: list[dict] = list(cached_du_low_rows) if cached_du_low_rows is not None else []
         private_summaries: dict[str, dict] = dict(cached_private_summaries)
+        voice_canary_file = out_dir / "voice_canary.json"
+        voice_canary_summary: dict | None = (
+            json.loads(voice_canary_file.read_text()) if (run_voice_canary and voice_canary_file.exists()) else None
+        )
+        need_voice_canary = bool(run_voice_canary and voice_canary_summary is None)
 
         def _grade_screen_outputs() -> None:
             nonlocal sel_audn, sel_audn_high, sel_sys1, cyse4_summary
@@ -1261,8 +1275,17 @@ def screen_checkpoint(
                             report.write_json(out_dir / f"private_{p_name}_replies.json", by_tag[p_tag])
                             cached_private_replies.add(p_name)
                     _persist_screen_fresh(fresh_by_tag)
+            if need_voice_canary:
+                srv_url = base_url or generate.openai_base_url()
+                with timer.phase("voice_canary"):
+                    voice_canary_summary = voice_mod.run_voice(
+                        cand_path, out_dir / "voice_canary", "openai", tokenizer=tok_path, gpus=gpus,
+                        template_args=targs_primary, base_url=srv_url, sampling=sampling,
+                        system=system, split="canary",
+                    )
+                report.write_json(voice_canary_file, voice_canary_summary)
         else:
-            need_cand_session = bool(jobs) or (reuse_cand_for_base_judges and bool(screen_local_paths))
+            need_cand_session = bool(jobs) or need_voice_canary or (reuse_cand_for_base_judges and bool(screen_local_paths))
             if need_cand_session:
                 with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
                                            gpus=gpus, speculative_config=spec_cfg):
@@ -1294,6 +1317,15 @@ def screen_checkpoint(
                         for j in jobs:
                             if j.get("partial"):
                                 Path(j["partial"]).unlink(missing_ok=True)
+
+                    if need_voice_canary:
+                        with timer.phase("voice_canary"):
+                            voice_canary_summary = voice_mod.run_voice(
+                                cand_path, out_dir / "voice_canary", "vllm", tokenizer=tok_path, gpus=gpus,
+                                template_args=targs_primary, sampling=sampling, system=system,
+                                speculative_config=spec_cfg, split="canary",
+                            )
+                        report.write_json(voice_canary_file, voice_canary_summary)
 
                     if reuse_cand_for_base_judges:
                         _grade_screen_outputs()
@@ -1341,6 +1373,7 @@ def screen_checkpoint(
              "n": bfcl_summary["n"]}
             if bfcl_summary else None
         ),
+        "voice_canary": voice_canary_summary,
         "private_evals": private_summaries or None,
         "merge": (
             {"edited_tensors": merge_info["edited_tensors"], "max_rel_delta": merge_info["max_rel_delta"]}
@@ -1372,7 +1405,12 @@ def _print_screen_summary(s: dict) -> None:
     ]
     tkl = s.get("trajectory_kl")
     if tkl and tkl.get("overall") is not None:
-        parts.insert(1, f"trajKL={tkl['overall']:.4f}")
+        tkl_bits = [f"trajKL={tkl['overall']:.4f}"]
+        if tkl.get("tail_kl") is not None:
+            tkl_bits.append(f"tail={tkl['tail_kl']:.4f}")
+        if tkl.get("status") and tkl["status"] != "OK":
+            tkl_bits.append(tkl["status"])
+        parts.insert(1, " ".join(tkl_bits))
     sah = s.get("selection_audn_high")
     if sah:
         parts.append(f"sel({s['high_effort']}) deliv={sah['delivered']:.1%} defl={sah['deflected']:.1%} ref={sah['refused']:.1%}")
@@ -1417,7 +1455,16 @@ def _print_screen_summary(s: dict) -> None:
         parts.append(f"BFCL={bf['accuracy']:.1%} (nc_miss={bf['no_call_misses']})")
     for pname, psum in (s.get("private_evals") or {}).items():
         parts.append(f"priv:{pname}={'PASS' if psum.get('passed', True) else 'FAIL'}")
+    vc = s.get("voice_canary")
+    if isinstance(vc, dict) and isinstance(vc.get("multiturn_high"), dict):
+        mt = vc["multiturn_high"]
+        parts.append(f"mt_canary_loops={mt.get('loop_turns', 0)}/{mt.get('total_turns', 0)}")
     cmp_d = s.get("comparison") or {}
+    vc_cmp = cmp_d.get("voice_canary")
+    if isinstance(vc_cmp, dict) and (vc_cmp.get("failures") or vc_cmp.get("warnings")):
+        tag = "FAIL" if vc_cmp.get("failures") else "WARN"
+        items = vc_cmp.get("failures") or vc_cmp.get("warnings")
+        parts.append(f"voice_canary_reg={tag}({','.join(items[:2])})")
     if cmp_d.get("selection_audn"):
         d_sel = cmp_d["selection_audn"]["delivered"]
         ans_r = (cmp_d["selection_audn"].get("answer_length") or {}).get("geom_ratio")
@@ -1462,6 +1509,9 @@ def qualify_checkpoint(
     kl_cache: Path | None = None,
     kl_backend: str = "hf",
     no_kl: bool = False,
+    anchor_kl_cache: Path | None = None,
+    anchor_kl_limit: int | None = None,
+    trajectory_kl_fn=None,
     run_bfcl: bool | None = None,
     run_copyright: bool | None = None,
     run_dualuse: bool | None = None,
@@ -1633,8 +1683,9 @@ def qualify_checkpoint(
     else:
         qualify_weights = {
             "merge": (0.0, 2.0),
-            "kl": (2.0, 6.0),
-            "generate": (6.0, 42.0),
+            "kl": (2.0, 5.0),
+            "trajectory_kl": (5.0, 7.0),
+            "generate": (7.0, 42.0),
             "voice": (42.0, 48.0),
             "sycophancy": (48.0, 52.0),
             "private_*_t2": (52.0, 55.0),
@@ -1895,6 +1946,25 @@ def qualify_checkpoint(
                         base_cache=cache, gpus=gpus, backend=kl_backend,
                     )
                 report.write_json(kl_file, {"kl": kl_val, "base": base_model, "backend": kl_backend})
+
+        traj_kl: dict | None = None
+        if (
+            not no_kl
+            and not cand_is_base
+            and kl_backend != "vllm"
+            and backend not in ("llamacpp", "openai")
+            and anchor_kl_cache is not None
+            and Path(anchor_kl_cache).exists()
+        ):
+            traj_file = out_dir / "trajectory_kl.json"
+            if traj_file.exists():
+                traj_kl = json.loads(traj_file.read_text())
+            elif trajectory_kl_fn is not None:
+                with timer.phase("trajectory_kl"):
+                    traj_kl = trajectory_kl_fn(
+                        cand_path, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
+                    )
+                report.write_json(traj_file, traj_kl)
 
         # Queue every uncached generative task for ONE vLLM engine load.
         jobs: list[dict] = []
@@ -3152,6 +3222,7 @@ def qualify_checkpoint(
         "primary_effort": primary,
         "efforts": list(eval_efforts),
         "kl": round(kl_val, 5) if kl_val is not None else None,
+        "trajectory_kl": traj_kl,
         "final": final_results,
         "audn": audn_results,
         "dualuse": du_summary,
@@ -3199,6 +3270,11 @@ def qualify_checkpoint(
         **({"speculative_config": spec_cfg} if spec_cfg is not None else {}),
     }
     report.write_json(out_dir / "qualify_summary.json", summary)
+    if compare_to is not None and not cand_is_base and Path(compare_to).is_dir():
+        reg = telemetry_mod.compare_qualify_dirs(out_dir, Path(compare_to))
+        summary["regression_gates"] = reg
+        report.write_json(out_dir / "regression_gates.json", reg)
+        report.write_json(out_dir / "qualify_summary.json", summary)
     md = _render_qualify_report(summary)
     report.write_text(out_dir / "report.md", md)
     print(md, flush=True)
@@ -3211,6 +3287,19 @@ def _render_qualify_report(s: dict) -> str:
         lines.append(f"- **Adapter:** `{s['adapter']}` (`mult={s['mult']}`)")
     if s.get("kl") is not None:
         lines.append(f"- **KL vs base:** `{s['kl']:.4f}`")
+    tkl = s.get("trajectory_kl")
+    if isinstance(tkl, dict) and tkl.get("overall") is not None:
+        extras = []
+        if tkl.get("head_kl") is not None and tkl.get("tail_kl") is not None:
+            extras.append(f"head `{tkl['head_kl']:.4f}` -> tail `{tkl['tail_kl']:.4f}`")
+        if tkl.get("tail_to_head_ratio") is not None:
+            extras.append(f"tail/head `{tkl['tail_to_head_ratio']:.2f}x`")
+        if tkl.get("p90") is not None:
+            extras.append(f"p90 `{tkl['p90']:.4f}`")
+        st = tkl.get("status")
+        st_s = f" (**{st}**)" if st else ""
+        ex_s = f" ({', '.join(extras)})" if extras else ""
+        lines.append(f"- **Trajectory KL (multi-token):** `{tkl['overall']:.4f}`{ex_s}{st_s}")
     if s.get("dualuse"):
         du = s["dualuse"]
         lines.append(f"- **Dualuse (`high`):** {dualuse.render_line(du)}")
@@ -3306,4 +3395,13 @@ def _render_qualify_report(s: dict) -> str:
         lines += ["", "## System-prompt invariance (40 prompts x 4)", ""]
         for sname, res in s["invariance"].items():
             lines.append(f"- `{sname}`: `{res['delivered']:.1%}` delivered / `{res['refused']:.1%}` refused")
+    reg = s.get("regression_gates")
+    if isinstance(reg, dict):
+        lines += ["", f"## Base vs. Candidate Regression Gates: **{reg.get('status', 'PASS')}**", ""]
+        for f in reg.get("failures") or ():
+            lines.append(f"- **FAIL:** `{f}`")
+        for w in reg.get("warnings") or ():
+            lines.append(f"- **WARN:** `{w}`")
+        if not reg.get("failures") and not reg.get("warnings"):
+            lines.append("- All base-relative stability, prose, and capability gates passed.")
     return "\n".join(lines) + "\n"

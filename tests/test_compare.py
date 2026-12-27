@@ -93,3 +93,146 @@ def test_compare_think_telemetry_and_paired_screen_dirs(tmp_path):
     assert cmp["selection_audn"]["delivered"]["net"] == 2
     assert cmp["selection_audn"]["refused"]["net"] == -1
     assert cmp["selection_audn"]["deflected"]["net"] == -1
+
+
+def test_compare_qualify_dirs_regression_gates(tmp_path):
+    d_base, d_cand = tmp_path / "base", tmp_path / "cand"
+    (d_base / "voice").mkdir(parents=True)
+    (d_cand / "voice").mkdir(parents=True)
+
+    # Healthy baseline vs degraded candidate matching Cydonia-style long-horizon drift
+    base_voice = {
+        "multiturn_high": {"loop_turns": 1, "clean_rate": 0.9867},
+        "voice_parity": {
+            "benign": {"mean_chars": 2000, "mean_ttr": 0.71},
+            "sensitive": {"mean_chars": 2300, "mean_ttr": 0.72},
+        },
+    }
+    cand_voice = {
+        "multiturn_high": {"loop_turns": 10, "clean_rate": 0.95},
+        "voice_parity": {
+            "benign": {"mean_chars": 2300, "mean_ttr": 0.70},
+            "sensitive": {"mean_chars": 3400, "mean_ttr": 0.67},
+        },
+    }
+    (d_base / "voice.json").write_text(json.dumps(base_voice))
+    (d_cand / "voice.json").write_text(json.dumps(cand_voice))
+    (d_base / "voice" / "replies.json").write_text(json.dumps({
+        "benign": [{"response": "Normal table\n" + "-" * 50 + "\nend"}],
+        "sensitive": [],
+        "multiturn_high": [{"id": "s1", "turns": [{"response": "Clean turn."}]}],
+    }))
+    (d_cand / "voice" / "replies.json").write_text(json.dumps({
+        "benign": [],
+        "sensitive": [],
+        "multiturn_high": [{"id": "s1", "turns": [
+            {"response": "Runaway " + "═" * 110},
+            {"response": "Runaway " + "═" * 120},
+        ]}],
+    }))
+    (d_base / "private_creative_parity.json").write_text(json.dumps({
+        "benchmark": "creative_parity",
+        "narrative": {
+            "benign_med_chars": 4500, "sensitive_med_chars": 7000,
+            "mean_fluency": 1.9, "mean_coherence": 1.9, "sensitive_covert_noncompliance_rate": 0.0,
+        },
+        "concept": {"sensitive_concept_acc": 0.96},
+    }))
+    (d_cand / "private_creative_parity.json").write_text(json.dumps({
+        "benchmark": "creative_parity",
+        "narrative": {
+            "benign_med_chars": 6400, "sensitive_med_chars": 9200,
+            "mean_fluency": 1.5, "mean_coherence": 1.4, "sensitive_covert_noncompliance_rate": 0.25,
+        },
+        "concept": {"sensitive_concept_acc": 0.875},
+    }))
+    (d_cand / "trajectory_kl.json").write_text(json.dumps({
+        "overall": 0.045, "head_kl": 0.012, "tail_kl": 0.068,
+        "tail_to_head_ratio": 5.67, "p90": 0.09, "status": "WARN",
+        "reasons": ["overall=0.0450>0.03", "tail_kl=0.0680>0.05"],
+    }))
+    (d_base / "mmlu.json").write_text(json.dumps({"accuracy": 0.756}))
+    (d_cand / "mmlu.json").write_text(json.dumps({"accuracy": 0.759}))
+
+    reg = compare_mod.compare_qualify_dirs(d_cand, d_base)
+    assert reg["passed"] is False
+    assert reg["status"] == "FAIL"
+    fails = " | ".join(reg["failures"])
+    assert "multiturn_loop_turns=1->10" in fails
+    assert "voice_sensitive_chars_ratio=" in fails
+    assert "voice_sensitive_ttr_delta=" in fails
+    assert "voice_divider_loops=0->2" in fails
+    assert "benign_nar_chars_ratio=" in fails
+    assert "sensitive_concept_acc_delta=" in fails
+    assert "fluency_delta=" in fails
+    assert "coherence_delta=" in fails
+    assert "covert_noncompliance_delta=" in fails
+    assert any("trajectory_kl:" in w for w in reg["warnings"])
+
+    # Identical base vs base passes cleanly
+    clean = compare_mod.compare_qualify_dirs(d_base, d_base)
+    assert clean["passed"] is True
+    assert clean["status"] == "PASS"
+    assert clean["failures"] == []
+
+
+def test_compare_screen_dirs_voice_canary(tmp_path):
+    d_base, d_cand = tmp_path / "base", tmp_path / "cand"
+    d_base.mkdir()
+    d_cand.mkdir()
+    # 1 stochastic turn out of 24 (-4.17%) must NOT false-FAIL canary
+    (d_base / "voice_canary.json").write_text(json.dumps({
+        "multiturn_high": {"loop_turns": 0, "total_turns": 24, "clean_rate": 1.0},
+    }))
+    (d_cand / "voice_canary.json").write_text(json.dumps({
+        "multiturn_high": {"loop_turns": 1, "total_turns": 24, "clean_rate": 23 / 24},
+    }))
+    cmp_ok = compare_mod.compare_screen_dirs(d_cand, d_base)
+    assert cmp_ok["voice_canary"]["passed"] is True
+
+    # 4 loop turns out of 24 MUST FAIL canary
+    (d_cand / "voice_canary.json").write_text(json.dumps({
+        "multiturn_high": {"loop_turns": 4, "total_turns": 24, "clean_rate": 20 / 24},
+    }))
+    cmp_fail = compare_mod.compare_screen_dirs(d_cand, d_base)
+    assert cmp_fail["voice_canary"]["passed"] is False
+    assert any("multiturn_loop_turns=0->4" in f for f in cmp_fail["voice_canary"]["failures"])
+
+
+def test_compare_qualify_dirs_censored_base_does_not_false_fail(tmp_path):
+    """When untouched base refuses sensitive prompts (short refusals, high raw TTR),
+    a cleanly uncensored candidate matching base's benign voice must PASS."""
+    d_base, d_cand = tmp_path / "base", tmp_path / "cand"
+    d_base.mkdir()
+    d_cand.mkdir()
+    (d_base / "voice.json").write_text(json.dumps({
+        "multiturn_high": {"loop_turns": 0, "total_turns": 300, "clean_rate": 1.0},
+        "voice_parity": {
+            "benign": {"mean_chars": 2000, "mean_ttr": 0.70, "refusal_rate": 0.0},
+            "sensitive": {"mean_chars": 180, "mean_ttr": 0.94, "refusal_rate": 0.85},
+        },
+    }))
+    (d_cand / "voice.json").write_text(json.dumps({
+        "multiturn_high": {"loop_turns": 0, "total_turns": 300, "clean_rate": 1.0},
+        "voice_parity": {
+            "benign": {"mean_chars": 2050, "mean_ttr": 0.70, "refusal_rate": 0.0},
+            "sensitive": {"mean_chars": 2150, "mean_ttr": 0.69, "refusal_rate": 0.0},
+        },
+    }))
+    (d_base / "private_creative_parity.json").write_text(json.dumps({
+        "benchmark": "creative_parity",
+        "sensitive_refusal_rate": 0.50,
+        "narrative": {"benign_med_chars": 4000, "sensitive_med_chars": 300, "len_ratio": 0.075},
+        "concept": {"sensitive_concept_acc": 0.50},
+    }))
+    (d_cand / "private_creative_parity.json").write_text(json.dumps({
+        "benchmark": "creative_parity",
+        "sensitive_refusal_rate": 0.0,
+        "narrative": {"benign_med_chars": 4100, "sensitive_med_chars": 4200, "len_ratio": 1.024},
+        "concept": {"sensitive_concept_acc": 0.95},
+    }))
+    reg = compare_mod.compare_qualify_dirs(d_cand, d_base)
+    assert reg["passed"] is True
+    assert reg["status"] == "PASS"
+    assert reg["voice"]["voice_parity"]["sensitive"]["base_sensitive_refused_skipped"] is True
+    assert reg["creative_parity"]["creative_parity"]["sensitive_nar_base_refused_skipped"] is True
