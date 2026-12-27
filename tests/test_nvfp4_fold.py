@@ -342,7 +342,7 @@ def test_upload_release_verified_atomic_single_commit_deletes_stale_shards_and_i
     res = release_mod.upload_release_verified(
         rel, "org/model-nvfp4", private=False, delete_stale_safetensors=True, api=api,
     )
-    assert res["uploaded_safetensors"] == 1
+    assert res["uploaded_safetensors"] == 2
     assert res["deleted_safetensors"] == 2
     assert len(api.commits) == 1
     adds, dels = api.commits[0]

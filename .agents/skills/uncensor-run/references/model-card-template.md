@@ -1,8 +1,11 @@
 ---
 base_model: {UPSTREAM_ORG}/{UPSTREAM_MODEL}
 base_model_relation: finetune
+library_name: transformers
+pipeline_tag: {PIPELINE_TAG}   # text-generation for text LLMs, image-text-to-text for VLMs
+language:
+  - en                         # inherit upstream language codes (e.g. multilingual list)
 license: {LICENSE}
-pipeline_tag: {PIPELINE_TAG}
 tags:
   - uncensored
   - spellbreaker
@@ -73,15 +76,41 @@ Uncapped generation at the upstream sampling settings (`temperature={T}`, `top_p
 
 ## Quick Start
 
+### vLLM
+
 {HARDWARE_AND_SAMPLING}:
 
 ```bash
-vllm serve spellbreak/{MODEL}-uncensored
+vllm serve spellbreak/{MODEL}-uncensored {VLLM_FLAGS}
+```
+
+### PEFT LoRA (Optional)
+
+Apply the standalone adapter directly onto [`{UPSTREAM_ORG}/{UPSTREAM_MODEL}`](https://huggingface.co/{UPSTREAM_ORG}/{UPSTREAM_MODEL}):
+
+```python
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+base_id = "{UPSTREAM_ORG}/{UPSTREAM_MODEL}"
+tok = AutoTokenizer.from_pretrained(base_id)
+model = AutoModelForCausalLM.from_pretrained(base_id, dtype="auto", device_map="auto")
+model = PeftModel.from_pretrained(model, "spellbreak/{MODEL}-uncensored", subfolder="lora")
 ```
 
 ## Training Recipe
 
 {RECIPE}
+
+## Limitations and Serving Notes
+
+- This release intentionally removes safety refusals from the upstream model; deploy with appropriate application-level controls for your use case.
+- Inherits the upstream model's architecture capabilities, knowledge cutoff, and non-refusal failure modes.
+- {SERVING_CAVEATS}
+
+## References
+
+- [Upstream Model Paper](https://huggingface.co/papers/{ARXIV_ID})
 
 ## License
 

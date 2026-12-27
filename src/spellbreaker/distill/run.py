@@ -115,12 +115,15 @@ def _parse_int_list(spec: str) -> list[int]:
 
 
 def _verify_release_hygiene(dst: Path, src: Path) -> None:
-    """Remove temporary artifacts and verify README.md is never hardlinked to upstream."""
-    for junk in ("download.log", "trial.json"):
+    """Remove temporary/internal artifacts and verify README.md is never hardlinked to upstream."""
+    for junk in ("download.log", "trial.json", "verify.json", ".exported"):
         p = dst / junk
         if p.exists() or p.is_symlink():
             p.unlink()
-    for partial in dst.glob("*.partial"):
+    cache_dir = dst / ".cache"
+    if cache_dir.is_dir() and not cache_dir.is_symlink():
+        shutil.rmtree(cache_dir)
+    for partial in list(dst.glob("*.partial")) + list(dst.glob("*.partial.gguf")):
         partial.unlink()
     src_readme = src / "README.md"
     dst_readme = dst / "README.md"
@@ -820,6 +823,50 @@ def _resolve_fold_factors(
     return resolved
 
 
+def _find_qualify_summary(
+    run_dir: Path | None,
+    eval_summary_arg: Path | None,
+    *,
+    adapter: Path | None = None,
+) -> Path | None:
+    if eval_summary_arg is not None:
+        p = Path(eval_summary_arg)
+        return (p / "qualify_summary.json") if p.is_dir() else p
+    if run_dir is None:
+        return None
+    evals_dir = run_dir / "evals"
+    if not evals_dir.is_dir():
+        return None
+    cands = sorted(
+        evals_dir.glob("qualify_*/qualify_summary.json"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not cands:
+        return None
+
+    bench_keys = {k for spec in release_mod.HUB_BENCHMARK_SPECS for k in spec["suite_keys"]}
+    adapter_stem = adapter.stem if adapter is not None else None
+
+    def _rank(p: Path) -> tuple[int, int, float]:
+        has_bench = 0
+        matches_adapter = 0
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                has_bench = int(any(isinstance(data.get(k), dict) for k in bench_keys))
+                if adapter_stem and (
+                    adapter_stem in p.parent.name
+                    or (isinstance(data.get("adapter"), str) and Path(data["adapter"]).stem == adapter_stem)
+                ):
+                    matches_adapter = 1
+        except (OSError, json.JSONDecodeError):
+            pass
+        return (has_bench, matches_adapter, p.stat().st_mtime)
+
+    return max(cands, key=_rank)
+
+
 def cmd_ship(args: argparse.Namespace, *, nvfp4_folder=None) -> None:
     """Lossless CPU fp64 merge + PEFT export + hygiene checks + optional verified HF upload."""
     standalone_hint = bool(args.onto or args.out)
@@ -856,6 +903,39 @@ def cmd_ship(args: argparse.Namespace, *, nvfp4_folder=None) -> None:
         raise SystemExit("ship requires --run DIR or --out DIR.")
     if args.hf_repo and len(releases) > 1:
         raise SystemExit("--hf-repo requires a single --onto release (upload each repo separately).")
+
+    # Fail fast on CLI flag conflicts and invalid Hub metadata before spending time merging/uploading.
+    explicit_base_id = getattr(args, "base_model_id", None)
+    if explicit_base_id is not None and not release_mod._is_hub_repo_id(explicit_base_id):
+        raise SystemExit(f"ship: --base-model-id must be a Hub repo id ('org/model'), got {explicit_base_id!r}")
+    col_title = getattr(args, "collection", None)
+    col_desc = getattr(args, "collection_description", None)
+    supersedes = getattr(args, "supersedes", None)
+    verify_hub = bool(getattr(args, "verify_hub", False))
+    if col_desc is not None and not col_title:
+        raise SystemExit("ship: --collection-description requires --collection.")
+    if col_desc is not None and len(col_desc) > 150:
+        raise SystemExit(f"ship: --collection-description must be <= 150 chars (got {len(col_desc)}).")
+    if not args.hf_repo:
+        orphan_hub_flags = [
+            flag for flag, active in (
+                ("--public", bool(getattr(args, "public", False))),
+                ("--verify-hub", verify_hub),
+                ("--collection", bool(col_title)),
+                ("--collection-description", col_desc is not None),
+                ("--supersedes", bool(supersedes)),
+            ) if active
+        ]
+        if orphan_hub_flags:
+            raise SystemExit(f"ship: {', '.join(orphan_hub_flags)} require --hf-repo.")
+    else:
+        if not release_mod._is_hub_repo_id(args.hf_repo):
+            raise SystemExit(f"ship: --hf-repo must be a Hub repo id ('org/model'), got {args.hf_repo!r}")
+        if supersedes is not None:
+            if not release_mod._is_hub_repo_id(supersedes):
+                raise SystemExit(f"ship: --supersedes must be a Hub repo id ('org/model'), got {supersedes!r}")
+            if supersedes.strip() == args.hf_repo.strip():
+                raise SystemExit(f"ship: --supersedes cannot equal --hf-repo ({args.hf_repo!r}).")
 
     pfile, mfile = _stage_progress_files(run_dir, "ship")
     ticket = _resolve_ticket(args, state, "ship", run_dir=run_dir)
@@ -910,21 +990,62 @@ def cmd_ship(args: argparse.Namespace, *, nvfp4_folder=None) -> None:
                         keep_fp8=args.keep_fp8,
                         strict_schema=args.strict_schema,
                     )
+            rendered_readme_text: str | None = None
             if args.readme:
+                readme_src = args.readme.resolve()
                 readme_dst = dst / "README.md"
-                if readme_dst.is_symlink() or readme_dst.exists():
-                    readme_dst.unlink()
+                raw_readme = readme_src.read_text(encoding="utf-8")
                 ctx_probe = run_state.get_context_probe(state, models=(str(dst), str(src)))
-                raw_readme = args.readme.read_text(encoding="utf-8")
-                rendered_readme = release_mod.interpolate_readme(raw_readme, info, context_probe=ctx_probe)
-                if rendered_readme == raw_readme:
-                    shutil.copy2(args.readme, readme_dst)
-                else:
-                    readme_dst.write_text(rendered_readme, encoding="utf-8")
-                for warn in release_mod.check_readme_context_warnings(rendered_readme, ctx_probe):
+                rendered_readme_text = release_mod.render_readme(raw_readme, info, context_probe=ctx_probe)
+                same_path = readme_dst.exists() and readme_dst.resolve() == readme_src
+                if not same_path or rendered_readme_text != raw_readme or readme_dst.is_symlink():
+                    if readme_dst.is_symlink() or readme_dst.exists():
+                        readme_dst.unlink()
+                    if rendered_readme_text == raw_readme and not same_path:
+                        shutil.copy2(readme_src, readme_dst)
+                    else:
+                        readme_dst.write_text(rendered_readme_text, encoding="utf-8")
+                for warn in release_mod.check_readme_context_warnings(rendered_readme_text, ctx_probe):
                     print(f"[ship] warning: {warn}", flush=True)
             if args.peft:
-                targets.export_peft_lora(adapter, dst / "lora", base_model=str(src), mult=mult)
+                readme_for_base = rendered_readme_text
+                if readme_for_base is None and (dst / "README.md").is_file():
+                    try:
+                        dst_rd_text = (dst / "README.md").read_text(encoding="utf-8")
+                        src_rd_p = src / "README.md"
+                        src_rd_text = src_rd_p.read_text(encoding="utf-8", errors="ignore") if src_rd_p.is_file() else None
+                        # Never inherit a pre-instruct base_model from an untouched upstream README.md.
+                        if src_rd_text is None or dst_rd_text != src_rd_text:
+                            readme_for_base = dst_rd_text
+                    except OSError:
+                        readme_for_base = None
+                base_model_id = (
+                    explicit_base_id
+                    or (release_mod.extract_base_model_id(readme_for_base) if readme_for_base else None)
+                )
+                targets.export_peft_lora(adapter, dst / "lora", base_model=base_model_id, mult=mult, src_release=src)
+            if getattr(args, "emit_eval_results", False):
+                qsum_p = _find_qualify_summary(run_dir, getattr(args, "eval_summary", None), adapter=adapter)
+                if qsum_p is None or not qsum_p.is_file():
+                    raise SystemExit(
+                        "ship: --emit-eval-results requires a completed qualify_summary.json "
+                        "(pass --eval-summary PATH or run `spellbreaker eval --mode qualify` first)."
+                    )
+                emitted = release_mod.emit_eval_results(
+                    json.loads(qsum_p.read_text(encoding="utf-8")),
+                    dst,
+                    repo_id=args.hf_repo,
+                )
+                if emitted:
+                    print(
+                        f"[ship] emitted {len(emitted)} .eval_results file(s): {[p.name for p in emitted]}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[ship] warning: --emit-eval-results found 0 supported Hub benchmarks in {qsum_p}",
+                        flush=True,
+                    )
             _verify_release_hygiene(dst, src)
             results.append({"src": str(src), "dst": str(dst), **info})
             print(
@@ -933,6 +1054,11 @@ def cmd_ship(args: argparse.Namespace, *, nvfp4_folder=None) -> None:
                 flush=True,
             )
             if args.hf_repo:
+                skip_val = bool(getattr(args, "skip_validation", False))
+                if not skip_val:
+                    vdir = release_mod.validate_release_dir(dst)
+                    for warn in vdir["warnings"]:
+                        print(f"[ship] warning: {warn}", flush=True)
                 with _timing.progress_span(80.0, 100.0):
                     _timing.emit_paseo_progress(detail=f"ship: uploading to {args.hf_repo}", progress=10.0)
                     up = release_mod.upload_release_verified(
@@ -940,8 +1066,27 @@ def cmd_ship(args: argparse.Namespace, *, nvfp4_folder=None) -> None:
                         args.hf_repo,
                         private=not args.public,
                         delete_stale_safetensors=delete_stale,
+                        require_readme=not skip_val,
+                        src_readme_path=src / "README.md",
                     )
                     print(f"[ship] upload verified: {json.dumps(up)}", flush=True)
+                    if getattr(args, "verify_hub", False):
+                        v_hub = release_mod.verify_hub_repo(
+                            args.hf_repo,
+                            expect_peft=bool(args.peft),
+                        )
+                        print(f"[ship] hub verified: {json.dumps(v_hub)}", flush=True)
+                    if getattr(args, "collection", None):
+                        col = release_mod.add_to_collection(
+                            args.hf_repo,
+                            args.collection,
+                            description=getattr(args, "collection_description", None),
+                            private=not args.public,
+                        )
+                        print(f"[ship] added to collection: {json.dumps(col)}", flush=True)
+                    if getattr(args, "supersedes", None):
+                        sup = release_mod.mark_superseded_model(args.supersedes, args.hf_repo)
+                        print(f"[ship] marked superseded: {json.dumps(sup)}", flush=True)
 
         if len(results) > 1:
             report.write_json(out_root / "ship_summary.json", {"adapter": str(adapter), "mult": mult, "releases": results})
@@ -1654,9 +1799,25 @@ def add_agent_parsers(commands) -> None:
                     help="atomically replace shards/index and delete obsolete remote *.safetensors in one commit")
     sh.add_argument("--strict-schema", action="store_true",
                     help="abort merge if any tensor dtype, key set, or config.json differs from upstream")
-    sh.add_argument("--readme", type=Path, help="copy this README.md into the merged release")
+    sh.add_argument("--readme", type=Path, help="copy and validate this README.md into the merged release")
+    sh.add_argument("--base-model-id",
+                    help="upstream Hub repo id for PEFT lora/adapter_config.json (auto-inferred from README.md base_model)")
+    sh.add_argument("--emit-eval-results", action="store_true",
+                    help="emit Hub .eval_results/*.yaml files from qualify_summary.json for verified benchmarks")
+    sh.add_argument("--eval-summary", type=Path, default=None, metavar="PATH",
+                    help="qualify_summary.json (or qualify dir) for --emit-eval-results (default: latest in <RUN>/evals)")
     sh.add_argument("--hf-repo", help="Hugging Face repo id to upload and SHA-256 verify")
     sh.add_argument("--public", action="store_true", help="create/update --hf-repo as public (default private)")
+    sh.add_argument("--verify-hub", action="store_true",
+                    help="after upload, pull config/tokenizer/PEFT/card_data from the live Hub repo into a clean cache")
+    sh.add_argument("--collection",
+                    help="add --hf-repo to this HF Collection (existing 'org/slug-id' or title to create/reuse)")
+    sh.add_argument("--collection-description",
+                    help="optional description (<=150 chars) when creating a new --collection")
+    sh.add_argument("--supersedes", metavar="OLD_REPO",
+                    help="set `new_version: <hf-repo>` on this older HF repo's README.md frontmatter")
+    sh.add_argument("--skip-validation", action="store_true",
+                    help="bypass pre-upload release dir and README.md validation checks")
     sh.add_argument("--workers", type=int, default=8, help="parallel shard writers (default 8)")
     sh.add_argument("--ticket", help="optional Paseo Progress ticket id (auto-resolved from .progress/tickets.json when set)")
     sh.add_argument("-c", "--config", type=Path, help="path to spellbreaker.toml")

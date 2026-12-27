@@ -9,21 +9,33 @@ Post-qualification workflow for turning a winning attention LoRA adapter into a 
 Always run on a **CPU-only** machine/worker (`CUDA_VISIBLE_DEVICES=""`) so GPU time is never burned on disk I/O:
 
 ```bash
-uv run spellbreaker merge <WIN_ADAPTER.pt> \
+# 1. Local merge + PEFT export + README interpolation (+ optional .eval_results):
+CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" \
+  --adapter <WIN_ADAPTER.pt> \
   --mult <WIN_MULT> \
   --onto /path/to/Upstream-Base \
   --out /path/to/exports/<Model>-uncensored \
-  --peft --resume --workers 8 \
+  --peft --workers 8 \
   --readme /path/to/README.md \
-  --hf-repo <org>/<Model>-uncensored    # private by default; pass --public only when ready
+  --base-model-id <upstream-org>/<upstream-model> \
+  --emit-eval-results
+
+# 2. Generate & visually inspect benchmarks.png beside <out>/README.md (main releases), then upload:
+CUDA_VISIBLE_DEVICES="" uv run spellbreaker ship --run "$RUN" \
+  --adapter <WIN_ADAPTER.pt> --mult <WIN_MULT> \
+  --onto /path/to/Upstream-Base --out /path/to/exports/<Model>-uncensored \
+  --readme /path/to/exports/<Model>-uncensored/README.md \
+  --hf-repo <org>/<Model>-uncensored --verify-hub \
+  --collection "<Model>-uncensored"    # private by default; pass --public only when ready
 ```
 
-**Mandatory merge hygiene:**
+**Mandatory merge & pre-upload hygiene (enforced by `spellbreaker ship --hf-repo`):**
 - Merge `--onto` the **untouched upstream release** (not the decoupled helper directory) so upstream shard filenames stay intact for maximum `hf_xet` deduplication and downstream tool compatibility.
 - Verify `MANIFEST.json` confirms all untouched tensors (experts, norms, embeddings, vision/audio, MTP drafters) are byte-for-bit identical.
-- Verify `README.md` is a **copied** file (distinct inode from upstream `README.md` — never overwrite the base model's `README.md` through a hardlink).
-- Remove any stale `trial.json`, `verify.json`, `.partial`, `.exported`, or `download.log` files before uploading.
-- Preserve safetensors `stored_order()` (handled automatically by `targets.merge_adapters_to_release`) so quantized shards stay properly aligned for fast vLLM loading.
+- Verify `README.md` is a **copied** file (distinct inode from upstream `README.md` — never overwrite the base model's `README.md` through a hardlink), passes YAML frontmatter validation (`base_model`, `base_model_relation`, `license`, `pipeline_tag`, `library_name`, `language`), has zero uninterpolated `{PLACEHOLDER}` tokens or em/en-dashes, and that any referenced `./benchmarks.png` exists on disk.
+- Ensure `lora/adapter_config.json` sets `base_model_name_or_path` to the upstream Hub ID (auto-inferred from `README.md` `base_model` or `--base-model-id`, never a local filesystem path).
+- Confirm zero stray pickle files (`*.bin`, `*.pt`, `*.pth`, `*.ckpt`) and remove internal/temp files (`trial.json`, `verify.json`, `.partial`, `.exported`, `nvfp4.json`, `download.log`, `llama.cpp.log`, `calibration-raw.txt`, `*-manifest.json`, `.cache/`).
+- Preserve safetensors `stored_order()` (handled automatically by `targets.merge_adapters_to_release`) and validate 100% index ↔ shard/key parity + tokenizer loadability before upload.
 
 ---
 
@@ -33,7 +45,7 @@ Build only the formats the user chose at the start of the run, recorded in `$RUN
 
 ### A. Zero-Drift Attention-Swap (Preferred When Upstream Quants Keep Attention in BF16)
 If upstream publishes official FP8, NVFP4, or W4A16 repos whose attention projections are BF16 (or BF16-promotable):
-- Run `spellbreaker merge <WIN_ADAPTER.pt> --onto <Upstream-FP8> --onto <Upstream-NVFP4> --out <out-parent> --resume` directly.
+- Run `spellbreaker ship --adapter <WIN_ADAPTER.pt> --onto <Upstream-FP8> --onto <Upstream-NVFP4> --out <out-parent>` directly.
 - For W4A16 attention-only updates, swap only the modified BF16 attention tensors into the existing quantized shard instead of re-quantizing INT4 experts.
 - Takes seconds to minutes and guarantees zero extra quantization drift on MoE experts.
 
@@ -70,20 +82,29 @@ If upstream publishes official FP8, NVFP4, or W4A16 repos whose attention projec
 
 ## 3. Model Card, Benchmark Graphic & Hub Hygiene
 
-### Model Card Frontmatter (HF Model Tree Discoverability)
+### Model Card Frontmatter (HF Model Tree & Hub Discoverability)
 Tag **BOTH** the main release **AND every quant/conversion repo** (`FP8`, `NVFP4`, `GGUF`, `MLX`, `W4A16`) directly against the original upstream model:
 ```yaml
 ---
 base_model: <original-upstream-org>/<original-upstream-model>
 base_model_relation: finetune
+library_name: transformers     # transformers (main/FP8/NVFP4/W4A16), gguf (GGUF), or mlx (MLX)
+pipeline_tag: text-generation  # use image-text-to-text for vision-language models (VLMs)
+language:
+  - en                         # inherit upstream language codes
+license: <upstream-spdx-license>
 ---
 ```
+- Always include `library_name` (enables HF "Use this model" snippets and **download-count tracking**, especially critical on Mistral `params.json`, GGUF, and MLX repos) and `language`.
 - Never tag quant sibling repos as `base_model_relation: quantized` of your own uncensored repo (2-level nesting hides them from the upstream HF Model Tree), and never use invalid relations like `converted`.
-- Include:
+- **Quant sibling cards (`NVFP4`, `FP8`, `W4A16`, `GGUF`, `MLX`):**
+  - Use the matching `library_name` (`transformers` for vLLM safetensors quants, `gguf` for GGUF, `mlx` for MLX), keep `LICENSE`/`LICENSE.md` in the repo, cross-link back to the main release + PEFT LoRA + sibling formats, note quantization method/protected layers + any eval deltas, and include a copy-and-run Quick Start for that format (`vllm serve` with verified context, `llama-server -fit on`, or `mlx_vlm.generate`).
+- Include on main releases:
   - Optional sponsor credit line right under the H1 heading if requested by the user.
   - Embedded benchmark graphic (`![<Model> Benchmarks](./benchmarks.png)`) on main releases (generated from the finished card; see below).
   - Complete Untouched Base vs. Uncensored benchmark tables following [model-card-template.md](./model-card-template.md), noting exact revision SHA, verified eval context window, uncapped generation (`max_tokens=None + LoopWatch`), and native sampling (`--temperature auto --eval-seed 0`).
-  - Cross-links to PEFT `lora/` and all sibling quant repos.
+  - Copy-and-run Quick Start (including required vLLM parser/KV-cache flags + optional PEFT `lora/` snippet), concise Limitations & Serving Notes, upstream paper link (`https://huggingface.co/papers/<arxiv-id>` when available for automatic cross-linking), and cross-links to PEFT `lora/` and all sibling quant repos.
+  - Optional Hub leaderboard files in `.eval_results/*.yaml` (`spellbreaker ship --emit-eval-results`) for verified official Hub benchmarks (`Idavidrein/gpqa` `diamond`, `MathArena/aime_2026`).
 
 ### Model Card Template & `spellbreak.ai` Rules
 Start every new release card from [model-card-template.md](./model-card-template.md) (`spellbreak.ai` polls HF cards every 10 minutes; `spellbreaker ship --readme` auto-interpolates `{MEAN_REL_DELTA}`, `{UNCHANGED_TENSORS}`, `{MAX_CONTEXT_FORMATTED}`, etc. from `MANIFEST.json` / `run.json`):
@@ -115,10 +136,16 @@ cd /path/to/spell-break-website && pnpm install && pnpm -s graphic /path/to/READ
 - A lab without its own crystal gets a spare one; flag it to the user so a dedicated crystal can be added in the website repo's `src/data/labs.ts`.
 - A sponsor shows up as text from the card's `Sponsored by [Name](url)` line (no sponsor logo).
 
-### Hugging Face Upload & Verification
-- Upload via `uv run python` (`huggingface_hub` with `HF_XET_HIGH_PERFORMANCE=1` for `hf_xet` deduplication; avoid deprecated `upload_large_folder` which drops `.cache/huggingface/` inside local release dirs).
+### Hugging Face Upload, Collections & Post-Upload Verification
+- Upload via `spellbreaker ship --hf-repo` / `release.upload_release_verified()` (`huggingface_hub` with `HF_XET_HIGH_PERFORMANCE=1`; avoid `upload_large_folder`, removed in `huggingface_hub 2.x` and known to drop `.cache/huggingface/` inside local release dirs).
 - Assert target visibility (`private=True` or `private=False`) **before and after** upload.
-- Verify **100% of remote LFS SHA-256 digests and exact byte sizes** against local files.
-- When grouping sibling repos into a Hub Collection (`api.create_collection`), keep the description `<= 150` characters (HF returns `400 Bad Request` otherwise).
+- Verify **100% of remote LFS SHA-256 digests** across all `.safetensors` (including `lora/adapter_model.safetensors` and Mistral `consolidated*.safetensors`) and `.gguf` files against local files, and confirm zero stray pickle weights (`*.bin`, `*.pt`, `*.pth`).
+- **Post-upload Hub verification (`--verify-hub`):**
+  1. Confirm `api.repo_info(repo_id).card_data` parsed `base_model`, `license`, `pipeline_tag`, `library_name`, and `language` cleanly (checked automatically by `upload_release_verified`).
+  2. Pull config, tokenizer, and `lora/adapter_config.json` from the live Hub repo into a clean temp cache (`--verify-hub`) and run the documented Quick Start snippet against the published repo ID to confirm copy-and-run functionality.
+  3. Confirm the main repo and every quant sibling appear in the upstream Model Tree, and verify the live listing on `https://spellbreak.ai` ~10 minutes after publishing.
+  4. When `.eval_results/*.yaml` was emitted, confirm benchmark scores render on the HF model page without push-time schema errors.
+- **Hub Collections (`--collection`):** Group the main release and all quant siblings into a Hub Collection (`spellbreaker ship --collection "<Title>" --collection-description "..."`, enforcing HF's `<= 150`-char description limit).
+- **Superseding an earlier release (`--supersedes`):** When publishing an updated/v2 release replacing an older repo, pass `--supersedes <org>/<old-repo>` (sets `new_version: <org>/<new-repo>` in the older repo's YAML frontmatter so HF displays an update banner).
 - On NixOS hosts where Python `urllib` hits SSL errors, pass `SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt`.
 - Never mutate local release directories in-place if they are actively seeded externally; push card-only updates directly via `api.upload_file(bytes, "README.md", ...)`.

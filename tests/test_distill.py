@@ -376,9 +376,10 @@ def test_release_merge_verify_and_sha256_upload(tmp_path: Path):
 
     fake_api = _FakeHfApi()
     res = release.upload_release_verified(dst, "user/tiny-uncensored", private=True, squash=True, api=fake_api)
-    assert res["private"] is True and res["uploaded_safetensors"] == 1 and res["total_safetensors"] == 2
-    assert fake_api.uploaded_patterns == ["model-00001-of-00001.safetensors"]
+    assert res["private"] is True and res["uploaded_safetensors"] == 2 and res["total_safetensors"] == 3
+    assert set(fake_api.uploaded_patterns) == {"lora/adapter_model.safetensors", "model-00001-of-00001.safetensors"}
     assert fake_api.remote["model-00001-of-00001.safetensors"] == model_sha
+    assert fake_api.remote["lora/adapter_model.safetensors"] == release.sha256_file(dst / "lora" / "adapter_model.safetensors")
     assert fake_api.squashed is True
 
 

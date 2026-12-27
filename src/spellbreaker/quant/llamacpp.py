@@ -1269,6 +1269,12 @@ def build(
                     _write_manifest(manifest_path, manifest)
     elif not keep_full and full.exists():
         full.unlink(missing_ok=True)
+    for lic in ("LICENSE", "LICENSE.md", "LICENSE.txt"):
+        src_lic = checkpoint / lic
+        dst_lic = folder / lic
+        if src_lic.is_file() and not dst_lic.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_lic, dst_lic)
     return files
 
 

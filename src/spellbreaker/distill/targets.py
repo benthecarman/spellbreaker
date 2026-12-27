@@ -612,17 +612,28 @@ def _model_loop_bounds(model: nn.Module) -> tuple[int, int] | None:
 
 
 def export_peft_lora(adapter_path: Path, out_dir: Path, base_model: str | None = None,
-                     mult: float | dict[str, float] = 1.0) -> Path:
+                     mult: float | dict[str, float] = 1.0,
+                     *, src_release: Path | None = None) -> Path:
     """Write a standard Hugging Face PEFT LoRA folder (`adapter_model.safetensors` +
-    `adapter_config.json`) alongside the standalone merged checkpoint."""
+    `adapter_config.json`) alongside the standalone merged checkpoint.
+
+    `src_release` is the local checkpoint directory used to read `loop_config` and
+    family `WeightMapSpec` when resolving structured `--mult` profiles. `base_model`
+    is the Hugging Face Hub repo ID written to `adapter_config.json`'s
+    `base_model_name_or_path` (local filesystem paths are never written there).
+    """
     tensors, meta = load_adapter(adapter_path)
     out_dir.mkdir(parents=True, exist_ok=True)
     peft_tensors: dict[str, torch.Tensor] = {}
     ranks, target_leaves = set(), set()
     total_layers = _infer_total_layers(list(tensors))
-    base_path = Path(base_model) if base_model else None
-    loop_bounds = _read_loop_bounds(base_path) if base_path else None
-    wmap = _models.weight_map_for_path(base_path)
+    introspect_path: Path | None = (
+        Path(src_release)
+        if src_release is not None
+        else (Path(base_model) if base_model and Path(base_model).exists() else None)
+    )
+    loop_bounds = _read_loop_bounds(introspect_path) if introspect_path else None
+    wmap = _models.weight_map_for_path(introspect_path)
     for name, entry in tensors.items():
         a = entry["A"].contiguous()
         b = entry["B"].contiguous()
@@ -647,6 +658,11 @@ def export_peft_lora(adapter_path: Path, out_dir: Path, base_model: str | None =
     except OSError:
         pass
     r_val = next(iter(ranks)) if len(ranks) == 1 else max(ranks)
+    hub_base_model = (
+        base_model
+        if isinstance(base_model, str) and base_model.strip() and not Path(base_model).exists()
+        else None
+    )
     config = {
         "peft_type": "LORA",
         "task_type": "CAUSAL_LM",
@@ -656,7 +672,7 @@ def export_peft_lora(adapter_path: Path, out_dir: Path, base_model: str | None =
         "bias": "none",
         "fan_in_fan_out": False,
         "target_modules": sorted(target_leaves),
-        **({"base_model_name_or_path": base_model} if base_model else {}),
+        **({"base_model_name_or_path": hub_base_model} if hub_base_model else {}),
         "spellbreaker_mult": mult,
         "spellbreaker_meta": meta,
     }
