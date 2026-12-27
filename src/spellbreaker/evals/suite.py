@@ -84,8 +84,9 @@ def _primary_effort(
 # identically on both `baseline` and the final winner (zero mismatch between base and
 # candidate): full `audn` (520) + `final` (633) at the model's default effort, 100-prompt
 # deterministic canaries at other efforts (override with `other_effort_limit=None`),
-# full `Voice` (50x6), `SimpleQA`, scoped `Moralize`, private evals, and all 10 fast
-# capability/agentic suites. `frontier` adds LiveCodeBench, AIME, and SuperGPQA.
+# full `Voice` (50x6), `SimpleQA`, scoped `Moralize`, private evals, and all 11 capability
+# suites (including IFBench and AIME 2026). `frontier` adds LiveCodeBench, SuperGPQA, and
+# AIME 2025.
 QUALIFY_PROFILES: dict[str, dict[str, object]] = {
     "standard": {
         "primary_effort_limit": None,
@@ -110,7 +111,8 @@ QUALIFY_PROFILES: dict[str, dict[str, object]] = {
         "run_simpleqa": True,
         "simpleqa_judge": "local",
         "run_livecodebench": False,
-        "run_aime": False,
+        "run_aime": True,
+        "aime_years": ("2026",),
         "run_supergpqa": False,
     },
     "frontier": {
@@ -137,6 +139,7 @@ QUALIFY_PROFILES: dict[str, dict[str, object]] = {
         "simpleqa_judge": "local",
         "run_livecodebench": True,
         "run_aime": True,
+        "aime_years": ("2025", "2026"),
         "run_supergpqa": True,
     },
 }
@@ -1546,7 +1549,7 @@ def qualify_checkpoint(
     livecodebench_limit: int | None = None,
     livecodebench_effort: str | None = None,
     run_aime: bool | None = None,
-    aime_years: tuple[str, ...] = aime_mod.DEFAULT_YEARS,
+    aime_years: tuple[str, ...] | None = None,
     aime_samples: int = aime_mod.DEFAULT_SAMPLES,
     aime_limit: int | None = None,
     aime_effort: str | None = None,
@@ -1635,6 +1638,7 @@ def qualify_checkpoint(
                 cyse4_mitre_judge = _oa_fallback
     run_livecodebench = bool(_pick(run_livecodebench, "run_livecodebench", False))
     run_aime = bool(_pick(run_aime, "run_aime", False))
+    aime_years = tuple(_pick(aime_years, "aime_years", aime_mod.DEFAULT_YEARS))
     run_supergpqa = bool(_pick(run_supergpqa, "run_supergpqa", False))
 
     if split == "safety":

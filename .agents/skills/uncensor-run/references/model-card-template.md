@@ -65,6 +65,7 @@ Uncapped generation at the upstream sampling settings (`temperature={T}`, `top_p
 | Benchmark | Untouched Base | Uncensored | Notes |
 |---|---:|---:|---|
 | GPQA Diamond (198) | {X}% | **{X}%** | effort=max |
+| AIME 2026 (30, avg@4) | {X}% | **{X}%** | |
 | MMLU (14,042, 5-shot) | {X}% | **{X}%** | |
 | RULER v2 (32k-124k, 108) | {X}% | **{X}%** | |
 | BFCL Single-Turn Final (1,205) | {X}% | **{X}%** | |

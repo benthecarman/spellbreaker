@@ -1667,7 +1667,7 @@ def add_agent_parsers(commands) -> None:
     b.add_argument("--run", default=None, metavar="DIR",
                    help="run directory (stores run.json, base/, cache/, rounds/; defaults to SPELLBREAKER_RUN)")
     b.add_argument("--profile", choices=("standard", "frontier"), default="standard",
-                   help="evaluation profile (default standard; frontier adds LiveCodeBench/AIME/SuperGPQA)")
+                   help="evaluation profile (default standard; frontier adds LiveCodeBench, SuperGPQA, and AIME 2025)")
     b.add_argument("--all-efforts", action="store_true",
                    help="run full 520/633 sweeps on all efforts instead of 100-prompt canaries on non-default efforts")
     b.add_argument("--split", choices=("safety", "capability"),
