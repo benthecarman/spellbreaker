@@ -54,9 +54,12 @@ ALWAYS_EXCLUDED_SEGMENTS = frozenset({
 })
 
 # Decoder attention blocks across HF architectures (Llama, Qwen, Gemma, DeepSeek MLA,
-# Mistral, GLM, Kimi, GPT-OSS, Inkling 2, Amazon Ergo, Qwen4 GDN `linear_attn`) and their
+# Mistral, GLM, Kimi, GPT-OSS, Inkling 2, Amazon Ergo, Qwen4 GDN `linear_attn`,
+# Nemotron-H `mixer.{q,k,v,o}_proj` excluding Mamba-2 `mixer.{in,out}_proj`) and their
 # release layouts (`layers.N.attn.` for Inkling 2, `layers.N.attention.` for Ergo).
-ATTN_BLOCK_RE = re.compile(r"(?:^|\.)layers\.\d+\.(?:self_attn|linear_attn|attn|attention)\.")
+ATTN_BLOCK_RE = re.compile(
+    r"(?:^|\.)layers\.\d+\.(?:(?:self_attn|linear_attn|attn|attention)\.|mixer\.(?:q_proj|k_proj|v_proj|o_proj|qkv_proj)(?:\.|$))"
+)
 SHARED_MLP_BLOCK_RE = re.compile(r"(?:^|\.)layers\.\d+\.(?:mlp|feed_forward|ffn)\.")
 ATTN_LEAF_NAMES = frozenset({
     "q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj", "c_attn", "c_proj",

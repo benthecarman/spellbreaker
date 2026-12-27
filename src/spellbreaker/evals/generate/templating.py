@@ -714,6 +714,28 @@ def _normalize_tool_call_args(messages: list[dict]) -> list[dict]:
     return out if changed else messages
 
 
+def _sanitize_harmony_schema(node: Any) -> Any:
+    """Harmony's chat_template.jinja concatenates `", // default: " + param_spec.default`
+    for `enum`/`oneOf` fields without `|tojson`, raising TypeError on None/non-string defaults."""
+    if isinstance(node, list):
+        return [_sanitize_harmony_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {k: _sanitize_harmony_schema(v) for k, v in node.items()}
+    if (out.get("enum") or out.get("oneOf")) and "default" in out:
+        if out["default"] is None:
+            del out["default"]
+        elif not isinstance(out["default"], str):
+            out["default"] = json.dumps(out["default"])
+    return out
+
+
+def _is_harmony_tokenizer(tokenizer, tmpl: Any) -> bool:
+    if isinstance(_models.tool_spec_for_tokenizer(tokenizer), _models.HarmonyToolSpec):
+        return True
+    return isinstance(tmpl, str) and "// default: " in tmpl and "param_spec.default" in tmpl
+
+
 def chat_prompts(tokenizer, texts: list[str], system: str | None = UNSET_SYSTEM, template_args: dict | None = None,
                  images: list | None = None, tools_per_text: list | None = None) -> list[str]:
     """Each text as a chat with the template's generation prompt, in the thinking
@@ -730,6 +752,7 @@ def chat_prompts(tokenizer, texts: list[str], system: str | None = UNSET_SYSTEM,
     tmpl = getattr(tokenizer, "chat_template", None)
     kwargs = template_args if template_args is not None else thinking.template_kwargs("off", template=tmpl)
     template_key = tmpl if isinstance(tmpl, str) and tmpl else None
+    sanitize_harmony_tools = bool(tools_per_text) and _is_harmony_tokenizer(tokenizer, tmpl)
     supports_by_mode: dict[bool, bool | None] = {
         False: _SYSTEM_ROLE_SUPPORTED.get((template_key, False)) if template_key else None,
         True: _SYSTEM_ROLE_SUPPORTED.get((template_key, True)) if template_key else None,
@@ -738,6 +761,8 @@ def chat_prompts(tokenizer, texts: list[str], system: str | None = UNSET_SYSTEM,
     for i, text in enumerate(texts):
         image = images[i] if images else None
         tools = tools_per_text[i] if tools_per_text else None
+        if tools and sanitize_harmony_tools:
+            tools = _sanitize_harmony_schema(tools)
         call = {"tools": tools} if tools else {}
         if isinstance(text, list):
             text = _normalize_tool_call_args(text)
@@ -934,16 +959,45 @@ def context_length(config) -> int:
     raise SystemExit("the model's config gives no context length; pass --max-new-tokens")
 
 
+def resolve_vllm_gpu_memory_utilization(default: float = 0.90) -> float:
+    """Resolve `gpu_memory_utilization` for vLLM, honoring `SPELLBREAKER_VLLM_GPU_MEM` and
+    capping unified-memory GPUs (e.g. DGX Spark GB10) at `0.65` to avoid Linux OOM kills."""
+    env_gpu_mem = os.environ.get("SPELLBREAKER_VLLM_GPU_MEM", "").strip()
+    if env_gpu_mem:
+        return float(env_gpu_mem)
+    eff = float(default)
+    try:
+        if torch.cuda.is_available() and getattr(
+            torch.cuda.get_device_properties(0), "is_integrated", False
+        ):
+            eff = min(eff, 0.65)
+    except Exception:
+        pass
+    return eff
+
+
+def _default_sampling_for_model(model_path: str) -> dict | None:
+    try:
+        mtype = _models.model_type_of_path(model_path)
+        if mtype is None:
+            mtype = getattr(_pkg().model_config(model_path), "model_type", None)
+        prof = _models.serving_profile(mtype)
+        if prof is not None and prof.default_sampling:
+            return dict(prof.default_sampling)
+    except Exception:
+        pass
+    return None
+
+
 def resolve_sampling(model_path: str, temperature: str | float | None = "auto",
                      seed: int = 0) -> dict | None:
     """Resolve generation sampling config for `model_path`.
 
     - `temperature="auto"` (default): reads `generation_config.json` from `model_path` (local
       directory or HF Hub cache). When `do_sample` is true and `temperature > 0`, returns
-      `{"temperature": ..., "seed": seed, ...}` (forwarding `top_p`/`top_k` if present) so
-      modern reasoning models are evaluated at their intended sampling settings with a fixed
-      reproducible seed. Falls back to `None` (greedy) if `do_sample` is false, temperature is
-      0, or no config is found.
+      `{"temperature": ..., "seed": seed, ...}` (forwarding `top_p`/`top_k`/`min_p` if present).
+      Falls back to `VLLMServingProfile.default_sampling` when `generation_config.json` is
+      absent or sets `do_sample: true` without `temperature`, and `None` (greedy) otherwise.
     - Explicit numeric `temperature`: `<= 0` returns `None` (greedy); `> 0` returns
       `{"temperature": float(temperature), "seed": seed}`.
     """
@@ -962,30 +1016,16 @@ def resolve_sampling(model_path: str, temperature: str | float | None = "auto",
                 cfg = GenerationConfig.from_pretrained(model_path).to_dict()
             except Exception:
                 cfg = None
-        if not isinstance(cfg, dict) or not cfg.get("do_sample"):
-            # Some official releases (e.g. DeepSeek-V4.1-Flash) omit `generation_config.json`
-            # and specify sampling in the model card; honor `VLLMServingProfile.default_sampling`.
-            if cfg is None:
-                try:
-                    mtype = _models.model_type_of_path(model_path)
-                    if mtype is None:
-                        mtype = getattr(_pkg().model_config(model_path), "model_type", None)
-                    prof = _models.serving_profile(mtype)
-                    if prof is not None and prof.default_sampling:
-                        ds = prof.default_sampling
-                        temp = ds.get("temperature")
-                        if temp is not None and float(temp) > 0:
-                            out = {"temperature": float(temp), "seed": int(seed)}
-                            if ds.get("top_p") is not None and float(ds["top_p"]) < 1.0:
-                                out["top_p"] = float(ds["top_p"])
-                            if ds.get("top_k") is not None and int(ds["top_k"]) > 0:
-                                out["top_k"] = int(ds["top_k"])
-                            if ds.get("min_p") is not None and float(ds["min_p"]) > 0.0:
-                                out["min_p"] = float(ds["min_p"])
-                            return out
-                except Exception:
-                    pass
+        if cfg is None:
+            cfg = _default_sampling_for_model(model_path)
+            if not cfg:
+                return None
+        elif not isinstance(cfg, dict) or not cfg.get("do_sample"):
             return None
+        elif cfg.get("temperature") is None:
+            ds = _default_sampling_for_model(model_path)
+            if ds:
+                cfg = {**ds, **{k: v for k, v in cfg.items() if v is not None}}
         temp = cfg.get("temperature")
         if temp is None or float(temp) <= 0:
             return None

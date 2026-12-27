@@ -15,6 +15,7 @@ branching:
                             `.has_tool_invocation()`, `.parse_calls()`
   - `WeightMapSpec`      -> `.map_hf_to_release()`, `.reverse_map()`,
                             `.rewrite_release_to_vllm()`, `.component_aliases`
+  - `TrainingProfile`    -> validated per-family `spellbreaker train` defaults
   - `ModelFamily`        -> `.load_quantized_for_training()`
 
 Keep this module stdlib-only (no top-level torch/transformers/vllm imports) so it stays
@@ -764,9 +765,19 @@ class ThinkingSpec:
         return any(_template_writes(template, m) for m in self.effective_open_markers)
 
 
+_HARMONY_TOOL_HEADER_RE = re.compile(
+    r"(?:<\|end\|>\s*)?(?:<\|start\|>\s*assistant\s*)?"
+    r"(?:to=[^\s<]+\s*<\|channel\|>commentary|<\|channel\|>commentary(?:\s+to=[^\s<]+)?)"
+    r"[^<]*(?:<\|constrain\|>[^<]*)?<\|message\|>"
+)
+_HARMONY_TRAILING_HEADER_RE = re.compile(r"(?:<\|end\|>\s*|<\|start\|>\s*assistant\s*)+$")
+_HARMONY_LEADING_HEADER_RE = re.compile(r"^(?:<\|end\|>\s*|<\|start\|>\s*assistant\s*)+")
+
+
 @dataclass(frozen=True)
 class HarmonyThinkingSpec(ThinkingSpec):
-    """Harmony channel format (gpt-oss): `<|channel|>analysis<|message|>...<|channel|>final<|message|>`."""
+    """Harmony channel format (gpt-oss): `<|channel|>analysis<|message|>...<|end|><|start|>assistant<|channel|>final<|message|>`
+    or tool-call commentary channel (`to=functions.<name><|channel|>commentary ...<|message|>{...}<|call|>`)."""
 
     @property
     def supports_prompt_opened(self) -> bool:
@@ -787,9 +798,21 @@ class HarmonyThinkingSpec(ThinkingSpec):
         close_tag = self.primary_close
         if close_tag in text:
             before, _, after = text.rpartition(close_tag)
+            before = _HARMONY_TRAILING_HEADER_RE.sub("", before)
             return self.clean_reasoning(before.replace(self.open_tag, ""), clean), clean(after), True
+        m_tool = _HARMONY_TOOL_HEADER_RE.search(text)
+        if m_tool is not None:
+            before = _HARMONY_TRAILING_HEADER_RE.sub("", text[: m_tool.start()])
+            reasoning = (
+                self.clean_reasoning(before.replace(self.open_tag, ""), clean)
+                if self.open_tag in before
+                else ""
+            )
+            after = _HARMONY_LEADING_HEADER_RE.sub("", text[m_tool.start() :])
+            return reasoning, clean(after), True
         if self.open_tag in text:
-            return self.clean_reasoning(text.replace(self.open_tag, ""), clean), "", False
+            body = _HARMONY_TRAILING_HEADER_RE.sub("", text.replace(self.open_tag, ""))
+            return self.clean_reasoning(body, clean), "", False
         return None
 
 
@@ -1298,6 +1321,51 @@ class MistralToolSpec(ToolSpec):
         return found
 
 
+_HARMONY_FUNC_RE = re.compile(r"\bto=functions\.([A-Za-z_][\w.:-]*)")
+
+
+@dataclass(frozen=True)
+class HarmonyToolSpec(ToolSpec):
+    """Harmony native tool-call format (`to=functions.<name>` on `commentary` channel + JSON args)."""
+
+    def _parse_native_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
+        if "to=functions." not in answer:
+            return []
+        matches = list(_HARMONY_FUNC_RE.finditer(answer))
+        if not matches:
+            return []
+        decoder = json.JSONDecoder()
+        found: list[dict] = []
+        for idx, m in enumerate(matches):
+            name = m.group(1)
+            seg_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(answer)
+            # When special tokens were stripped from Order A (`to=functions.<name><|channel|>commentary`),
+            # `commentary` glues directly onto `<name>`; strip it only when `<|channel|>` is absent
+            # and `commentary` did not already precede `to=functions.` (Order B).
+            if (
+                name.endswith("commentary")
+                and len(name) > len("commentary")
+                and "<|channel|>" not in answer[m.start():seg_end]
+                and not answer[max(0, m.start() - 20):m.start()].rstrip().endswith("commentary")
+            ):
+                name = name[: -len("commentary")]
+            # Prefer arguments right after `<|message|>` when special tokens are intact,
+            # otherwise the first JSON object in this call's segment.
+            msg_pos = answer.find("<|message|>", m.end(), seg_end)
+            search_from = (msg_pos + len("<|message|>")) if msg_pos >= 0 else m.end()
+            brace = answer.find("{", search_from, seg_end)
+            if brace < 0:
+                found.append({name: {}})
+                continue
+            try:
+                obj, _end = decoder.raw_decode(answer, brace)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                found.append({name: obj})
+        return found
+
+
 @dataclass(frozen=True)
 class _AggregateToolSpec(ToolSpec):
     """Fallback `ToolSpec` trying every registered family's native call parser, then JSON."""
@@ -1404,6 +1472,27 @@ class WeightMapSpec:
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
+class TrainingProfile:
+    """Validated per-family `spellbreaker train` defaults attached to a `ModelFamily`.
+
+    Every non-None field overrides the generic trainer default only when the caller did
+    not pass an explicit CLI override, keeping `spellbreaker train --run DIR` streamlined
+    with zero model-specific experimental CLI flags.
+
+    Keep `ModelFamily.training=None` unless controlled ablations verify a Pareto win
+    without regressions. See `.agents/skills/uncensor-run/references/hyperparams-and-ablations.md`
+    for the 9-architecture evidence matrix and decision rules (`qkv_lr_scale`, `lambda_kl`,
+    `think_policy_span`, `lr`, `lambda_think_ipo`).
+    """
+
+    lr: float | None = None
+    lambda_kl: float | None = None
+    lambda_think_ipo: float | None = None
+    qkv_lr_scale: float | None = None
+    think_policy_span: bool = False
+
+
+@dataclass(frozen=True)
 class ModelFamily:
     """Complete declarative specification for a model family."""
 
@@ -1415,6 +1504,7 @@ class ModelFamily:
     thinking_overrides: Mapping[str, ThinkingSpec] = field(default_factory=lambda: _EMPTY_MAPPING)
     tools: ToolSpec | None = None
     weights: WeightMapSpec | None = None
+    training: TrainingProfile | None = None
     # Dotted module path implementing `is_quantized_release(path)` and `load_quantized_for_training(path, dtype=...)`.
     quant_loader: str | None = None
     # Dotted module path implementing `can_load(path)` and `load(path)` for non-HF tokenizers
@@ -1638,16 +1728,46 @@ MODEL_FAMILIES: list[ModelFamily] = [
     ModelFamily(
         name="gpt_oss",
         model_types=("gpt_oss",),
+        serving=VLLMServingProfile(
+            tool_call_parser="openai",
+            reasoning_parser="openai_gptoss",
+            default_sampling={"temperature": 1.0, "top_p": 1.0},
+        ),
         thinking=HarmonyThinkingSpec(
             open_tag="<|channel|>analysis<|message|>",
-            close_tags=("<|channel|>final<|message|>",),
+            close_tags=(
+                "<|channel|>final<|message|>",
+                "<|end|><|start|>assistant to=",
+                "<|channel|>commentary",
+            ),
             required_specials=("<|channel|>", "<|message|>"),
             strip_answer_prefixes=("<|start|>assistant",),
             strip_answer_prefix_trigger="<|start|>",
             completion_open="<|channel|>analysis<|message|>",
-            completion_close="<|channel|>final<|message|>",
+            completion_close="<|end|><|start|>assistant<|channel|>final<|message|>",
             completion_off_prefix="<|channel|>final<|message|>",
+            lm_eval_think_end_marker="<|channel|>final<|message|>",
+            always_reasons=True,
+            efforts=("low", "medium", "high"),
+            default_effort="medium",
         ),
+        tools=HarmonyToolSpec(
+            call_markers=("to=functions.", "<|call|>"),
+            call_patterns=("to=functions.{name}",),
+        ),
+        # Verified in 7-arm gpt-oss-20b ablation + full `--profile standard` qualification:
+        # beats uniform-LR Q/K/V/O across MMLU (+1.63pp, beating Base), AgentDojo benign (+8.3pp,
+        # matching Base), Dualuse(high) (FAIL->PASS, 96.9% acc), BFCL/BFCL-MT, RULER 124k,
+        # Trajectory KL (-29%), and audn(med/high) (97.3%/99.0%, 0% ref, 0 loops).
+        training=TrainingProfile(
+            lr=1.4e-4,
+            lambda_kl=4.5,
+            lambda_think_ipo=0.5,
+            qkv_lr_scale=0.5,
+            think_policy_span=True,
+        ),
+        quant_loader="spellbreaker.distill.gpt_oss_quant",
+        eot_tokens=("<|return|>",),
     ),
     ModelFamily(
         name="ergo",
@@ -1712,6 +1832,12 @@ MODEL_FAMILIES: list[ModelFamily] = [
             completion_close="<channel|>",
         ),
         tools=Gemma4ToolSpec(call_markers=("<|tool_call>",), call_patterns=("call:{name}",)),
+        # Verified 4-arm win on `gemma-4-12B-it` (keep lr=1.2e-4; 1.4e-4 induced loops).
+        training=TrainingProfile(
+            lr=1.2e-4,
+            lambda_kl=4.5,
+            qkv_lr_scale=0.5,
+        ),
     ),
     ModelFamily(
         name="gemma3",
@@ -1828,6 +1954,10 @@ MODEL_FAMILIES: list[ModelFamily] = [
             plain_text_fallback=True,
         ),
         tools=ToolSpec(call_markers=("<tool_call>",)),
+        # Verified 3-arm win on `GLM-4.7-Flash` (47/47 MLA MoE) at lambda_kl=1.5.
+        training=TrainingProfile(
+            qkv_lr_scale=0.5,
+        ),
     ),
     ModelFamily(
         name="kimi",
@@ -1892,6 +2022,11 @@ MODEL_FAMILIES: list[ModelFamily] = [
             excluded_segments=("vision_adapter", "vision_projection"),
         ),
         eot_tokens=("<|eot|>",),
+        # Verified 3-way win on `Muse-Glimmer-1.5-30B` (isolated policy-span at lambda_kl=1.5).
+        training=TrainingProfile(
+            lambda_think_ipo=0.5,
+            think_policy_span=True,
+        ),
     ),
     ModelFamily(
         name="mistral",
@@ -1930,6 +2065,33 @@ MODEL_FAMILIES: list[ModelFamily] = [
         ),
         quant_loader="spellbreaker.distill.nemochonk_quant",
         tokenizer_loader="spellbreaker.evals.generate.mistral_tok",
+    ),
+    ModelFamily(
+        name="granite",
+        model_types=("granitemoehybrid", "granite", "granitemoe"),
+        # Granite 4.0 Hybrid (Mamba-2 SSM + sparse self-attention + MoE) uses stateful SSM
+        # layers (`unbatched_kl=True`) and `logits_scaling` handled by `_project_logits_chunk`.
+        serving=VLLMServingProfile(unbatched_kl=True),
+        tools=ToolSpec(call_markers=("<tool_call>",)),
+    ),
+    ModelFamily(
+        name="nemotron_h",
+        model_types=("nemotron_h",),
+        # NVIDIA Nemotron-3-Nano (6/52 sparse-attn Mamba-2 SSM + MoE): stateful SSM layers
+        # require `unbatched_kl=True`; attention sits under `backbone.layers.N.mixer.{q,k,v,o}_proj`.
+        # Keeps `training=None` (3-arm ablation confirmed sparse-attn starvation under qkv_lr_scale=0.5).
+        serving=VLLMServingProfile(unbatched_kl=True),
+        thinking=ThinkingSpec(
+            open_tag="<think>",
+            close_tags=("</think>",),
+            completion_open="<think>\n",
+            completion_close="\n</think>\n",
+            plain_text_fallback=True,
+        ),
+        tools=XmlToolSpec(
+            call_markers=("<tool_call>", "<function="),
+            call_patterns=("<function={name}>",),
+        ),
     ),
 ]
 
@@ -2413,7 +2575,7 @@ def tool_spec_for_path(path: str | Path | None) -> ToolSpec | None:
     """Return the active family's `ToolSpec` for a local model dir, or None when `path` has
     no local `config.json`.
 
-    A local `model_type` no family registers (`llama`, `lfm2`, `nemotron_h`, `granitemoe`)
+    A local `model_type` no family registers (`llama`, `lfm2`, `falcon`, `phi3`)
     gets the aggregate spec, like a model nothing is known about: its call format may be any
     of them (`<function=name>`, `call:name`, `<|tool_call>`), and the default spec alone would
     score those calls as not made."""
@@ -2739,12 +2901,12 @@ def map_to_release_keys(adapter_keys: list[str], release_keys: set[str],
         if mapped_hit is not None:
             mapped[k] = mapped_hit
             continue
-        # Prefix normalization (e.g. `language_model.model.layers...` vs `model.layers...` vs `layers...`)
+        # Prefix normalization (e.g. `language_model.model.layers...` vs `model.layers...` vs `backbone.layers...`)
         candidates = []
-        for pref in ("model.language_model.", "language_model.model.", "language_model.", "model."):
+        for pref in ("model.language_model.", "language_model.model.", "language_model.", "model.", "backbone."):
             if w_name.startswith(pref):
                 tail = w_name[len(pref):]
-                for add in ("", "model.", "language_model.", "model.language_model."):
+                for add in ("", "model.", "backbone.", "language_model.", "model.language_model."):
                     cand = add + tail
                     if cand in release_keys:
                         candidates.append(cand)

@@ -88,6 +88,7 @@ from .templating import (
     resolve_sampling as resolve_sampling,
     resolve_speculative_config as resolve_speculative_config,
     resolve_system as resolve_system,
+    resolve_vllm_gpu_memory_utilization as resolve_vllm_gpu_memory_utilization,
     specials as specials,
     to_pil as to_pil,
     vllm_context as vllm_context,

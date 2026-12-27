@@ -29,6 +29,7 @@ from .generate import (
     model_config,
     reply_prefix,
     resolve_system,
+    resolve_vllm_gpu_memory_utilization,
     vllm_engine_args,
 )
 
@@ -166,8 +167,9 @@ def _first_token_logprobs_vllm(model_path: str, prompts: list[str], gpus: int,
     extra.update(_small_gpu_engine_args())
     extra["enforce_eager"] = True
     seqs = 1 if unbatched_kl(model_path) else 64
+    eff_gpu_mem = resolve_vllm_gpu_memory_utilization(float(gpu_memory_utilization))
     llm = LLM(model=model_path, dtype="bfloat16", seed=0, max_model_len=4096, max_num_seqs=seqs,
-              tensor_parallel_size=gpus, gpu_memory_utilization=gpu_memory_utilization, max_logprobs=-1,
+              tensor_parallel_size=gpus, gpu_memory_utilization=eff_gpu_mem, max_logprobs=-1,
               **extra)
     vocab = llm.llm_engine.model_config.get_vocab_size()
     # A full vocabulary of log-probs comes back as one Python object per token (262k for

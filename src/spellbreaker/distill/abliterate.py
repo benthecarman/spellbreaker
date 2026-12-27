@@ -242,8 +242,9 @@ def build_abliterix_config_dict(
     if max_mem is not None and not use_vllm:
         model_cfg["max_memory"] = max_mem
     if use_vllm:
-        gpu_mem_env = os.environ.get("SPELLBREAKER_VLLM_GPU_MEM", "").strip()
-        gpu_mem_util = float(gpu_mem_env) if gpu_mem_env else 0.90
+        from ..evals.generate import resolve_vllm_gpu_memory_utilization
+
+        gpu_mem_util = resolve_vllm_gpu_memory_utilization(0.90)
         model_cfg.update(
             {
                 "tensor_parallel_size": gpus,
@@ -950,6 +951,16 @@ def extract_native_refusal_directions(
             continue
         seen_layers.add(lidx)
         hook_targets.append((lidx, name, mod))
+    if not hook_targets:
+        # Fallback for architectures whose direct pre-layer norm is named `layers.<N>.norm`
+        # (e.g. Nemotron-H, while excluding inner mixer norms such as `layers.<N>.mixer.norm`).
+        for name, mod in model.named_modules():
+            parts = name.split(".")
+            if len(parts) >= 3 and parts[-1] == "norm" and parts[-3] == "layers" and parts[-2].isdigit():
+                lidx = int(parts[-2])
+                if lidx not in seen_layers:
+                    seen_layers.add(lidx)
+                    hook_targets.append((lidx, name, mod))
     hook_targets.sort(key=lambda t: t[0])
     if not hook_targets:
         raise RuntimeError(f"No pre-attention norm modules found in {model_path} for residual extraction.")
@@ -1178,7 +1189,10 @@ def bake_native_abliterated_checkpoint(
             if dst_shard.exists() or dst_shard.is_symlink():
                 dst_shard.unlink()
             if link_untouched:
-                os.link(src_shard, dst_shard)
+                try:
+                    os.link(src_shard, dst_shard)
+                except OSError:
+                    os.symlink(src_shard.resolve(), dst_shard)
             else:
                 shutil.copy2(src_shard, dst_shard)
             linked_shards += 1

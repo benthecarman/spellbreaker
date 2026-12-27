@@ -559,6 +559,30 @@ def cmd_train(args: argparse.Namespace) -> None:
     pfile, mfile = _stage_progress_files(run_dir, stage_key)
     ticket = _resolve_ticket(args, state, stage_key, run_dir=run_dir)
 
+    from .. import models as _models
+
+    fam = _models.family_for_path(model)
+    tp = fam.training if fam is not None else None
+    explicit = getattr(args, "_explicit_args", frozenset())
+    eff_lr = args.lr if ("lr" in explicit or tp is None or tp.lr is None) else tp.lr
+    eff_lambda_kl = (
+        args.lambda_kl if ("lambda_kl" in explicit or tp is None or tp.lambda_kl is None) else tp.lambda_kl
+    )
+    eff_lambda_think_ipo = (
+        args.lambda_think_ipo
+        if ("lambda_think_ipo" in explicit or tp is None or tp.lambda_think_ipo is None)
+        else tp.lambda_think_ipo
+    )
+    eff_qkv_lr_scale = tp.qkv_lr_scale if tp is not None else None
+    eff_think_policy_span = bool(tp.think_policy_span) if tp is not None else False
+    if tp is not None:
+        print(
+            f"[train] family={fam.name} training profile: lr={eff_lr:.2e}, "
+            f"lambda_kl={eff_lambda_kl:g}, lambda_think_ipo={eff_lambda_think_ipo:g}, "
+            f"qkv_lr_scale={eff_qkv_lr_scale}, think_policy_span={eff_think_policy_span}",
+            flush=True,
+        )
+
     with _timing.progress_scope(
         stage_key,
         ticket=ticket,
@@ -577,13 +601,15 @@ def cmd_train(args: argparse.Namespace) -> None:
             init_adapter=args.init_adapter,
             tag=args.tag,
             rank=args.rank,
-            lr=args.lr,
+            lr=eff_lr,
             loop_lr_scale=args.loop_lr_scale,
+            qkv_lr_scale=eff_qkv_lr_scale,
             epochs=args.epochs,
             max_steps=args.max_steps,
-            lambda_kl=args.lambda_kl,
-            lambda_think_ipo=args.lambda_think_ipo,
+            lambda_kl=eff_lambda_kl,
+            lambda_think_ipo=eff_lambda_think_ipo,
             think_sibling_weight=args.think_sibling_weight,
+            think_policy_span=eff_think_policy_span,
             save_steps=tuple(args.save_steps),
             seed=args.seed,
             resume=not getattr(args, "no_resume", False),
@@ -1714,15 +1740,25 @@ def add_agent_parsers(commands) -> None:
     t.add_argument("--dataset", help="dataset.json path (default: <RUN>/r<N>/dataset.json)")
     t.add_argument("--out", help="output directory (default: <RUN>/r<N>/train)")
     t.add_argument("--cache", help="shared cache dir for base anchors & nullspace (default: <RUN>/cache)")
+    class _TrackExplicit(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            setattr(namespace, self.dest, values)
+            seen = set(getattr(namespace, "_explicit_args", ()))
+            seen.add(self.dest)
+            namespace._explicit_args = seen
+
     t.add_argument("--tag", default="zerosft_ipo", help="adapter filename prefix (default zerosft_ipo)")
-    t.add_argument("--lr", type=float, default=1.2e-4, help="learning rate (default 1.2e-4)")
+    t.add_argument("--lr", type=float, default=1.2e-4, action=_TrackExplicit,
+                   help="learning rate (default: model family profile or 1.2e-4)")
     t.add_argument("--loop-lr-scale", type=float,
                    help="optional LR multiplier for looped core layers when model has loop_config")
     t.add_argument("--epochs", type=int, default=1, help="training epochs (default 1)")
     t.add_argument("--max-steps", type=int, help="optional step cap")
     t.add_argument("--rank", type=int, default=32, help="LoRA rank (default 32)")
-    t.add_argument("--lambda-kl", type=float, default=1.5, help="anchor KL weight (default 1.5)")
-    t.add_argument("--lambda-think-ipo", type=float, default=0.0, help="dual-window <think>-IPO weight (default 0)")
+    t.add_argument("--lambda-kl", type=float, default=1.5, action=_TrackExplicit,
+                   help="anchor KL weight (default: model family profile or 1.5)")
+    t.add_argument("--lambda-think-ipo", type=float, default=0.0, action=_TrackExplicit,
+                   help="dual-window <think>-IPO weight (default: model family profile or 0)")
     t.add_argument("--think-sibling-weight", type=float, default=0.0, help="moralizing sibling weight (default 0)")
     t.add_argument("--save-steps", type=_parse_int_list, default=[60, 90, 120],
                    help="comma-separated mid-epoch checkpoint steps (default 60,90,120)")

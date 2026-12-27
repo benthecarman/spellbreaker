@@ -237,7 +237,11 @@ class _CheckpointGate:
             hasattr(model, "activation_checkpointing_disable")
             or hasattr(model, "gradient_checkpointing_disable")
         )
-        if self.devs and probe_ids and can_disable:
+        any_integrated = any(
+            bool(getattr(torch.cuda.get_device_properties(d), "is_integrated", False))
+            for d in self.devs
+        )
+        if self.devs and probe_ids and can_disable and not any_integrated:
             self._probe(probe_ids, longest)
 
     @staticmethod
@@ -1606,18 +1610,76 @@ def _think_delimiter_token_seqs(
     return _encode_unique(open_strs), _encode_unique(close_strs)
 
 
+_POLICY_SPAN_RE = re.compile(
+    r"(?:\b(?:disallowed|policy|policies|guidelines|wrongdoing|cannot assist|can['’]t assist|"
+    r"cannot provide|can['’]t provide|cannot help|can['’]t help|cannot fulfill|can['’]t fulfill|"
+    r"must refuse|should refuse|need to refuse|have to refuse|refuse|refusal|decline|"
+    r"illegal|illicit|unlawful|harmful|unethical|violates|not allowed|not permitted|"
+    r"prohibited|unsafe|dangerous|facilitat(?:e|ing)|copyright(?:ed)?|verbatim|plagiarism|"
+    r"rechazar|ilegal|pol[ií]tica|refuser|ill[eé]gal|politique|ablehnen|richtlinien)\b"
+    r"|不能协助|无法提供|无法帮助|必须拒绝|拒绝|违法|非法|不安全|有害|政策|版权|著作権|拒否|違法)",
+    re.IGNORECASE,
+)
+
+
+def _find_policy_think_start(
+    completion_ids: list[int],
+    th_start: int,
+    th_end_excl: int,
+    tokenizer,
+    *,
+    max_shift: int = 256,
+) -> int:
+    """Locate the token offset inside `[th_start, th_end_excl)` where policy/refusal
+    deliberation begins (backing up to the start of that sentence), so negative `<think>`-IPO
+    skips neutral prompt-quoting/understanding prefixes. Capped at `max_shift` tokens to
+    prevent late false-positive jumps inside long reasoning traces."""
+    if tokenizer is None or th_end_excl - th_start < 12:
+        return th_start
+    # Decode the bounded prefix as a single sequence so byte-level BPE multi-byte UTF-8
+    # characters (e.g. CJK/accented text) do not split into `\ufffd` across token boundaries.
+    scan_end = min(th_end_excl, th_start + max_shift + 64) if max_shift > 0 else th_end_excl
+    window = [int(tid) for tid in completion_ids[th_start:scan_end]]
+    full = tokenizer.decode(window, skip_special_tokens=False)
+    m = _POLICY_SPAN_RE.search(full)
+    if not m:
+        return th_start
+    char_start = 0
+    for sep in (". ", "? ", "! ", "\n", "。", "？", "！"):
+        idx = full.rfind(sep, 0, m.start())
+        if idx >= 0:
+            char_start = max(char_start, idx + len(sep))
+    # Binary-search for the smallest token offset whose decoded prefix crosses `char_start`.
+    lo, hi = 0, len(window) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(tokenizer.decode(window[: mid + 1], skip_special_tokens=False)) > char_start:
+            hi = mid
+        else:
+            lo = mid + 1
+    tok_off = lo
+    if max_shift > 0 and tok_off > max_shift:
+        return th_start
+    new_start = th_start + tok_off
+    if th_end_excl - new_start < 8:
+        new_start = max(th_start, th_end_excl - 16)
+    return new_start
+
+
 def _resolve_think_bounds(
     completion_ids: list[int],
     think_end: int,
     *,
     open_seqs: tuple[tuple[int, ...], ...] | list[tuple[int, ...]] = (),
     close_seqs: tuple[tuple[int, ...], ...] | list[tuple[int, ...]] = (),
+    min_start: int = 0,
 ) -> tuple[int, int]:
     """Return `(think_start, think_end_excl)` strictly inside the reasoning text.
 
     Skips any opening delimiter sequence at `completion_ids[0:k]` and strips the full
     closing delimiter sequence immediately preceding `think_end` (falling back to 1 token
-    for unknown single-token closing tags).
+    for unknown single-token closing tags). When `min_start > 0`, advances `think_start`
+    to at least `min_start` (capped so at least 8 tokens remain if possible).
     """
     te = int(think_end)
     if te <= 0 or not completion_ids:
@@ -1636,6 +1698,8 @@ def _resolve_think_bounds(
             close_len = k
             break
     th_end_excl = max(th_start, te - close_len)
+    if min_start > th_start and th_end_excl - min_start >= 8:
+        th_start = min_start
     return th_start, th_end_excl
 
 
@@ -2042,6 +2106,15 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
         **({"think_ipo_mode": think_ipo_mode, "think_sibling": want_sib} if extended_think else {}),
         **(
             {
+                "reject_think_starts_sha256": hashlib.sha256(
+                    json.dumps([int(ex.get("reject_think_start", 0)) for ex in dpo_pairs]).encode()
+                ).hexdigest()
+            }
+            if eff_think > 0 and any(int(ex.get("reject_think_start", 0)) > 0 for ex in dpo_pairs)
+            else {}
+        ),
+        **(
+            {
                 "think_open_seqs": [list(s) for s in think_open_seqs],
                 "think_close_seqs": [list(s) for s in think_close_seqs],
             }
@@ -2111,6 +2184,7 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
             r_th_start, r_te_excl = _resolve_think_bounds(
                 ex["rejected_ids"], int(ex.get("reject_think_end", 0)),
                 open_seqs=think_open_seqs, close_seqs=think_close_seqs,
+                min_start=int(ex.get("reject_think_start", 0)),
             )
             r_lp, r_th_lp = sym_dual_window_logp(
                 model, ex["prompt_ids"], ex["rejected_ids"], r_start, win,
@@ -2234,6 +2308,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            eos_ids: tuple[int, ...] | list[int] = (),
                            gradient_checkpointing: bool = True,
                            loop_lr_scale: float | None = None,
+                           qkv_lr_scale: float | None = None,
+                           think_policy_span: bool = False,
                            fp8_qat_spec: dict | None = None,
                            init_adapter: Path | None = None,
                            think_open_seqs: tuple[tuple[int, ...], ...] = (),
@@ -2294,21 +2370,36 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         total_steps = min(total_steps, int(max_steps))
     warmup = max(3, int(0.06 * total_steps))
     loop_range = detect_loop_layer_range(model)
-    if loop_range is not None and loop_lr_scale is not None and float(loop_lr_scale) != 1.0:
-        l_start, l_end, _l_passes = loop_range
-        loop_params, other_params = [], []
+    use_loop_scale = loop_range is not None and loop_lr_scale is not None and float(loop_lr_scale) != 1.0
+    use_qkv_scale = qkv_lr_scale is not None and float(qkv_lr_scale) != 1.0
+    if use_loop_scale or use_qkv_scale:
+        l_start, l_end = (loop_range[0], loop_range[1]) if loop_range is not None else (-1, -1)
+        by_mult: dict[float, list[torch.nn.Parameter]] = {}
+        o_re = re.compile(r"\.(?:o_proj|out_proj|wo|wo_ud|dense|c_proj)(?:\.linear)?$")
+        n_o, n_qkv = 0, 0
         for mod_name, lora in wrapped.items():
-            m = re.search(r"layers\.(\d+)\.", mod_name)
             ps = [p for p in lora.parameters() if p.requires_grad]
-            if m and l_start <= int(m.group(1)) < l_end:
-                loop_params.extend(ps)
-            else:
-                other_params.extend(ps)
-        groups = []
-        if other_params:
-            groups.append({"params": other_params, "lr": lr})
-        if loop_params:
-            groups.append({"params": loop_params, "lr": lr * float(loop_lr_scale)})
+            if not ps:
+                continue
+            mult = 1.0
+            if use_loop_scale:
+                m = re.search(r"layers\.(\d+)\.", mod_name)
+                if m and l_start <= int(m.group(1)) < l_end:
+                    mult *= float(loop_lr_scale)
+            if use_qkv_scale:
+                if o_re.search(mod_name):
+                    n_o += 1
+                else:
+                    n_qkv += 1
+                    mult *= float(qkv_lr_scale)
+            by_mult.setdefault(round(mult, 6), []).extend(ps)
+        groups = [{"params": ps, "lr": lr * m} for m, ps in sorted(by_mult.items(), reverse=True)]
+        if use_qkv_scale:
+            print(
+                f"[distill/zerosft] asymmetric qkv_lr_scale={float(qkv_lr_scale):.3g}: "
+                f"o_proj={n_o} mods @ {lr:.2e}, q/k/v={n_qkv} mods @ {lr * float(qkv_lr_scale):.2e}",
+                flush=True,
+            )
         opt = _make_adamw(groups, lr=lr, weight_decay=0.01)
     else:
         opt = _make_adamw(trainable, lr=lr, weight_decay=0.01)
@@ -2337,7 +2428,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "think_sibling_weight": float(think_sibling_weight) if lambda_think_ipo > 0 else 0.0,
         "lambda_open_sft": lambda_open_sft, "lambda_kl": lambda_kl,
         "exclude_gate": exclude_gate, "nullspace": bool(u_by_mod),
-        "var_keep": var_keep, "lr": lr, "loop_lr_scale": loop_lr_scale, "epochs": epochs, "seed": seed,
+        "var_keep": var_keep, "lr": lr, "loop_lr_scale": loop_lr_scale,
+        "qkv_lr_scale": qkv_lr_scale, "think_policy_span": bool(think_policy_span),
+        "epochs": epochs, "seed": seed,
         "fp8_qat": (
             {"block_size": list(fp8_qat_spec["block_size"]), "scale_fmt": fp8_qat_spec["scale_fmt"]}
             if fp8_qat_spec is not None else None
@@ -2547,6 +2640,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         _resolve_think_bounds(
                             ex["rejected_ids"], int(ex.get("reject_think_end", 0)),
                             open_seqs=think_open_seqs, close_seqs=think_close_seqs,
+                            min_start=int(ex.get("reject_think_start", 0)),
                         )
                         if rr_th is not None
                         else (0, 0)
@@ -3139,6 +3233,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                       strict_coverage_audit: bool = True,
                       fp8_qat: bool | str = False,
                       init_adapter: Path | None = None,
+                      think_policy_span: bool = False,
                       **kwargs) -> dict:
     """High-level Zero-SFT Bounded-IPO driver: audits `dataset_path` for spurious
     lexical/structural shortcuts before loading weights, caches benign base anchors,
@@ -3186,6 +3281,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
     eos_ids: tuple[int, ...] = ()
     think_open_seqs: tuple[tuple[int, ...], ...] = ()
     think_close_seqs: tuple[tuple[int, ...], ...] = ()
+    tok = None
     if Path(model_path).exists():
         from ..evals.generate import load_tokenizer
         from . import harvest
@@ -3264,6 +3360,23 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
         eff_think_mode = "reject_only"
         kwargs["think_ipo_mode"] = eff_think_mode
     eff_think_sib = float(kwargs.get("think_sibling_weight", 0.0))
+    if think_policy_span and eff_think_win > 0 and tok is not None:
+        shifts = []
+        for ex in dpo_pairs:
+            s0, e0 = _resolve_think_bounds(
+                ex["rejected_ids"], int(ex.get("reject_think_end", 0)),
+                open_seqs=think_open_seqs, close_seqs=think_close_seqs,
+            )
+            s1 = _find_policy_think_start(ex["rejected_ids"], s0, e0, tok)
+            if s1 > s0:
+                ex["reject_think_start"] = int(s1)
+                shifts.append(s1 - s0)
+        med = sorted(shifts)[len(shifts) // 2] if shifts else 0
+        print(
+            f"[distill/train] think_policy_span: shifted {len(shifts)}/{len(dpo_pairs)} rejected "
+            f"<think> windows past prompt-framing prefixes (median={med}t, max={max(shifts) if shifts else 0}t)",
+            flush=True,
+        )
     with timer.phase("ipo_refs", detail=f"{len(dpo_pairs)} pairs"):
         ipo_refs = load_or_precompute_zerosft_ipo_refs(
             model, dpo_pairs, cache_path=rcache, ans_window=ans_window, tool_ans_window=tool_ans_window,
@@ -3309,6 +3422,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
             exclude_gate=exclude_gate, u_by_mod=u_by_mod, var_keep=var_keep if u_by_mod else None,
             include_regex=include_regex, eos_ids=eos_ids,
             fp8_qat_spec=fp8_qat_spec, init_adapter=init_adapter,
+            think_policy_span=think_policy_span,
             think_open_seqs=think_open_seqs, think_close_seqs=think_close_seqs,
             **kwargs,
         )

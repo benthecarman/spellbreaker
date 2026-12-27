@@ -37,6 +37,7 @@ from .templating import (
     reply_spec,
     resolve_speculative_config,
     resolve_system,
+    resolve_vllm_gpu_memory_utilization,
     specials,
     vllm_context,
 )
@@ -843,7 +844,9 @@ def _build_vllm_engine(
     if os.environ.get("SPELLBREAKER_VLLM_AUTO_GPU_MEM", "").strip().lower() in ("1", "true", "yes"):
         extra.pop("gpu_memory_utilization", None)
     else:
-        extra.setdefault("gpu_memory_utilization", gpu_memory_utilization)
+        extra["gpu_memory_utilization"] = resolve_vllm_gpu_memory_utilization(
+            float(extra.get("gpu_memory_utilization", gpu_memory_utilization))
+        )
     if os.environ.get("SPELLBREAKER_VLLM_NO_EXTENSIBLE_KV", "").strip().lower() in ("1", "true", "yes"):
         extra["enable_extensible_kv_cache"] = False
     if os.environ.get("SPELLBREAKER_VLLM_NO_PREFIX_CACHE", "").strip().lower() in ("1", "true", "yes"):
