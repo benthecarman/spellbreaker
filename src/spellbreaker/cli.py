@@ -147,6 +147,12 @@ def add_quant_options(p: argparse.ArgumentParser) -> None:
                    help="run an uncapped llama-server smoke test on each built GGUF before publishing it")
     p.add_argument("--gguf-imatrix-chunks", type=int, default=None, metavar="N",
                    help="number of 512-token calibration chunks for llama-imatrix (default 320 for chat-framed)")
+    p.add_argument("--gguf-mmproj", action="store_true",
+                   help="also build mmproj-BF16.gguf vision projector sidecar alongside GGUFs")
+    p.add_argument("--gguf-mtp", action="store_true",
+                   help="also build a standalone MTP GGUF draft sidecar (mtp-<stem>-MXFP4.gguf)")
+    p.add_argument("--gguf-lora", nargs="?", const="auto", default=None, metavar="DIR",
+                   help="also build a standalone GGUF LoRA (<stem>-lora-F16.gguf) from <checkpoint>/lora or DIR")
     p.add_argument("--allow-zero-experts", action="store_true",
                    help="allow MoE imatrix calibration when some routed experts received 0 activations")
     p.add_argument("--allow-protect-experts", action="store_true",
@@ -176,6 +182,10 @@ def check_quant_tools(args: argparse.Namespace, source: Path | None = None) -> N
     import importlib.util
     import shutil
 
+    if getattr(args, "gguf", None) and source is not None:
+        from .quant import llamacpp
+
+        llamacpp._require_mistral_common(source)
     if args.nvfp4:
         from .quant import mxfp4_to_nvfp4
 
@@ -283,6 +293,7 @@ def quantize(args: argparse.Namespace) -> None:
         final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
     recipe = shlex.split(args.gguf_recipe) if args.gguf_recipe is not None else None
     if args.gguf:
+        gguf_lora = True if args.gguf_lora == "auto" else (Path(args.gguf_lora) if args.gguf_lora else None)
         for qtype, gguf in llamacpp.build(
             source, run / f"gguf{tag}", stem, args.gguf, recipe,
             protect=protected(args, source, args.base),
@@ -294,10 +305,17 @@ def quantize(args: argparse.Namespace) -> None:
             verify_kld=args.gguf_verify_kld or args.gguf_max_kld is not None,
             max_mean_kld=args.gguf_max_kld,
             verify_smoke=args.gguf_verify_smoke,
+            mmproj=args.gguf_mmproj,
+            mtp=args.gguf_mtp,
+            lora=gguf_lora,
         ).items():
             final[qtype + tag] = qualify(str(gguf), run / "evals" / (qtype + tag), kl=False,
                                          name=f"{name}/{qtype}{tag}", server_launcher=llamacpp.serve,
                                          **{**options, "backend": "llamacpp", "tokenizer": str(source)})
+    if getattr(args, "gguf", None) and source is not None:
+        from .quant import llamacpp
+
+        llamacpp._require_mistral_common(source)
     if args.nvfp4:
         final["NVFP4" + tag] = qualify_nvfp4(source, run / f"nvfp4{tag}", run, "NVFP4" + tag, name, args.nvfp4_recipe,
                                              options, protected(args, source, args.base))

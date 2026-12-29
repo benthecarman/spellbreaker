@@ -119,6 +119,9 @@ def _format_v15_messages(
             parts.append(f"[INST]{content_str}[/INST]")
         elif role == "assistant":
             close_eos = "" if (idx == last_idx and not add_generation_prompt) else "</s>"
+            reasoning = m.get("reasoning_content") or m.get("thinking")
+            if reasoning:
+                content_str = f"[THINK]{reasoning}[/THINK]{content_str}"
             tool_calls = m.get("tool_calls") or []
             if tool_calls:
                 tc_parts = []

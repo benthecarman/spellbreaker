@@ -9,6 +9,8 @@ this Python environment, from the same checkout.
 
 import contextlib
 import hashlib
+import importlib.util
+import inspect
 import json
 import math
 import os
@@ -25,7 +27,7 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-TAG = "b12994"  # has Qwen4 (`qwen4exp`, `-lzm auto`), DeepSeek-V4, and GLM-5.3-Flash support
+TAG = "b13760"  # has NemoChonk-Nano/Flash + MTP, Qwen4 (`qwen4exp`, `-lzm auto`), DeepSeek-V4, GLM-5.3-Flash
 REPO = "https://github.com/ggml-org/llama.cpp"
 TOOLS = ("llama-quantize", "llama-imatrix", "llama-server")
 
@@ -38,6 +40,11 @@ DEFAULT_MAX_CHAT_IMATRIX_PPL = 150.0
 
 # Types at 8 bits or more are left to llama.cpp's own choices.
 HIGH_PRECISION = {"Q8_0", "BF16", "F16", "F32"}
+# Quant types that do not requantize routed experts below 8-bit / native MXFP4 and need no imatrix.
+NO_IMATRIX = HIGH_PRECISION | {"MXFP4_MOE"}
+
+# Tiny hyper-connection mixing matrices & DSA indexer projections that must remain BF16 (e.g. NemoChonk).
+_BF16_SENSITIVE_SUFFIXES = ("hc_attn_mix.weight", "hc_ffn_mix.weight", "indexer.proj.weight")
 
 _ROUTED_EXPERT_RE = re.compile(r"_(?:ch)?exps\.")
 DEFAULT_MOE_TENSOR_TYPE = r"^(?!.*_(?:ch)?exps\.)=q8_0"
@@ -147,15 +154,259 @@ def _partial_gguf(out: Path) -> Path:
     return out.with_name(f"{out.stem}.partial{out.suffix}")
 
 
-def convert(checkpoint: Path, out: Path, log: Path, *, overwrite: bool = False) -> Path:
-    """A full-precision GGUF of a Hugging Face checkpoint. Weights the release stores
-    quantized keep that precision where llama.cpp has the format (DeepSeek-V4's FP4
-    experts become MXFP4); the rest is BF16."""
+def _is_mistral_consolidated(checkpoint: Path) -> bool:
+    """Whether `checkpoint` uses Mistral native `params.json` format without HF `config.json`."""
+    return (checkpoint / "params.json").is_file() and not (checkpoint / "config.json").is_file()
+
+
+def _mistral_has_mtp(checkpoint: Path) -> bool:
+    """Whether a Mistral `params.json` checkpoint declares an MTP speculative draft layer."""
+    params_path = checkpoint / "params.json"
+    if not params_path.is_file():
+        return False
+    try:
+        return bool(json.loads(params_path.read_text()).get("mtp"))
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def _require_mistral_common(checkpoint: Path) -> None:
+    """Fail fast with an actionable install hint when converting Mistral `params.json` without `mistral-common`."""
+    if _is_mistral_consolidated(checkpoint) and importlib.util.find_spec("mistral_common") is None:
+        raise SystemExit(
+            "Mistral format GGUF conversion requires `mistral-common` (>=2.0.0rc1 for Tekken v15); "
+            're-run with: uv run --prerelease=allow --with "mistral-common>=2.0.0rc1" ...'
+        )
+
+
+def convert(
+    checkpoint: Path,
+    out: Path,
+    log: Path,
+    *,
+    overwrite: bool = False,
+    no_mtp: bool = True,
+    model_name: str | None = None,
+) -> Path:
+    """A full-precision GGUF of a Hugging Face (or Mistral `params.json`) checkpoint.
+    Weights the release stores quantized keep that precision where llama.cpp has the
+    format (DeepSeek-V4 / NemoChonk MXFP4 experts stay MXFP4); the rest is BF16."""
     if overwrite or not out.exists():
+        _require_mistral_common(checkpoint)
         partial = _partial_gguf(out)
         partial.unlink(missing_ok=True)
-        _run([sys.executable, str((ensure() / "convert_hf_to_gguf.py").resolve()), str(checkpoint),
-              "--outfile", str(partial), "--outtype", "bf16"], log)
+        cmd = [
+            sys.executable, str((ensure() / "convert_hf_to_gguf.py").resolve()), str(checkpoint),
+            "--outfile", str(partial), "--outtype", "bf16",
+        ]
+        if _is_mistral_consolidated(checkpoint):
+            cmd.append("--mistral-format")
+            if no_mtp and _mistral_has_mtp(checkpoint):
+                cmd.append("--no-mtp")
+        if model_name:
+            cmd += ["--model-name", model_name]
+        _run(cmd, log)
+        partial.replace(out)
+    return out
+
+
+def convert_mmproj(
+    checkpoint: Path,
+    out: Path,
+    log: Path,
+    *,
+    outtype: str = "bf16",
+    overwrite: bool = False,
+    model_name: str | None = None,
+) -> Path:
+    """Convert a VLM checkpoint's vision encoder to an `mmproj` GGUF sidecar."""
+    if overwrite or not out.exists():
+        _require_mistral_common(checkpoint)
+        partial = _partial_gguf(out)
+        partial.unlink(missing_ok=True)
+        cmd = [
+            sys.executable, str((ensure() / "convert_hf_to_gguf.py").resolve()), str(checkpoint),
+            "--outfile", str(partial), "--outtype", outtype, "--mmproj",
+        ]
+        if _is_mistral_consolidated(checkpoint):
+            cmd.append("--mistral-format")
+        if model_name:
+            cmd += ["--model-name", model_name]
+        _run(cmd, log)
+        partial.replace(out)
+    return out
+
+
+def convert_mtp(
+    checkpoint: Path,
+    out: Path,
+    log: Path,
+    *,
+    outtype: str = "bf16",
+    overwrite: bool = False,
+    model_name: str | None = None,
+) -> Path:
+    """Convert a checkpoint's Multi-Token Prediction (MTP) head to a GGUF draft sidecar."""
+    if overwrite or not out.exists():
+        _require_mistral_common(checkpoint)
+        partial = _partial_gguf(out)
+        partial.unlink(missing_ok=True)
+        cmd = [
+            sys.executable, str((ensure() / "convert_hf_to_gguf.py").resolve()), str(checkpoint),
+            "--outfile", str(partial), "--outtype", outtype, "--mtp",
+        ]
+        if _is_mistral_consolidated(checkpoint):
+            cmd.append("--mistral-format")
+        if model_name:
+            cmd += ["--model-name", model_name]
+        _run(cmd, log)
+        partial.replace(out)
+    return out
+
+
+def _convert_nemochonk_lora(
+    lora_dir: Path,
+    base_checkpoint: Path,
+    out: Path,
+    *,
+    outtype: str = "f16",
+    model_name: str | None = None,
+) -> Path:
+    """Convert a PEFT LoRA targeting a Mistral 5 / NemoChonk checkpoint to GGUF.
+
+    Applies the exact Megatron `hybrid_layer_pattern` block remapping and GDP
+    `_reorder_updates()` row permutation on `wk`/`wv` `lora_B` tensors that
+    `llama.cpp`'s `conversion/nemochonk.py` applies to the base model weights.
+    """
+    import numpy as np
+    import torch
+    from safetensors.torch import load_file
+
+    gguf_py = _gguf_py()
+    params = json.loads((base_checkpoint / "params.json").read_text(encoding="utf-8"))
+    pattern = params["hybrid_layer_pattern"]
+    blocks = re.findall(r"[M*][-E]?", pattern)
+    if "".join(blocks) != pattern:
+        raise ValueError(f"Invalid NemoChonk hybrid_layer_pattern: {pattern!r}")
+    block_ids = [bid for bid, block in enumerate(blocks) for _ in block]
+    gdp = params["gdp"]
+    n_qk_heads = int(gdp["n_qk_heads"])
+    num_householder = int(gdp["num_householder"])
+
+    lparams = json.loads((lora_dir / "adapter_config.json").read_text(encoding="utf-8"))
+    lora_alpha = float(lparams["lora_alpha"])
+    lora_weights = load_file(str(lora_dir / "adapter_model.safetensors"), device="cpu")
+
+    pairs: dict[str, dict[str, torch.Tensor]] = {}
+    for key, tensor in lora_weights.items():
+        base_key = key
+        if base_key.startswith("base_model.model."):
+            base_key = base_key[len("base_model.model."):]
+        if base_key.endswith(".lora_A.weight"):
+            pairs.setdefault(base_key[: -len(".lora_A.weight")] + ".weight", {})["A"] = tensor
+        elif base_key.endswith(".lora_B.weight"):
+            pairs.setdefault(base_key[: -len(".lora_B.weight")] + ".weight", {})["B"] = tensor
+        else:
+            raise ValueError(f"Unsupported NemoChonk LoRA tensor key: {key!r}")
+
+    ot = outtype.lower()
+    if ot == "f16":
+        np_dtype = np.float16
+        ftype = gguf_py.LlamaFileType.MOSTLY_F16
+    elif ot == "f32":
+        np_dtype = np.float32
+        ftype = gguf_py.LlamaFileType.ALL_F32
+    else:
+        raise ValueError(f"Unsupported NemoChonk LoRA outtype {outtype!r} (expected 'f16' or 'f32')")
+
+    tmap = gguf_py.get_tensor_name_map(gguf_py.MODEL_ARCH.NEMOCHONK, len(blocks))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    partial = _partial_gguf(out)
+    partial.unlink(missing_ok=True)
+    try:
+        writer = gguf_py.GGUFWriter(str(partial), arch="nemochonk")
+        writer.add_type(gguf_py.GGUFType.ADAPTER)
+        writer.add_string(gguf_py.Keys.Adapter.TYPE, "lora")
+        writer.add_name(model_name or base_checkpoint.name)
+        writer.add_float32(gguf_py.Keys.Adapter.LORA_ALPHA, lora_alpha)
+        writer.add_file_type(ftype)
+        writer.add_quantization_version(gguf_py.GGML_QUANT_VERSION)
+
+        for raw_key in sorted(pairs):
+            pair = pairs[raw_key]
+            if "A" not in pair or "B" not in pair:
+                raise ValueError(f"Incomplete LoRA pair for {raw_key!r}")
+            lora_a = pair["A"].to(torch.float32)
+            lora_b = pair["B"].to(torch.float32)
+
+            if not raw_key.startswith("layers."):
+                raise ValueError(f"Unexpected non-layer NemoChonk LoRA key: {raw_key!r}")
+            _, idx_s, rest = raw_key.split(".", 2)
+            bid = block_ids[int(idx_s)]
+            remapped = f"layers.{bid}.{rest}"
+
+            if "M" in blocks[bid] and rest in ("attention.wk.weight", "attention.wv.weight"):
+                # Match NemoChonkModel._reorder_updates() on output rows (dim 0): (P @ B) @ A = P @ (B @ A).
+                lora_b = (
+                    lora_b.reshape(n_qk_heads, num_householder, -1, lora_b.shape[1])
+                    .transpose(0, 1)
+                    .reshape_as(lora_b)
+                    .contiguous()
+                )
+
+            dest_name = tmap.get_name(remapped, try_suffixes=(".weight", ".bias"))
+            if dest_name is None:
+                raise ValueError(f"Could not map NemoChonk LoRA key {raw_key!r} ({remapped!r})")
+            if not dest_name.endswith(".weight"):
+                dest_name = f"{dest_name}.weight"
+
+            a_np = lora_a.numpy().astype(np_dtype)
+            b_np = lora_b.numpy().astype(np_dtype)
+            if not (np.isfinite(a_np).all() and np.isfinite(b_np).all()):
+                raise ValueError(f"Non-finite values in converted LoRA tensor {dest_name}")
+            writer.add_tensor(f"{dest_name}.lora_a", a_np)
+            writer.add_tensor(f"{dest_name}.lora_b", b_np)
+
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        partial.replace(out)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    return out
+
+
+def convert_lora(
+    lora_dir: Path,
+    base_checkpoint: Path,
+    out: Path,
+    log: Path,
+    *,
+    outtype: str = "f16",
+    overwrite: bool = False,
+    model_name: str | None = None,
+) -> Path:
+    """Convert a PEFT LoRA adapter (`adapter_config.json` + `adapter_model.safetensors`)
+    to a standalone GGUF LoRA (`--lora`) for `llama.cpp`."""
+    if overwrite or not out.exists():
+        if _is_mistral_consolidated(base_checkpoint):
+            params = json.loads((base_checkpoint / "params.json").read_text(encoding="utf-8"))
+            if "hybrid_layer_pattern" in params and "gdp" in params:
+                return _convert_nemochonk_lora(
+                    lora_dir, base_checkpoint, out, outtype=outtype, model_name=model_name,
+                )
+        partial = _partial_gguf(out)
+        partial.unlink(missing_ok=True)
+        cmd = [
+            sys.executable, str((ensure() / "convert_lora_to_gguf.py").resolve()),
+            "--base", str(base_checkpoint),
+            "--outtype", outtype,
+            "--outfile", str(partial),
+            str(lora_dir),
+        ]
+        _run(cmd, log)
         partial.replace(out)
     return out
 
@@ -233,7 +484,11 @@ def chat_calibration_text(
         return calibration_text(raw_path or out.parent / "calibration.txt"), False
     tokenizer = generate.load_tokenizer(str(checkpoint))
     template = getattr(tokenizer, "chat_template", None)
-    if not template:
+    has_custom_chat = bool(
+        getattr(tokenizer, "requires_prompt_token_ids", False)
+        and callable(getattr(tokenizer, "apply_chat_template", None))
+    )
+    if not template and not has_custom_chat:
         return calibration_text(raw_path or out.parent / "calibration.txt"), False
 
     raw = calibration_text(raw_path or out.parent / "calibration-raw.txt").read_text()
@@ -244,7 +499,7 @@ def chat_calibration_text(
     rng = random.Random(0)
     order = list(range(len(lines)))
     rng.shuffle(order)
-    reason_key = _reasoning_key_for_template(template)
+    reason_key = _reasoning_key_for_template(template) if template else "reasoning_content"
 
     def _render(messages: list[dict], mode: str) -> str:
         kw = thinking.template_kwargs(mode, template=template)
@@ -514,7 +769,7 @@ def imatrix(
 
 
 def needs_imatrix(qtype: str) -> bool:
-    return qtype.upper() not in HIGH_PRECISION
+    return qtype.upper() not in NO_IMATRIX
 
 
 def _gguf_py():
@@ -568,7 +823,26 @@ def _is_gguf_router_type(model_tensor) -> bool:
     return "GATE_INP" in name or "EXP_PROBS_B" in name or "ROUTER" in name
 
 
-def gguf_names(gguf: Path, keys: list[str]) -> list[str]:
+def _nemochonk_block_ids(checkpoint: Path | None) -> list[int] | None:
+    """Map unmerged Megatron layer indices to GGUF block indices using `hybrid_layer_pattern`."""
+    if checkpoint is None:
+        return None
+    params_path = checkpoint / "params.json"
+    if not params_path.is_file():
+        return None
+    try:
+        pattern = json.loads(params_path.read_text()).get("hybrid_layer_pattern")
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(pattern, str) or not pattern:
+        return None
+    blocks = re.findall(r"[M*][-E]?", pattern)
+    if "".join(blocks) != pattern:
+        return None
+    return [bid for bid, block in enumerate(blocks) for _ in block]
+
+
+def gguf_names(gguf: Path, keys: list[str], *, checkpoint: Path | None = None) -> list[str]:
     """The GGUF tensors `keys` (checkpoint names) became, through the name map llama.cpp's
     converter uses; one per-expert key maps to its layer's merged expert tensor. Uses
     gguf-py's canonical `MODEL_TENSOR` roles to skip architecture routers automatically
@@ -587,12 +861,23 @@ def gguf_names(gguf: Path, keys: list[str]) -> list[str]:
     names = gguf_py.get_tensor_name_map(archs[arch], int(field(f"{arch}.block_count")))
     get_type_and_name = getattr(names, "get_type_and_name", None)
     present = {t.name for t in reader.tensors}
+    block_ids = _nemochonk_block_ids(checkpoint) if arch == "nemochonk" else None
     found, unmapped = set(), []
     for key in keys:
         merged = re.sub(r"\.experts\.\d+\.", ".experts.", key)
+        candidates = [
+            merged,
+            merged.replace("model.language_model.", "model.", 1),
+            merged.replace("language_model.model.", "model.", 1),
+        ]
+        if block_ids is not None and merged.startswith("layers."):
+            parts = merged.split(".", 2)
+            if len(parts) == 3 and parts[1].isdigit():
+                idx = int(parts[1])
+                if 0 <= idx < len(block_ids):
+                    candidates.insert(0, f"layers.{block_ids[idx]}.{parts[2]}")
         matched = False
-        for candidate in (merged, merged.replace("model.language_model.", "model.", 1),
-                          merged.replace("language_model.model.", "model.", 1)):
+        for candidate in candidates:
             if get_type_and_name is not None:
                 res = get_type_and_name(candidate, try_suffixes=(".weight", ".bias"))
                 mtype, name = res if res is not None else (None, None)
@@ -620,14 +905,33 @@ def gguf_names(gguf: Path, keys: list[str]) -> list[str]:
     return sorted(found)
 
 
+def _bf16_protect_options(gguf: Path) -> list[str]:
+    """Keep tiny hyper-connection mixing matrices and DSA indexer projections at BF16."""
+    if not gguf.exists():
+        return []
+    present = {t.name for t in _gguf_reader(gguf).tensors}
+    opts: list[str] = []
+    for suffix in _BF16_SENSITIVE_SUFFIXES:
+        if any(name == suffix or name.endswith(f".{suffix}") for name in present):
+            opts += ["--tensor-type", f"{suffix}=bf16"]
+    return opts
+
+
 def default_recipe(gguf: Path, qtype: str) -> list[str]:
     """Below 8 bits, a MoE keeps everything but its routed experts at Q8_0: attention, shared
     experts, dense layers, embeddings, the output head and MTP run for every token, so they
     cost little and matter most. Routed experts take the requested type with llama.cpp's usual
-    mixture. A model without routed experts gets llama.cpp's mixture for the type throughout."""
-    if not needs_imatrix(qtype) or not has_routed_experts(gguf):
+    mixture. Sensitive hyper-connection mixing matrices and DSA indexer projections stay BF16.
+    A model without routed experts gets llama.cpp's mixture for the type throughout."""
+    qt = qtype.upper()
+    if qt in ("BF16", "F16", "F32"):
         return []
-    return ["--tensor-type", DEFAULT_MOE_TENSOR_TYPE, "--token-embedding-type", "q8_0", "--output-tensor-type", "q8_0"]
+    bf16_opts = _bf16_protect_options(gguf)
+    if qt == "MXFP4_MOE":
+        return bf16_opts
+    if not needs_imatrix(qt) or not has_routed_experts(gguf):
+        return bf16_opts
+    return [*bf16_opts, "--tensor-type", DEFAULT_MOE_TENSOR_TYPE, "--token-embedding-type", "q8_0", "--output-tensor-type", "q8_0"]
 
 
 def _quantize_options(
@@ -636,15 +940,17 @@ def _quantize_options(
     recipe: list[str] | None,
     protect: list[str] | None,
     *,
+    checkpoint: Path | None = None,
     allow_protect_experts: bool = False,
     quiet: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Build `llama-quantize` tensor-type options and return `(options, all_protected_names)`.
 
-    Deduplicates CLI `--tensor-type` flags when MoE `default_recipe()` already covers edited
-    non-expert tensors, while still returning every mapped tensor in `all_protected_names` so
-    post-quant GGUF verification audits all of them.
+    Deduplicates CLI `--tensor-type` flags when MoE `default_recipe()` or `MXFP4_MOE` already
+    covers edited non-expert tensors at Q8_0, while still returning every mapped tensor in
+    `all_protected_names` so post-quant GGUF verification audits all of them.
     """
+    qt = qtype.upper()
     using_moe_default = False
     if recipe is None:
         options = default_recipe(gguf, qtype)
@@ -659,8 +965,12 @@ def _quantize_options(
                 )
 
     all_protected: list[str] = []
-    if protect and needs_imatrix(qtype):
-        mapped = gguf_names(gguf, protect)
+    if protect and (needs_imatrix(qtype) or qt == "MXFP4_MOE"):
+        mapped = (
+            gguf_names(gguf, protect, checkpoint=checkpoint)
+            if checkpoint is not None
+            else gguf_names(gguf, protect)
+        )
         expert_hits = [n for n in mapped if is_routed_expert_tensor(n)]
         if expert_hits and not allow_protect_experts:
             raise SystemExit(
@@ -670,12 +980,12 @@ def _quantize_options(
                 "allow_protect_experts=True) to opt in"
             )
         all_protected = mapped
-        if using_moe_default:
+        if using_moe_default or qt == "MXFP4_MOE":
             covered = [n for n in mapped if not is_routed_expert_tensor(n)]
             if covered and not quiet:
                 print(
                     f"--protect-edited: {len(covered)} edited non-expert tensors already covered at Q8_0 "
-                    "by MoE default_recipe",
+                    f"by {'MXFP4_MOE' if qt == 'MXFP4_MOE' else 'MoE default_recipe'}",
                     flush=True,
                 )
             to_prepend = [n for n in mapped if is_routed_expert_tensor(n)]
@@ -725,13 +1035,15 @@ def dry_run(
     recipe: list[str] | None = None,
     protect: list[str] | None = None,
     *,
+    checkpoint: Path | None = None,
     allow_protect_experts: bool = False,
     allow_fallback: bool = False,
 ) -> dict:
     """Preview `llama-quantize --dry-run` tensor assignments and fail early on unexpected fallbacks."""
     with _reuse_reader():
         options, _ = _quantize_options(
-            gguf, qtype, recipe, protect, allow_protect_experts=allow_protect_experts, quiet=True
+            gguf, qtype, recipe, protect,
+            checkpoint=checkpoint, allow_protect_experts=allow_protect_experts, quiet=True,
         )
     command = [_tool("llama-quantize"), "--allow-requantize", "--dry-run", *options]
     if matrix is not None:
@@ -751,6 +1063,7 @@ def quantize(
     recipe: list[str] | None = None,
     protect: list[str] | None = None,
     *,
+    checkpoint: Path | None = None,
     allow_protect_experts: bool = False,
     allow_fallback: bool = False,
     overwrite: bool = False,
@@ -769,7 +1082,8 @@ def quantize(
         partial.unlink(missing_ok=True)
         with _reuse_reader():
             options, all_protected = _quantize_options(
-                gguf, qtype, recipe, protect, allow_protect_experts=allow_protect_experts
+                gguf, qtype, recipe, protect,
+                checkpoint=checkpoint, allow_protect_experts=allow_protect_experts,
             )
         # A source with quantized tensors (MXFP4 experts) needs this; from the release's own
         # FP4 values it loses nothing a BF16 copy of them would keep.
@@ -805,6 +1119,12 @@ def verify_gguf(
 
     by_name = {t.name: t for t in reader.tensors}
 
+    def _norm_shape(shape) -> tuple[int, ...]:
+        dims = [int(x) for x in shape]
+        while len(dims) > 1 and dims[-1] == 1:
+            dims.pop()
+        return tuple(dims)
+
     if ref_gguf is not None:
         if not ref_gguf.exists():
             raise SystemExit(f"GGUF verification failed: reference GGUF {ref_gguf} does not exist")
@@ -815,7 +1135,7 @@ def verify_gguf(
             qt = by_name.get(rt.name)
             if qt is None:
                 missing_tensors.append(rt.name)
-            elif tuple(int(x) for x in qt.shape) != tuple(int(x) for x in rt.shape):
+            elif _norm_shape(qt.shape) != _norm_shape(rt.shape):
                 shape_mismatches.append(f"{rt.name}({tuple(qt.shape)}!={tuple(rt.shape)})")
         if missing_tensors or shape_mismatches:
             raise SystemExit(
@@ -1047,9 +1367,11 @@ def _checkpoint_fingerprint(checkpoint: Path) -> str:
     h.update(str(checkpoint.resolve()).encode())
     if checkpoint.exists() and checkpoint.is_dir():
         for name in (
-            "config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
-            "tokenizer.model", "tiktoken.model", "chat_template.jinja", "special_tokens_map.json",
-            "added_tokens.json", "model.safetensors.index.json",
+            "config.json", "params.json", "generation_config.json", "tokenizer.json",
+            "tokenizer_config.json", "tokenizer.model", "tiktoken.model", "tekken.json",
+            "chat_template.jinja", "special_tokens_map.json", "added_tokens.json",
+            "model.safetensors.index.json", "consolidated.safetensors.index.json",
+            "adapter_config.json",
         ):
             p = checkpoint / name
             if p.exists():
@@ -1096,6 +1418,9 @@ def build(
     verify_kld: bool = False,
     max_mean_kld: float | None = None,
     verify_smoke: bool = False,
+    mmproj: bool = False,
+    mtp: bool = False,
+    lora: Path | bool | None = None,
 ) -> dict[str, Path]:
     """GGUF quants of `checkpoint` in `folder`: {type: file}. Its full-precision GGUF is made
     only while a quant is missing or stale (or a newly requested KLD gate needs it), and removed
@@ -1147,8 +1472,8 @@ def build(
         prev_kld = manifest.get("kld", {}).get(t, {}).get("mean_kld")
         need_v = verify and not gates.get("verify")
         need_s = verify_smoke and not gates.get("verify_smoke")
-        missing_kld = verify_kld and (prev_kld is None or not math.isfinite(prev_kld))
-        exceeds_kld = verify_kld and not missing_kld and max_mean_kld is not None and prev_kld > max_mean_kld
+        missing_kld = verify_kld and t != "BF16" and (prev_kld is None or not math.isfinite(prev_kld))
+        exceeds_kld = verify_kld and t != "BF16" and not missing_kld and max_mean_kld is not None and prev_kld > max_mean_kld
         if missing_kld:
             need_kld_run = True
         if need_v or need_s or missing_kld or exceeds_kld:
@@ -1165,7 +1490,10 @@ def build(
         raw_cal = calibration_text(folder / "calibration-raw.txt") if (verify_kld and (missing or need_kld_run)) else None
         try:
             if need_full:
-                convert(checkpoint, full, log, overwrite=full_stale)
+                conv_kw = {"overwrite": full_stale}
+                if "model_name" in inspect.signature(convert).parameters:
+                    conv_kw["model_name"] = stem
+                convert(checkpoint, full, log, **conv_kw)
                 manifest["full_sig"] = full_sig
                 _write_manifest(manifest_path, manifest)
 
@@ -1186,9 +1514,39 @@ def build(
             with _reuse_reader():
                 for t in missing:
                     mat = matrix if needs_imatrix(t) else None
+                    if t == "BF16":
+                        partial = _partial_gguf(files[t])
+                        partial.unlink(missing_ok=True)
+                        try:
+                            os.link(full, partial)
+                        except OSError:
+                            shutil.copy2(full, partial)
+                        try:
+                            if verify:
+                                prot_names = (
+                                    (gguf_names(full, protect, checkpoint=checkpoint) if checkpoint is not None else gguf_names(full, protect))
+                                    if protect else None
+                                )
+                                verify_gguf(partial, ref_gguf=full, expected_high_precision=prot_names)
+                            if verify_smoke:
+                                smoke_check(partial, log, checkpoint=checkpoint)
+                        except BaseException:
+                            partial.unlink(missing_ok=True)
+                            raise
+                        partial.replace(files[t])
+                        manifest.setdefault("quants", {})[t] = q_sigs[t]
+                        manifest.setdefault("gates", {})[t] = {
+                            "verify": bool(verify),
+                            "verify_smoke": bool(verify_smoke),
+                        }
+                        manifest.get("kld", {}).pop(t, None)
+                        _write_manifest(manifest_path, manifest)
+                        continue
+
                     if run_dry_run:
                         dry_run(
                             full, t, log, mat, recipe, protect,
+                            checkpoint=checkpoint,
                             allow_protect_experts=allow_protect_experts, allow_fallback=allow_fallback,
                         )
 
@@ -1212,6 +1570,7 @@ def build(
 
                     quantize(
                         full, files[t], t, log, mat, recipe, protect,
+                        checkpoint=checkpoint,
                         allow_protect_experts=allow_protect_experts,
                         allow_fallback=allow_fallback,
                         overwrite=True,
@@ -1233,8 +1592,8 @@ def build(
                     gates = manifest.setdefault("gates", {}).setdefault(t, {})
                     if verify and not gates.get("verify"):
                         prot_names = (
-                            gguf_names(files[t], protect)
-                            if protect and needs_imatrix(t)
+                            (gguf_names(files[t], protect, checkpoint=checkpoint) if checkpoint is not None else gguf_names(files[t], protect))
+                            if protect and (needs_imatrix(t) or t in ("MXFP4_MOE", "BF16"))
                             else None
                         )
                         verify_gguf(
@@ -1269,6 +1628,53 @@ def build(
                     _write_manifest(manifest_path, manifest)
     elif not keep_full and full.exists():
         full.unlink(missing_ok=True)
+
+    sidecars = manifest.setdefault("sidecars", {})
+    if mmproj:
+        mm_out = folder / "mmproj-BF16.gguf"
+        mm_sig = _manifest_sig({"tag": TAG, "checkpoint": ckpt_fp, "kind": "mmproj", "outtype": "bf16"})
+        if not mm_out.exists() or sidecars.get("mmproj") != mm_sig:
+            convert_mmproj(checkpoint, mm_out, log, outtype="bf16", overwrite=True, model_name=stem)
+            if verify:
+                verify_gguf(mm_out)
+            sidecars["mmproj"] = mm_sig
+            _write_manifest(manifest_path, manifest)
+    if mtp:
+        mtp_out = folder / f"mtp-{stem}-MXFP4.gguf"
+        mtp_sig = _manifest_sig({"tag": TAG, "checkpoint": ckpt_fp, "kind": "mtp", "qtype": "MXFP4_MOE"})
+        if not mtp_out.exists() or sidecars.get("mtp") != mtp_sig:
+            mtp_bf16 = folder / f"mtp-{stem}-BF16.tmp.gguf"
+            try:
+                convert_mtp(checkpoint, mtp_bf16, log, outtype="bf16", overwrite=True, model_name=stem)
+                quantize(
+                    mtp_bf16, mtp_out, "MXFP4_MOE", log,
+                    checkpoint=checkpoint,
+                    overwrite=True,
+                    verify_fn=(lambda cand, _prot: verify_gguf(cand, ref_gguf=mtp_bf16)) if verify else None,
+                )
+            finally:
+                mtp_bf16.unlink(missing_ok=True)
+            sidecars["mtp"] = mtp_sig
+            _write_manifest(manifest_path, manifest)
+    if lora:
+        lora_dir = (checkpoint / "lora") if lora is True else Path(lora)
+        if not (lora_dir / "adapter_config.json").is_file():
+            raise SystemExit(f"--gguf-lora: no adapter_config.json found in {lora_dir}")
+        lora_out = folder / f"{stem}-lora-F16.gguf"
+        lora_sig = _manifest_sig({
+            "tag": TAG,
+            "checkpoint": ckpt_fp,
+            "lora": _checkpoint_fingerprint(lora_dir),
+            "kind": "lora",
+            "outtype": "f16",
+        })
+        if not lora_out.exists() or sidecars.get("lora") != lora_sig:
+            convert_lora(lora_dir, checkpoint, lora_out, log, outtype="f16", overwrite=True, model_name=stem)
+            if verify:
+                verify_gguf(lora_out)
+            sidecars["lora"] = lora_sig
+            _write_manifest(manifest_path, manifest)
+
     for lic in ("LICENSE", "LICENSE.md", "LICENSE.txt"):
         src_lic = checkpoint / lic
         dst_lic = folder / lic

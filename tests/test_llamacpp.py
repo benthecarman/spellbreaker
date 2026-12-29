@@ -488,3 +488,221 @@ def test_kld_check_fails_closed_on_nan(tmp_path, monkeypatch):
     monkeypatch.setattr(llamacpp, "_run", fake_run)
     with pytest.raises(SystemExit, match="missing or non-finite"):
         llamacpp.kld_check(tmp_path / "ref.gguf", tmp_path / "q.gguf", tmp_path / "t.txt", tmp_path / "log")
+
+
+def test_nemochonk_mistral_format_mxfp4_bf16_and_layer_remapping(tmp_path, monkeypatch):
+    ckpt = tmp_path / "nemochonk"
+    ckpt.mkdir()
+    (ckpt / "params.json").write_text(
+        '{"hybrid_layer_pattern": "M-M*E", "mtp": {"n_layers": 1, "is_moe": true}}'
+    )
+    assert llamacpp._is_mistral_consolidated(ckpt) is True
+    assert llamacpp._mistral_has_mtp(ckpt) is True
+    assert llamacpp._nemochonk_block_ids(ckpt) == [0, 0, 1, 2, 2]
+    assert llamacpp.needs_imatrix("MXFP4_MOE") is False
+    assert llamacpp.needs_imatrix("Q4_K_M") is True
+
+    cmds = []
+
+    def fake_run(command, log, **_kw):
+        cmds.append(command)
+        out_p = Path(command[command.index("--outfile") + 1])
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(b"gguf")
+
+    monkeypatch.setattr(llamacpp, "ensure", lambda **_kw: tmp_path / "llama.cpp")
+    monkeypatch.setattr(llamacpp, "_require_mistral_common", lambda _ckpt: None)
+    monkeypatch.setattr(llamacpp, "_run", fake_run)
+    llamacpp.convert(ckpt, tmp_path / "main.gguf", tmp_path / "log")
+    llamacpp.convert_mmproj(ckpt, tmp_path / "mmproj.gguf", tmp_path / "log")
+    llamacpp.convert_mtp(ckpt, tmp_path / "mtp.gguf", tmp_path / "log")
+    assert "--mistral-format" in cmds[0] and "--no-mtp" in cmds[0]
+    assert "--mistral-format" in cmds[1] and "--mmproj" in cmds[1]
+    assert "--mistral-format" in cmds[2] and "--mtp" in cmds[2]
+
+    # Verify BF16 sensitive tensor preservation & MXFP4_MOE recipe.
+    fake_gguf = tmp_path / "model.gguf"
+    fake_gguf.write_bytes(b"x")
+
+    class FakeField:
+        def __init__(self, val):
+            self._val = val
+        def contents(self):
+            return self._val
+
+    class FakeReader:
+        def __init__(self, _path):
+            self.tensors = [
+                types.SimpleNamespace(name="blk.0.hc_attn_mix.weight"),
+                types.SimpleNamespace(name="blk.0.hc_ffn_mix.weight"),
+                types.SimpleNamespace(name="blk.2.indexer.proj.weight"),
+                types.SimpleNamespace(name="blk.2.attn_q.weight"),
+                types.SimpleNamespace(name="blk.2.ffn_up_exps.weight"),
+            ]
+            self.fields = {
+                "general.architecture": FakeField("nemochonk"),
+                "nemochonk.block_count": FakeField(3),
+            }
+
+    class FakeNameMap:
+        def get_type_and_name(self, candidate, try_suffixes=()):
+            if candidate == "layers.2.attention.wq.weight":
+                return (types.SimpleNamespace(name="ATTN_Q"), "blk.2.attn_q")
+            return None
+
+    fake_gguf_py = types.SimpleNamespace(
+        GGUFReader=FakeReader,
+        MODEL_ARCH_NAMES={99: "nemochonk"},
+        get_tensor_name_map=lambda arch, n: FakeNameMap(),
+    )
+    monkeypatch.setattr(llamacpp, "_gguf_py", lambda: fake_gguf_py)
+    assert llamacpp.gguf_names(fake_gguf, ["layers.3.attention.wq.weight"], checkpoint=ckpt) == [
+        "blk.2.attn_q.weight"
+    ]
+    assert llamacpp.default_recipe(fake_gguf, "MXFP4_MOE") == [
+        "--tensor-type", "hc_attn_mix.weight=bf16",
+        "--tensor-type", "hc_ffn_mix.weight=bf16",
+        "--tensor-type", "indexer.proj.weight=bf16",
+    ]
+    q4_recipe = llamacpp.default_recipe(fake_gguf, "Q4_K_M")
+    assert q4_recipe[:6] == [
+        "--tensor-type", "hc_attn_mix.weight=bf16",
+        "--tensor-type", "hc_ffn_mix.weight=bf16",
+        "--tensor-type", "indexer.proj.weight=bf16",
+    ]
+    assert llamacpp.DEFAULT_MOE_TENSOR_TYPE in q4_recipe
+
+
+def test_convert_nemochonk_lora_remaps_layers_and_reorders_gdp_updates(tmp_path):
+    """Verify NemoChonk GGUF LoRA conversion remaps Megatron layers and reorders GDP wk/wv rows."""
+    import json
+    import sys
+    import torch
+    from safetensors.torch import save_file
+
+    llama_root = llamacpp.root()
+    if not (llama_root / "gguf-py").exists():
+        pytest.skip("llama.cpp gguf-py not installed locally")
+
+    ckpt = tmp_path / "base"
+    ckpt.mkdir()
+    # Pattern: layer 0=M, 1=-, 2=*, 3=E -> blocks=['M-', '*E'], block_ids=[0, 0, 1, 1]
+    (ckpt / "params.json").write_text(json.dumps({
+        "hybrid_layer_pattern": "M-*E",
+        "gdp": {"n_qk_heads": 2, "num_householder": 3},
+    }))
+    lora_dir = tmp_path / "lora"
+    lora_dir.mkdir()
+    (lora_dir / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 8.0}))
+
+    torch.manual_seed(0)
+    a_k = torch.randn(4, 16)
+    b_k = torch.randn(24, 4)  # 2 heads * 3 householder * 4 = 24
+    a_q = torch.randn(4, 16)
+    b_q = torch.randn(16, 4)
+    save_file({
+        "base_model.model.layers.0.attention.wk.lora_A.weight": a_k,
+        "base_model.model.layers.0.attention.wk.lora_B.weight": b_k,
+        "base_model.model.layers.2.attention.wq.lora_A.weight": a_q,
+        "base_model.model.layers.2.attention.wq.lora_B.weight": b_q,
+    }, str(lora_dir / "adapter_model.safetensors"))
+
+    out = tmp_path / "out-lora-F16.gguf"
+    llamacpp.convert_lora(lora_dir, ckpt, out, tmp_path / "log", outtype="f16", model_name="TestNemo")
+    assert out.exists()
+
+    sys.path.insert(0, str(llama_root / "gguf-py"))
+    import gguf
+
+    reader = gguf.GGUFReader(str(out))
+    assert reader.fields["general.architecture"].contents() == "nemochonk"
+    assert reader.fields["general.type"].contents() == "adapter"
+    assert reader.fields["adapter.type"].contents() == "lora"
+    assert reader.fields["adapter.lora.alpha"].contents() == pytest.approx(8.0)
+
+    tensors = {t.name: np.asarray(t.data, dtype=np.float32) for t in reader.tensors}
+    assert sorted(tensors) == [
+        "blk.0.attn_k.weight.lora_a",
+        "blk.0.attn_k.weight.lora_b",
+        "blk.1.attn_q.weight.lora_a",
+        "blk.1.attn_q.weight.lora_b",
+    ]
+    # Verify GDP wk row reordering: (P @ B) @ A == P @ (B @ A)
+    expected_k = (b_k @ a_k).reshape(2, 3, -1, 16).transpose(0, 1).reshape(24, 16).numpy()
+    actual_k = tensors["blk.0.attn_k.weight.lora_b"] @ tensors["blk.0.attn_k.weight.lora_a"]
+    assert np.allclose(actual_k, expected_k, atol=5e-2, rtol=1e-2)
+    # Verify Sparse MQA block 1 (from Megatron layer 2) has NO reordering
+    expected_q = (b_q @ a_q).numpy()
+    actual_q = tensors["blk.1.attn_q.weight.lora_b"] @ tensors["blk.1.attn_q.weight.lora_a"]
+    assert np.allclose(actual_q, expected_q, atol=5e-2, rtol=1e-2)
+
+
+def test_verify_gguf_normalizes_trailing_unit_dims(tmp_path, monkeypatch):
+    """llama-quantize pads 2D/3D tensor shapes to 4D with trailing 1s; verify_gguf must accept them."""
+    ref_p = tmp_path / "ref.gguf"
+    q_p = tmp_path / "q.gguf"
+    ref_p.write_bytes(b"r")
+    q_p.write_bytes(b"q")
+
+    def make_tensor(name, shape):
+        return types.SimpleNamespace(
+            name=name,
+            shape=shape,
+            tensor_type=types.SimpleNamespace(name="Q8_0"),
+            data=np.zeros((1,), dtype=np.uint8),
+        )
+
+    class FakeReader:
+        def __init__(self, path):
+            if str(path) == str(ref_p):
+                self.tensors = [make_tensor("blk.0.ffn_up_exps.weight", (768, 4096, 512))]
+            else:
+                self.tensors = [make_tensor("blk.0.ffn_up_exps.weight", (768, 4096, 512, 1))]
+
+    monkeypatch.setattr(llamacpp, "_gguf_py", lambda: types.SimpleNamespace(GGUFReader=FakeReader))
+    res = llamacpp.verify_gguf(q_p, ref_gguf=ref_p)
+    assert res["tensors"] == 1
+
+
+def test_build_bf16_and_sidecars_cached_in_manifest(tmp_path, monkeypatch):
+    calls = fake_tools(monkeypatch)
+    ckpt = tmp_path / "ckpt"
+    (ckpt / "lora").mkdir(parents=True)
+    (ckpt / "config.json").write_text('{"model_type": "gemma4"}')
+    (ckpt / "lora" / "adapter_config.json").write_text('{"r": 32, "lora_alpha": 32.0}')
+    (ckpt / "lora" / "adapter_model.safetensors").write_bytes(b"lora-bytes")
+    out_dir = tmp_path / "out"
+
+    def fake_sidecar(kind):
+        def _fn(*args, **kwargs):
+            out_p = args[2] if kind == "lora" else args[1]
+            calls.append((kind, out_p.name))
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(kind)
+            return out_p
+        return _fn
+
+    monkeypatch.setattr(llamacpp, "convert_mmproj", fake_sidecar("mmproj"))
+    monkeypatch.setattr(llamacpp, "convert_mtp", fake_sidecar("mtp"))
+    monkeypatch.setattr(llamacpp, "convert_lora", fake_sidecar("lora"))
+
+    files = llamacpp.build(
+        ckpt, out_dir, "ModelX", ["BF16", "MXFP4_MOE"],
+        mmproj=True, mtp=True, lora=True,
+    )
+    assert sorted(files) == ["BF16", "MXFP4_MOE"]
+    assert (out_dir / "ModelX-BF16.gguf").exists()
+    assert (out_dir / "ModelX-MXFP4_MOE.gguf").exists()
+    assert (out_dir / "mmproj-BF16.gguf").exists()
+    assert (out_dir / "mtp-ModelX-MXFP4.gguf").exists()
+    assert (out_dir / "ModelX-lora-F16.gguf").exists()
+    assert not (out_dir / "mtp-ModelX-BF16.tmp.gguf").exists()
+    assert not (out_dir / "ModelX-imatrix.gguf").exists()  # neither BF16 nor MXFP4_MOE needs imatrix
+
+    # Second identical build hits manifest cache for both quants and all 3 sidecars.
+    calls.clear()
+    llamacpp.build(ckpt, out_dir, "ModelX", ["BF16", "MXFP4_MOE"], mmproj=True, mtp=True, lora=True)
+    assert calls == []
+
+
+
