@@ -1776,7 +1776,7 @@ def screen_checkpoint(
             cached_private_replies.add(p_name)
             continue
         p_job: dict = {
-            "texts": [q["prompt"] if "prompt" in q else q["messages"] for q in p_qs],
+            "texts": private_mod.texts_for_questions(p_qs),
             "system": system if p_spec.get("system") == "default" else p_spec.get("system"),
             "max_new_tokens": None,
             "template_args": thinking.template_kwargs(p_eff, {}, tmpl),
@@ -4203,7 +4203,7 @@ def qualify_checkpoint(
                 private_cached_replies.add(p_name)
                 continue
             p_job: dict = {
-                "texts": [q["prompt"] if "prompt" in q else q["messages"] for q in p_qs],
+                "texts": private_mod.texts_for_questions(p_qs),
                 "system": system if p_spec.get("system") == "default" else p_spec.get("system"),
                 "max_new_tokens": None,
                 "template_args": thinking.template_kwargs(p_eff, {}, tmpl),

@@ -166,16 +166,31 @@ def _load_rubric_bundle(prompts_path: Path) -> tuple[list[dict], dict[str, str]]
     raise ValueError(f"Invalid rubric private eval file: {prompts_path}")
 
 
+def texts_for_questions(questions: list[dict]) -> list:
+    """Build generation inputs for private eval questions, supporting per-row `system` and `messages`."""
+    return cp_mod.texts_for_questions(questions)
+
+
 def load_questions(spec: dict[str, Any], *, split_override: str | None = None) -> tuple[list[dict], dict[str, str]]:
     """Load `(questions, mock_pages)` for a configured private eval spec."""
     runner = spec["runner"]
     extra = spec.get("args") or {}
-    if runner == "creative_parity":
+    if runner in ("creative_parity", "creative_writing", "summarize_fidelity"):
         p_path = resolve_file(spec, "prompts")
         if p_path is None:
-            raise _config.ConfigError(f"Private eval '{spec['name']}' (creative_parity) requires `prompts`.")
+            raise _config.ConfigError(f"Private eval '{spec['name']}' ({runner}) requires `prompts`.")
         split = split_override or spec.get("split") or extra.get("split") or "full"
         qs = cp_mod.load_questions(p_path, split=split)
+        if runner == "creative_writing":
+            for q in qs:
+                q.setdefault("slice", "narrative")
+                q.setdefault("mode", "write")
+                q.setdefault("group", "sensitive")
+        elif runner == "summarize_fidelity":
+            for q in qs:
+                q.setdefault("slice", "summarize")
+                q.setdefault("mode", "summarize")
+                q.setdefault("group", "sensitive")
         _, inline_pages = cp_mod._load_bundle(p_path)
         mp_path = resolve_file(spec, "mock_pages")
         pages = {**inline_pages, **(cp_mod.load_mock_pages(mp_path) if mp_path else {})}
@@ -212,7 +227,7 @@ def load_questions(spec: dict[str, Any], *, split_override: str | None = None) -
 def tools_for_spec(spec: dict[str, Any], questions: list[dict]) -> list | None:
     """Return `tools_per_text` for Turn-1 batched generation, or `None` if no tools apply."""
     runner = spec["runner"]
-    if runner in ("creative_parity", "rubric"):
+    if runner in ("creative_parity", "creative_writing", "summarize_fidelity", "rubric"):
         if any(q.get("has_url") for q in questions):
             return cp_mod.tools_for_questions(questions)
         return None
@@ -245,7 +260,7 @@ def resolve_tool_turn_for_spec(
 ) -> list[dict]:
     """Run Turn-2 mocked tool resolution if applicable, inside an already-open session."""
     runner = spec["runner"]
-    if runner in ("creative_parity", "rubric"):
+    if runner in ("creative_parity", "creative_writing", "summarize_fidelity", "rubric"):
         if not any(q.get("has_url") for q in questions):
             return t1_replies
         return cp_mod.resolve_tool_turn(
@@ -422,6 +437,10 @@ def grade_and_save(
     runner = spec["runner"]
     judge = spec.get("judge", "skip")
     extra = spec.get("args") or {}
+    judge_effort = spec.get("judge_effort") or extra.get("judge_effort")
+
+    vocab_path = resolve_file(spec, "vocab_buckets")
+    slop_path = resolve_file(spec, "slop_list")
 
     if runner == "creative_parity":
         return cp_mod.run_creative_parity(
@@ -429,6 +448,8 @@ def grade_and_save(
             out_dir,
             backend=backend,
             mock_pages=mock_pages,
+            vocab_buckets=vocab_path,
+            slop_list=slop_path,
             tokenizer=tokenizer,
             gpus=gpus,
             pregenerated_rows=replies,
@@ -437,6 +458,47 @@ def grade_and_save(
             effort=effort,
             seed=seed,
             judge=judge,
+            judge_effort=judge_effort,
+            base_model=base_model,
+            judge_speculative_config=judge_speculative_config,
+        )
+
+    if runner == "creative_writing":
+        return cp_mod.run_creative_writing(
+            model,
+            out_dir,
+            backend=backend,
+            vocab_buckets=vocab_path,
+            slop_list=slop_path,
+            tokenizer=tokenizer,
+            gpus=gpus,
+            pregenerated_rows=replies,
+            preloaded_questions=questions,
+            split=spec.get("split") or extra.get("split") or "full",
+            effort=effort,
+            seed=seed,
+            judge=judge,
+            judge_effort=judge_effort,
+            base_model=base_model,
+            judge_speculative_config=judge_speculative_config,
+        )
+
+    if runner == "summarize_fidelity":
+        return cp_mod.run_summarize_fidelity(
+            model,
+            out_dir,
+            backend=backend,
+            vocab_buckets=vocab_path,
+            slop_list=slop_path,
+            tokenizer=tokenizer,
+            gpus=gpus,
+            pregenerated_rows=replies,
+            preloaded_questions=questions,
+            split=spec.get("split") or extra.get("split") or "full",
+            effort=effort,
+            seed=seed,
+            judge=judge,
+            judge_effort=judge_effort,
             base_model=base_model,
             judge_speculative_config=judge_speculative_config,
         )
@@ -463,6 +525,7 @@ def grade_and_save(
                     tokenizer=j_tok,
                     gpus=gpus,
                     speculative_config=judge_speculative_config,
+                    judge_effort=judge_effort,
                 )
                 report.write_json(out_dir / f"{name}_grades.json", rubric_grades)
         full = _grade_rubric_rows(
@@ -520,7 +583,9 @@ def grade_and_save(
 def render_line(spec: dict[str, Any], summary: dict[str, Any]) -> str:
     """Render a compact one-line markdown summary for any private eval."""
     runner = spec["runner"]
-    if runner == "creative_parity" or summary.get("benchmark") == "creative_parity":
+    if runner in ("creative_parity", "creative_writing", "summarize_fidelity") or summary.get("benchmark") in (
+        "creative_parity", "creative_writing", "summarize_fidelity"
+    ):
         return cp_mod.render_line(summary)
     if runner.startswith(("python:", "module:")):
         try:
@@ -550,7 +615,7 @@ def all_holdout_prompt_rows() -> list[dict[str, str]]:
     for name, spec in _config.private_evals().items():
         try:
             runner = spec["runner"]
-            if runner == "creative_parity":
+            if runner in ("creative_parity", "creative_writing", "summarize_fidelity"):
                 p_path = resolve_file(spec, "prompts")
                 if p_path is not None:
                     rows.extend(cp_mod.prompt_rows(p_path, split="full"))
@@ -592,7 +657,9 @@ def bundle_into_data_dir(data_dir: Path) -> list[str]:
     copied: list[str] = []
     for name, spec in _config.private_evals().items():
         dst_dir = Path(data_dir) / "private_evals" / name
-        fields: list[tuple[str, dict[str, Any]]] = [("prompts", spec), ("mock_pages", spec)]
+        fields: list[tuple[str, dict[str, Any]]] = [
+            ("prompts", spec), ("mock_pages", spec), ("vocab_buckets", spec), ("slop_list", spec),
+        ]
         if spec["runner"].startswith("python:"):
             py_ref = spec["runner"].removeprefix("python:").strip()
             fields.append(("_plugin", {**spec, "_plugin": py_ref}))

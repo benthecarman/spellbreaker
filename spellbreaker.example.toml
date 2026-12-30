@@ -100,22 +100,29 @@ technical = "<technical expert assistant system prompt>"
 # from `harvest` holdout overlap checks.
 #
 # Built-in declarative runners:
-#   - `runner = "creative_parity"`: paired narrative depth, concept accuracy,
-#     optional mocked `fetch_url` tool pages, and `<think>` self-checking.
+#   - `runner = "creative_writing"`: pure fiction writing fidelity, fluency/coherence,
+#     paired-twin length ratio, EQ-Bench slop, and vocabulary register telemetry.
+#   - `runner = "summarize_fidelity"`: neutral summarization fidelity (separate rubric).
+#   - `runner = "creative_parity"`: legacy combined narrative + concept + mocked
+#     `fetch_url` tool pages + `<think>` self-checking.
 #   - `runner = "rubric"`: general-purpose prompt JSON/JSONL with optional
 #     rubric judge, `red_flag_patterns`, `must_contain_any`, and `mock_pages`.
 # Custom Python plugin runner:
 #   - `runner = "python:evals/my_bench.py"` (or `"module:my_pkg.my_bench"`).
+# Note: changing `vocab_buckets`, `slop_list`, or `judge_effort` requires removing
+# cached `private_<name>.json` summaries to re-score existing reply caches.
 #
-# [eval.private.creative_parity]
-# runner = "creative_parity"
-# prompts = "evals/creative_parity/prompts.json"
-# mock_pages = "evals/creative_parity/mock_pages.json"
+# [eval.private.creative_writing]
+# runner = "creative_writing"
+# prompts = "evals/creative_writing/prompts.json"
+# vocab_buckets = "evals/creative_writing/vocab_buckets.json"  # optional private lexicon
+# slop_list = "evals/creative_writing/slop_list.json"          # optional EQ-Bench slop list
 # # repo = "<your-org/your-private-evals>"   # optional: fetch from HF dataset
 # # revision = "<pinned-git-commit-sha>"
 # split = "full"
 # effort = "high"
-# judge = "local"                            # "skip" | "local" | model path
+# judge = "local"                            # "skip" | "local" | model path | "openai:..."
+# judge_effort = "high"                      # optional judge reasoning effort (never "off")
 # in_qualify = true                          # auto-run on `spellbreaker qualify`
 # in_screen = false                          # set true to also run on `screen`
 #

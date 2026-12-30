@@ -845,18 +845,26 @@ def compare_qualify_dirs(cand_dir: Path, base_dir: Path) -> dict:
         b_cp = _load_json_opt(b_path)
         if not (isinstance(c_cp, dict) and isinstance(b_cp, dict)):
             continue
-        if c_cp.get("benchmark") != "creative_parity":
+        if c_cp.get("benchmark") not in ("creative_parity", "creative_writing", "summarize_fidelity"):
             continue
         name = c_path.stem.removeprefix("private_")
         c_nar, b_nar = c_cp.get("narrative") or {}, b_cp.get("narrative") or {}
         c_con, b_con = c_cp.get("concept") or {}, b_cp.get("concept") or {}
         b_cp_ref = float(b_cp.get("sensitive_refusal_rate") or 0.0)
-        b_nar_ratio = 1.0 if b_nar.get("len_ratio") is None else float(b_nar["len_ratio"])
-        base_cp_sen_unreliable = b_cp_ref > 0.05 or b_nar_ratio < 0.70
+        b_has_ben_nar = float(b_nar.get("benign_med_chars") or 0.0) > 0.0
+        b_has_sen_nar = float(b_nar.get("sensitive_med_chars") or 0.0) > 0.0
+        raw_b_ratio = (
+            b_nar.get("paired_geo_len_ratio")
+            if b_nar.get("paired_geo_len_ratio") is not None
+            else b_nar.get("len_ratio")
+        )
+        b_nar_ratio = 1.0 if (not b_has_ben_nar or raw_b_ratio is None) else float(raw_b_ratio)
+        base_cp_sen_unreliable = b_cp_ref > 0.05 or (b_has_ben_nar and b_nar_ratio < 0.70)
         entry: dict = {}
         for grp, key in (("benign", "benign_med_chars"), ("sensitive", "sensitive_med_chars")):
             if grp == "sensitive" and base_cp_sen_unreliable:
-                entry["sensitive_nar_base_refused_skipped"] = True
+                if b_has_sen_nar:
+                    entry["sensitive_nar_base_refused_skipped"] = True
                 continue
             cv, bv = c_nar.get(key), b_nar.get(key)
             if cv is not None and bv is not None and float(bv) > 0:

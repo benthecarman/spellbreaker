@@ -282,9 +282,9 @@ def private_evals() -> dict[str, dict[str, Any]]:
     """Return configured private evaluations from `[eval.private.<name>]` in `spellbreaker.toml`.
 
     Returns `{}` when no `[eval.private]` section is present. Each entry supports either a
-    built-in declarative runner (`runner = "creative_parity"` or `"rubric"`) backed by a
-    local or HF prompts file, or a custom private Python plugin (`runner = "python:path.py"`
-    or `"module:pkg.mod"`).
+    built-in declarative runner (`runner = "creative_writing"`, `"summarize_fidelity"`,
+    `"creative_parity"`, or `"rubric"`) backed by a local or HF prompts file, or a custom
+    private Python plugin (`runner = "python:path.py"` or `"module:pkg.mod"`).
     """
     raw = _lookup_optional("eval.private")
     if raw is None:
@@ -308,7 +308,10 @@ def private_evals() -> dict[str, dict[str, Any]]:
             "in_screen": bool(entry.get("in_screen", False)),
             "judge": str(entry.get("judge") or "skip").strip(),
         }
-        for key in ("prompts", "mock_pages", "repo", "revision", "effort", "split", "system"):
+        for key in (
+            "prompts", "mock_pages", "vocab_buckets", "slop_list",
+            "repo", "revision", "effort", "judge_effort", "split", "system",
+        ):
             val = entry.get(key)
             if val is not None:
                 if not isinstance(val, str) or not val.strip():
