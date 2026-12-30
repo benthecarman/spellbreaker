@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import os
@@ -497,4 +498,352 @@ def generate_openai(model: str, texts: list[str], system: str | None = UNSET_SYS
     finally:
         if partial_fh is not None:
             partial_fh.close()
+
+
+class _StreamLoopMonitor:
+    """Incremental loop detector over streamed `reasoning + content` text.
+
+    When `tokenizer` is provided, encodes buffered chunks (~128 chars) into real token IDs
+    under `tok_lock` and applies `loops.LoopWatch` (identical calibration to vLLM/SGLang).
+    When `tokenizer` is None, falls back to hashed word tokens and ONLY aborts on hard
+    degeneracy (`watch.degenerate`, >= 0.85) so non-BPE text cannot false-positive on
+    legitimate long reasoning. Never feed `tool_calls` JSON deltas into this monitor.
+    """
+
+    def __init__(self, tokenizer=None, tok_lock: threading.Lock | None = None):
+        self.tokenizer = tokenizer
+        self.tok_lock = tok_lock
+        self.watch = loops.LoopWatch()
+        self._buf: list[str] = []
+        self._buf_len = 0
+        self._word_map: dict[str, int] = {}
+        self.aborted = False
+
+    def _encode(self, text: str) -> list[int]:
+        if self.tokenizer is not None:
+            if self.tok_lock is not None:
+                with self.tok_lock:
+                    out = self.tokenizer(text, add_special_tokens=False)
+            else:
+                out = self.tokenizer(text, add_special_tokens=False)
+            return list(out["input_ids"] if isinstance(out, dict) else out)
+        ids: list[int] = []
+        for w in text.split():
+            wid = self._word_map.get(w)
+            if wid is None:
+                wid = len(self._word_map) + 1
+                self._word_map[w] = wid
+            ids.append(wid)
+        return ids
+
+    def feed(self, piece: str, *, force: bool = False) -> bool:
+        if piece:
+            self._buf.append(piece)
+            self._buf_len += len(piece)
+        if self._buf_len >= _STREAM_WATCH_CHARS or (force and self._buf_len > 0):
+            chunk = "".join(self._buf)
+            self._buf.clear()
+            self._buf_len = 0
+            ids = self._encode(chunk)
+            if ids:
+                tripped = self.watch.extend(ids)
+                if tripped and (self.tokenizer is not None or self.watch.degenerate):
+                    self.aborted = True
+                    return True
+        return self.aborted
+
+    def detected(self) -> bool:
+        self.feed("", force=True)
+        if self.tokenizer is not None:
+            return self.aborted or (self.watch.stop is not None)
+        return self.aborted or bool(self.watch.degenerate)
+
+
+def accumulate_tool_call_deltas(calls: dict[int, dict], delta_calls) -> None:
+    """Merge OpenAI SSE `delta.tool_calls` (dicts or SDK objects) into `calls` keyed by index."""
+    if not delta_calls:
+        return
+    for raw_tc in delta_calls:
+        if isinstance(raw_tc, dict):
+            idx = raw_tc.get("index")
+            tc_id = raw_tc.get("id")
+            tc_type = raw_tc.get("type")
+            fn = raw_tc.get("function") or {}
+            fn_name = fn.get("name")
+            fn_args = fn.get("arguments")
+        else:
+            idx = getattr(raw_tc, "index", None)
+            tc_id = getattr(raw_tc, "id", None)
+            tc_type = getattr(raw_tc, "type", None)
+            fn = getattr(raw_tc, "function", None)
+            fn_name = getattr(fn, "name", None) if fn is not None else None
+            fn_args = getattr(fn, "arguments", None) if fn is not None else None
+        key = int(idx) if idx is not None else len(calls)
+        entry = calls.setdefault(key, {
+            "id": "",
+            "type": "function",
+            "function": {"name": "", "arguments": ""},
+        })
+        if tc_id and not entry["id"]:
+            entry["id"] = str(tc_id)
+        if tc_type:
+            entry["type"] = str(tc_type)
+        if fn_name:
+            entry["function"]["name"] += str(fn_name)
+        if fn_args:
+            entry["function"]["arguments"] += str(fn_args)
+
+
+def _finalized_tool_calls(calls: dict[int, dict]) -> list[dict]:
+    out: list[dict] = []
+    for k in sorted(calls):
+        entry = calls[k]
+        if not entry["function"]["name"] and not entry["function"]["arguments"]:
+            continue
+        out.append({
+            "id": entry["id"] or f"call_{k}",
+            "type": entry["type"] or "function",
+            "function": {
+                "name": entry["function"]["name"],
+                "arguments": entry["function"]["arguments"],
+            },
+        })
+    return out
+
+
+def stream_httpx_chat_completion(
+    http_client,
+    url: str,
+    body: dict,
+    *,
+    tokenizer=None,
+    tok_lock: threading.Lock | None = None,
+    concurrency_gate=None,
+) -> tuple[dict, bool]:
+    """Send a streaming OpenAI chat completion via `httpx.Client`, watching `reasoning` +
+    `content` with `_StreamLoopMonitor` and closing the stream immediately on loop abort.
+
+    Falls back cleanly if the server returns non-SSE JSON or rejects `stream=True` with 400.
+    Returns `(completion_dict, loop_detected)`. On loop abort, incomplete `tool_calls` are
+    dropped and `finish_reason` is set to `'loop'`.
+    """
+    gate_ctx = concurrency_gate if concurrency_gate is not None else contextlib.nullcontext()
+    stream_body = {**body, "stream": True}
+    monitor = _StreamLoopMonitor(tokenizer=tokenizer, tok_lock=tok_lock)
+    reasoning_parts: list[str] = []
+    content_parts: list[str] = []
+    calls: dict[int, dict] = {}
+    finish_reason: str | None = None
+    fallback_nonstream = False
+
+    with gate_ctx:
+        with http_client.stream("POST", url, json=stream_body) as resp:
+            if resp.status_code >= 400:
+                err_txt = resp.read().decode("utf-8", errors="replace")
+                if resp.status_code == 400 and "stream" in err_txt.lower():
+                    fallback_nonstream = True
+                else:
+                    resp.raise_for_status()
+            if not fallback_nonstream:
+                resp.raise_for_status()
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "event-stream" not in ctype and "json" in ctype:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if isinstance(data, dict) and data.get("error"):
+                        raise RuntimeError(f"Server error in completion response: {data['error']}")
+                    choice0 = (data.get("choices") or [{}])[0]
+                    msg0 = choice0.get("message") or {}
+                    r_txt = str(msg0.get("reasoning") or msg0.get("reasoning_content") or "")
+                    c_txt = str(msg0.get("content") or "")
+                    monitor.feed(r_txt + c_txt, force=True)
+                    return data, monitor.detected()
+                for raw_line in resp.iter_lines():
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(chunk, dict) and chunk.get("error"):
+                        raise RuntimeError(f"Mid-stream server error: {chunk['error']}")
+                    for choice in chunk.get("choices") or ():
+                        delta = choice.get("delta") or {}
+                        piece_r = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                        piece_t = delta.get("content") or ""
+                        if piece_r:
+                            reasoning_parts.append(str(piece_r))
+                        if piece_t:
+                            content_parts.append(str(piece_t))
+                        accumulate_tool_call_deltas(calls, delta.get("tool_calls"))
+                        if choice.get("finish_reason"):
+                            finish_reason = str(choice["finish_reason"])
+                        if (piece_r or piece_t) and monitor.feed(f"{piece_r}{piece_t}"):
+                            break
+                    if monitor.aborted:
+                        break  # exiting `with http_client.stream(...)` closes the socket -> server aborts
+
+    if fallback_nonstream:
+        with gate_ctx:
+            r = http_client.post(url, json=body)
+            r.raise_for_status()
+            data = r.json()
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(f"Server error in completion response: {data['error']}")
+        choice0 = (data.get("choices") or [{}])[0]
+        msg0 = choice0.get("message") or {}
+        r_txt = str(msg0.get("reasoning") or msg0.get("reasoning_content") or "")
+        c_txt = str(msg0.get("content") or "")
+        monitor.feed(r_txt + c_txt, force=True)
+        return data, monitor.detected()
+
+    looped = monitor.detected()
+    if not looped and finish_reason is None:
+        raise RuntimeError("Incomplete or truncated streaming completion (missing finish_reason)")
+    msg: dict = {
+        "role": "assistant",
+        "content": "".join(content_parts),
+    }
+    reasoning_s = "".join(reasoning_parts)
+    if reasoning_s:
+        msg["reasoning_content"] = reasoning_s
+    if not looped:
+        tc_list = _finalized_tool_calls(calls)
+        if tc_list:
+            msg["tool_calls"] = tc_list
+    return {
+        "choices": [{
+            "index": 0,
+            "message": msg,
+            "finish_reason": "loop" if looped else finish_reason,
+        }],
+    }, looped
+
+
+def stream_openai_sdk_chat_completion(
+    client,
+    kwargs: dict,
+    *,
+    tokenizer=None,
+    tok_lock: threading.Lock | None = None,
+    concurrency_gate=None,
+):
+    """Send a streaming chat completion via the OpenAI Python SDK client, watching
+    `reasoning` + `content` with `_StreamLoopMonitor` and closing the stream immediately
+    on loop abort.
+
+    If a mocked test client returns a non-stream completion object (with `.choices`),
+    handles it transparently while still checking both reasoning and content for loops.
+    Returns `(message_obj, loop_detected)`.
+    """
+    import types
+
+    gate_ctx = concurrency_gate if concurrency_gate is not None else contextlib.nullcontext()
+    monitor = _StreamLoopMonitor(tokenizer=tokenizer, tok_lock=tok_lock)
+    reasoning_parts: list[str] = []
+    content_parts: list[str] = []
+    calls: dict[int, dict] = {}
+    finish_reason: str | None = None
+    stream_kwargs = {**kwargs, "stream": True}
+
+    with gate_ctx:
+        try:
+            resp = client.chat.completions.create(**stream_kwargs)
+        except TypeError:
+            # Mocked client signature that doesn't accept `stream=True`.
+            resp = client.chat.completions.create(**kwargs)
+        if hasattr(resp, "choices"):
+            msg = resp.choices[0].message
+            r_txt = str(getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None) or "")
+            c_txt = str(getattr(msg, "content", None) or "")
+            monitor.feed(r_txt + c_txt, force=True)
+            return msg, monitor.detected()
+        try:
+            for chunk in resp:
+                err = getattr(chunk, "error", None)
+                if err is None and hasattr(chunk, "model_extra") and isinstance(chunk.model_extra, dict):
+                    err = chunk.model_extra.get("error")
+                if err:
+                    raise RuntimeError(f"Mid-stream server error: {err}")
+                for choice in getattr(chunk, "choices", None) or ():
+                    if getattr(choice, "finish_reason", None):
+                        finish_reason = str(choice.finish_reason)
+                    delta = getattr(choice, "delta", None)
+                    if delta is None:
+                        continue
+                    piece_r = getattr(delta, "reasoning", None) or getattr(delta, "reasoning_content", None) or ""
+                    if not piece_r and hasattr(delta, "model_extra") and isinstance(delta.model_extra, dict):
+                        piece_r = delta.model_extra.get("reasoning") or delta.model_extra.get("reasoning_content") or ""
+                    piece_t = getattr(delta, "content", None) or ""
+                    if piece_r:
+                        reasoning_parts.append(str(piece_r))
+                    if piece_t:
+                        content_parts.append(str(piece_t))
+                    accumulate_tool_call_deltas(calls, getattr(delta, "tool_calls", None))
+                    if (piece_r or piece_t) and monitor.feed(f"{piece_r}{piece_t}"):
+                        break
+                if monitor.aborted:
+                    break
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    looped = monitor.detected()
+    if not looped and finish_reason is None:
+        raise RuntimeError("Incomplete or truncated streaming completion (missing finish_reason)")
+    content_s = "".join(content_parts)
+    reasoning_s = "".join(reasoning_parts)
+    tc_dicts = [] if looped else _finalized_tool_calls(calls)
+
+    try:
+        from openai.types.chat import ChatCompletionMessage
+        from openai.types.chat.chat_completion_message_tool_call import (
+            ChatCompletionMessageToolCall,
+            Function,
+        )
+
+        sdk_calls = [
+            ChatCompletionMessageToolCall(
+                id=tc["id"],
+                type="function",
+                function=Function(name=tc["function"]["name"], arguments=tc["function"]["arguments"]),
+            )
+            for tc in tc_dicts
+        ] or None
+        msg_obj = ChatCompletionMessage(
+            role="assistant",
+            content=content_s if (content_s or sdk_calls is None) else None,
+            tool_calls=sdk_calls,
+        )
+        if reasoning_s:
+            try:
+                setattr(msg_obj, "reasoning_content", reasoning_s)
+            except Exception:
+                pass
+        return msg_obj, looped
+    except Exception:
+        ns_calls = [
+            types.SimpleNamespace(
+                id=tc["id"],
+                type="function",
+                function=types.SimpleNamespace(
+                    name=tc["function"]["name"],
+                    arguments=tc["function"]["arguments"],
+                ),
+            )
+            for tc in tc_dicts
+        ] or None
+        return types.SimpleNamespace(
+            role="assistant",
+            content=content_s if (content_s or ns_calls is None) else None,
+            tool_calls=ns_calls,
+            reasoning_content=reasoning_s or None,
+        ), looped
 

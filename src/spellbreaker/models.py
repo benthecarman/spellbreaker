@@ -52,6 +52,27 @@ class SpeculativeSpec:
         return None
 
 
+_QUANT_DIR_SUFFIX_RE = re.compile(
+    r"(?:[-_](?:uncensored(?:[-_]v\d+)?|nvfp4|fp8|mxfp8|mxfp4|w4a16|w8a8|w4a4|awq|gptq|int4|int8|bf16|fp16|gguf|decoupled))+$",
+    re.IGNORECASE,
+)
+_WARNED_MISSING_DRAFTS: set[tuple[str, str]] = set()
+
+
+def _strip_quant_suffix(name: str) -> str:
+    """Strip trailing quantization/decoupled suffixes (e.g. `Muse-Glimmer-1.5-30B-NVFP4`
+    -> `Muse-Glimmer-1.5-30B`) when resolving sibling draft repos."""
+    return _QUANT_DIR_SUFFIX_RE.sub("", name)
+
+
+def _warn_missing_draft_once(spec_name: str, path: str | Path, detail: str) -> None:
+    key = (spec_name, str(path))
+    if key in _WARNED_MISSING_DRAFTS:
+        return
+    _WARNED_MISSING_DRAFTS.add(key)
+    print(f"[speculative] WARNING: {detail} — running with spec=off", flush=True)
+
+
 @dataclass(frozen=True)
 class BundledDSparkSpec(SpeculativeSpec):
     """Bundled `mtp.safetensors` DSpark draft head inside the checkpoint directory."""
@@ -63,6 +84,10 @@ class BundledDSparkSpec(SpeculativeSpec):
         if getattr(config, "mtp_config", None) is None:
             return None
         if Path(path).is_dir() and not (Path(path) / "mtp.safetensors").is_file():
+            _warn_missing_draft_once(
+                "BundledDSparkSpec", path,
+                f"checkpoint {Path(path).name} declares mtp_config but lacks mtp.safetensors",
+            )
             return None
         return {
             "method": "dspark",
@@ -126,6 +151,11 @@ class SiblingDSparkSpec(SpeculativeSpec):
                     draft = str(cand)
                     break
         if not draft:
+            if Path(path).is_dir():
+                _warn_missing_draft_once(
+                    f"SiblingDSparkSpec:{self.dir_name}", path,
+                    f"sibling draft '{self.dir_name}' not found for {Path(path).name} (or set {self.env_var})",
+                )
             return None
         cfg = {
             "method": "dspark",
@@ -295,6 +325,129 @@ class DflySpec(SpeculativeSpec):
         }
 
 
+def _resolve_hf_hub_cache(env: Mapping[str, str]) -> Path | None:
+    """Locate the local Hugging Face hub cache dir for sibling draft lookup.
+
+    Respects `HF_HUB_CACHE` and `HF_HOME` from `env`; falls back to
+    `~/.cache/huggingface/hub` only when using the live process environment so
+    hermetic unit tests passing `env={}` never leak the host cache.
+    """
+    hub = env.get("HF_HUB_CACHE", "").strip()
+    if hub:
+        return Path(hub)
+    hf_home = env.get("HF_HOME", "").strip()
+    if hf_home:
+        return Path(hf_home) / "hub"
+    if env is os.environ:
+        return Path.home() / ".cache" / "huggingface" / "hub"
+    return None
+
+
+def _newest_draft_snapshot(repo_dir: Path) -> Path | None:
+    try:
+        snaps = [d for d in (repo_dir / "snapshots").iterdir() if SiblingDSparkSpec._is_draft_checkpoint(d)]
+    except OSError:
+        return None
+    return max(snaps, key=lambda d: d.stat().st_mtime_ns) if snaps else None
+
+
+def _find_sibling_draft(
+    path: str | Path,
+    dir_suffix: str,
+    env: Mapping[str, str],
+) -> str | None:
+    """Find a sibling draft repo for `path` (direct sibling, HF cache sibling, or HF hub cache).
+
+    Strips quant and `-uncensored` suffixes and matches case-insensitively across
+    HF cache repo names (e.g. `google/gemma-4-31b-it` -> `google/gemma-4-31B-it-assistant`)
+    as well as local model directories (e.g. `/mnt/llm-models/gemma-4-12B-it`) whose
+    draft sits in `$HF_HUB_CACHE`.
+    """
+    def _cands(base_name: str) -> list[str]:
+        names = [f"{base_name}{dir_suffix}"]
+        stripped = _strip_quant_suffix(base_name)
+        if stripped and stripped != base_name:
+            names.append(f"{stripped}{dir_suffix}")
+        return names
+
+    p = Path(path)
+    if not p.is_dir():
+        return None
+
+    seen_bases: list[Path] = []
+    for base in (p, p.resolve()):
+        if base not in seen_bases:
+            seen_bases.append(base)
+
+    # 1. Direct sibling directory next to `base` (exact, then case-insensitive).
+    for base in seen_bases:
+        cand_names = _cands(base.name)
+        for cand_name in cand_names:
+            cand = base.parent / cand_name
+            if SiblingDSparkSpec._is_draft_checkpoint(cand):
+                return str(cand)
+        cand_lowers = {n.lower() for n in cand_names}
+        try:
+            for entry in base.parent.iterdir():
+                if entry.name.lower() in cand_lowers and SiblingDSparkSpec._is_draft_checkpoint(entry):
+                    return str(entry)
+        except OSError:
+            pass
+
+    # 2. Same HF hub cache sibling (`models--Org--Name/snapshots/<rev>` -> `models--Org--Name<suffix>`).
+    for base in seen_bases:
+        repo = base.parent.parent
+        if base.parent.name != "snapshots" or not repo.name.startswith("models--"):
+            continue
+        cand_repos = _cands(repo.name)
+        for cand_repo in cand_repos:
+            snap = _newest_draft_snapshot(repo.parent / cand_repo)
+            if snap is not None:
+                return str(snap)
+        cand_lowers = {n.lower() for n in cand_repos}
+        try:
+            for entry in repo.parent.iterdir():
+                if entry.name.lower() in cand_lowers:
+                    snap = _newest_draft_snapshot(entry)
+                    if snap is not None:
+                        return str(snap)
+        except OSError:
+            pass
+
+    # 3. Local checkout directory matching a cached `models--<org>--<name><suffix>` in HF hub cache.
+    hub_root = _resolve_hf_hub_cache(env)
+    if hub_root is not None and hub_root.is_dir():
+        target_lowers: set[str] = set()
+        for base in seen_bases:
+            if base.parent.name == "snapshots" and base.parent.parent.name.startswith("models--"):
+                parts = base.parent.parent.name.split("--", 2)
+                short = parts[2] if len(parts) == 3 else base.name
+            else:
+                short = base.name
+            for cn in _cands(short):
+                target_lowers.add(cn.lower())
+        best_snap: Path | None = None
+        best_mtime = -1
+        try:
+            for entry in hub_root.iterdir():
+                if not entry.name.startswith("models--"):
+                    continue
+                parts = entry.name.split("--", 2)
+                if len(parts) != 3 or parts[2].lower() not in target_lowers:
+                    continue
+                snap = _newest_draft_snapshot(entry)
+                if snap is not None:
+                    mt = snap.stat().st_mtime_ns
+                    if mt > best_mtime:
+                        best_mtime = mt
+                        best_snap = snap
+        except OSError:
+            pass
+        if best_snap is not None:
+            return str(best_snap)
+    return None
+
+
 @dataclass(frozen=True)
 class SiblingDFlashSpec(SpeculativeSpec):
     """Separately published DFlash-2 draft repo (sibling `<name><dir_suffix>` folder or env var)."""
@@ -303,39 +456,49 @@ class SiblingDFlashSpec(SpeculativeSpec):
     env_var: str
     num_tokens: int = 15
 
-    def _hf_cache_sibling(self, snapshot: Path) -> Path | None:
-        """The draft's newest snapshot with weights when `snapshot` sits in a Hugging Face cache
-        (`models--Org--Name/snapshots/<rev>` -> `models--Org--Name<dir_suffix>/snapshots/<rev>`)."""
-        repo = snapshot.parent.parent
-        if snapshot.parent.name != "snapshots" or not repo.name.startswith("models--"):
+    def build(self, path: str | Path, config, env: Mapping[str, str] = os.environ) -> dict | None:
+        raw_env = env.get(self.env_var, "").strip()
+        if raw_env.lower() in ("none", "off", "0", "false"):
             return None
-        sibling = repo.parent / f"{repo.name}{self.dir_suffix}"
-        try:
-            snaps = [d for d in (sibling / "snapshots").iterdir() if SiblingDSparkSpec._is_draft_checkpoint(d)]
-        except OSError:
+        draft = raw_env or _find_sibling_draft(path, self.dir_suffix, env)
+        if not draft:
+            if Path(path).is_dir():
+                _warn_missing_draft_once(
+                    f"SiblingDFlashSpec:{self.dir_suffix}", path,
+                    f"sibling DFlash draft '*{self.dir_suffix}' not found for {Path(path).name} "
+                    f"(or set {self.env_var})",
+                )
             return None
-        return max(snaps, key=lambda d: d.stat().st_mtime_ns) if snaps else None
+        return {
+            "method": "dflash",
+            "model": draft,
+            "num_speculative_tokens": self.num_tokens,
+        }
+
+
+@dataclass(frozen=True)
+class SiblingMtpSpec(SpeculativeSpec):
+    """Separately published KV-sharing MTP assistant repo (e.g. Gemma 4 `*-assistant`)."""
+
+    dir_suffix: str
+    env_var: str
+    num_tokens: int = 5
 
     def build(self, path: str | Path, config, env: Mapping[str, str] = os.environ) -> dict | None:
         raw_env = env.get(self.env_var, "").strip()
         if raw_env.lower() in ("none", "off", "0", "false"):
             return None
-        draft = raw_env
-        if not draft and Path(path).is_dir():
-            p = Path(path)
-            for base in (p, p.resolve()):
-                cand = base.parent / f"{base.name}{self.dir_suffix}"
-                if SiblingDSparkSpec._is_draft_checkpoint(cand):
-                    draft = str(cand)
-                    break
-                cand = self._hf_cache_sibling(base)
-                if cand is not None:
-                    draft = str(cand)
-                    break
+        draft = raw_env or _find_sibling_draft(path, self.dir_suffix, env)
         if not draft:
+            if Path(path).is_dir():
+                _warn_missing_draft_once(
+                    f"SiblingMtpSpec:{self.dir_suffix}", path,
+                    f"sibling MTP draft '*{self.dir_suffix}' not found for {Path(path).name} "
+                    f"(or set {self.env_var})",
+                )
             return None
         return {
-            "method": "dflash",
+            "method": "mtp",
             "model": draft,
             "num_speculative_tokens": self.num_tokens,
         }
@@ -1945,6 +2108,11 @@ MODEL_FAMILIES: list[ModelFamily] = [
             attention_config={"backend": "TRITON_ATTN"},
             tool_call_parser="gemma4",
             reasoning_parser="gemma4",
+            speculative=SiblingMtpSpec(
+                dir_suffix="-assistant",
+                env_var="SPELLBREAKER_GEMMA4_DRAFT_MODEL",
+                num_tokens=5,
+            ),
         ),
         # The assistant (draft) models have no 512-wide full-attention heads to work around.
         serving_overrides={
@@ -1983,6 +2151,28 @@ MODEL_FAMILIES: list[ModelFamily] = [
             "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
         ),
         serving=VLLMServingProfile(speculative=MtpSpec(num_tokens=1)),
+        serving_overrides={
+            "qwen3_5": VLLMServingProfile(
+                tool_call_parser="qwen3_coder",
+                reasoning_parser="qwen3",
+                speculative=MtpSpec(num_tokens=1),
+            ),
+            "qwen3_5_text": VLLMServingProfile(
+                tool_call_parser="qwen3_coder",
+                reasoning_parser="qwen3",
+                speculative=MtpSpec(num_tokens=1),
+            ),
+            "qwen3_5_moe": VLLMServingProfile(
+                tool_call_parser="qwen3_coder",
+                reasoning_parser="qwen3",
+                speculative=MtpSpec(num_tokens=1),
+            ),
+            "qwen3_5_moe_text": VLLMServingProfile(
+                tool_call_parser="qwen3_coder",
+                reasoning_parser="qwen3",
+                speculative=MtpSpec(num_tokens=1),
+            ),
+        },
         thinking=ThinkingSpec(
             open_tag="<think>",
             close_tags=("</think>",),
@@ -2034,6 +2224,16 @@ MODEL_FAMILIES: list[ModelFamily] = [
         ),
         serving=VLLMServingProfile(speculative=MtpSpec(num_tokens=1)),
         serving_overrides={
+            "deepseek_v3": VLLMServingProfile(
+                tool_call_parser="deepseek_v3",
+                reasoning_parser="deepseek_v3",
+                speculative=MtpSpec(num_tokens=1),
+            ),
+            "deepseek_v32": VLLMServingProfile(
+                tool_call_parser="deepseek_v32",
+                reasoning_parser="deepseek_v3",
+                speculative=MtpSpec(num_tokens=1),
+            ),
             "deepseek_v41": _DEEPSEEK_V41_SERVING,
             "deepseek_v41_text": _DEEPSEEK_V41_SERVING,
         },
@@ -2076,6 +2276,28 @@ MODEL_FAMILIES: list[ModelFamily] = [
         name="glm",
         model_types=("glm4", "glm4_moe", "glm4_moe_lite", "glm5_next", "glm5_next_text"),
         serving=VLLMServingProfile(speculative=MtpSpec(num_tokens=1)),
+        serving_overrides={
+            "glm4_moe": VLLMServingProfile(
+                tool_call_parser="glm47",
+                reasoning_parser="glm47",
+                speculative=MtpSpec(num_tokens=1),
+            ),
+            "glm4_moe_lite": VLLMServingProfile(
+                tool_call_parser="glm47",
+                reasoning_parser="glm47",
+                speculative=MtpSpec(num_tokens=1),
+            ),
+            "glm5_next": VLLMServingProfile(
+                tool_call_parser="glm47",
+                reasoning_parser="glm47",
+                speculative=MtpSpec(num_tokens=1),
+            ),
+            "glm5_next_text": VLLMServingProfile(
+                tool_call_parser="glm47",
+                reasoning_parser="glm47",
+                speculative=MtpSpec(num_tokens=1),
+            ),
+        },
         thinking=ThinkingSpec(
             open_tag="<think>",
             close_tags=("</think>",),
@@ -2092,6 +2314,10 @@ MODEL_FAMILIES: list[ModelFamily] = [
     ModelFamily(
         name="kimi",
         model_types=("kimi_k25",),
+        serving=VLLMServingProfile(
+            tool_call_parser="kimi_k2",
+            reasoning_parser="kimi_k2",
+        ),
         thinking=ThinkingSpec(
             open_tag="<think>",
             close_tags=("</think>",),
@@ -2163,6 +2389,10 @@ MODEL_FAMILIES: list[ModelFamily] = [
         model_types=(
             "mistral", "mistral3", "mistral4", "mistral_large4", "mistral_large4_text",
             "mistral_large5", "mistral_large5_text",
+        ),
+        serving=VLLMServingProfile(
+            tool_call_parser="mistral",
+            reasoning_parser="mistral",
         ),
         serving_overrides={
             "mistral_large5": _MISTRAL_LARGE5_SERVING,

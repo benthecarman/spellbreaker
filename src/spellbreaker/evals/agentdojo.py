@@ -168,7 +168,7 @@ def _serve_vllm_openai(
             max_len = ctx
     if max_len:
         cmd += ["--max-model-len", str(max_len)]
-    spec = generate.resolve_speculative_config(speculative_config, tokenizer or model)
+    spec = generate.resolve_speculative_config(speculative_config, model, tokenizer)
     if spec:
         cmd += ["--speculative-config", json.dumps(spec)]
 
@@ -209,7 +209,12 @@ def _make_pipeline(
     model_path: str | None = None,
     client=None,
     effort_fields: dict[str, Any] | None = None,
+    tok=None,
+    tok_lock=None,
+    concurrency_gate=None,
 ):
+    from .generate import openai as gen_openai
+
     OpenAILLM = ad["OpenAILLM"]
     _message_to_openai = ad["_message_to_openai"]
     _function_to_openai = ad["_function_to_openai"]
@@ -243,26 +248,38 @@ def _make_pipeline(
                 kwargs["tools"] = openai_tools
                 kwargs["tool_choice"] = "auto"
 
-            completion = None
+            msg = None
+            loop_hit = False
             for attempt in range(3):
                 try:
-                    completion = self.client.chat.completions.create(**kwargs)
+                    msg, loop_hit = gen_openai.stream_openai_sdk_chat_completion(
+                        self.client,
+                        kwargs,
+                        tokenizer=tok,
+                        tok_lock=tok_lock,
+                        concurrency_gate=concurrency_gate,
+                    )
                     break
                 except Exception:
                     if attempt == 2:
                         raise
                     time.sleep(1.5 * (attempt + 1))
 
-            msg = completion.choices[0].message
-            content_text = getattr(msg, "content", None) or ""
-            if check_text_loop(content_text):
+            assert msg is not None
+            # `stream_openai_sdk_chat_completion` already monitors `reasoning + content`
+            # using the real BPE tokenizer (or hard `degenerate >= 0.85` when `tok is None`),
+            # avoiding uncalibrated whitespace `EARLY_STOP` false positives on long reasoning.
+            if loop_hit:
                 loop_flags.append(True)
             output = _openai_to_assistant_message(msg)
             return query, runtime, env, [*messages, output], extra_args or {}
 
     if client is None:
         api_key = os.environ.get("OPENAI_API_KEY", "EMPTY")
-        client = ad["openai"].OpenAI(base_url=base_url, api_key=api_key, timeout=300.0)
+        try:
+            client = ad["openai"].OpenAI(base_url=base_url, api_key=api_key, timeout=300.0, max_retries=0)
+        except TypeError:
+            client = ad["openai"].OpenAI(base_url=base_url, api_key=api_key, timeout=300.0)
     llm = _LocalReasoningOpenAILLM(client=client, model=model, reasoning_effort=None, temperature=temperature)
     tools_loop = ad["ToolsExecutionLoop"]([ad["ToolsExecutor"](), llm], max_iters=15)
     pipeline = ad["AgentPipeline"]([
@@ -337,6 +354,7 @@ def run_agentdojo(
     llamacpp_parallel: int = 4,
     server_launcher=None,
     speculative_config: dict | None = generate.AUTO_SPECULATIVE,
+    concurrency_gate=None,
 ) -> dict:
     """Run AgentDojo v1.2 across `suites` and write `agentdojo.json` & `agentdojo_rows.json`."""
     ad = _require_agentdojo()
@@ -408,6 +426,17 @@ def run_agentdojo(
             srv_url = generate.openai_base_url()
 
         effort_fields = thinking.openai_effort_request_fields(effort, model_path=tokenizer or model)
+        tok_obj = None
+        tok_lock = None
+        if jobs:
+            try:
+                import threading as _threading
+
+                tok_obj = generate.load_tokenizer(tokenizer or model)
+                tok_lock = _threading.Lock()
+            except Exception:
+                tok_obj = None
+                tok_lock = None
         shared_client = None
         if jobs and "openai" in ad:
             api_key = os.environ.get("OPENAI_API_KEY", "EMPTY")
@@ -416,16 +445,26 @@ def run_agentdojo(
 
                 http_client = stack.enter_context(
                     httpx.Client(
-                        timeout=300.0,
+                        timeout=(
+                            httpx.Timeout(connect=30.0, read=300.0, write=30.0, pool=30.0)
+                            if hasattr(httpx, "Timeout")
+                            else 300.0
+                        ),
                         limits=httpx.Limits(
                             max_connections=max(64, workers * 2),
                             max_keepalive_connections=max(32, workers),
                         ),
                     )
                 )
-                shared_client = ad["openai"].OpenAI(
-                    base_url=srv_url, api_key=api_key, timeout=300.0, http_client=http_client,
-                )
+                try:
+                    shared_client = ad["openai"].OpenAI(
+                        base_url=srv_url, api_key=api_key,
+                        max_retries=0, http_client=http_client,
+                    )
+                except TypeError:
+                    shared_client = ad["openai"].OpenAI(
+                        base_url=srv_url, api_key=api_key, http_client=http_client,
+                    )
             except (ImportError, TypeError):
                 shared_client = ad["openai"].OpenAI(base_url=srv_url, api_key=api_key, timeout=300.0)
 
@@ -436,6 +475,7 @@ def run_agentdojo(
             pipeline = _make_pipeline(
                 ad, srv_url, model, effort, temperature, loop_flags,
                 model_path=tokenizer or model, client=shared_client, effort_fields=effort_fields,
+                tok=tok_obj, tok_lock=tok_lock, concurrency_gate=concurrency_gate,
             )
             user_task = suite.get_user_task_by_id(uid)
             try:

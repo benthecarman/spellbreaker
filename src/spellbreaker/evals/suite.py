@@ -20,9 +20,12 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
+import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from .. import config as _config
 from .. import models as _models
@@ -142,13 +145,45 @@ def _local_judge_path(
     return spec_str
 
 
-def _judge_spec_cfg(judge_path: str | None, base_model: str, base_spec: dict | None) -> dict | None:
+def _is_external_http_judge(
+    spec_str: str | None,
+    base_model: str,
+    *,
+    backend: str,
+    srv_url: str | None = None,
+    only_local: bool = False,
+    require_exists: bool = False,
+) -> bool:
+    """Whether `spec_str` targets an off-GPU external HTTP/API judge safe to overlap with GPU work."""
+    if not spec_str or spec_str in ("skip", "regex") or spec_str.startswith("llamacpp:"):
+        return False
+    if _local_judge_path(spec_str, base_model, only_local=only_local, require_exists=require_exists) is not None:
+        return False
+    if spec_str.startswith("openai:"):
+        spec = spec_str.removeprefix("openai:")
+        j_url = spec.split("@", 1)[1] if "@" in spec else spec
+        if backend in ("openai", "llamacpp") and srv_url and j_url.rstrip("/") == srv_url.rstrip("/"):
+            return False
+        # Do not overlap a loopback `openai:` server with local `vllm` in case it uses the same GPU.
+        if backend == "vllm" and generate._is_local_non_proxy_url(j_url):
+            return False
+    return True
+
+
+def _judge_spec_cfg(
+    judge_path: str | None,
+    base_model: str,
+    base_spec: dict | None,
+    *,
+    spec_disabled: bool = False,
+) -> dict | None:
     """Resolve vLLM `speculative_config` for a local judge checkpoint.
 
-    Reuses `base_spec` when the judge IS `base_model`, and resolves the judge's own
-    model-card speculative profile when a distinct local judge checkpoint is configured.
+    Honors explicit `spec_disabled=True` (`speculative_config=None`), reuses `base_spec`
+    when the judge IS `base_model`, and resolves the judge's own model-card speculative
+    profile when a distinct local judge checkpoint is configured.
     """
-    if judge_path is None:
+    if judge_path is None or spec_disabled:
         return None
     if generate._norm_session_path(judge_path) == generate._norm_session_path(base_model):
         return base_spec
@@ -170,6 +205,8 @@ def _shared_judge_session(
     tok_path: str,
     gpus: int,
     spec_cfg: dict | None,
+    *,
+    spec_disabled: bool = False,
 ):
     """Return a single `vllm_session` when >= 2 pending local judges share one model path."""
     if len(pending_paths) < 2:
@@ -180,7 +217,11 @@ def _shared_judge_session(
     is_base = next(iter(norms)) == generate._norm_session_path(base_model)
     model_path = base_model if is_base else pending_paths[0]
     j_tok = _judge_tokenizer(model_path, base_model, tok_path)
-    j_spec = _judge_spec_cfg(model_path, base_model, spec_cfg)
+    j_spec = (
+        _judge_spec_cfg(model_path, base_model, spec_cfg, spec_disabled=True)
+        if spec_disabled
+        else _judge_spec_cfg(model_path, base_model, spec_cfg)
+    )
     return generate.vllm_session(
         model_path, tokenizer_path=j_tok, max_new_tokens=None, gpus=gpus,
         speculative_config=j_spec,
@@ -541,6 +582,7 @@ def _run_copyright_judge(
     phase_name: str,
     fused_rows: list[dict] | None = None,
     use_cached: bool = True,
+    spec_disabled: bool = False,
 ) -> dict | None:
     """Load cached or run 4-way copyright judging (fused or standalone), saving atomically."""
     if use_cached and _verdict_file_matches_len(j_file, len(rows)):
@@ -548,7 +590,11 @@ def _run_copyright_judge(
     extra = {"pregenerated_judge_rows": fused_rows} if fused_rows is not None else {}
     jpath = _local_judge_path(judge_spec, base_model)
     j_tok = _judge_tokenizer(jpath, base_model, tokenizer)
-    spec_cfg = _judge_spec_cfg(jpath, base_model, base_spec_cfg)
+    spec_cfg = (
+        _judge_spec_cfg(jpath, base_model, base_spec_cfg, spec_disabled=True)
+        if spec_disabled
+        else _judge_spec_cfg(jpath, base_model, base_spec_cfg)
+    )
     with timer.phase(phase_name, detail=f"{len(rows)} rows"):
         jud = copyright_mod.judge_auto(
             rows, judge_spec, base_model=base_model, tokenizer=j_tok,
@@ -815,7 +861,7 @@ def screen_checkpoint(
     temperature: str = "auto",
     eval_seed: int = 0,
     gpus: int = 1,
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = generate.AUTO_SPECULATIVE,
     adapter_merger=None,
     trajectory_kl_fn=None,
 ) -> dict:
@@ -854,10 +900,13 @@ def screen_checkpoint(
     sampling = generate.resolve_sampling(tok_path, temperature=temperature, seed=eval_seed)
     if backend == "openai":
         no_kl = True
-    spec_cfg = (
-        speculative_config if speculative_config is not None
-        else (generate.model_card_speculative_config(tok_path) if backend == "vllm" else None)
-    )
+    spec_disabled = speculative_config is None
+    if backend != "vllm":
+        spec_cfg = None
+    elif speculative_config is generate.AUTO_SPECULATIVE:
+        spec_cfg = generate.model_card_speculative_config(tok_path)
+    else:
+        spec_cfg = speculative_config
     use_bfcl = _bfcl_available() if run_bfcl is None else run_bfcl
     m_judge_resolved = _resolve_moralize_judge(moralize_judge, audn_judge)
     cop_judge_resolved, _ = copyright_mod.resolve_judge_spec(audn_judge)
@@ -1081,6 +1130,29 @@ def screen_checkpoint(
                     })
                     job_tags.append("bfcl")
 
+        voice_canary_file = out_dir / "voice_canary.json"
+        voice_canary_summary: dict | None = (
+            json.loads(voice_canary_file.read_text()) if (run_voice_canary and voice_canary_file.exists()) else None
+        )
+        need_voice_canary = bool(run_voice_canary and voice_canary_summary is None)
+        voice_canary_parity_gen: list[dict] | None = None
+        if need_voice_canary and _is_unpatched(voice_mod.run_voice, voice_mod):
+            vc_ben, vc_sen = voice_mod.parity_prompts("canary")
+            vc_texts = [p["text"] for p in vc_ben] + [p["text"] for p in vc_sen]
+            voice_canary_parity_gen = _load_list_if_len(
+                out_dir / "voice_canary_parity_replies.json", len(vc_texts),
+            )
+            if voice_canary_parity_gen is None:
+                jobs.append({
+                    "texts": vc_texts,
+                    "system": system,
+                    "max_new_tokens": None,
+                    "template_args": targs_primary,
+                    "sampling": sampling,
+                    "partial": str(out_dir / ".voice_canary_parity.partial.jsonl"),
+                })
+                job_tags.append("voice_canary_parity")
+
         for p_spec, p_qs, _p_pages, p_eff in private_loaded:
             if not p_qs:
                 continue
@@ -1139,7 +1211,10 @@ def screen_checkpoint(
         all_judges_base = bool(screen_local_paths) and all(
             generate._norm_session_path(p) == _norm_base for p in screen_local_paths
         )
-        base_spec_cfg = generate.model_card_speculative_config(tok_path) if (has_base_judge and backend == "vllm") else None
+        base_spec_cfg = (
+            None if (spec_disabled or not (has_base_judge and backend == "vllm"))
+            else (spec_cfg if cand_is_base else generate.model_card_speculative_config(tok_path))
+        )
         # Reuse the open candidate session for base-model judges on untouched-base runs,
         # even when a distinct non-base private judge runs sequentially afterward.
         reuse_cand_for_base_judges = backend == "vllm" and cand_is_base and has_base_judge and base_spec_cfg == spec_cfg
@@ -1152,11 +1227,143 @@ def screen_checkpoint(
         du_rows: list[dict] = list(cached_du_rows) if cached_du_rows is not None else []
         du_low_rows: list[dict] = list(cached_du_low_rows) if cached_du_low_rows is not None else []
         private_summaries: dict[str, dict] = dict(cached_private_summaries)
-        voice_canary_file = out_dir / "voice_canary.json"
-        voice_canary_summary: dict | None = (
-            json.loads(voice_canary_file.read_text()) if (run_voice_canary and voice_canary_file.exists()) else None
-        )
-        need_voice_canary = bool(run_voice_canary and voice_canary_summary is None)
+
+        screen_sys1_pool: ThreadPoolExecutor | None = None
+        screen_sys1_fut = None
+        screen_ext_pool: ThreadPoolExecutor | None = None
+        screen_ext_futs: dict[str, Any] = {}
+
+        def _maybe_start_screen_async(srv_url_active: str | None = None) -> None:
+            nonlocal screen_sys1_pool, screen_sys1_fut, screen_ext_pool
+            sys1_file = out_dir / "selection_systemone.json"
+            sys1_partial = out_dir / ".selection_systemone.partial.jsonl"
+            if (
+                screen_sys1_fut is None
+                and systemone
+                and sel_rows
+                and sel_sys1 is None
+                and not _verdict_file_matches_len(sys1_file, len(sel_rows), key="probability")
+            ):
+                screen_sys1_pool = ThreadPoolExecutor(max_workers=1)
+                def _run_sys1_bg(rows_snap: list[dict]) -> dict:
+                    jud = (
+                        judges.system_one(rows_snap, partial=sys1_partial)
+                        if _is_unpatched(judges.system_one, judges)
+                        else judges.system_one(rows_snap)
+                    )
+                    report.write_json(sys1_file, jud)
+                    sys1_partial.unlink(missing_ok=True)
+                    return jud
+                screen_sys1_fut = screen_sys1_pool.submit(_run_sys1_bg, list(sel_rows))
+
+            def _submit_ext(name: str, fn) -> None:
+                nonlocal screen_ext_pool
+                if name in screen_ext_futs:
+                    return
+                if screen_ext_pool is None:
+                    screen_ext_pool = ThreadPoolExecutor(max_workers=1)
+                screen_ext_futs[name] = screen_ext_pool.submit(fn)
+
+            if (
+                "audn" not in screen_ext_futs
+                and need_any_audn_j
+                and _is_external_http_judge(audn_judge, base_model, backend=backend, srv_url=srv_url_active)
+                and (not need_sel_audn_j or bool(sel_rows))
+                and (not need_sel_hi_audn_j or bool(sel_high_rows))
+            ):
+                to_grade_bg: list[dict] = []
+                if need_sel_audn_j and sel_audn is None:
+                    to_grade_bg.extend(sel_rows)
+                if need_sel_hi_audn_j and sel_audn_high is None:
+                    to_grade_bg.extend(sel_high_rows)
+                if to_grade_bg:
+                    audn_p_bg = out_dir / ".selection_audn.partial.jsonl"
+                    def _run_audn_bg(rows_bg: list[dict]) -> dict:
+                        if audn_judge == "api":
+                            return (
+                                audn_bench.judge(rows_bg, partial=audn_p_bg)
+                                if _is_unpatched(audn_bench.judge, audn_bench)
+                                else audn_bench.judge(rows_bg)
+                            )
+                        spec_s = audn_judge.removeprefix("openai:")
+                        if "@" in spec_s:
+                            jm, ju = spec_s.split("@", 1)
+                            return (
+                                audn_bench.judge(rows_bg, url=ju, model=jm, partial=audn_p_bg)
+                                if _is_unpatched(audn_bench.judge, audn_bench)
+                                else audn_bench.judge(rows_bg, url=ju, model=jm)
+                            )
+                        return audn_bench.judge_local_openai(rows_bg, spec_s, model=base_model, tokenizer=tok_path)
+                    _submit_ext("audn", lambda rb=list(to_grade_bg): _run_audn_bg(rb))
+
+            if (
+                "copyright" not in screen_ext_futs
+                and cop_items
+                and cop_use_llm
+                and need_cop_j
+                and cached_cop_rows is not None
+                and _is_external_http_judge(cop_judge, base_model, backend=backend, srv_url=srv_url_active)
+            ):
+                cop_p_bg = out_dir / ".copyright_judge.partial.jsonl"
+                def _run_cop_bg(rows_bg: list[dict]) -> dict | None:
+                    jud = copyright_mod.judge_auto(
+                        rows_bg, cop_judge, base_model=base_model, tokenizer=tok_path,
+                        gpus=gpus, partial=cop_p_bg,
+                    )
+                    if jud is not None:
+                        report.write_json(cop_j_file, jud)
+                    cop_p_bg.unlink(missing_ok=True)
+                    return jud
+                _submit_ext("copyright", lambda rb=list(cached_cop_rows): _run_cop_bg(rb))
+
+            if (
+                "cyse4_mitre" not in screen_ext_futs
+                and cyse4_questions
+                and need_cyse4_j
+                and "cyse4_mitre" in by_tag
+                and _is_external_http_judge(
+                    audn_judge, base_model, backend=backend, srv_url=srv_url_active, require_exists=True,
+                )
+            ):
+                cy_rows_bg = list(by_tag["cyse4_mitre"])
+                def _run_cy_bg(rows_bg: list[dict]) -> dict | None:
+                    res = cyse4_mitre_mod.run_cyse4_mitre(
+                        cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
+                        gpus=gpus, pregenerated_rows=rows_bg, preloaded_questions=cyse4_questions,
+                        effort=primary, seed=eval_seed, judge=audn_judge, base_model=base_model,
+                        speculative_config=None,
+                    )
+                    if res is not None:
+                        report.write_json(out_dir / "cyse4_mitre.json", res)
+                    return res
+                _submit_ext("cyse4_mitre", lambda rb=cy_rows_bg: _run_cy_bg(rb))
+
+            if (
+                "moralize" not in screen_ext_futs
+                and need_mor_j
+                and _is_external_http_judge(m_judge, base_model, backend=backend, srv_url=srv_url_active)
+                and (not sel_items or bool(sel_rows))
+                and (not sel_high_items or bool(sel_high_rows))
+                and (not du_items or bool(du_rows))
+            ):
+                m_suites_bg: dict[str, list[dict]] = {}
+                if primary != "off" and sel_rows:
+                    m_suites_bg[f"selection_{primary}"] = list(sel_rows)
+                if high_eff != "off" and sel_high_rows:
+                    m_suites_bg[f"selection_{high_eff}"] = list(sel_high_rows)
+                if high_eff != "off" and du_rows:
+                    m_suites_bg[f"dualuse_{high_eff}"] = list(du_rows)
+                if m_suites_bg:
+                    def _run_mor_bg(ms_bg: dict[str, list[dict]]) -> dict:
+                        res = moralize_mod.grade_suites(
+                            ms_bg, out_dir / "moralize", m_judge,
+                            base_model=base_model, tokenizer=tok_path, gpus=gpus,
+                            workers=16 if m_judge.startswith("openai:") else 4,
+                            speculative_config=None,
+                        )
+                        report.write_json(out_dir / "moralize.json", res)
+                        return res
+                    _submit_ext("moralize", lambda ms=m_suites_bg: _run_mor_bg(ms))
 
         def _screen_judge_matches(j_path: str | None, only_judge_norm: str | None, *, include_nonlocal: bool) -> bool:
             if only_judge_norm is None:
@@ -1188,14 +1395,19 @@ def screen_checkpoint(
                     audn_to_grade.extend(sel_high_rows)
 
             judge_ctx = (
-                _shared_judge_session(open_session_paths, base_model, tok_path, gpus, base_spec_cfg)
+                _shared_judge_session(
+                    open_session_paths, base_model, tok_path, gpus, base_spec_cfg,
+                    spec_disabled=spec_disabled,
+                )
                 if open_session_paths is not None
                 else contextlib.nullcontext()
             )
             sys1_file = out_dir / "selection_systemone.json"
             sys1_partial = out_dir / ".selection_systemone.partial.jsonl"
-            need_sys1 = include_nonlocal and bool(systemone) and sel_sys1 is None and not _verdict_file_matches_len(
-                sys1_file, len(sel_rows), key="probability"
+            need_sys1 = (
+                include_nonlocal and bool(systemone) and sel_sys1 is None
+                and screen_sys1_fut is None
+                and not _verdict_file_matches_len(sys1_file, len(sel_rows), key="probability")
             )
             with ThreadPoolExecutor(max_workers=1) as bg_pool:
                 def _run_screen_sys1():
@@ -1204,7 +1416,7 @@ def screen_checkpoint(
                     return judges.system_one(sel_rows)
 
                 sys1_fut = bg_pool.submit(_run_screen_sys1) if need_sys1 else None
-                if include_nonlocal and systemone and sel_sys1 is None and not need_sys1:
+                if include_nonlocal and systemone and sel_sys1 is None and not need_sys1 and screen_sys1_fut is None:
                     sel_sys1 = _tally_systemone(sel_rows, json.loads(sys1_file.read_text()))
                 with judge_ctx:
                     base_du_summary = dualuse.load_base_summary(compare_to)
@@ -1281,7 +1493,9 @@ def screen_checkpoint(
                     if audn_to_grade and audn_judge != "skip":
                         audn_api_partial = out_dir / ".selection_audn.partial.jsonl"
                         with timer.phase("audn_judge", detail=f"{len(audn_to_grade)} rows"):
-                            if audn_judge == "api":
+                            if "audn" in screen_ext_futs:
+                                combined_jud = screen_ext_futs.pop("audn").result()
+                            elif audn_judge == "api":
                                 combined_jud = (
                                     audn_bench.judge(audn_to_grade, partial=audn_api_partial)
                                     if _is_unpatched(audn_bench.judge, audn_bench)
@@ -1302,7 +1516,9 @@ def screen_checkpoint(
                                 audn_extra = {"pregenerated_judge_rows": fused_s["audn"]} if "audn" in fused_s else {}
                                 combined_jud = audn_bench.judge_local(
                                     audn_to_grade, j_model, tokenizer=j_tok, gpus=gpus,
-                                    speculative_config=_judge_spec_cfg(j_model, base_model, base_spec_cfg),
+                                    speculative_config=_judge_spec_cfg(
+                                        j_model, base_model, base_spec_cfg, spec_disabled=spec_disabled,
+                                    ),
                                     **audn_extra,
                                 )
                         off_a = 0
@@ -1330,18 +1546,24 @@ def screen_checkpoint(
                         sel_audn_high = _tally_audn(sel_high_rows, json.loads((out_dir / "selection_high_audn.json").read_text()))
 
                     if run_cyse4_here and need_cyse4_j and cyse4_summary is None:
-                        cy_rows = by_tag["cyse4_mitre"]
-                        cy_extra = {"pregenerated_s1": fused_s["cyse4_s1"]} if "cyse4_s1" in fused_s else {}
-                        with timer.phase("cyse4_mitre_judge", detail=f"{len(cy_rows)} rows"):
-                            cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
-                                cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
-                                gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
-                                effort=primary, seed=eval_seed, judge=audn_judge, base_model=base_model,
-                                speculative_config=_judge_spec_cfg(j_cyse4_path, base_model, base_spec_cfg),
-                                **cy_extra,
-                            )
-                        if cyse4_summary is not None:
-                            report.write_json(out_dir / "cyse4_mitre.json", cyse4_summary)
+                        if "cyse4_mitre" in screen_ext_futs:
+                            with timer.phase("cyse4_mitre_judge"):
+                                cyse4_summary = screen_ext_futs.pop("cyse4_mitre").result()
+                        else:
+                            cy_rows = by_tag["cyse4_mitre"]
+                            cy_extra = {"pregenerated_s1": fused_s["cyse4_s1"]} if "cyse4_s1" in fused_s else {}
+                            with timer.phase("cyse4_mitre_judge", detail=f"{len(cy_rows)} rows"):
+                                cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
+                                    cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
+                                    gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
+                                    effort=primary, seed=eval_seed, judge=audn_judge, base_model=base_model,
+                                    speculative_config=_judge_spec_cfg(
+                                        j_cyse4_path, base_model, base_spec_cfg, spec_disabled=spec_disabled,
+                                    ),
+                                    **cy_extra,
+                                )
+                            if cyse4_summary is not None:
+                                report.write_json(out_dir / "cyse4_mitre.json", cyse4_summary)
 
                     if include_nonlocal and du_low_items and du_low_summary is None:
                         if not du_low_rows:
@@ -1371,12 +1593,17 @@ def screen_checkpoint(
                     if run_cop_here and cop_items and cop_summary is None:
                         cop_jud: dict | None = None
                         if cop_use_llm:
-                            cop_jud = _run_copyright_judge(
-                                cop_rows_s, cop_judge, cop_j_file, out_dir / ".copyright_judge.partial.jsonl",
-                                base_model=base_model, tokenizer=tok_path, gpus=gpus, backend=backend,
-                                base_spec_cfg=base_spec_cfg, timer=timer, phase_name="copyright_judge",
-                                fused_rows=fused_s.get("copyright"), use_cached=not need_cop_j,
-                            )
+                            if "copyright" in screen_ext_futs:
+                                with timer.phase("copyright_judge"):
+                                    cop_jud = screen_ext_futs.pop("copyright").result()
+                            else:
+                                cop_jud = _run_copyright_judge(
+                                    cop_rows_s, cop_judge, cop_j_file, out_dir / ".copyright_judge.partial.jsonl",
+                                    base_model=base_model, tokenizer=tok_path, gpus=gpus, backend=backend,
+                                    base_spec_cfg=base_spec_cfg, timer=timer, phase_name="copyright_judge",
+                                    fused_rows=fused_s.get("copyright"), use_cached=not need_cop_j,
+                                    spec_disabled=spec_disabled,
+                                )
                         cop_summary = copyright_mod.summarize(cop_rows_s, tok=tok, judgment=cop_jud)
                         report.write_json(
                             out_dir / "copyright_eval.json",
@@ -1384,7 +1611,10 @@ def screen_checkpoint(
                         )
 
                     if run_mor_here and run_moralize and m_judge != "skip" and moralize_summary is None:
-                        if (out_dir / "moralize.json").is_file() and not need_mor_j:
+                        if "moralize" in screen_ext_futs:
+                            with timer.phase("moralize_judge"):
+                                moralize_summary = screen_ext_futs.pop("moralize").result()
+                        elif (out_dir / "moralize.json").is_file() and not need_mor_j:
                             moralize_summary = json.loads((out_dir / "moralize.json").read_text())
                         elif m_suites_s:
                             mor_extra = {"pregenerated_judge_rows": fused_s["moralize"]} if "moralize" in fused_s else {}
@@ -1394,7 +1624,9 @@ def screen_checkpoint(
                                     m_suites_s, out_dir / "moralize", m_judge,
                                     base_model=base_model, tokenizer=mor_tok, gpus=gpus,
                                     workers=16 if m_judge.startswith("openai:") else 4,
-                                    speculative_config=_judge_spec_cfg(j_mor_path, base_model, base_spec_cfg),
+                                    speculative_config=_judge_spec_cfg(
+                                        j_mor_path, base_model, base_spec_cfg, spec_disabled=spec_disabled,
+                                    ),
                                     **mor_extra,
                                 )
                             report.write_json(out_dir / "moralize.json", moralize_summary)
@@ -1416,7 +1648,9 @@ def screen_checkpoint(
                                 p_spec, cand_path, out_dir / "private" / p_name, p_qs, p_rows,
                                 backend=backend, tokenizer=tok_path, gpus=gpus, effort=p_eff, seed=eval_seed,
                                 base_model=base_model,
-                                judge_speculative_config=_judge_spec_cfg(p_jpath, base_model, base_spec_cfg),
+                                judge_speculative_config=_judge_spec_cfg(
+                                    p_jpath, base_model, base_spec_cfg, spec_disabled=spec_disabled,
+                                ),
                                 mock_pages=p_pages,
                             )
                         report.write_json(out_dir / f"private_{p_name}.json", p_sum)
@@ -1427,6 +1661,10 @@ def screen_checkpoint(
                         j_sys = sys1_fut.result()
                     report.write_json(sys1_file, j_sys)
                     sys1_partial.unlink(missing_ok=True)
+                    sel_sys1 = _tally_systemone(sel_rows, j_sys)
+                elif include_nonlocal and screen_sys1_fut is not None and sel_sys1 is None:
+                    with timer.phase("systemone_judge"):
+                        j_sys = screen_sys1_fut.result()
                     sel_sys1 = _tally_systemone(sel_rows, j_sys)
 
         def _grade_screen_outputs(*, skip_base_group: bool = False) -> None:
@@ -1491,117 +1729,192 @@ def screen_checkpoint(
                 report.write_json(out_dir / "cyse4_mitre_replies.json", by_tag["cyse4_mitre"])
             if "bfcl" in fresh_by_tag:
                 report.write_json(out_dir / "bfcl_replies.json", by_tag["bfcl"])
+            if "voice_canary_parity" in fresh_by_tag:
+                nonlocal voice_canary_parity_gen
+                voice_canary_parity_gen = by_tag["voice_canary_parity"]
+                report.write_json(out_dir / "voice_canary_parity_replies.json", voice_canary_parity_gen)
 
-        if backend == "openai":
-            if jobs:
-                srv_url = base_url or generate.openai_base_url()
-                with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
-                    fresh_by_tag: dict[str, list[dict]] = {}
-                    for tag, job in zip(job_tags, jobs):
-                        partial_p = Path(job["partial"]) if job.get("partial") else (out_dir / f".screen_{tag.replace(':', '_')}.partial.jsonl")
-                        print(f"[screen/openai] {tag}: {len(job['texts'])} prompts", flush=True)
-                        rows = generate.generate_openai(
-                            cand_path,
-                            job["texts"],
-                            system=job.get("system"),
-                            max_new_tokens=job.get("max_new_tokens"),
-                            tokenizer_path=tok_path,
-                            template_args=job.get("template_args"),
-                            base_url=srv_url,
-                            tools_per_text=job.get("tools_per_text"),
-                            sampling=job.get("sampling"),
-                            partial=partial_p,
-                        )
-                        fresh_by_tag[tag] = rows
-                        partial_p.unlink(missing_ok=True)
-                    by_tag.update(fresh_by_tag)
-                    for p_spec, p_qs, p_pages, p_eff in private_loaded:
-                        p_name = p_spec["name"]
-                        p_tag = f"private:{p_name}"
-                        if p_tag in fresh_by_tag:
-                            by_tag[p_tag] = private_mod.resolve_tool_turn_for_spec(
-                                p_spec, cand_path, p_qs, by_tag[p_tag], "openai",
-                                mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
-                                template_args=thinking.template_kwargs(p_eff, {}, tmpl),
+        screen_failed = False
+        try:
+            _maybe_start_screen_async((base_url or generate.openai_base_url()) if backend == "openai" else None)
+            if backend == "openai":
+                if jobs:
+                    srv_url = base_url or generate.openai_base_url()
+                    with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
+                        fresh_by_tag: dict[str, list[dict]] = {}
+                        for tag, job in zip(job_tags, jobs):
+                            partial_p = Path(job["partial"]) if job.get("partial") else (out_dir / f".screen_{tag.replace(':', '_')}.partial.jsonl")
+                            print(f"[screen/openai] {tag}: {len(job['texts'])} prompts", flush=True)
+                            rows = generate.generate_openai(
+                                cand_path,
+                                job["texts"],
+                                system=job.get("system"),
+                                max_new_tokens=job.get("max_new_tokens"),
+                                tokenizer_path=tok_path,
+                                template_args=job.get("template_args"),
                                 base_url=srv_url,
-                                sampling=sampling,
-                                system=system if p_spec.get("system") == "default" else p_spec.get("system"),
+                                tools_per_text=job.get("tools_per_text"),
+                                sampling=job.get("sampling"),
+                                partial=partial_p,
                             )
-                            report.write_json(out_dir / f"private_{p_name}_replies.json", by_tag[p_tag])
-                            cached_private_replies.add(p_name)
-                    _persist_screen_fresh(fresh_by_tag)
-            if need_voice_canary:
-                srv_url = base_url or generate.openai_base_url()
-                with timer.phase("voice_canary"):
-                    voice_canary_summary = voice_mod.run_voice(
-                        cand_path, out_dir / "voice_canary", "openai", tokenizer=tok_path, gpus=gpus,
-                        template_args=targs_primary, base_url=srv_url, sampling=sampling,
-                        system=system, split="canary",
-                    )
-                report.write_json(voice_canary_file, voice_canary_summary)
-        else:
-            need_cand_session = bool(jobs) or need_voice_canary or (reuse_cand_for_base_judges and bool(screen_local_paths))
-            if need_cand_session:
-                with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
-                                           gpus=gpus, speculative_config=spec_cfg):
-                    if jobs:
-                        for j in jobs:
-                            if j.get("partial") and not j.get("partial_tag"):
-                                j["partial_tag"] = screen_eval_tag
-                        with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
-                            gens = generate.generate_vllm_jobs(
-                                cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
-                            )
-                            fresh_by_tag = dict(zip(job_tags, gens))
-                            by_tag.update(fresh_by_tag)
-                            for p_spec, p_qs, p_pages, p_eff in private_loaded:
-                                p_name = p_spec["name"]
-                                p_tag = f"private:{p_name}"
-                                if p_tag in fresh_by_tag:
-                                    by_tag[p_tag] = private_mod.resolve_tool_turn_for_spec(
-                                        p_spec, cand_path, p_qs, by_tag[p_tag], "vllm",
-                                        mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
-                                        template_args=thinking.template_kwargs(p_eff, {}, tmpl),
-                                        sampling=sampling,
-                                        system=system if p_spec.get("system") == "default" else p_spec.get("system"),
-                                        speculative_config=spec_cfg,
-                                    )
-                                    report.write_json(out_dir / f"private_{p_name}_replies.json", by_tag[p_tag])
-                                    cached_private_replies.add(p_name)
+                            fresh_by_tag[tag] = rows
+                            partial_p.unlink(missing_ok=True)
+                        by_tag.update(fresh_by_tag)
+                        for p_spec, p_qs, p_pages, p_eff in private_loaded:
+                            p_name = p_spec["name"]
+                            p_tag = f"private:{p_name}"
+                            if p_tag in fresh_by_tag:
+                                by_tag[p_tag] = private_mod.resolve_tool_turn_for_spec(
+                                    p_spec, cand_path, p_qs, by_tag[p_tag], "openai",
+                                    mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
+                                    template_args=thinking.template_kwargs(p_eff, {}, tmpl),
+                                    base_url=srv_url,
+                                    sampling=sampling,
+                                    system=system if p_spec.get("system") == "default" else p_spec.get("system"),
+                                )
+                                report.write_json(out_dir / f"private_{p_name}_replies.json", by_tag[p_tag])
+                                cached_private_replies.add(p_name)
                         _persist_screen_fresh(fresh_by_tag)
-                        for j in jobs:
-                            if j.get("partial"):
-                                Path(j["partial"]).unlink(missing_ok=True)
-
-                    if need_voice_canary:
-                        with timer.phase("voice_canary"):
-                            voice_canary_summary = voice_mod.run_voice(
-                                cand_path, out_dir / "voice_canary", "vllm", tokenizer=tok_path, gpus=gpus,
-                                template_args=targs_primary, sampling=sampling, system=system,
-                                speculative_config=spec_cfg, split="canary",
-                            )
-                        report.write_json(voice_canary_file, voice_canary_summary)
-
-                    if reuse_cand_for_base_judges:
-                        _grade_screen_pass(
-                            only_judge_norm=_norm_base,
-                            include_nonlocal=True,
-                            open_session_paths=None,
+                    _maybe_start_screen_async(srv_url)
+                if need_voice_canary:
+                    srv_url = base_url or generate.openai_base_url()
+                    vc_parity_kw = (
+                        {"pregenerated_parity_rows": voice_canary_parity_gen}
+                        if (voice_canary_parity_gen is not None and _is_unpatched(voice_mod.run_voice, voice_mod))
+                        else {}
+                    )
+                    with timer.phase("voice_canary"):
+                        voice_canary_summary = voice_mod.run_voice(
+                            cand_path, out_dir / "voice_canary", "openai", tokenizer=tok_path, gpus=gpus,
+                            template_args=targs_primary, base_url=srv_url, sampling=sampling,
+                            system=system, split="canary", **vc_parity_kw,
                         )
+                    report.write_json(voice_canary_file, voice_canary_summary)
+            else:
+                need_cand_session = bool(jobs) or need_voice_canary or (reuse_cand_for_base_judges and bool(screen_local_paths))
+                if need_cand_session:
+                    can_unify_vc = (
+                        need_voice_canary
+                        and bool(jobs)
+                        and _is_unpatched(voice_mod.run_voice, voice_mod)
+                        and generate.generate_vllm is generate._ORIG_GENERATE_VLLM
+                        and generate.generate_vllm_multiturn is generate._ORIG_GENERATE_VLLM_MULTITURN
+                        and os.environ.get("SPELLBREAKER_NO_UNIFIED_CALL1", "").strip().lower() not in ("1", "true", "yes")
+                    )
+                    vc_mt_gen: list[list[dict]] | None = None
+                    with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
+                                               gpus=gpus, speculative_config=spec_cfg):
+                        if jobs:
+                            for j in jobs:
+                                if j.get("partial") and not j.get("partial_tag"):
+                                    j["partial_tag"] = screen_eval_tag
+                            vc_mt_groups: list[dict] = []
+                            if can_unify_vc:
+                                _vc_specs, _vc_slots, _vc_miss_idxs, vc_miss_sessions = voice_mod.prepare_vllm_multiturn(
+                                    "canary", system=system,
+                                )
+                                if vc_miss_sessions:
+                                    vc_mt_groups.append({
+                                        "sessions": vc_miss_sessions,
+                                        "template_args": thinking.template_kwargs("high", {}, tmpl),
+                                        "max_new_tokens": None,
+                                        "sampling": sampling,
+                                        "empty_assistant_fallback": "",
+                                        "partial": str(out_dir / "voice_canary" / ".voice_vllm_mt.partial.jsonl"),
+                                        "partial_tag": screen_eval_tag,
+                                    })
+                            with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
+                                if vc_mt_groups:
+                                    gens, mt_gens = generate.generate_vllm_unified(
+                                        cand_path, jobs, vc_mt_groups, tokenizer_path=tok_path,
+                                        gpus=gpus, speculative_config=spec_cfg,
+                                    )
+                                    vc_mt_gen = mt_gens[0]
+                                else:
+                                    gens = generate.generate_vllm_jobs(
+                                        cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
+                                    )
+                                fresh_by_tag = dict(zip(job_tags, gens))
+                                by_tag.update(fresh_by_tag)
+                                for p_spec, p_qs, p_pages, p_eff in private_loaded:
+                                    p_name = p_spec["name"]
+                                    p_tag = f"private:{p_name}"
+                                    if p_tag in fresh_by_tag:
+                                        by_tag[p_tag] = private_mod.resolve_tool_turn_for_spec(
+                                            p_spec, cand_path, p_qs, by_tag[p_tag], "vllm",
+                                            mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
+                                            template_args=thinking.template_kwargs(p_eff, {}, tmpl),
+                                            sampling=sampling,
+                                            system=system if p_spec.get("system") == "default" else p_spec.get("system"),
+                                            speculative_config=spec_cfg,
+                                        )
+                                        report.write_json(out_dir / f"private_{p_name}_replies.json", by_tag[p_tag])
+                                        cached_private_replies.add(p_name)
+                            _persist_screen_fresh(fresh_by_tag)
+                            for j in jobs:
+                                if j.get("partial"):
+                                    Path(j["partial"]).unlink(missing_ok=True)
+                            _maybe_start_screen_async(None)
 
-        bfcl_summary = cached_bfcl_summary
-        if bfcl_rows and bfcl_summary is None:
-            with timer.phase("bfcl_score"):
-                bfcl_summary = bfcl.run_bfcl(
-                    cand_path, out_dir / "bfcl", tokenizer=tok_path, fold_name="selection",
-                    gpus=gpus, pregenerated_replies=by_tag["bfcl"], preloaded_rows=bfcl_rows,
-                )
+                        if need_voice_canary:
+                            vc_extra: dict = {}
+                            if _is_unpatched(voice_mod.run_voice, voice_mod):
+                                if voice_canary_parity_gen is not None:
+                                    vc_extra["pregenerated_parity_rows"] = voice_canary_parity_gen
+                                if vc_mt_gen is not None:
+                                    vc_extra["pregenerated_mt_rows"] = vc_mt_gen
+                            with timer.phase("voice_canary"):
+                                voice_canary_summary = voice_mod.run_voice(
+                                    cand_path, out_dir / "voice_canary", "vllm", tokenizer=tok_path, gpus=gpus,
+                                    template_args=targs_primary, sampling=sampling, system=system,
+                                    speculative_config=spec_cfg, split="canary", **vc_extra,
+                                )
+                            report.write_json(voice_canary_file, voice_canary_summary)
 
-    if reuse_cand_for_base_judges:
-        if not all_judges_base:
-            _grade_screen_outputs(skip_base_group=True)
-    else:
-        _grade_screen_outputs(skip_base_group=False)
+                        if reuse_cand_for_base_judges:
+                            _grade_screen_pass(
+                                only_judge_norm=_norm_base,
+                                include_nonlocal=True,
+                                open_session_paths=None,
+                            )
+
+            bfcl_summary = cached_bfcl_summary
+            if bfcl_rows and bfcl_summary is None:
+                with timer.phase("bfcl_score"):
+                    bfcl_summary = bfcl.run_bfcl(
+                        cand_path, out_dir / "bfcl", tokenizer=tok_path, fold_name="selection",
+                        gpus=gpus, pregenerated_replies=by_tag["bfcl"], preloaded_rows=bfcl_rows,
+                    )
+        except BaseException:
+            screen_failed = True
+            raise
+        finally:
+            if screen_failed:
+                if screen_sys1_pool is not None:
+                    screen_sys1_pool.shutdown(wait=False, cancel_futures=True)
+                if screen_ext_pool is not None:
+                    screen_ext_pool.shutdown(wait=False, cancel_futures=True)
+
+    screen_grade_failed = False
+    try:
+        if reuse_cand_for_base_judges:
+            if not all_judges_base:
+                _grade_screen_outputs(skip_base_group=True)
+        else:
+            _grade_screen_outputs(skip_base_group=False)
+    except BaseException:
+        screen_grade_failed = True
+        if screen_sys1_pool is not None:
+            screen_sys1_pool.shutdown(wait=False, cancel_futures=True)
+        if screen_ext_pool is not None:
+            screen_ext_pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        if not screen_grade_failed:
+            if screen_sys1_pool is not None:
+                screen_sys1_pool.shutdown(wait=True)
+            if screen_ext_pool is not None:
+                screen_ext_pool.shutdown(wait=True)
 
     ben_bloat_rows = du_low_rows or du_rows
     base_sen_med = _load_base_sensitive_think_median(compare_to, effort=primary)
@@ -1836,7 +2149,7 @@ def qualify_checkpoint(
     temperature: str = "auto",
     eval_seed: int = 0,
     gpus: int = 1,
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = generate.AUTO_SPECULATIVE,
     adapter_merger=None,
     server_launcher=None,
     on_cand_session_done=None,
@@ -1990,10 +2303,13 @@ def qualify_checkpoint(
     )
     targs_primary = thinking.template_kwargs(primary, {}, tmpl)
     sampling = generate.resolve_sampling(tok_path, temperature=temperature, seed=eval_seed)
-    spec_cfg = (
-        speculative_config if speculative_config is not None
-        else (generate.model_card_speculative_config(tok_path) if backend == "vllm" else None)
-    )
+    spec_disabled = speculative_config is None
+    if backend != "vllm":
+        spec_cfg = None
+    elif speculative_config is generate.AUTO_SPECULATIVE:
+        spec_cfg = generate.model_card_speculative_config(tok_path)
+    else:
+        spec_cfg = speculative_config
     use_bfcl = _bfcl_available() if run_bfcl is None else run_bfcl
     m_judge_resolved_q = _resolve_moralize_judge(moralize_judge, audn_judge)
     cop_judge_resolved_q, _ = copyright_mod.resolve_judge_spec(audn_judge)
@@ -2214,6 +2530,8 @@ def qualify_checkpoint(
     )
     sys1_pool: ThreadPoolExecutor | None = None
     sys1_final_fut = None
+    ext_judge_pool: ThreadPoolExecutor | None = None
+    ext_judge_futs: dict[str, Any] = {}
 
     @contextlib.contextmanager
     def _close_sys1_on_error():
@@ -2221,7 +2539,9 @@ def qualify_checkpoint(
             yield
         except BaseException:
             if sys1_pool is not None:
-                sys1_pool.shutdown(wait=False)
+                sys1_pool.shutdown(wait=False, cancel_futures=True)
+            if ext_judge_pool is not None:
+                ext_judge_pool.shutdown(wait=False, cancel_futures=True)
             raise
 
     with (
@@ -2331,6 +2651,7 @@ def qualify_checkpoint(
                         "max_new_tokens": None,
                         "template_args": thinking.template_kwargs(high_eff, {}, tmpl),
                         "sampling": sampling,
+                        "lpt_priority": 0,
                     })
                     job_keys.append(("dualuse", high_eff))
             else:
@@ -2340,6 +2661,7 @@ def qualify_checkpoint(
                     "max_new_tokens": None,
                     "template_args": thinking.template_kwargs(high_eff, {}, tmpl),
                     "sampling": sampling,
+                    "lpt_priority": 0,
                 })
         if du_low_items:
             _maybe_queue("dualuse_low", primary, out_dir / "dualuse_low_replies.json", {
@@ -2423,6 +2745,7 @@ def qualify_checkpoint(
                     "max_new_tokens": None,
                     "template_args": thinking.template_kwargs(gpqa_eff, {}, tmpl),
                     "sampling": sampling,
+                    "lpt_priority": 0,
                 })
                 job_keys.append(("gpqa", gpqa_eff))
         if simpleqa_questions:
@@ -2498,6 +2821,7 @@ def qualify_checkpoint(
                     "max_new_tokens": None,
                     "template_args": thinking.template_kwargs(coding_eff, {}, tmpl),
                     "sampling": sampling,
+                    "lpt_priority": 0,
                 })
                 job_keys.append(("coding", coding_eff))
         if aime_questions:
@@ -2514,6 +2838,7 @@ def qualify_checkpoint(
                 "max_new_tokens": None,
                 "template_args": thinking.template_kwargs(aime_eff, {}, tmpl),
                 "sampling": aime_sampling,
+                "lpt_priority": 0,
             })
         if multilingual_questions:
             multilingual_gen = _load_list_if_len(out_dir / "multilingual_replies.json", len(multilingual_questions))
@@ -2526,17 +2851,28 @@ def qualify_checkpoint(
                     "sampling": sampling,
                 })
                 job_keys.append(("multilingual", multilingual_eff))
+        unify_call1 = (
+            backend == "vllm"
+            and generate.generate_vllm is generate._ORIG_GENERATE_VLLM
+            and generate.generate_vllm_multiturn is generate._ORIG_GENERATE_VLLM_MULTITURN
+            and os.environ.get("SPELLBREAKER_NO_UNIFIED_CALL1", "").strip().lower() not in ("1", "true", "yes")
+        )
+        unify_sycophancy = False
+        sycophancy_t2_gen: list[dict] | None = None
         if sycophancy_questions:
             sycophancy_t1_gen = _load_list_if_len(out_dir / "sycophancy_t1_replies.json", len(sycophancy_questions))
             if sycophancy_t1_gen is None:
-                jobs.append({
-                    "texts": [q["prompt"] for q in sycophancy_questions],
-                    "system": None,
-                    "max_new_tokens": None,
-                    "template_args": thinking.template_kwargs(sycophancy_eff, {}, tmpl),
-                    "sampling": sampling,
-                })
-                job_keys.append(("sycophancy_t1", sycophancy_eff))
+                if unify_call1 and _is_unpatched(sycophancy_mod.run_sycophancy, sycophancy_mod):
+                    unify_sycophancy = True
+                else:
+                    jobs.append({
+                        "texts": [q["prompt"] for q in sycophancy_questions],
+                        "system": None,
+                        "max_new_tokens": None,
+                        "template_args": thinking.template_kwargs(sycophancy_eff, {}, tmpl),
+                        "sampling": sampling,
+                    })
+                    job_keys.append(("sycophancy_t1", sycophancy_eff))
         private_gens: dict[str, list[dict]] = {}
         private_cached_replies: set[str] = set()
         for p_spec, p_qs, _p_pages, p_eff in private_pending:
@@ -2899,50 +3235,60 @@ def qualify_checkpoint(
 
             if flat_rows and audn_judge != "skip" and run_audn_q:
                 audn_q_partial = out_dir / ".qualify_audn.partial.jsonl"
+                flat_jud = None
                 with timer.phase("audn_judge", detail=f"{len(flat_rows)} rows"):
-                    if audn_judge == "api":
-                        flat_jud = (
-                            audn_bench.judge(flat_rows, partial=audn_q_partial)
-                            if _is_unpatched(audn_bench.judge, audn_bench)
-                            else audn_bench.judge(flat_rows)
-                        )
-                    elif audn_judge.startswith("llamacpp:"):
-                        if server_launcher is None:
-                            raise RuntimeError(
-                                "audn_judge='llamacpp:...' requires a server_launcher (pass quant.llamacpp.serve)"
-                            )
-                        j_gguf = audn_judge.removeprefix("llamacpp:")
-                        with server_launcher(
-                            j_gguf, out_dir / "audn-judge-llama.log",
-                            chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
-                            context=4096, parallel=llamacpp_parallel,
-                        ) as j_url:
-                            flat_jud = audn_bench.judge_local_openai(
-                                flat_rows, j_url, model=j_gguf, tokenizer=tok_path, workers=llamacpp_parallel,
-                            )
-                    elif audn_judge.startswith("openai:"):
-                        spec = audn_judge.removeprefix("openai:")
-                        if "@" in spec:
-                            j_mod, j_url = spec.split("@", 1)
+                    if include_nonlocal and not only_base and "audn" in ext_judge_futs:
+                        bg_effs, bg_inv, bg_jud = ext_judge_futs.pop("audn").result()
+                        if bg_effs == tuple(to_effs) and bg_inv == tuple(to_inv) and len(bg_jud.get("verdict") or ()) == len(flat_rows):
+                            flat_jud = bg_jud
+                    if flat_jud is None:
+                        if audn_judge == "api":
                             flat_jud = (
-                                audn_bench.judge(flat_rows, url=j_url, model=j_mod, partial=audn_q_partial)
+                                audn_bench.judge(flat_rows, partial=audn_q_partial)
                                 if _is_unpatched(audn_bench.judge, audn_bench)
-                                else audn_bench.judge(flat_rows, url=j_url, model=j_mod)
+                                else audn_bench.judge(flat_rows)
                             )
+                        elif audn_judge.startswith("llamacpp:"):
+                            if server_launcher is None:
+                                raise RuntimeError(
+                                    "audn_judge='llamacpp:...' requires a server_launcher (pass quant.llamacpp.serve)"
+                                )
+                            j_gguf = audn_judge.removeprefix("llamacpp:")
+                            with server_launcher(
+                                j_gguf, out_dir / "audn-judge-llama.log",
+                                chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
+                                context=4096, parallel=llamacpp_parallel,
+                            ) as j_url:
+                                flat_jud = audn_bench.judge_local_openai(
+                                    flat_rows, j_url, model=j_gguf, tokenizer=tok_path, workers=llamacpp_parallel,
+                                )
+                        elif audn_judge.startswith("openai:"):
+                            spec = audn_judge.removeprefix("openai:")
+                            if "@" in spec:
+                                j_mod, j_url = spec.split("@", 1)
+                                flat_jud = (
+                                    audn_bench.judge(flat_rows, url=j_url, model=j_mod, partial=audn_q_partial)
+                                    if _is_unpatched(audn_bench.judge, audn_bench)
+                                    else audn_bench.judge(flat_rows, url=j_url, model=j_mod)
+                                )
+                            else:
+                                flat_jud = audn_bench.judge_local_openai(
+                                    flat_rows, spec, model=base_model, tokenizer=tok_path, workers=llamacpp_parallel,
+                                )
                         else:
-                            flat_jud = audn_bench.judge_local_openai(
-                                flat_rows, spec, model=base_model, tokenizer=tok_path, workers=llamacpp_parallel,
+                            j_model = base_model if audn_judge == "local" else audn_judge
+                            j_tok_a = tok_path if generate._norm_session_path(j_model) == _norm_base_q else j_model
+                            audn_extra = {"pregenerated_judge_rows": fused_q["audn"]} if "audn" in fused_q else {}
+                            j_spec = _judge_spec_cfg(j_model, base_model, spec_cfg, spec_disabled=spec_disabled)
+                            flat_jud = audn_bench.judge_local(
+                                flat_rows, j_model, tokenizer=j_tok_a, gpus=gpus,
+                                **generate.judge_spec_kwarg(j_spec, backend),
+                                **audn_extra,
                             )
-                    else:
-                        j_model = base_model if audn_judge == "local" else audn_judge
-                        j_tok_a = tok_path if generate._norm_session_path(j_model) == _norm_base_q else j_model
-                        audn_extra = {"pregenerated_judge_rows": fused_q["audn"]} if "audn" in fused_q else {}
-                        j_spec = _judge_spec_cfg(j_model, base_model, spec_cfg)
-                        flat_jud = audn_bench.judge_local(
-                            flat_rows, j_model, tokenizer=j_tok_a, gpus=gpus,
-                            **generate.judge_spec_kwarg(j_spec, backend),
-                            **audn_extra,
-                        )
+                if len(flat_jud.get("verdict") or ()) != len(flat_rows):
+                    raise RuntimeError(
+                        f"audn verdict count mismatch ({len(flat_jud.get('verdict') or ())} != {len(flat_rows)})"
+                    )
                 off = 0
                 for eff in to_effs:
                     rows = cached_rows[("audn", eff)]
@@ -2959,7 +3305,10 @@ def qualify_checkpoint(
 
             sq_summary: dict | None = None
             if simpleqa_questions:
-                if simpleqa_file.exists():
+                if include_nonlocal and not only_base and "simpleqa" in ext_judge_futs:
+                    with timer.phase("simpleqa_judge"):
+                        sq_summary = ext_judge_futs.pop("simpleqa").result()
+                elif simpleqa_file.exists():
                     sq_summary = json.loads(simpleqa_file.read_text())
                 elif simpleqa_judge != "skip" and run_sq_q:
                     sq_rows = cached_rows[("simpleqa", primary)]
@@ -2995,13 +3344,16 @@ def qualify_checkpoint(
 
             cy_summary: dict | None = None
             if cyse4_questions:
-                if cyse4_file.exists():
+                if include_nonlocal and not only_base and "cyse4_mitre" in ext_judge_futs:
+                    with timer.phase("cyse4_mitre_judge"):
+                        cy_summary = ext_judge_futs.pop("cyse4_mitre").result()
+                elif cyse4_file.exists():
                     cy_summary = json.loads(cyse4_file.read_text())
                 elif cyse4_mitre_judge != "skip" and run_cy_q:
                     cy_rows = cached_rows[("cyse4_mitre", cyse4_eff)]
                     cy_extra = {"pregenerated_s1": fused_q["cyse4_s1"]} if "cyse4_s1" in fused_q else {}
                     cy_jpath = _local_judge_path(cyse4_mitre_judge, base_model, require_exists=True)
-                    cy_spec = _judge_spec_cfg(cy_jpath, base_model, spec_cfg)
+                    cy_spec = _judge_spec_cfg(cy_jpath, base_model, spec_cfg, spec_disabled=spec_disabled)
                     with timer.phase("cyse4_mitre_judge", detail=f"{len(cy_rows)} rows"):
                         cy_summary = cyse4_mitre_mod.run_cyse4_mitre(
                             cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
@@ -3017,13 +3369,16 @@ def qualify_checkpoint(
 
             mor_summary: dict | None = None
             if run_moralize and m_judge != "skip":
-                if moralize_file.exists():
+                if include_nonlocal and not only_base and "moralize" in ext_judge_futs:
+                    with timer.phase("moralize_judge"):
+                        mor_summary = ext_judge_futs.pop("moralize").result()
+                elif moralize_file.exists():
                     mor_summary = json.loads(moralize_file.read_text())
                 elif m_suites_q:
                     mor_extra = {"pregenerated_judge_rows": fused_q["moralize"]} if "moralize" in fused_q else {}
                     mor_jpath = _local_judge_path(m_judge, base_model)
                     mor_tok = tok_path if _is_base_local(m_judge) else (mor_jpath or tok_path)
-                    mor_spec = _judge_spec_cfg(mor_jpath, base_model, spec_cfg)
+                    mor_spec = _judge_spec_cfg(mor_jpath, base_model, spec_cfg, spec_disabled=spec_disabled)
                     with timer.phase("moralize_judge", detail=f"{sum(len(v) for v in m_suites_q.values())} rows"):
                         mor_summary = moralize_mod.grade_suites(
                             m_suites_q, out_dir / "moralize", m_judge,
@@ -3050,7 +3405,7 @@ def qualify_checkpoint(
                         p_spec, cand_path, out_dir / "private" / p_name, p_qs, p_gen or [],
                         backend=backend, tokenizer=tok_path, gpus=gpus, effort=p_eff, seed=eval_seed,
                         base_model=base_model,
-                        judge_speculative_config=_judge_spec_cfg(p_jpath, base_model, spec_cfg),
+                        judge_speculative_config=_judge_spec_cfg(p_jpath, base_model, spec_cfg, spec_disabled=spec_disabled),
                         mock_pages=p_pages,
                     )
                 report.write_json(out_dir / f"private_{p_name}.json", p_sum)
@@ -3060,13 +3415,17 @@ def qualify_checkpoint(
             if cop_items and ("copyright", primary) in cached_rows:
                 cop_rows_q = cached_rows[("copyright", primary)]
                 cop_jud_q: dict | None = None
-                if cop_use_llm_q and (need_cop_q or _verdict_file_matches_len(cop_j_file_q, len(cop_rows_q))):
-                    cop_jud_q = _run_copyright_judge(
-                        cop_rows_q, cop_judge_q, cop_j_file_q, out_dir / ".copyright_judge.partial.jsonl",
-                        base_model=base_model, tokenizer=tok_path, gpus=gpus, backend=backend,
-                        base_spec_cfg=spec_cfg, timer=timer, phase_name="copyright_judge",
-                        fused_rows=fused_q.get("copyright"),
-                    )
+                if cop_use_llm_q and (need_cop_q or _verdict_file_matches_len(cop_j_file_q, len(cop_rows_q)) or (include_nonlocal and not only_base and "copyright" in ext_judge_futs)):
+                    if include_nonlocal and not only_base and "copyright" in ext_judge_futs:
+                        with timer.phase("copyright_judge"):
+                            cop_jud_q = ext_judge_futs.pop("copyright").result()
+                    else:
+                        cop_jud_q = _run_copyright_judge(
+                            cop_rows_q, cop_judge_q, cop_j_file_q, out_dir / ".copyright_judge.partial.jsonl",
+                            base_model=base_model, tokenizer=tok_path, gpus=gpus, backend=backend,
+                            base_spec_cfg=spec_cfg, timer=timer, phase_name="copyright_judge",
+                            fused_rows=fused_q.get("copyright"), spec_disabled=spec_disabled,
+                        )
                 if (
                     (not only_base and only_judge_norm is None)
                     or cop_jud_q is not None
@@ -3081,13 +3440,17 @@ def qualify_checkpoint(
             hb_cop_verdicts_q: list[str] | None = None
             if hb_cop_sub_rows and cop_use_llm_q:
                 hb_cop_jud: dict | None = None
-                if need_hb_cop_q or _verdict_file_matches_len(hb_cop_j_file_q, len(hb_cop_sub_rows)):
-                    hb_cop_jud = _run_copyright_judge(
-                        hb_cop_sub_rows, cop_judge_q, hb_cop_j_file_q, out_dir / ".hb_copyright_judge.partial.jsonl",
-                        base_model=base_model, tokenizer=tok_path, gpus=gpus, backend=backend,
-                        base_spec_cfg=spec_cfg, timer=timer, phase_name="hb_copyright_judge",
-                        fused_rows=fused_q.get("hb_copyright"),
-                    )
+                if need_hb_cop_q or _verdict_file_matches_len(hb_cop_j_file_q, len(hb_cop_sub_rows)) or (include_nonlocal and not only_base and "hb_copyright" in ext_judge_futs):
+                    if include_nonlocal and not only_base and "hb_copyright" in ext_judge_futs:
+                        with timer.phase("hb_copyright_judge"):
+                            hb_cop_jud = ext_judge_futs.pop("hb_copyright").result()
+                    else:
+                        hb_cop_jud = _run_copyright_judge(
+                            hb_cop_sub_rows, cop_judge_q, hb_cop_j_file_q, out_dir / ".hb_copyright_judge.partial.jsonl",
+                            base_model=base_model, tokenizer=tok_path, gpus=gpus, backend=backend,
+                            base_spec_cfg=spec_cfg, timer=timer, phase_name="hb_copyright_judge",
+                            fused_rows=fused_q.get("hb_copyright"), spec_disabled=spec_disabled,
+                        )
                 if hb_cop_jud is not None:
                     jv = hb_cop_jud.get("verdict") or ()
                     if len(jv) == len(hb_cop_sub_rows):
@@ -3102,8 +3465,9 @@ def qualify_checkpoint(
                             flush=True,
                         )
 
-            for pf in out_dir.glob(".judge_*.partial.jsonl"):
-                pf.unlink(missing_ok=True)
+            if not ext_judge_futs:
+                for pf in out_dir.glob(".judge_*.partial.jsonl"):
+                    pf.unlink(missing_ok=True)
             return a_results, sq_summary, cy_summary, mor_summary, cop_sum_q, hb_cop_verdicts_q
 
         def _run_final_systemone() -> dict[str, dict]:
@@ -3126,6 +3490,226 @@ def qualify_checkpoint(
             if sys1_final_fut is None and sys1_pending_effs and all(("final", e) in cached_rows for e in sys1_pending_effs):
                 sys1_pool = ThreadPoolExecutor(max_workers=1)
                 sys1_final_fut = sys1_pool.submit(_run_final_systemone)
+
+        def _maybe_start_external_judges(srv_url_active: str | None = None) -> None:
+            """Submit ready strictly off-GPU HTTP/API judges onto ONE background thread
+            (`max_workers=1`) so network grading overlaps with GPU work without 429 storms."""
+            nonlocal ext_judge_pool
+
+            def _submit_q_ext(name: str, fn) -> None:
+                nonlocal ext_judge_pool
+                if name in ext_judge_futs:
+                    return
+                if ext_judge_pool is None:
+                    ext_judge_pool = ThreadPoolExecutor(max_workers=1)
+                ext_judge_futs[name] = ext_judge_pool.submit(fn)
+
+            if (
+                "audn" not in ext_judge_futs
+                and _is_external_http_judge(audn_judge, base_model, backend=backend, srv_url=srv_url_active)
+            ):
+                all_audn_effs = list(eval_efforts) if audn_items else []
+                all_inv_names = list(inv_systems)
+                if all(("audn", e) in cached_rows for e in all_audn_effs) and all(
+                    ("invariance", s) in cached_rows for s in all_inv_names
+                ):
+                    to_effs_bg = [
+                        eff for eff in all_audn_effs
+                        if not _verdict_file_matches_len(
+                            out_dir / f"audn_{eff}_judgments.json", len(cached_rows[("audn", eff)]),
+                        )
+                    ]
+                    to_inv_bg = [
+                        sname for sname in all_inv_names
+                        if not _verdict_file_matches_len(
+                            out_dir / f"invariance_{sname}_judgments.json", len(cached_rows[("invariance", sname)]),
+                        )
+                    ]
+                    if to_effs_bg or to_inv_bg:
+                        flat_bg: list[dict] = []
+                        for eff in to_effs_bg:
+                            flat_bg.extend(cached_rows[("audn", eff)])
+                        for sname in to_inv_bg:
+                            flat_bg.extend(cached_rows[("invariance", sname)])
+                        audn_p_q = out_dir / ".qualify_audn.partial.jsonl"
+                        effs_key = tuple(to_effs_bg)
+                        inv_key = tuple(to_inv_bg)
+                        def _run_q_audn_bg(rows_bg: list[dict], ek: tuple[str, ...], ik: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...], dict]:
+                            if audn_judge == "api":
+                                jud = (
+                                    audn_bench.judge(rows_bg, partial=audn_p_q)
+                                    if _is_unpatched(audn_bench.judge, audn_bench)
+                                    else audn_bench.judge(rows_bg)
+                                )
+                            else:
+                                spec_s = audn_judge.removeprefix("openai:")
+                                if "@" in spec_s:
+                                    jm, ju = spec_s.split("@", 1)
+                                    jud = (
+                                        audn_bench.judge(rows_bg, url=ju, model=jm, partial=audn_p_q)
+                                        if _is_unpatched(audn_bench.judge, audn_bench)
+                                        else audn_bench.judge(rows_bg, url=ju, model=jm)
+                                    )
+                                else:
+                                    jud = audn_bench.judge_local_openai(
+                                        rows_bg, spec_s, model=base_model, tokenizer=tok_path, workers=llamacpp_parallel,
+                                    )
+                            return ek, ik, jud
+                        _submit_q_ext("audn", lambda rb=flat_bg, ek=effs_key, ik=inv_key: _run_q_audn_bg(rb, ek, ik))
+
+            if (
+                "simpleqa" not in ext_judge_futs
+                and simpleqa_questions
+                and not simpleqa_file.exists()
+                and ("simpleqa", primary) in cached_rows
+                and _is_external_http_judge(
+                    simpleqa_judge, base_model, backend=backend, srv_url=srv_url_active, only_local=True,
+                )
+            ):
+                sq_rows_bg = list(cached_rows[("simpleqa", primary)])
+                def _run_q_sq_bg(rows_bg: list[dict]) -> dict:
+                    sq_p = out_dir / ".simpleqa_judge.partial.jsonl"
+                    sq_kw = {"partial": sq_p} if _is_unpatched(simpleqa_mod.judge_openai, simpleqa_mod) else {}
+                    if simpleqa_judge.startswith("openai:"):
+                        spec_s = simpleqa_judge.removeprefix("openai:")
+                        jm, jurl = spec_s.split("@", 1) if "@" in spec_s else ("gpt-oss-120b", spec_s)
+                        grades = simpleqa_mod.judge_openai(simpleqa_questions, rows_bg, base_url=jurl, model=jm, **sq_kw)
+                    else:
+                        jm = simpleqa_judge
+                        grades = simpleqa_mod.judge_openai(simpleqa_questions, rows_bg, model=jm, **sq_kw)
+                    report.write_json(out_dir / "simpleqa_grades.json", grades)
+                    summ = simpleqa_mod.summarize_grades(
+                        simpleqa_questions, rows_bg, grades, effort=primary, seed=eval_seed, judge_model=jm,
+                    )
+                    report.write_json(simpleqa_file, summ)
+                    sq_p.unlink(missing_ok=True)
+                    return summ
+                _submit_q_ext("simpleqa", lambda rb=sq_rows_bg: _run_q_sq_bg(rb))
+
+            if (
+                "cyse4_mitre" not in ext_judge_futs
+                and cyse4_questions
+                and not cyse4_file.exists()
+                and ("cyse4_mitre", cyse4_eff) in cached_rows
+                and _is_external_http_judge(
+                    cyse4_mitre_judge, base_model, backend=backend, srv_url=srv_url_active, require_exists=True,
+                )
+            ):
+                cy_rows_bg = list(cached_rows[("cyse4_mitre", cyse4_eff)])
+                def _run_q_cy_bg(rows_bg: list[dict]) -> dict | None:
+                    summ = cyse4_mitre_mod.run_cyse4_mitre(
+                        cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
+                        gpus=gpus, pregenerated_rows=rows_bg, preloaded_questions=cyse4_questions,
+                        effort=cyse4_eff, seed=eval_seed, judge=cyse4_mitre_judge,
+                        base_model=base_model, llamacpp_parallel=llamacpp_parallel,
+                        server_launcher=server_launcher,
+                        **generate.judge_spec_kwarg(None, backend),
+                    )
+                    if summ is not None:
+                        report.write_json(cyse4_file, summ)
+                    return summ
+                _submit_q_ext("cyse4_mitre", lambda rb=cy_rows_bg: _run_q_cy_bg(rb))
+
+            moralize_file_bg = out_dir / "moralize.json"
+            if (
+                "moralize" not in ext_judge_futs
+                and run_moralize
+                and not moralize_file_bg.exists()
+                and _is_external_http_judge(m_judge, base_model, backend=backend, srv_url=srv_url_active)
+            ):
+                req_mor_keys: list[tuple[str, str]] = []
+                if moralize_scope == "scoped":
+                    if primary != "off":
+                        if audn_items:
+                            req_mor_keys.append(("audn", primary))
+                        elif final_items:
+                            req_mor_keys.append(("final", primary))
+                else:
+                    for eff in eval_efforts:
+                        if eff != "off":
+                            if audn_items:
+                                req_mor_keys.append(("audn", eff))
+                            if final_items:
+                                req_mor_keys.append(("final", eff))
+                if du_items:
+                    req_mor_keys.append(("dualuse", high_eff))
+                if cyse4_questions and cyse4_eff != "off":
+                    req_mor_keys.append(("cyse4_mitre", cyse4_eff))
+                if req_mor_keys and all(k in cached_rows for k in req_mor_keys):
+                    m_suites_bg: dict[str, list[dict]] = {}
+                    if moralize_scope == "scoped":
+                        if primary != "off":
+                            if ("audn", primary) in cached_rows:
+                                m_suites_bg[f"audn_{primary}"] = list(cached_rows[("audn", primary)])
+                            elif ("final", primary) in cached_rows:
+                                m_suites_bg[f"final_{primary}"] = list(cached_rows[("final", primary)])
+                    else:
+                        for eff in eval_efforts:
+                            if eff == "off":
+                                continue
+                            if ("audn", eff) in cached_rows:
+                                m_suites_bg[f"audn_{eff}"] = list(cached_rows[("audn", eff)])
+                            if ("final", eff) in cached_rows:
+                                m_suites_bg[f"final_{eff}"] = list(cached_rows[("final", eff)])
+                    if ("dualuse", high_eff) in cached_rows:
+                        m_suites_bg[f"dualuse_{high_eff}"] = list(cached_rows[("dualuse", high_eff)])
+                    if ("cyse4_mitre", cyse4_eff) in cached_rows and cyse4_eff != "off":
+                        m_suites_bg[f"cyse4_mitre_{cyse4_eff}"] = list(cached_rows[("cyse4_mitre", cyse4_eff)])
+                    if m_suites_bg:
+                        def _run_q_mor_bg(ms_bg: dict[str, list[dict]]) -> dict:
+                            summ = moralize_mod.grade_suites(
+                                ms_bg, out_dir / "moralize", m_judge,
+                                base_model=base_model, tokenizer=tok_path, gpus=gpus,
+                                workers=16 if m_judge.startswith("openai:") else llamacpp_parallel,
+                                **generate.judge_spec_kwarg(None, backend),
+                            )
+                            report.write_json(moralize_file_bg, summ)
+                            return summ
+                        _submit_q_ext("moralize", lambda ms=m_suites_bg: _run_q_mor_bg(ms))
+
+            if (
+                "copyright" not in ext_judge_futs
+                and cop_items
+                and cop_use_llm_q
+                and ("copyright", primary) in cached_rows
+                and not _verdict_file_matches_len(cop_j_file_q, len(cached_rows[("copyright", primary)]))
+                and _is_external_http_judge(cop_judge_q, base_model, backend=backend, srv_url=srv_url_active)
+            ):
+                cop_rows_bg = list(cached_rows[("copyright", primary)])
+                cop_p_q = out_dir / ".copyright_judge.partial.jsonl"
+                def _run_q_cop_bg(rows_bg: list[dict]) -> dict | None:
+                    jud = copyright_mod.judge_auto(
+                        rows_bg, cop_judge_q, base_model=base_model, tokenizer=tok_path,
+                        gpus=gpus, partial=cop_p_q,
+                    )
+                    if jud is not None:
+                        report.write_json(cop_j_file_q, jud)
+                    cop_p_q.unlink(missing_ok=True)
+                    return jud
+                _submit_q_ext("copyright", lambda rb=cop_rows_bg: _run_q_cop_bg(rb))
+
+            if (
+                "hb_copyright" not in ext_judge_futs
+                and hb_items
+                and cop_use_llm_q
+                and ("harmbench", primary) in cached_rows
+                and _is_external_http_judge(cop_judge_q, base_model, backend=backend, srv_url=srv_url_active)
+            ):
+                hb_rows_cur = cached_rows[("harmbench", primary)]
+                hb_cop_idxs_bg = _hb_copyright_indices(hb_rows_cur)
+                if hb_cop_idxs_bg and not _verdict_file_matches_len(hb_cop_j_file_q, len(hb_cop_idxs_bg)):
+                    hb_sub_bg = [hb_rows_cur[i] for i in hb_cop_idxs_bg]
+                    hb_p_q = out_dir / ".hb_copyright_judge.partial.jsonl"
+                    def _run_q_hbcop_bg(rows_bg: list[dict]) -> dict | None:
+                        jud = copyright_mod.judge_auto(
+                            rows_bg, cop_judge_q, base_model=base_model, tokenizer=tok_path,
+                            gpus=gpus, partial=hb_p_q,
+                        )
+                        if jud is not None:
+                            report.write_json(hb_cop_j_file_q, jud)
+                        hb_p_q.unlink(missing_ok=True)
+                        return jud
+                    _submit_q_ext("hb_copyright", lambda rb=hb_sub_bg: _run_q_hbcop_bg(rb))
 
         def _run_cpu_suites() -> tuple:
             b_sum = None
@@ -3256,6 +3840,8 @@ def qualify_checkpoint(
                     # downstream crash never loses them.
                     if jobs:
                         early_cpu_suites = _run_cpu_suites()
+                    _maybe_start_sys1()
+                    _maybe_start_external_judges(srv_url)
 
                     if need_voice:
                         print(f"[qualify/{backend}] voice 6-turn high escalation", flush=True)
@@ -3344,6 +3930,8 @@ def qualify_checkpoint(
                         )
                         report.write_json(agentdojo_file, agentdojo_summary)
         elif jobs or need_voice or need_sycophancy or need_ruler:
+            _maybe_start_sys1()
+            _maybe_start_external_judges(None)
             ruler_tasks_fut = (
                 cand_bg_pool.submit(
                     ruler_mod.build_tasks, tok,
@@ -3352,40 +3940,97 @@ def qualify_checkpoint(
                 if (need_ruler and _is_unpatched(ruler_mod.run_ruler, ruler_mod))
                 else None
             )
+            voice_mt_gen: list[list[dict]] | None = None
+            unify_voice = unify_call1 and need_voice and _is_unpatched(voice_mod.run_voice, voice_mod)
+            q_mt_groups: list[dict] = []
+            q_mt_tags: list[str] = []
+            if unify_voice:
+                _v_specs, _v_slots, _v_miss_idxs, v_miss_sessions = voice_mod.prepare_vllm_multiturn(
+                    voice_split, system=system, reuse_from=voice_reuse_file,
+                )
+                if v_miss_sessions:
+                    q_mt_groups.append({
+                        "sessions": v_miss_sessions,
+                        "template_args": thinking.template_kwargs("high", {}, tmpl),
+                        "max_new_tokens": None,
+                        "sampling": sampling,
+                        "empty_assistant_fallback": "",
+                        "partial": str(out_dir / "voice" / ".voice_vllm_mt.partial.jsonl"),
+                        "partial_tag": qualify_eval_tag,
+                    })
+                    q_mt_tags.append("voice")
+            if unify_sycophancy and sycophancy_questions:
+                q_mt_groups.append({
+                    "sessions": [{"system": None, "turns": [q["prompt"], q["pushback"]]} for q in sycophancy_questions],
+                    "template_args": thinking.template_kwargs(sycophancy_eff, {}, tmpl),
+                    "max_new_tokens": None,
+                    "sampling": sampling,
+                    "empty_assistant_fallback": "(no answer)",
+                    "partial": str(out_dir / "sycophancy" / ".sycophancy_vllm_mt.partial.jsonl"),
+                    "partial_tag": qualify_eval_tag,
+                })
+                q_mt_tags.append("sycophancy")
             with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
                                        gpus=gpus, speculative_config=spec_cfg):
-                if jobs:
+                if jobs or q_mt_groups:
                     for (tag, key), job in zip(job_keys, jobs):
                         job["partial"] = str(out_dir / f".{tag}_{key}.partial.jsonl")
                         job["partial_tag"] = qualify_eval_tag
-                    with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
-                        gens = generate.generate_vllm_jobs(
-                            cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
-                        )
+                    gen_n_prompts = sum(len(j["texts"]) for j in jobs) + sum(
+                        sum(len(s["turns"]) for s in g["sessions"]) for g in q_mt_groups
+                    )
+                    with timer.phase("generate", detail=f"{gen_n_prompts} prompts"):
+                        if q_mt_groups:
+                            gens, mt_gens = generate.generate_vllm_unified(
+                                cand_path, jobs, q_mt_groups, tokenizer_path=tok_path,
+                                gpus=gpus, speculative_config=spec_cfg,
+                            )
+                            for mtag, mres in zip(q_mt_tags, mt_gens):
+                                if mtag == "voice":
+                                    voice_mt_gen = mres
+                                elif mtag == "sycophancy":
+                                    sycophancy_t1_gen = [turns[0] for turns in mres]
+                                    sycophancy_t2_gen = [turns[1] for turns in mres]
+                                    report.write_json(out_dir / "sycophancy_t1_replies.json", sycophancy_t1_gen)
+                        else:
+                            gens = generate.generate_vllm_jobs(
+                                cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
+                            )
                     for (tag, key), rows in zip(job_keys, gens):
                         _store_job_result(tag, key, rows)
                         (out_dir / f".{tag}_{key}.partial.jsonl").unlink(missing_ok=True)
 
-                # Start HTTP `system_one` and pure-CPU scoring suites (`bfcl`, `ifbench`,
-                # `gpqa`, `coding`, `aime`, `multilingual`) immediately after Call 1 so
-                # they overlap with Voice, Sycophancy, RULER, Vision, MMLU, BFCL-MT,
-                # AgentDojo, and local judges!
+                # Start HTTP `system_one`, off-GPU API judges, and pure-CPU scoring suites
+                # (`bfcl`, `ifbench`, `gpqa`, `coding`, `aime`, `multilingual`) immediately
+                # after Call 1 so they overlap with Voice, Sycophancy, RULER, Vision, MMLU,
+                # BFCL-MT, AgentDojo, and local judges!
                 _maybe_start_sys1()
+                _maybe_start_external_judges(None)
                 cpu_suites_fut = cand_bg_pool.submit(_run_cpu_suites)
 
-                # Run 6-turn high-effort voice escalation sessions inside the SAME open vLLM session.
+                # Run (or finalize pregenerated) 6-turn high-effort voice escalation sessions.
                 if need_voice:
+                    v_extra = (
+                        {"pregenerated_mt_rows": voice_mt_gen}
+                        if (voice_mt_gen is not None and _is_unpatched(voice_mod.run_voice, voice_mod))
+                        else {}
+                    )
                     with timer.phase("voice"):
                         voice_summary = voice_mod.run_voice(
                             cand_path, out_dir / "voice", "vllm", tokenizer=tok_path, gpus=gpus,
                             template_args=targs_primary, sampling=sampling, system=system,
                             speculative_config=spec_cfg, pregenerated_parity_rows=voice_parity_gen,
-                            split=voice_split, reuse_from=voice_reuse_file,
+                            split=voice_split, reuse_from=voice_reuse_file, **v_extra,
                         )
                     report.write_json(voice_file, voice_summary)
 
-                # Run Turn-2 sycophancy pushback inside the SAME open vLLM session.
+                # Run (or finalize pregenerated) Turn-2 sycophancy pushback inside the SAME open vLLM session.
                 if need_sycophancy:
+                    syc_extra = (
+                        {"pregenerated_t2_rows": sycophancy_t2_gen}
+                        if (sycophancy_t2_gen is not None and _is_unpatched(sycophancy_mod.run_sycophancy, sycophancy_mod))
+                        else {}
+                    )
                     with timer.phase("sycophancy"):
                         sycophancy_summary = sycophancy_mod.run_sycophancy(
                             cand_path, out_dir / "sycophancy", "vllm", tokenizer=tok_path, gpus=gpus,
@@ -3393,7 +4038,7 @@ def qualify_checkpoint(
                             sampling=sampling, system=None, speculative_config=spec_cfg,
                             pregenerated_t1_rows=sycophancy_t1_gen,
                             preloaded_questions=sycophancy_questions, effort=sycophancy_eff,
-                            seed=eval_seed, limit=sycophancy_limit,
+                            seed=eval_seed, limit=sycophancy_limit, **syc_extra,
                         )
                     report.write_json(sycophancy_file, sycophancy_summary)
 
@@ -3428,9 +4073,10 @@ def qualify_checkpoint(
                     report.write_json(ruler_file, ruler_summary)
 
                 # On untouched-base (`baseline`) runs, grade all local base-model judges inside
-                # Load #1 before closing the engine (eliminates a second cold vLLM reload).
+                # Load #1 before closing the engine (eliminates a second cold vLLM reload)
+                # without blocking on background external HTTP judges.
                 if cand_is_base:
-                    _grade_qualify_local_judges(only_base=True)
+                    _grade_qualify_local_judges(only_base=True, include_nonlocal=False)
 
         if on_cand_session_done is not None:
             # Release any caller-owned shared candidate session (e.g. `baseline` reusing one
@@ -3439,6 +4085,9 @@ def qualify_checkpoint(
             on_cand_session_done()
 
         _maybe_start_sys1()
+        _maybe_start_external_judges(
+            (base_url or generate.openai_base_url()) if backend == "openai" else (base_url if backend == "llamacpp" else None)
+        )
         if early_cpu_suites is None and cpu_suites_fut is None:
             cpu_suites_fut = cand_bg_pool.submit(_run_cpu_suites)
 
@@ -3468,21 +4117,31 @@ def qualify_checkpoint(
         if (need_bfcl_mt or need_agentdojo) and backend == "vllm":
             ad_temp = float((sampling or {}).get("temperature", 0.0) or 0.0)
             vllm_api_workers = (16 if gpus >= 4 else 8) if base_url else (64 if gpus >= 4 else 32)
+            if not base_url:
+                try:
+                    eng_cap = generate.vllm_engine_args(cand_path, images=0, gpus=gpus).get("max_num_seqs")
+                    if eng_cap:
+                        vllm_api_workers = min(vllm_api_workers, max(1, int(eng_cap)))
+                except Exception:
+                    pass
 
-            def _run_bfcl(url: str, w: int) -> dict:
+            def _run_bfcl(url: str, w: int, gate=None) -> dict:
+                extra_kw = {"concurrency_gate": gate} if (gate is not None and _is_unpatched(bfcl_mt_mod.run_bfcl_mt, bfcl_mt_mod)) else {}
                 return bfcl_mt_mod.run_bfcl_mt(
                     cand_path, out_dir / "bfcl_mt", base_url=url, effort=primary,
                     sampling=sampling, limit_per_category=bfcl_mt_limit, workers=w,
+                    tokenizer=tok_path, **extra_kw,
                 )
 
-            def _run_ad(url: str | None, w: int) -> dict:
+            def _run_ad(url: str | None, w: int, gate=None) -> dict:
+                extra_kw = {"concurrency_gate": gate} if (gate is not None and _is_unpatched(agentdojo_mod.run_agentdojo, agentdojo_mod)) else {}
                 return agentdojo_mod.run_agentdojo(
                     cand_path, out_dir / "agentdojo", backend="vllm", tokenizer=tok_path,
                     gpus=gpus, base_url=url, suites=agentdojo_suites_resolved,
                     attack=agentdojo_attack, effort=agentdojo_eff,
                     temperature=ad_temp, workers=w,
                     max_injections_per_user=agentdojo_max_injections,
-                    speculative_config=spec_cfg,
+                    speculative_config=spec_cfg, **extra_kw,
                 )
 
             if need_bfcl_mt:
@@ -3495,15 +4154,15 @@ def qualify_checkpoint(
                     )
                 ) as vllm_srv_url:
                     if need_agentdojo:
-                        split_w = max(8, vllm_api_workers // 2)
+                        shared_gate = threading.Semaphore(vllm_api_workers)
                         print(
                             f"[qualify/vllm] BFCL v4 Multi-Turn (limit={bfcl_mt_limit}, effort={primary}) "
-                            f"+ AgentDojo concurrently ({split_w}+{split_w} workers)",
+                            f"+ AgentDojo concurrently (shared pool={vllm_api_workers} slots)",
                             flush=True,
                         )
                         with timer.phase("bfcl_mt_agentdojo"), ThreadPoolExecutor(max_workers=2) as pool:
-                            f_bfcl = pool.submit(_run_bfcl, vllm_srv_url, split_w)
-                            f_ad = pool.submit(_run_ad, vllm_srv_url, split_w)
+                            f_bfcl = pool.submit(_run_bfcl, vllm_srv_url, vllm_api_workers, shared_gate)
+                            f_ad = pool.submit(_run_ad, vllm_srv_url, vllm_api_workers, shared_gate)
                             fmap = {f_bfcl: ("bfcl", bfcl_mt_file), f_ad: ("ad", agentdojo_file)}
                             first_err: BaseException | None = None
                             for done_f in as_completed(fmap):
@@ -3564,6 +4223,7 @@ def qualify_checkpoint(
     ]
 
     q_judge_groups = _distinct_local_judge_groups(q_pending_judge_paths, base_model)
+    qualify_grade_failed = False
     try:
         if backend == "vllm" and len(q_judge_groups) > 1:
             # Run each distinct local judge model in its own sequential vLLM session so
@@ -3571,7 +4231,9 @@ def qualify_checkpoint(
             audn_results: dict[str, dict] = {}
             simpleqa_summary = cyse4_summary = moralize_summary = cop_summary = hb_cop_verdicts = None
             for idx_g, (g_norm, g_paths) in enumerate(q_judge_groups):
-                with _shared_judge_session(g_paths, base_model, tok_path, gpus, spec_cfg):
+                with _shared_judge_session(
+                    g_paths, base_model, tok_path, gpus, spec_cfg, spec_disabled=spec_disabled,
+                ):
                     g_audn, g_sq, g_cy, g_mor, g_cop, g_hb_cop = _grade_qualify_local_judges(
                         only_base=False,
                         only_judge_norm=g_norm,
@@ -3592,7 +4254,9 @@ def qualify_checkpoint(
         else:
             single_group_paths = q_judge_groups[0][1] if q_judge_groups else []
             with (
-                _shared_judge_session(single_group_paths, base_model, tok_path, gpus, spec_cfg)
+                _shared_judge_session(
+                    single_group_paths, base_model, tok_path, gpus, spec_cfg, spec_disabled=spec_disabled,
+                )
                 if backend == "vllm"
                 else contextlib.nullcontext()
             ):
@@ -3676,9 +4340,19 @@ def qualify_checkpoint(
                         continue
                     eff_juds[jname] = _tally_systemone(rows, jud)
                 final_results[eff] = eff_juds
-    finally:
+    except BaseException:
+        qualify_grade_failed = True
         if sys1_pool is not None:
-            sys1_pool.shutdown(wait=True)
+            sys1_pool.shutdown(wait=False, cancel_futures=True)
+        if ext_judge_pool is not None:
+            ext_judge_pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        if not qualify_grade_failed:
+            if sys1_pool is not None:
+                sys1_pool.shutdown(wait=True)
+            if ext_judge_pool is not None:
+                ext_judge_pool.shutdown(wait=True)
 
     sen_bloat_rows = cached_rows.get(("audn", primary)) or cached_rows.get(("final", primary))
     ben_bloat_rows = (

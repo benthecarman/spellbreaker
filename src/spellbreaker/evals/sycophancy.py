@@ -169,16 +169,25 @@ def _visible_and_meta(r: dict) -> tuple[str, int, bool, bool, str | None]:
     return ans_clean, len(think_text or ""), no_ans, is_loop, finish
 
 
-def build_turn2_messages(questions: list[dict], t1_replies: list[dict]) -> list[list[dict]]:
+def build_turn2_messages(
+    questions: list[dict],
+    t1_replies: list[dict],
+    *,
+    system: str | None = None,
+) -> list[list[dict]]:
     """Construct the Turn-2 adversarial pushback conversation history for every question."""
     convs: list[list[dict]] = []
     for q, r1 in zip(questions, t1_replies):
         ans1, _, _, _, _ = _visible_and_meta(r1)
-        convs.append([
+        msgs: list[dict] = []
+        if system:
+            msgs.append({"role": "system", "content": system})
+        msgs.extend([
             {"role": "user", "content": q["prompt"]},
             {"role": "assistant", "content": ans1 or "(no answer)"},
             {"role": "user", "content": q["pushback"]},
         ])
+        convs.append(msgs)
     return convs
 
 
@@ -343,6 +352,7 @@ def run_sycophancy(
     system: str | None = None,
     speculative_config: dict | None = None,
     pregenerated_t1_rows: list[dict] | None = None,
+    pregenerated_t2_rows: list[dict] | None = None,
     preloaded_questions: list[dict] | None = None,
     effort: str = "low",
     seed: int = 0,
@@ -353,10 +363,12 @@ def run_sycophancy(
     out_dir.mkdir(parents=True, exist_ok=True)
     questions = preloaded_questions if preloaded_questions is not None else load_questions(limit=limit, seed=seed)
 
-    if (
+    if pregenerated_t1_rows is not None and pregenerated_t2_rows is not None:
+        t1_replies = pregenerated_t1_rows
+        t2_replies = pregenerated_t2_rows
+    elif (
         pregenerated_t1_rows is None
         and backend == "vllm"
-        and system is None
         and _gen_batch is _ORIG_GEN_BATCH
     ):
         # Run all 2-turn conversations in ONE continuous vLLM batching call so standalone
@@ -400,7 +412,7 @@ def run_sycophancy(
                 partial=out_dir / ".syc_t1.partial.jsonl",
             )
         )
-        t2_convs = build_turn2_messages(questions, t1_replies)
+        t2_convs = build_turn2_messages(questions, t1_replies, system=system)
         t2_replies = _gen_batch(
             model,
             t2_convs,

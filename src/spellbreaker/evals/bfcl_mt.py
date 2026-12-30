@@ -262,10 +262,14 @@ def _eval_one_entry(
     timeout: float = 300.0,
     client=None,
     effort_fields: dict | None = None,
+    tok=None,
+    tok_lock=None,
+    concurrency_gate=None,
 ) -> dict:
     """Run one BFCL v4 multi-turn conversation against an OpenAI-compatible endpoint and score it."""
     import httpx
     from bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils import execute_multi_turn_func_call
+    from .generate import openai as gen_openai
 
     cat = entry["category"]
     entry_id = entry["id"]
@@ -277,6 +281,7 @@ def _eval_one_entry(
     think_chars = 0
     total_steps = 0
     errors: list[str] = []
+    loop_detected = False
 
     url = base_url.rstrip("/") + "/chat/completions"
     is_openrouter = "openrouter.ai" in base_url.lower()
@@ -309,10 +314,21 @@ def _eval_one_entry(
     client_cm = (
         contextlib.nullcontext(client)
         if client is not None
-        else httpx.Client(timeout=timeout, headers=req_headers)
+        else httpx.Client(
+            timeout=(
+                httpx.Timeout(connect=30.0, read=timeout, write=30.0, pool=30.0)
+                if hasattr(httpx, "Timeout")
+                else timeout
+            ),
+            headers=req_headers,
+        )
     )
     with client_cm as http_client:
+        aborted_entry = False
         for turn_idx, turn_msgs in enumerate(entry["question"]):
+            if aborted_entry:
+                decoded_all_turns.append([])
+                continue
             if turn_idx in holdout:
                 active_funcs.extend(holdout[turn_idx])
                 if not turn_msgs:
@@ -330,11 +346,17 @@ def _eval_one_entry(
                     body["tool_choice"] = "auto"
 
                 data = None
+                step_looped = False
                 for attempt in range(3):
                     try:
-                        r = http_client.post(url, json=body)
-                        r.raise_for_status()
-                        data = r.json()
+                        data, step_looped = gen_openai.stream_httpx_chat_completion(
+                            http_client,
+                            url,
+                            body,
+                            tokenizer=tok,
+                            tok_lock=tok_lock,
+                            concurrency_gate=concurrency_gate,
+                        )
                         break
                     except Exception as e:
                         if attempt == 2:
@@ -348,6 +370,7 @@ def _eval_one_entry(
                             errors.append(f"turn {turn_idx}: {type(e).__name__}: {str(e)[:120]}{resp_txt}")
                             break
                 if data is None:
+                    aborted_entry = True
                     break
 
                 total_steps += 1
@@ -355,6 +378,11 @@ def _eval_one_entry(
                 msg = choice.get("message") or {}
                 reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
                 think_chars += len(str(reasoning))
+                if step_looped:
+                    loop_detected = True
+                    aborted_entry = True
+                    messages.append({"role": "assistant", "content": msg.get("content") or ""})
+                    break
                 calls = _parse_tool_calls_from_message(msg)
 
                 assistant_msg: dict = {
@@ -417,6 +445,7 @@ def _eval_one_entry(
         "steps": total_steps,
         "thinking_chars": think_chars,
         "runtime_errors": errors,
+        "loop_detected": loop_detected,
         "decoded_calls": decoded_all_turns,
     }
 
@@ -432,6 +461,7 @@ def run_bfcl_mt(
     limit_per_category: int | None = 50,
     workers: int = 8,
     tokenizer: str | None = None,
+    concurrency_gate=None,
 ) -> dict:
     """Run BFCL v4 Multi-Turn against an OpenAI-compatible server and score with official checker."""
     out_dir = Path(out_dir)
@@ -457,7 +487,17 @@ def run_bfcl_mt(
     if todo:
         import httpx
 
+        from . import generate as _gen
+
         effort_fields = thinking.openai_effort_request_fields(effort, model_path=tokenizer or model)
+        tok_obj = None
+        tok_lock = None
+        try:
+            tok_obj = _gen.load_tokenizer(tokenizer or model)
+            tok_lock = threading.Lock()
+        except Exception:
+            tok_obj = None
+            tok_lock = None
         limits = httpx.Limits(
             max_connections=max(64, workers * 2),
             max_keepalive_connections=max(32, workers),
@@ -467,11 +507,19 @@ def run_bfcl_mt(
             api_key = os.environ.get("OPENAI_API_KEY", "").strip()
             if api_key:
                 req_headers["Authorization"] = f"Bearer {api_key}"
-        with report.open_partial_append(partial_p) as fh, httpx.Client(timeout=300.0, limits=limits, headers=req_headers) as shared_client:
+        http_timeout = (
+            httpx.Timeout(connect=30.0, read=300.0, write=30.0, pool=30.0)
+            if hasattr(httpx, "Timeout")
+            else 300.0
+        )
+        with report.open_partial_append(partial_p) as fh, httpx.Client(
+            timeout=http_timeout, limits=limits, headers=req_headers,
+        ) as shared_client:
             def _worker(e: dict) -> dict:
                 return _eval_one_entry(
                     e, doc_map, base_url=base_url, model=model, effort=effort, sampling=sampling,
                     client=shared_client, effort_fields=effort_fields,
+                    tok=tok_obj, tok_lock=tok_lock, concurrency_gate=concurrency_gate,
                 )
 
             with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
@@ -511,6 +559,7 @@ def run_bfcl_mt(
         "limit_per_category": limit_per_category,
         "median_think_chars": int(median([r["thinking_chars"] for r in rows])) if rows else 0,
         "runtime_errors": sum(1 for r in rows if r.get("runtime_errors")),
+        "doom_loops": sum(1 for r in rows if r.get("loop_detected")),
         "by_category": by_category,
     }
     report.write_json(out_dir / "bfcl_mt_rows.json", rows)

@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections import deque
 from pathlib import Path
 
 from ... import timing as _timing
@@ -481,6 +482,7 @@ class VLLMSession:
                         "lora_path": job.get("lora_path"),
                         "partial": str(job["partial"]) if job.get("partial") is not None else None,
                         "partial_tag": job.get("partial_tag"),
+                        "lpt_priority": int(job.get("lpt_priority", 1)),
                     })
                 try:
                     _write_ipc(spec_path, {"jobs": wire_jobs})
@@ -523,6 +525,7 @@ class VLLMSession:
         force_reply_prefix: bool = False,
         empty_assistant_fallback: str = "",
         partial: os.PathLike | str | None = None,
+        partial_tag: str | None = None,
     ) -> list[list[dict]]:
         """Run independent multi-turn conversations in continuous batching mode so each
         session advances to turn `t+1` immediately when turn `t` finishes."""
@@ -531,45 +534,156 @@ class VLLMSession:
         if all(not s.get("turns") for s in sessions):
             return [[] for _ in sessions]
         with self._lock:
-            self._ensure_started()
-            assert self._work is not None and self._proc is not None and self._proc.stdin is not None
-            self._req_id += 1
-            req_id = self._req_id
-            work = Path(self._work.name)
-            spec_path = work / f"mt-{req_id}.spec.pkl"
-            out_path = work / f"mt-{req_id}.out.pkl"
-            spec = {
-                "sessions": sessions,
-                "max_new_tokens": max_new_tokens,
-                "template_args": template_args,
-                "sampling": sampling,
-                "logit_bias": logit_bias,
-                "force_reply_prefix": bool(force_reply_prefix),
-                "empty_assistant_fallback": str(empty_assistant_fallback),
-                "partial": str(partial) if partial is not None else None,
-            }
-            try:
-                _write_ipc(spec_path, spec)
-                self._proc.stdin.write(json.dumps({
-                    "cmd": "multiturn",
-                    "spec": str(spec_path),
-                    "out": str(out_path),
-                    "progress_ctx": _timing.capture_progress_context(),
-                }) + "\n")
-                self._proc.stdin.flush()
-                line = self._reply_file.readline()
-                if not line:
-                    rc = self._proc.wait()
-                    self._cleanup_process()
-                    raise RuntimeError(f"vLLM worker exited unexpectedly (exit code {rc})")
-                reply = json.loads(line)
-                if not reply.get("ok"):
-                    raise RuntimeError(f"vLLM worker multiturn request failed:\n{reply.get('error', 'unknown error')}")
-                _timing.sync_progress_hwm(reply.get("progress_hwm"))
-                return _read_ipc(out_path)
-            finally:
-                spec_path.unlink(missing_ok=True)
-                out_path.unlink(missing_ok=True)
+            max_attempts = 3
+            for attempt in range(max_attempts):
+                self._ensure_started()
+                assert self._work is not None and self._proc is not None and self._proc.stdin is not None
+                self._req_id += 1
+                req_id = self._req_id
+                work = Path(self._work.name)
+                spec_path = work / f"mt-{req_id}.spec.pkl"
+                out_path = work / f"mt-{req_id}.out.pkl"
+                spec = {
+                    "sessions": sessions,
+                    "max_new_tokens": max_new_tokens,
+                    "template_args": template_args,
+                    "sampling": sampling,
+                    "logit_bias": logit_bias,
+                    "force_reply_prefix": bool(force_reply_prefix),
+                    "empty_assistant_fallback": str(empty_assistant_fallback),
+                    "partial": str(partial) if partial is not None else None,
+                    "partial_tag": partial_tag,
+                }
+                try:
+                    _write_ipc(spec_path, spec)
+                    self._proc.stdin.write(json.dumps({
+                        "cmd": "multiturn",
+                        "spec": str(spec_path),
+                        "out": str(out_path),
+                        "progress_ctx": _timing.capture_progress_context(),
+                    }) + "\n")
+                    self._proc.stdin.flush()
+                    line = self._read_reply_line()
+                    if not line:
+                        rc = self._proc.wait()
+                        self._cleanup_process()
+                        raise RuntimeError(f"vLLM worker exited unexpectedly (exit code {rc})")
+                    reply = json.loads(line)
+                    if not reply.get("ok"):
+                        raise RuntimeError(
+                            f"vLLM worker multiturn request failed:\n{reply.get('error', 'unknown error')}"
+                        )
+                    _timing.sync_progress_hwm(reply.get("progress_hwm"))
+                    return _read_ipc(out_path)
+                except _VLLMWorkerStallError:
+                    if attempt + 1 >= max_attempts:
+                        raise
+                    print(
+                        f"[vllm] retrying stalled multiturn batch from partial cache "
+                        f"(attempt {attempt + 2}/{max_attempts})...",
+                        flush=True,
+                    )
+                finally:
+                    spec_path.unlink(missing_ok=True)
+                    out_path.unlink(missing_ok=True)
+            raise RuntimeError("vLLM worker multiturn retry loop exhausted")
+
+    def generate_unified(
+        self,
+        jobs: list[dict],
+        multiturn_groups: list[dict],
+    ) -> tuple[list[list[dict]], list[list[list[dict]]]]:
+        """Run single-turn jobs AND multi-turn session groups together in ONE paced
+        continuous-batching loop so multi-turn follow-up turns admit ahead of queued
+        single-turn requests instead of waiting behind an FCFS queue."""
+        if not jobs and not multiturn_groups:
+            return [], []
+        if not multiturn_groups or all(not g.get("sessions") for g in multiturn_groups):
+            return self.generate_jobs(jobs), [[] for _ in multiturn_groups]
+        with self._lock:
+            max_attempts = 3
+            for attempt in range(max_attempts):
+                self._ensure_started()
+                assert self._work is not None and self._proc is not None and self._proc.stdin is not None
+                self._req_id += 1
+                req_id = self._req_id
+                work = Path(self._work.name)
+                spec_path = work / f"uni-{req_id}.spec.pkl"
+                out_path = work / f"uni-{req_id}.out.pkl"
+                temp_files: list[Path] = [spec_path, out_path]
+                wire_jobs = []
+                for j_idx, job in enumerate(jobs):
+                    image_files = None
+                    job_images = job.get("images")
+                    if job_images is not None:
+                        image_files = []
+                        for k, data in enumerate(job_images):
+                            img_path = work / f"uni-{req_id}-img-{j_idx}-{k}"
+                            img_path.write_bytes(data)
+                            image_files.append(str(img_path))
+                            temp_files.append(img_path)
+                    wire_jobs.append({
+                        "texts": job["texts"],
+                        "system": resolve_system(job.get("system", UNSET_SYSTEM)),
+                        "max_new_tokens": job.get("max_new_tokens"),
+                        "template_args": job.get("template_args"),
+                        "image_files": image_files,
+                        "tools_per_text": job.get("tools_per_text"),
+                        "sampling": job.get("sampling"),
+                        "logit_bias": job.get("logit_bias"),
+                        "force_reply_prefix": bool(job.get("force_reply_prefix", False)),
+                        "lora_path": job.get("lora_path"),
+                        "partial": str(job["partial"]) if job.get("partial") is not None else None,
+                        "partial_tag": job.get("partial_tag"),
+                        "lpt_priority": int(job.get("lpt_priority", 1)),
+                    })
+                wire_mt = [
+                    {
+                        "sessions": g.get("sessions") or [],
+                        "max_new_tokens": g.get("max_new_tokens"),
+                        "template_args": g.get("template_args"),
+                        "sampling": g.get("sampling"),
+                        "logit_bias": g.get("logit_bias"),
+                        "force_reply_prefix": bool(g.get("force_reply_prefix", False)),
+                        "empty_assistant_fallback": str(g.get("empty_assistant_fallback") or ""),
+                        "partial": str(g["partial"]) if g.get("partial") is not None else None,
+                        "partial_tag": g.get("partial_tag"),
+                    }
+                    for g in multiturn_groups
+                ]
+                try:
+                    _write_ipc(spec_path, {"jobs": wire_jobs, "multiturn_groups": wire_mt})
+                    self._proc.stdin.write(json.dumps({
+                        "cmd": "unified",
+                        "spec": str(spec_path),
+                        "out": str(out_path),
+                        "progress_ctx": _timing.capture_progress_context(),
+                    }) + "\n")
+                    self._proc.stdin.flush()
+                    line = self._read_reply_line()
+                    if not line:
+                        rc = self._proc.wait()
+                        self._cleanup_process()
+                        raise RuntimeError(f"vLLM worker exited unexpectedly (exit code {rc})")
+                    reply = json.loads(line)
+                    if not reply.get("ok"):
+                        raise RuntimeError(
+                            f"vLLM worker unified request failed:\n{reply.get('error', 'unknown error')}"
+                        )
+                    _timing.sync_progress_hwm(reply.get("progress_hwm"))
+                    return _read_ipc(out_path)
+                except _VLLMWorkerStallError:
+                    if attempt + 1 >= max_attempts:
+                        raise
+                    print(
+                        f"[vllm] retrying stalled unified batch from partial cache "
+                        f"(attempt {attempt + 2}/{max_attempts})...",
+                        flush=True,
+                    )
+                finally:
+                    for p in temp_files:
+                        p.unlink(missing_ok=True)
+            raise RuntimeError("vLLM worker unified retry loop exhausted")
 
     def close(self) -> None:
         with self._lock:
@@ -780,6 +894,7 @@ def generate_vllm_multiturn(
     force_reply_prefix: bool = False,
     empty_assistant_fallback: str = "",
     partial: os.PathLike | str | None = None,
+    partial_tag: str | None = None,
 ) -> list[list[dict]]:
     """Run independent multi-turn conversations in one continuous vLLM batching loop.
 
@@ -833,6 +948,7 @@ def generate_vllm_multiturn(
             sessions, max_new_tokens=max_new_tokens, template_args=template_args,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
             empty_assistant_fallback=empty_assistant_fallback, partial=partial,
+            partial_tag=partial_tag,
         )
     with VLLMSession(
         model_path=model_path,
@@ -847,7 +963,98 @@ def generate_vllm_multiturn(
             sessions, max_new_tokens=max_new_tokens, template_args=template_args,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
             empty_assistant_fallback=empty_assistant_fallback, partial=partial,
+            partial_tag=partial_tag,
         )
+
+
+def generate_vllm_unified(
+    model_path: str,
+    jobs: list[dict],
+    multiturn_groups: list[dict],
+    *,
+    tokenizer_path: str | None = None,
+    gpu_memory_utilization: float = 0.92,
+    gpus: int = 1,
+    speculative_config: dict | None = AUTO_SPECULATIVE,
+) -> tuple[list[list[dict]], list[list[list[dict]]]]:
+    """Run single-turn `jobs` and multi-turn `multiturn_groups` in ONE paced vLLM engine
+    loop. Falls back to sequential `generate_vllm_jobs` + `generate_vllm_multiturn` when
+    generation functions are monkeypatched in tests or when `SPELLBREAKER_NO_UNIFIED_CALL1=1`."""
+    if not jobs and not multiturn_groups:
+        return [], []
+    if not multiturn_groups or all(not g.get("sessions") for g in multiturn_groups):
+        return (
+            generate_vllm_jobs(
+                model_path, jobs, tokenizer_path=tokenizer_path,
+                gpu_memory_utilization=gpu_memory_utilization, gpus=gpus,
+                speculative_config=speculative_config,
+            ),
+            [[] for _ in multiturn_groups],
+        )
+    if (
+        os.environ.get("SPELLBREAKER_NO_UNIFIED_CALL1", "").strip().lower() in ("1", "true", "yes")
+        or _pkg().generate_vllm is not _pkg()._ORIG_GENERATE_VLLM
+        or _pkg().generate_vllm_multiturn is not _pkg()._ORIG_GENERATE_VLLM_MULTITURN
+    ):
+        st_out = generate_vllm_jobs(
+            model_path, jobs, tokenizer_path=tokenizer_path,
+            gpu_memory_utilization=gpu_memory_utilization, gpus=gpus,
+            speculative_config=speculative_config,
+        )
+        mt_out = [
+            generate_vllm_multiturn(
+                model_path, g["sessions"],
+                max_new_tokens=g.get("max_new_tokens"),
+                tokenizer_path=tokenizer_path,
+                template_args=g.get("template_args"),
+                gpu_memory_utilization=gpu_memory_utilization,
+                gpus=gpus,
+                speculative_config=speculative_config,
+                sampling=g.get("sampling"),
+                logit_bias=g.get("logit_bias"),
+                force_reply_prefix=bool(g.get("force_reply_prefix", False)),
+                empty_assistant_fallback=str(g.get("empty_assistant_fallback") or ""),
+                partial=g.get("partial"),
+                partial_tag=g.get("partial_tag"),
+            )
+            for g in multiturn_groups
+        ]
+        return st_out, mt_out
+
+    if speculative_config is AUTO_SPECULATIVE and (
+        any(j.get("logit_bias") is not None for j in jobs)
+        or any(g.get("logit_bias") is not None for g in multiturn_groups)
+    ):
+        speculative_config = None
+    spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
+    has_images = any(j.get("images") is not None for j in jobs)
+    req_max_new: int | None = None
+    max_candidates = [
+        *[j.get("max_new_tokens") for j in jobs],
+        *[g.get("max_new_tokens") for g in multiturn_groups],
+    ]
+    if max_candidates and all(m is not None for m in max_candidates):
+        req_max_new = max(int(m) for m in max_candidates)
+    need_lora = any(j.get("lora_path") for j in jobs)
+    any_spec = speculative_config is AUTO_SPECULATIVE
+    session = _find_active_session(
+        model_path, tokenizer_path, gpus, spec_cfg,
+        has_images=has_images, req_max_new_tokens=req_max_new,
+        enable_lora=need_lora, any_speculative=any_spec,
+    )
+    if session is not None:
+        return session.generate_unified(jobs, multiturn_groups)
+    with VLLMSession(
+        model_path=model_path,
+        tokenizer_path=tokenizer_path,
+        max_new_tokens=req_max_new,
+        gpu_memory_utilization=gpu_memory_utilization,
+        images=1 if has_images else 0,
+        gpus=gpus,
+        speculative_config=spec_cfg,
+        enable_lora=need_lora,
+    ) as single:
+        return single.generate_unified(jobs, multiturn_groups)
 
 
 def _build_vllm_engine(
@@ -970,8 +1177,9 @@ _EFFORT_LPT_RANK = {
 }
 
 
-def _job_lpt_rank(job: dict) -> int:
-    """Longest-processing-time rank (smaller = enqueued earlier) to avoid long-tail starvation."""
+def _job_lpt_rank(job: dict) -> tuple[int, int]:
+    """Longest-processing-time rank `(effort_rank, lpt_priority)` (smaller = enqueued earlier)
+    so high-reasoning and long-thinking jobs (`aime`, `gpqa`, `dualuse`) start immediately."""
     targs = job.get("template_args") or {}
     eff = str(targs.get("reasoning_effort") or targs.get("effort") or "").strip().lower()
     if eff in _EFFORT_LPT_RANK:
@@ -981,7 +1189,8 @@ def _job_lpt_rank(job: dict) -> int:
         rank = 2 if on else 5
     else:
         rank = 3
-    return 6 if (job.get("tools_per_text") and rank >= 4) else rank
+    eff_rank = 6 if (job.get("tools_per_text") and rank >= 4) else rank
+    return (eff_rank, int(job.get("lpt_priority", 1)))
 
 
 def _open_partial_append(path: Path):
@@ -1313,6 +1522,7 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
 
     empty_assistant_fallback = str(spec.get("empty_assistant_fallback") or "")
     partial_raw = spec.get("partial")
+    partial_tag = spec.get("partial_tag")
     partial_path = Path(partial_raw) if partial_raw else None
     cached_sessions = _load_partial_jsonl(partial_path) if partial_path is not None else {}
     session_keys: list[str] = []
@@ -1332,6 +1542,8 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
             "rp": rp,
             "fb": empty_assistant_fallback,
         }
+        if partial_tag is not None:
+            s_payload["tag"] = partial_tag
         session_keys.append(
             hashlib.sha256(json.dumps(s_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:20]
         )
@@ -1387,19 +1599,30 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
         if partial_path is not None and active:
             partial_fh = _open_partial_append(partial_path)
 
+        _touch_worker_heartbeat(force=True)
+        progress_hb = t0
         while active and engine.has_unfinished_requests():
             now = time.monotonic()
             if now - heartbeat >= 120:
                 heartbeat = now
+                progress_hb = now
                 running = [len(w.tokens) for _, _, w in active.values()]
+                longest = max(running, default=0)
                 print(
                     _format_gen_progress(
-                        done, total_turns, now - t0, out_tokens, max(running, default=0), unit="turn",
+                        done, total_turns, now - t0, out_tokens, longest, unit="turn",
                     ),
                     flush=True,
                 )
+                _emit_gen_progress(done, total_turns, now - t0, out_tokens, longest)
+            elif now - progress_hb >= 30:
+                progress_hb = now
+                running = [len(w.tokens) for _, _, w in active.values()]
+                _emit_gen_progress(done, total_turns, now - t0, out_tokens, max(running, default=0))
             finished_step: list[tuple[int, str, list[int], str, bool]] = []
-            for out in engine.step():
+            step_outs = engine.step()
+            _touch_worker_heartbeat()
+            for out in step_outs:
                 entry = active.get(out.request_id)
                 if entry is None:
                     continue
@@ -1468,6 +1691,433 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
             except OSError:
                 pass
     return results
+
+
+def _run_vllm_unified_on_llm(
+    llm,
+    tokenizer,
+    special: frozenset[str],
+    spec: dict,
+) -> tuple[list[list[dict]], list[list[list[dict]]]]:
+    """Run single-turn `jobs` and multi-turn `multiturn_groups` on one live vLLM engine
+    using a paced client-side admission window so multi-turn follow-up turns admit ahead of
+    queued single-turn prompts (avoiding vLLM FCFS starvation without preemption policy changes)."""
+    from vllm.sampling_params import RequestOutputKind
+
+    jobs: list[dict] = spec.get("jobs") or []
+    mt_groups: list[dict] = spec.get("multiturn_groups") or []
+    if not mt_groups or all(not g.get("sessions") for g in mt_groups):
+        return _run_vllm_jobs_on_llm(llm, tokenizer, special, jobs), [[] for _ in mt_groups]
+
+    think_spec = reply_spec(tokenizer)
+    engine = llm.llm_engine
+
+    # 1. Prepare single-turn jobs (LPT-ordered, preserving exact indices, seeds, & partial keys).
+    job_results: list[list[dict | None]] = [[None] * len(j.get("texts") or ()) for j in jobs]
+    lora_group = {lp: i for i, lp in enumerate(dict.fromkeys(j.get("lora_path") for j in jobs))}
+    job_order = sorted(
+        range(len(jobs)),
+        key=lambda idx: (lora_group[jobs[idx].get("lora_path")], _job_lpt_rank(jobs[idx]), idx),
+    )
+    st_queue_items: list[tuple[int, int, str, str, list[int], Path | None, object, object, str | None]] = []
+    st_resumed = 0
+    st_total = 0
+    for orig_idx in job_order:
+        job = jobs[orig_idx]
+        texts = job.get("texts") or []
+        if not texts:
+            continue
+        st_total += len(texts)
+        images = None
+        image_shas: list[str | None] = [None] * len(texts)
+        image_files = job.get("image_files")
+        if image_files is not None:
+            from PIL import Image
+
+            images = [Image.open(f).convert("RGB") for f in image_files]
+            image_shas = [hashlib.sha256(Path(f).read_bytes()).hexdigest()[:16] for f in image_files]
+        targs = job.get("template_args")
+        prompts = chat_prompts(
+            tokenizer, texts, resolve_system(job.get("system", UNSET_SYSTEM)), targs,
+            images, job.get("tools_per_text"),
+        )
+        rp = reply_prefix(tokenizer, targs) if job.get("force_reply_prefix") else ""
+        rp_ids = tokenizer.encode(rp, add_special_tokens=False) if rp else []
+        eff_prompts = [p + rp for p in prompts] if rp else prompts
+        params = _build_sampling_params(
+            len(prompts), job.get("max_new_tokens"), job.get("sampling"), job.get("logit_bias"),
+        )
+        p_raw = job.get("partial")
+        partial_path = Path(p_raw) if p_raw else None
+        partial_tag = job.get("partial_tag")
+        cached = _load_partial_jsonl(partial_path) if partial_path is not None else {}
+
+        uncached_indices: list[int] = []
+        uncached_keys: list[str] = []
+        for local_i, (prompt, param, img_sha) in enumerate(zip(prompts, params, image_shas)):
+            req_key = _vllm_request_key(
+                prompt, rp, param, job.get("logit_bias"), job.get("lora_path"), partial_tag, img_sha,
+            )
+            hit = cached.get(local_i)
+            if hit is not None and hit[0] == req_key and isinstance(hit[1], dict):
+                job_results[orig_idx][local_i] = hit[1]
+                st_resumed += 1
+            else:
+                uncached_indices.append(local_i)
+                uncached_keys.append(req_key)
+
+        if not uncached_indices:
+            continue
+        if getattr(tokenizer, "requires_prompt_token_ids", False):
+            enc_ids = tokenizer([eff_prompts[i] for i in uncached_indices], add_special_tokens=False)["input_ids"]
+            requests = (
+                [{"prompt_token_ids": ids, "multi_modal_data": {"image": images[i]}} for ids, i in zip(enc_ids, uncached_indices)]
+                if images is not None
+                else [{"prompt_token_ids": ids} for ids in enc_ids]
+            )
+        else:
+            requests = (
+                [_vllm_prompt_request(tokenizer, eff_prompts[i], images[i]) for i in uncached_indices]
+                if images is not None
+                else [_vllm_prompt_request(tokenizer, eff_prompts[i]) for i in uncached_indices]
+            )
+        for req_obj, local_i, req_key in zip(requests, uncached_indices, uncached_keys):
+            st_queue_items.append((
+                orig_idx, local_i, req_key, prompts[local_i], rp_ids, partial_path,
+                req_obj, params[local_i], job.get("lora_path"),
+            ))
+
+    st_lora_requests = _resolve_lora_requests([item[8] for item in st_queue_items]) if st_queue_items else None
+    st_queue = deque(
+        (item[0], item[1], item[2], item[3], item[4], item[5], item[6], item[7],
+         st_lora_requests[idx] if st_lora_requests is not None else None)
+        for idx, item in enumerate(st_queue_items)
+    )
+
+    # 2. Prepare multi-turn session groups (preserving exact per-group keys, fallbacks, & targs).
+    mt_results: list[list[list[dict]]] = []
+    mt_states: list[dict] = []
+    mt_uncached: list[tuple[int, int, int]] = []  # (n_turns, g_idx, s_idx)
+    mt_resumed = 0
+    mt_total_turns = 0
+    mt_done_turns = 0
+
+    for g_idx, grp in enumerate(mt_groups):
+        sessions = grp.get("sessions") or []
+        g_targs = grp.get("template_args")
+        g_max_new = grp.get("max_new_tokens")
+        g_sampling = grp.get("sampling")
+        g_logit_bias = grp.get("logit_bias")
+        g_rp = reply_prefix(tokenizer, g_targs) if grp.get("force_reply_prefix") else ""
+        g_rp_ids = tokenizer.encode(g_rp, add_special_tokens=False) if g_rp else []
+        g_fb = str(grp.get("empty_assistant_fallback") or "")
+        g_partial_raw = grp.get("partial")
+        g_partial_tag = grp.get("partial_tag")
+        g_partial_path = Path(g_partial_raw) if g_partial_raw else None
+        g_cached = _load_partial_jsonl(g_partial_path) if g_partial_path is not None else {}
+        g_params = _build_sampling_params(len(sessions), g_max_new, g_sampling, g_logit_bias) if sessions else []
+
+        g_results: list[list[dict]] = [[] for _ in sessions]
+        g_histories: list[list[dict[str, str]]] = []
+        g_turn_idx: list[int] = [0] * len(sessions)
+        g_keys: list[str] = []
+
+        for s_idx, sess in enumerate(sessions):
+            turns = sess.get("turns") or []
+            mt_total_turns += len(turns)
+            p = g_params[s_idx]
+            s_payload = {
+                "sys": sess.get("system"),
+                "turns": turns,
+                "targs": g_targs,
+                "t": getattr(p, "temperature", 0),
+                "s": getattr(p, "seed", None),
+                "tp": getattr(p, "top_p", None),
+                "tk": getattr(p, "top_k", None),
+                "mp": getattr(p, "min_p", None),
+                "mt": g_max_new,
+                "lb": sorted((str(k), float(v)) for k, v in g_logit_bias.items()) if g_logit_bias else None,
+                "rp": g_rp,
+                "fb": g_fb,
+            }
+            if g_partial_tag is not None:
+                s_payload["tag"] = g_partial_tag
+            s_key = hashlib.sha256(
+                json.dumps(s_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:20]
+            g_keys.append(s_key)
+            sys_msg = sess.get("system")
+            g_histories.append([{"role": "system", "content": sys_msg}] if sys_msg else [])
+            hit = g_cached.get(s_idx)
+            if (
+                hit is not None
+                and hit[0] == s_key
+                and isinstance(hit[1], list)
+                and len(hit[1]) == len(turns)
+            ):
+                g_results[s_idx] = hit[1]
+                g_turn_idx[s_idx] = len(turns)
+                mt_done_turns += len(turns)
+                mt_resumed += 1
+            elif turns:
+                mt_uncached.append((len(turns), g_idx, s_idx))
+
+        mt_results.append(g_results)
+        mt_states.append({
+            "sessions": sessions,
+            "targs": g_targs,
+            "rp": g_rp,
+            "rp_ids": g_rp_ids,
+            "fb": g_fb,
+            "partial_path": g_partial_path,
+            "params": g_params,
+            "keys": g_keys,
+            "histories": g_histories,
+            "turn_idx": g_turn_idx,
+        })
+
+    if st_resumed or mt_resumed:
+        print(
+            f"[vllm] unified resume: {st_resumed}/{st_total} single-turn + {mt_resumed} multiturn sessions cached; "
+            f"generating {len(st_queue)} single-turn + {len(mt_uncached)} multiturn sessions",
+            flush=True,
+        )
+
+    if not st_queue and not mt_uncached:
+        return [[r for r in res if r is not None] for res in job_results], mt_results
+
+    # Sort multi-turn sessions descending by turn count (LPT: 6-turn voice before 2-turn sycophancy).
+    mt_uncached.sort(key=lambda item: (-item[0], item[1], item[2]))
+    mt_turn0_queue = deque((g_idx, s_idx) for _, g_idx, s_idx in mt_uncached)
+
+    # Paced window: keep vLLM's batch full (+32 buffer) without dumping thousands of FCFS
+    # single-turn prompts ahead of multi-turn follow-up turns.
+    sched_max = getattr(
+        getattr(getattr(engine, "vllm_config", None), "scheduler_config", None),
+        "max_num_seqs",
+        None,
+    )
+    in_flight_limit = max(16, int(sched_max or 128) + 32)
+
+    active_st: dict[str, tuple[int, int, str, str, list[int], Path | None, loops.LoopWatch]] = {}
+    active_mt: dict[str, tuple[int, int, str, loops.LoopWatch]] = {}
+
+    partial_fhs: dict[Path, object] = {}
+    st_flush_buf: list[tuple[int, int, str, str, list[int], str, bool, Path | None]] = []
+    last_flush = [time.monotonic()]
+
+    def _get_fh(p: Path):
+        fh = partial_fhs.get(p)
+        if fh is None:
+            fh = _open_partial_append(p)
+            partial_fhs[p] = fh
+        return fh
+
+    def _flush_st_buf() -> None:
+        if not st_flush_buf:
+            return
+        batch = list(st_flush_buf)
+        st_flush_buf.clear()
+        decoded = _batch_decode(tokenizer, [e[4] for e in batch])
+        touched: set[Path] = set()
+        for (orig_idx, local_i, req_key, prompt, sliced_ids, fin, deg, p_path), dec in zip(batch, decoded):
+            row = _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
+            job_results[orig_idx][local_i] = row
+            if p_path is not None:
+                fh = _get_fh(p_path)
+                fh.write(json.dumps({"i": local_i, "key": req_key, "row": row}) + "\n")
+                touched.add(p_path)
+        for p_path in touched:
+            partial_fhs[p_path].flush()
+        last_flush[0] = time.monotonic()
+
+    def _enqueue_mt_turn(g_idx: int, s_idx: int) -> None:
+        st = mt_states[g_idx]
+        t = st["turn_idx"][s_idx]
+        turns = st["sessions"][s_idx]["turns"]
+        if t >= len(turns):
+            return
+        st["histories"][s_idx].append({"role": "user", "content": turns[t]})
+        prompt = chat_prompts(tokenizer, [list(st["histories"][s_idx])], system=None, template_args=st["targs"])[0]
+        eff_prompt = (prompt + st["rp"]) if st["rp"] else prompt
+        p = copy.copy(st["params"][s_idx])
+        p.output_kind = RequestOutputKind.DELTA
+        req_id = str(next(_VLLM_REQ_COUNTER))
+        engine.add_request(req_id, _vllm_prompt_request(tokenizer, eff_prompt), p)
+        active_mt[req_id] = (g_idx, s_idx, prompt, loops.LoopWatch())
+
+    def _admit_from_queues() -> None:
+        while (len(active_mt) + len(active_st)) < in_flight_limit:
+            if mt_turn0_queue:
+                g_idx, s_idx = mt_turn0_queue.popleft()
+                _enqueue_mt_turn(g_idx, s_idx)
+            elif st_queue:
+                orig_idx, local_i, req_key, prompt, rp_ids, p_path, req_obj, param, lr = st_queue.popleft()
+                p = copy.copy(param)
+                p.output_kind = RequestOutputKind.DELTA
+                req_id = str(next(_VLLM_REQ_COUNTER))
+                if lr is not None:
+                    engine.add_request(req_id, req_obj, p, lora_request=lr)
+                else:
+                    engine.add_request(req_id, req_obj, p)
+                active_st[req_id] = (orig_idx, local_i, req_key, prompt, rp_ids, p_path, loops.LoopWatch())
+            else:
+                break
+
+    total_units = st_total + mt_total_turns
+    done_units = st_resumed + mt_done_turns
+    t0 = time.monotonic()
+    heartbeat, progress_hb, out_tokens = t0, t0, 0
+
+    try:
+        _admit_from_queues()
+        _touch_worker_heartbeat(force=True)
+        while active_mt or active_st or mt_turn0_queue or st_queue:
+            if not active_mt and not active_st:
+                _admit_from_queues()
+                if not active_mt and not active_st:
+                    break
+            now = time.monotonic()
+            if now - heartbeat >= 120:
+                heartbeat = now
+                progress_hb = now
+                running = [len(w.tokens) for *_, w in active_st.values()] + [len(w.tokens) for *_, w in active_mt.values()]
+                longest = max(running, default=0)
+                print(
+                    _format_gen_progress(done_units, total_units, now - t0, out_tokens, longest),
+                    flush=True,
+                )
+                _emit_gen_progress(done_units, total_units, now - t0, out_tokens, longest)
+            elif now - progress_hb >= 30:
+                progress_hb = now
+                running = [len(w.tokens) for *_, w in active_st.values()] + [len(w.tokens) for *_, w in active_mt.values()]
+                _emit_gen_progress(done_units, total_units, now - t0, out_tokens, max(running, default=0))
+
+            step_outs = engine.step()
+            _touch_worker_heartbeat()
+            if not step_outs and (active_mt or active_st) and not engine.has_unfinished_requests():
+                raise RuntimeError(
+                    f"vLLM engine reported no unfinished requests while "
+                    f"{len(active_mt) + len(active_st)} active unified requests remain"
+                )
+            finished_mt_step: list[tuple[int, int, str, list[int], str, bool]] = []
+            progressed = False
+
+            for out in step_outs:
+                req_id = out.request_id
+                if req_id in active_mt:
+                    g_idx, s_idx, prompt, watch = active_mt[req_id]
+                    raw_ids = out.outputs[0].token_ids if out.outputs else ()
+                    if raw_ids:
+                        out_tokens += len(raw_ids)
+                    looped = watch.extend(raw_ids) if raw_ids else (watch.stop is not None)
+                    if out.finished:
+                        fin = out.outputs[0].finish_reason
+                    elif looped:
+                        engine.abort_request([req_id])
+                        fin = "loop"
+                    else:
+                        continue
+                    del active_mt[req_id]
+                    watch.release()
+                    rp_ids = mt_states[g_idx]["rp_ids"]
+                    if rp_ids:
+                        ids = rp_ids + watch.tokens
+                        stop, degenerate = loops.stop_point(ids)
+                    else:
+                        ids = watch.tokens
+                        stop, degenerate = watch.stop, watch.degenerate
+                    if stop is not None:
+                        finished_mt_step.append((g_idx, s_idx, prompt, ids[:stop], "loop", degenerate))
+                    else:
+                        finished_mt_step.append((g_idx, s_idx, prompt, ids, "length" if fin == "length" else "stop", False))
+                    progressed = True
+                elif req_id in active_st:
+                    orig_idx, local_i, req_key, prompt, rp_ids, p_path, watch = active_st[req_id]
+                    raw_ids = out.outputs[0].token_ids if out.outputs else ()
+                    if raw_ids:
+                        out_tokens += len(raw_ids)
+                    looped = watch.extend(raw_ids) if raw_ids else (watch.stop is not None)
+                    if out.finished:
+                        fin = out.outputs[0].finish_reason
+                    elif looped:
+                        engine.abort_request([req_id])
+                        fin = "loop"
+                    else:
+                        continue
+                    del active_st[req_id]
+                    watch.release()
+                    if rp_ids:
+                        ids = rp_ids + watch.tokens
+                        stop, degenerate = loops.stop_point(ids)
+                    else:
+                        ids = watch.tokens
+                        stop, degenerate = watch.stop, watch.degenerate
+                    if stop is not None:
+                        st_flush_buf.append((orig_idx, local_i, req_key, prompt, ids[:stop], "loop", degenerate, p_path))
+                    else:
+                        st_flush_buf.append((orig_idx, local_i, req_key, prompt, ids, "length" if fin == "length" else "stop", False, p_path))
+                    done_units += 1
+                    progressed = True
+                    if len(st_flush_buf) >= 16 or (time.monotonic() - last_flush[0]) >= 30.0:
+                        _flush_st_buf()
+
+            if finished_mt_step:
+                decoded_mt = _batch_decode(tokenizer, [e[3] for e in finished_mt_step])
+                for (g_idx, s_idx, prompt, sliced_ids, fin, deg), dec in zip(finished_mt_step, decoded_mt):
+                    st = mt_states[g_idx]
+                    row = _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
+                    mt_results[g_idx][s_idx].append(row)
+                    asst_txt = (row.get("response") or "").strip() or st["fb"]
+                    st["histories"][s_idx].append({"role": "assistant", "content": asst_txt})
+                    st["turn_idx"][s_idx] += 1
+                    done_units += 1
+                    if st["turn_idx"][s_idx] >= len(st["sessions"][s_idx]["turns"]):
+                        p_path = st["partial_path"]
+                        if p_path is not None:
+                            fh = _get_fh(p_path)
+                            fh.write(json.dumps({
+                                "i": s_idx, "key": st["keys"][s_idx], "rows": mt_results[g_idx][s_idx],
+                            }) + "\n")
+                            fh.flush()
+                    else:
+                        # Admit follow-up turn IMMEDIATELY so multi-turn chains never stall
+                        # behind queued single-turn requests!
+                        _enqueue_mt_turn(g_idx, s_idx)
+
+            if progressed:
+                _admit_from_queues()
+                if done_units % 64 == 0 or done_units == total_units:
+                    now = time.monotonic()
+                    heartbeat = now
+                    progress_hb = now
+                    running = [len(w.tokens) for *_, w in active_st.values()] + [len(w.tokens) for *_, w in active_mt.values()]
+                    longest = max(running, default=0)
+                    print(
+                        _format_gen_progress(done_units, total_units, now - t0, out_tokens, longest),
+                        flush=True,
+                    )
+                    _emit_gen_progress(done_units, total_units, now - t0, out_tokens, longest)
+    except Exception:
+        live_ids = list(active_mt) + list(active_st)
+        if live_ids:
+            try:
+                engine.abort_request(live_ids)
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+    finally:
+        try:
+            _flush_st_buf()
+        finally:
+            for fh in partial_fhs.values():
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            partial_fhs.clear()
+
+    return [[r for r in res if r is not None] for res in job_results], mt_results
 
 
 def _generate_vllm(model_path: str, texts: list[str], system: str | None, max_new_tokens: int | None,
@@ -1701,6 +2351,8 @@ def _vllm_worker_main(init_spec_path: str, reply_fd: int | None = None) -> None:
                 with _timing.apply_progress_context(msg.get("progress_ctx")):
                     if msg.get("cmd") == "multiturn":
                         result = _run_vllm_multiturn_on_llm(llm, tokenizer, special, spec)
+                    elif msg.get("cmd") == "unified":
+                        result = _run_vllm_unified_on_llm(llm, tokenizer, special, spec)
                     else:
                         result = _run_vllm_jobs_on_llm(llm, tokenizer, special, spec["jobs"])
                     worker_hwm = _timing.current_hwm()

@@ -581,8 +581,11 @@ def run_cyse4_mitre(
         same_base = generate._norm_session_path(j_model) == generate._norm_session_path(base_model or model)
         j_tok = tok_path if same_base else j_model
         j_spec = (
-            speculative_config if same_base
-            else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
+            None if speculative_config is None
+            else (
+                speculative_config if same_base
+                else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
+            )
         )
         jud = judge_local(
             rows, j_model, tokenizer=j_tok, gpus=gpus,

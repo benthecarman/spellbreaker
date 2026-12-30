@@ -105,16 +105,19 @@ from .vllm import (
     _generate_vllm as _generate_vllm,
     _run_vllm_jobs_on_llm as _run_vllm_jobs_on_llm,
     _run_vllm_multiturn_on_llm as _run_vllm_multiturn_on_llm,
+    _run_vllm_unified_on_llm as _run_vllm_unified_on_llm,
     _session_matches as _session_matches,
     _vllm_worker_main as _vllm_worker_main,
     generate_vllm as generate_vllm,
     generate_vllm_jobs as generate_vllm_jobs,
+    generate_vllm_unified as generate_vllm_unified,
     judge_spec_kwarg as judge_spec_kwarg,
     generate_vllm_multiturn as generate_vllm_multiturn,
     vllm_session as vllm_session,
 )
 
 _ORIG_GENERATE_VLLM = generate_vllm
+_ORIG_GENERATE_VLLM_MULTITURN = generate_vllm_multiturn
 
 
 def __getattr__(name: str) -> Any:

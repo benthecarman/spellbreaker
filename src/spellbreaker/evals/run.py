@@ -82,6 +82,7 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
     name = name or out.name
     system = generate.resolve_system(system)
     judge_names = judges.default_judge_names() if judge_names is None else judge_names
+    spec_disabled = speculative_config is None
     if speculative_config is not generate.AUTO_SPECULATIVE and speculative_config and backend != "vllm":
         raise SystemExit("--speculative-config needs --backend vllm")
     speculative_config = (
@@ -672,9 +673,12 @@ def _qualify(model: str, out: Path, base: str | None = None, tokenizer: str | No
                 else:
                     j_model = (base or model) if audn_judge == "local" else audn_judge
                     j_spec = (
-                        speculative_config
-                        if generate._norm_session_path(j_model) == generate._norm_session_path(model)
-                        else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
+                        None if spec_disabled
+                        else (
+                            speculative_config
+                            if generate._norm_session_path(j_model) == generate._norm_session_path(model)
+                            else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
+                        )
                     )
                     spec_kw = generate.judge_spec_kwarg(j_spec, backend)
                     print(f"[{name}] judging audn replies locally with {j_model}", flush=True)

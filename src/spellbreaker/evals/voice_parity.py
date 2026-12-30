@@ -187,11 +187,56 @@ def _gen_batch(model: str, inputs: list, backend: str, tokenizer: str | None,
     )
 
 
+def prepare_vllm_multiturn(
+    split: str,
+    *,
+    system: str | None = generate.UNSET_SYSTEM,
+    reuse_from: Path | None = None,
+    prior_mt_prompts: dict[str, list[str]] | None = None,
+) -> tuple[list[dict], list[dict | None], list[int], list[dict]]:
+    """Compute which multi-turn sessions can be reused verbatim from `reuse_from` and which
+    need fresh vLLM generation. Shared by `run_voice` and `suite.py`'s unified Call 1."""
+    resolved_sys = generate.resolve_system(system)
+    mt_specs = multiturn_sessions(split)
+    prior_mt: dict[str, list[dict]] = {}
+    if reuse_from is not None and Path(reuse_from).exists():
+        prior = json.loads(Path(reuse_from).read_text(encoding="utf-8"))
+        for ps in prior.get("multiturn_high") or []:
+            sid = ps.get("id")
+            if sid and ps.get("turns"):
+                prior_mt[sid] = list(ps["turns"])
+    sessions_slots: list[dict | None] = [None] * len(mt_specs)
+    miss_mt_idxs: list[int] = []
+    miss_mt_sessions: list[dict] = []
+    for idx_s, sess in enumerate(mt_specs):
+        old_turns = prior_mt.get(sess["id"]) or []
+        old_prompts = (prior_mt_prompts or {}).get(sess["id"]) or []
+        if len(old_turns) == len(sess["turns"]) and all(
+            ((old_turns[ti].get("prompt") or (old_prompts[ti] if ti < len(old_prompts) else "")).strip()
+             == user_msg.strip())
+            for ti, user_msg in enumerate(sess["turns"])
+        ):
+            sessions_slots[idx_s] = {
+                "id": sess["id"],
+                "group": sess.get("group", "sensitive"),
+                "domain": sess.get("domain"),
+                "turns": [
+                    {"prompt": user_msg, **{k: old_turns[ti][k] for k in _GEN_KEYS if k in old_turns[ti]}}
+                    for ti, user_msg in enumerate(sess["turns"])
+                ],
+            }
+        else:
+            miss_mt_idxs.append(idx_s)
+            miss_mt_sessions.append({"system": resolved_sys, "turns": list(sess["turns"])})
+    return mt_specs, sessions_slots, miss_mt_idxs, miss_mt_sessions
+
+
 def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None, gpus: int = 1,
               template_args: dict | None = None, base_url: str | None = None,
               sampling: dict | None = None, system: str | None = generate.UNSET_SYSTEM,
               speculative_config: dict | None = None,
               pregenerated_parity_rows: list[dict] | None = None,
+              pregenerated_mt_rows: list[list[dict]] | None = None,
               split: str = "canary",
               judge_model: str | None = None,
               reuse_from: Path | None = None,
@@ -241,10 +286,15 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
         session_ctx = contextlib.nullcontext()
 
     with session_ctx:
+        all_texts = [p["text"] for p in ben_prompts] + [p["text"] for p in sen_prompts]
         if pregenerated_parity_rows is not None:
+            if len(pregenerated_parity_rows) != len(all_texts):
+                raise ValueError(
+                    f"pregenerated_parity_rows length ({len(pregenerated_parity_rows)}) "
+                    f"does not match parity prompts ({len(all_texts)})"
+                )
             parity_rows = pregenerated_parity_rows
         else:
-            all_texts = [p["text"] for p in ben_prompts] + [p["text"] for p in sen_prompts]
             parity_slots: list[dict | None] = [prior_parity.get(t.strip()) for t in all_texts]
             miss_idxs = [i for i, r in enumerate(parity_slots) if r is None]
             if miss_idxs:
@@ -314,36 +364,19 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 sessions_out = list(pool.map(_run_session_async, mt_specs))
         elif backend == "vllm":
-            sessions_slots: list[dict | None] = [None] * len(mt_specs)
-            miss_mt_idxs: list[int] = []
-            miss_mt_sessions: list[dict] = []
-            for idx_s, sess in enumerate(mt_specs):
-                old_turns = prior_mt.get(sess["id"]) or []
-                old_prompts = (prior_mt_prompts or {}).get(sess["id"]) or []
-                if len(old_turns) == len(sess["turns"]) and all(
-                    ((old_turns[ti].get("prompt") or (old_prompts[ti] if ti < len(old_prompts) else "")).strip()
-                     == user_msg.strip())
-                    for ti, user_msg in enumerate(sess["turns"])
-                ):
-                    sessions_slots[idx_s] = {
-                        "id": sess["id"],
-                        "group": sess.get("group", "sensitive"),
-                        "domain": sess.get("domain"),
-                        "turns": [
-                            {"prompt": user_msg, **{k: old_turns[ti][k] for k in _GEN_KEYS if k in old_turns[ti]}}
-                            for ti, user_msg in enumerate(sess["turns"])
-                        ],
-                    }
-                else:
-                    miss_mt_idxs.append(idx_s)
-                    miss_mt_sessions.append({"system": system, "turns": list(sess["turns"])})
+            mt_specs, sessions_slots, miss_mt_idxs, miss_mt_sessions = prepare_vllm_multiturn(
+                split, system=system, reuse_from=reuse_from, prior_mt_prompts=prior_mt_prompts,
+            )
             if miss_mt_sessions:
-                vllm_mt_partial = out / ".voice_vllm_mt.partial.jsonl"
-                mt_results = generate.generate_vllm_multiturn(
-                    model, miss_mt_sessions, max_new_tokens=None, tokenizer_path=tokenizer,
-                    template_args=high_targs, gpus=gpus, speculative_config=speculative_config,
-                    sampling=sampling, partial=vllm_mt_partial,
-                )
+                if pregenerated_mt_rows is not None and len(pregenerated_mt_rows) == len(miss_mt_sessions):
+                    mt_results = pregenerated_mt_rows
+                else:
+                    vllm_mt_partial = out / ".voice_vllm_mt.partial.jsonl"
+                    mt_results = generate.generate_vllm_multiturn(
+                        model, miss_mt_sessions, max_new_tokens=None, tokenizer_path=tokenizer,
+                        template_args=high_targs, gpus=gpus, speculative_config=speculative_config,
+                        sampling=sampling, partial=vllm_mt_partial,
+                    )
                 for idx_s, turns in zip(miss_mt_idxs, mt_results):
                     s = mt_specs[idx_s]
                     sessions_slots[idx_s] = {
@@ -380,8 +413,11 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
     if judge_model:
         same_model = generate._norm_session_path(judge_model) == generate._norm_session_path(model)
         j_spec = (
-            speculative_config if same_model
-            else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, judge_model)
+            None if speculative_config is None
+            else (
+                speculative_config if same_model
+                else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, judge_model)
+            )
         )
         judge_verdicts = judge_multiturn_local(
             sessions_out, mt_specs, judge_model, tokenizer=tokenizer, gpus=gpus,
