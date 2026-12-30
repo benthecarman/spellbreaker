@@ -206,6 +206,23 @@ def _build_families() -> list[_FamilySpec]:
         ),
         eos_token="<|end_of_text|>",
     )
+    hy4_tok = _FamilyTokenizer(
+        name="hy4",
+        specials=("<｜hy_start:opensource｜>", "<｜hy_middle:opensource｜>", "<｜hy_end:opensource｜>"),
+        added=(
+            _AddedTok("<think:opensource>", special=False, normalized=False),
+            _AddedTok("</think:opensource>", special=False, normalized=False),
+            _AddedTok("<tool_call:opensource>", special=False, normalized=False),
+            _AddedTok("</tool_call:opensource>", special=False, normalized=False),
+        ),
+        chat_template=(
+            "{%- set HYTK = ':opensource' -%}"
+            "{%- set think_begin_token = '<think{}>'.format(HYTK) -%}"
+            "{%- set think_end_token = '</think{}>'.format(HYTK) -%}"
+            "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>{{ think_begin_token }}"
+        ),
+        eos_token="<｜hy_end:opensource｜>",
+    )
     plain_tok = _FamilyTokenizer(
         name="plain",
         specials=("<|begin_of_text|>", "<|eot_id|>"),
@@ -311,6 +328,17 @@ def _build_families() -> list[_FamilySpec]:
             ),
         ),
         _FamilySpec(
+            name="hy4",
+            tok=hy4_tok,
+            prompt_on="<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>hi<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>",
+            prompt_off="<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>hi<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>",
+            expected_opened_on="<think:opensource>",
+            wrap_on=lambda r, a: f"{r}</think:opensource>{a}<｜hy_end:opensource｜>",
+            wrap_unclosed=lambda r: f"{r}",
+            wrap_off=lambda a: f"{a}<｜hy_end:opensource｜>",
+            own_markers=("<think:opensource>", "</think:opensource>"),
+        ),
+        _FamilySpec(
             name="plain",
             tok=plain_tok,
             prompt_on="<|begin_of_text|>User: hi\nAssistant:",
@@ -335,6 +363,7 @@ ALL_FOREIGN_TAGS = (
     "[THINK]", "[/THINK]",
     "<ctrl1>", "<ctrl2>",
     " to=self<|message|>", " to=user<|message|>",
+    "<think:opensource>", "</think:opensource>",
 )
 
 

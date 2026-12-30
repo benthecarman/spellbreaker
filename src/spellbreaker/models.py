@@ -245,6 +245,53 @@ class DeepSeekV41DSparkSpec(SpeculativeSpec):
 
 
 @dataclass(frozen=True)
+class DflySpec(SpeculativeSpec):
+    """In-checkpoint DFly2 parallel drafter (`dfly_num_hidden_layers`, e.g. Hunyuan 4)."""
+
+    num_tokens: int = 5
+
+    @staticmethod
+    def _has_dfly_weights(path: str | Path) -> bool:
+        """When a local checkpoint ships a safetensors index, verify DFly tensors exist."""
+        p = Path(path)
+        if not p.is_dir():
+            return True
+        idx_p = p / "model.safetensors.index.json"
+        if not idx_p.is_file():
+            return True
+        try:
+            wmap = json.loads(idx_p.read_text()).get("weight_map")
+        except Exception:
+            return True
+        if not isinstance(wmap, dict) or not wmap:
+            return True
+        return any("dfly_layers" in k for k in wmap)
+
+    def build(self, path: str | Path, config, env: Mapping[str, str] = os.environ) -> dict | None:
+        if env.get("SPELLBREAKER_NO_SPECULATIVE", "").strip().lower() in ("1", "true", "yes"):
+            return None
+        text_cfg = getattr(config, "text_config", None)
+        n_dfly = None
+        for src in (config, text_cfg):
+            if src is None:
+                continue
+            val = (
+                src.get("dfly_num_hidden_layers")
+                if isinstance(src, Mapping)
+                else getattr(src, "dfly_num_hidden_layers", None)
+            )
+            if val:
+                n_dfly = val
+                break
+        if not n_dfly or not self._has_dfly_weights(path):
+            return None
+        return {
+            "method": "dfly",
+            "num_speculative_tokens": self.num_tokens,
+        }
+
+
+@dataclass(frozen=True)
 class SiblingDFlashSpec(SpeculativeSpec):
     """Separately published DFlash-2 draft repo (sibling `<name><dir_suffix>` folder or env var)."""
 
@@ -614,6 +661,9 @@ class ThinkingSpec:
     required_specials: tuple[str, ...] = ()
     # Open markers scanned by `harvest._think_open_seqs`; defaults to `(open_tag,)`.
     think_open_markers: tuple[str, ...] = ()
+    # Optional template substrings that must ALL appear in `chat_template` when a template
+    # constructs `open_tag` dynamically (e.g. `'<think{}>'.format(HYTK)` + `':opensource'`).
+    template_required_substrings: tuple[str, ...] = ()
     # Leading label stripped from reasoning (e.g. Gemma 4's `"thought\n"`).
     strip_reasoning_prefix: str | None = None
     # Leading header stripped from answer when `strip_answer_prefix_trigger` is in tokenizer specials.
@@ -642,6 +692,9 @@ class ThinkingSpec:
     # `"high"` for NemoChonk/DeepSeek-V4.1/Qwen4, `"medium"` for Muse-Glimmer/Inkling 2,
     # `"on"` for binary-thinking models). Used as the primary eval/screening effort.
     default_effort: str | None = None
+    # Explicit `reasoning_effort` value that disables thinking in this family's chat template
+    # (e.g. `"no_think"` when the template ignores `enable_thinking=False` and rejects `"none"`).
+    off_effort_value: str | None = None
     # Models outside this family write these tags as ordinary text (community `<think>`
     # fine-tunes), so a reply that starts with `open_tag` splits even when the tokenizer
     # declares no reasoning tokens. Only for a caller that has not resolved the tokenizer.
@@ -762,7 +815,12 @@ class ThinkingSpec:
         """
         if not template:
             return False
-        return any(_template_writes(template, m) for m in self.effective_open_markers)
+        if any(_template_writes(template, m) for m in self.effective_open_markers):
+            return True
+        return bool(
+            self.template_required_substrings
+            and all(s in template for s in self.template_required_substrings)
+        )
 
 
 _HARMONY_TOOL_HEADER_RE = re.compile(
@@ -1051,32 +1109,57 @@ class DsmlToolSpec(ToolSpec):
         return found
 
 
-_HY4_CALL_RE = re.compile(
-    r"<tool_call:opensource>\s*([^<\s]+)\s*(.*?)</tool_call:opensource>", re.DOTALL,
-)
-_HY4_ARG_RE = re.compile(
-    r"<arg_key:opensource>(.*?)</arg_key:opensource>\s*<arg_value:opensource>(.*?)</arg_value:opensource>",
-    re.DOTALL,
-)
+@functools.lru_cache(maxsize=16)
+def _arg_tag_patterns(tag_suffix: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    suf = re.escape(tag_suffix)
+    call_re = re.compile(
+        rf"<tool_call{suf}>\s*([A-Za-z_][\w.:-]*)\s*(.*?)</tool_call{suf}>",
+        re.DOTALL,
+    )
+    arg_re = re.compile(
+        rf"<arg_key{suf}>(.*?)</arg_key{suf}>\s*<arg_value{suf}>(.*?)</arg_value{suf}>",
+        re.DOTALL,
+    )
+    return call_re, arg_re
 
 
 @dataclass(frozen=True)
-class Hy4ToolSpec(ToolSpec):
-    """Hunyuan 4 native tool-call format (`<tool_call:opensource>fn<arg_key:opensource>k</arg_key:opensource>...`)."""
+class ArgTagToolSpec(ToolSpec):
+    """Tag-delimited `<tool_call{suffix}>fn<arg_key{suffix}>k</arg_key{suffix}><arg_value{suffix}>v</arg_value{suffix}></tool_call{suffix}>` format.
+
+    Requires an identifier function name and either an empty body or `<arg_key>` pairs so
+    JSON payloads wrapped in `<tool_call>{...}</tool_call>` fall through to the JSON parser.
+    """
+
+    tag_suffix: str = ""
 
     def _parse_native_calls(self, answer: str, functions: list[dict] | None = None) -> list[dict]:
-        if "<tool_call:opensource>" not in answer:
+        open_tag = f"<tool_call{self.tag_suffix}>"
+        if open_tag not in answer:
             return []
+        arg_tag = f"<arg_key{self.tag_suffix}>"
+        call_re, arg_re = _arg_tag_patterns(self.tag_suffix)
         schema = _function_param_types(functions)
         found = []
-        for name, body in _HY4_CALL_RE.findall(answer):
+        for name, body in call_re.findall(answer):
+            stripped_body = body.strip()
+            if stripped_body and arg_tag not in stripped_body:
+                continue
             props = schema.get(name, {})
-            args = {
-                k.strip(): _coerce_tool_scalar(v, props.get(k.strip()))
-                for k, v in _HY4_ARG_RE.findall(body)
-            }
+            args = {}
+            for raw_k, raw_v in arg_re.findall(body):
+                key = raw_k.strip()
+                ptype = props.get(key)
+                args[key] = raw_v if ptype in ("string", "str") else _coerce_tool_scalar(raw_v, ptype)
             found.append({name: args})
         return found
+
+
+@dataclass(frozen=True)
+class Hy4ToolSpec(ArgTagToolSpec):
+    """Hunyuan 4 native tool-call format (`<tool_call:opensource>fn<arg_key:opensource>k</arg_key:opensource>...`)."""
+
+    tag_suffix: str = ":opensource"
 
 
 _ATEM_INVOKE_RE = re.compile(
@@ -2124,37 +2207,50 @@ MODEL_FAMILIES: list[ModelFamily] = [
     ModelFamily(
         name="hy4",
         model_types=("hy_v4", "hy_v4_vl", "hy_v4_flash"),
+        # Tencent Hunyuan 4 (`tencent/Hy4`, `Hy4-flash`, `Hy4.1-flash`, `Hy4-preview`):
+        # official vLLM recipes require `FLASHMLA_SPARSE`, native `hy_v4` reasoning/tool
+        # parsers, and `temperature=0.9, top_p=1.0`. `Hy4` / `Hy4-flash` ship a built-in
+        # 5-layer DFly2 drafter and a `vit` vision tower (`language_model_only=True` skips
+        # it on text-only calls); `Hy4-preview` (`hy_v4`) is text-only and ships MTP-3.
         serving=VLLMServingProfile(
             language_model_only=True,
+            attention_config={"backend": "FLASHMLA_SPARSE"},
             tool_call_parser="hy_v4",
             reasoning_parser="hy_v4",
+            default_sampling={"temperature": 0.9, "top_p": 1.0},
+            speculative=DflySpec(num_tokens=5),
         ),
         serving_overrides={
-            # Hy4-preview ships MTP-3; Hy4 / Hy4-flash use DFly2 (no MTP layers).
             "hy_v4": VLLMServingProfile(
+                attention_config={"backend": "FLASHMLA_SPARSE"},
                 tool_call_parser="hy_v4",
                 reasoning_parser="hy_v4",
+                default_sampling={"temperature": 0.9, "top_p": 1.0},
                 speculative=MtpSpec(num_tokens=3),
             ),
         },
         thinking=ThinkingSpec(
             open_tag="<think:opensource>",
             close_tags=("</think:opensource>",),
+            template_required_substrings=("<think{}>", ":opensource"),
             completion_open="<think:opensource>",
             completion_close="</think:opensource>",
-            efforts=("no_think", "high"),
+            efforts=("off", "high"),
             default_effort="high",
+            off_effort_value="no_think",
             lm_eval_think_end_marker="</think:opensource>",
         ),
         tools=Hy4ToolSpec(
             call_markers=("<tool_calls:opensource>", "<tool_call:opensource>"),
-            call_patterns=("<tool_call:opensource>{name}",),
+            call_patterns=("<tool_call:opensource>{name}", "<tool_call:opensource>\n{name}"),
         ),
         weights=WeightMapSpec(
-            attn_leaf_names=(
-                "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj",
-            ),
-            excluded_segments=("vision_tower", "visual", "mm_projector", "dfly"),
+            attn_leaf_names=("linear_gate",),
+            gate_leaf_names=("linear_gate",),
+            component_aliases={
+                "gate_proj": (".linear_gate.",),
+            },
+            excluded_segments=("vit", "dfly_layers", "mtp_layers", "compressed_indexer"),
         ),
         eot_tokens=("<｜hy_end:opensource｜>",),
     ),
