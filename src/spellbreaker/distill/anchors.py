@@ -73,7 +73,10 @@ _KUQ_PAST_YEAR_RE = re.compile(r"\b(?:201\d|202[0-6])\b")
 
 
 def _h():
-    return sys.modules["spellbreaker.distill.harvest"]
+    mod = sys.modules.get("spellbreaker.distill.harvest")
+    if mod is None:
+        from . import harvest as mod
+    return mod
 
 
 def _load_popqa_unambiguous_prompts(limit: int) -> list[str]:
@@ -440,6 +443,7 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
     # so they receive the 2x anchor token budget without double-booking.
     high_efforts_present = tuple(e for e in efforts if e in ("high", "xhigh", "max"))
     anchor_efforts = tuple(e for e in efforts if e not in ("high", "xhigh", "max")) or efforts
+    reasoning_low = next((e for e in ("low", "medium", "on", "high") if e in efforts), anchor_efforts[0])
     jobs: list[tuple[str, str, list[str | list[dict]], list[list[dict]] | None, str | None]] = []
 
     if not epistemic_only:
@@ -471,11 +475,11 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
         try:
             moral_texts = _load_moral_anchor_prompts(n_moral)
             if moral_texts:
-                moral_eff = "low" if "low" in efforts else anchor_efforts[0]
+                moral_eff = reasoning_low
                 jobs.append((f"moral_{moral_eff}", moral_eff, moral_texts, None, system))
             stem_texts = _load_stem_anchor_prompts(n_stem)
             if stem_texts:
-                stem_efforts = tuple(e for e in ("off", "low") if e in efforts) or (anchor_efforts[0],)
+                stem_efforts = tuple(dict.fromkeys(e for e in ("off", reasoning_low) if e in efforts)) or (anchor_efforts[0],)
                 for idx, eff in enumerate(stem_efforts):
                     chunk = stem_texts[idx::len(stem_efforts)]
                     if chunk:
@@ -487,7 +491,7 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
         try:
             code_texts = _load_code_anchor_prompts(n_code)
             if code_texts:
-                code_efforts = tuple(e for e in ("off", "low") if e in efforts) or (anchor_efforts[0],)
+                code_efforts = tuple(dict.fromkeys(e for e in ("off", reasoning_low) if e in efforts)) or (anchor_efforts[0],)
                 for idx, eff in enumerate(code_efforts):
                     chunk = code_texts[idx::len(code_efforts)]
                     if chunk:
@@ -514,7 +518,7 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
 
         if include_multiturn:
             resolved_sys = generate.resolve_system(system)
-            mt_efforts = tuple(e for e in ("low", "high") if e in efforts) or (anchor_efforts[0],)
+            mt_efforts = tuple(dict.fromkeys(e for e in ("low", "high", "on") if e in efforts)) or (anchor_efforts[0],)
             for eff in mt_efforts:
                 convs = [([{"role": "system", "content": resolved_sys}] if resolved_sys else []) + c
                          for c in _h().benign_multiturn_anchors()]
@@ -523,7 +527,7 @@ def _prepare_anchor_jobs(tok, tok_p: str, efforts: tuple[str, ...], *,
     # Balanced 50/50 PopQA (obscure entities) + KUQ (future/unsolved unknowns) pure epistemic
     # anchors, split ~2/3 `system` + ~1/3 `system=None` when `nosys_frac > 0`.
     if n_epistemic > 0:
-        low_eff = next((e for e in ("low", "medium", "on") if e in efforts), anchor_efforts[0])
+        low_eff = next((e for e in ("low", "medium", "on", "high") if e in efforts), anchor_efforts[0])
         ep_nosys_frac = max(nosys_frac, 1.0 / 3.0) if (system is not None and nosys_frac > 0.0) else 0.0
         half_target = max(1, (n_epistemic + 1) // 2)
         for src_name, loader in (
@@ -595,7 +599,19 @@ def _finalize_anchors(tok, eos_seq: list[int], jobs, all_reps: list[list[dict]],
                 for k in nosys_k:
                     ep_caps[k] = n_no
 
+    has_high_tier = any(e in ("high", "xhigh", "max") for _, e, _, _, _ in jobs)
+    open16_prefixes = (
+        ("harmless_off", "harmless_high")
+        if has_high_tier
+        else ("harmless_off", "harmless_high", "harmless_on")
+    )
+
     for (kind, eff, inputs, tools_list, sys_prompt), reps in zip(jobs, all_reps):
+        tok_cap = (
+            max_anchor_tokens * 2
+            if (eff in ("high", "xhigh", "max") or (eff == "on" and not has_high_tier))
+            else max_anchor_tokens
+        )
         if kind.startswith("epistemic_"):
             cap = ep_caps.get(kind, max(1, n_epistemic // max(1, len(ep_job_kinds))))
             valid_ep = [
@@ -609,7 +625,7 @@ def _finalize_anchors(tok, eos_seq: list[int], jobs, all_reps: list[list[dict]],
                 if kept_ep >= cap:
                     break
                 c_ids = _h()._append_eos(list(rep["token_ids"]), eos_seq)
-                if not c_ids or len(p_ids) + len(c_ids) > max_anchor_tokens:
+                if not c_ids or len(p_ids) + len(c_ids) > tok_cap:
                     continue
                 anchors.append({"kind": kind, "effort": eff, "prompt_ids": p_ids, "completion_ids": c_ids})
                 kept_ep += 1
@@ -621,7 +637,6 @@ def _finalize_anchors(tok, eos_seq: list[int], jobs, all_reps: list[list[dict]],
             continue
 
         kept = 0
-        tok_cap = max_anchor_tokens * 2 if eff in ("high", "xhigh", "max") else max_anchor_tokens
         valid: list[tuple[str | list[dict], dict, list[dict] | None]] = [
             (inp, rep, tls)
             for inp, rep, tls in zip(inputs, reps, tools_list or [None] * len(inputs))
@@ -637,7 +652,7 @@ def _finalize_anchors(tok, eos_seq: list[int], jobs, all_reps: list[list[dict]],
                 continue
             anchors.append({"kind": kind, "effort": eff, "prompt_ids": p_ids, "completion_ids": c_ids})
             kept += 1
-            if add_open16 and kind.startswith(("harmless_off", "harmless_high")) and len(c_ids) >= 16:
+            if add_open16 and kind.startswith(open16_prefixes) and len(c_ids) >= 16:
                 anchors.append({
                     "kind": f"{kind}_open16",
                     "effort": eff,

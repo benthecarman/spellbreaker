@@ -1833,7 +1833,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     anchor_cache_fp = hashlib.sha256(
         json.dumps(
             {
-                "v": 1,
+                "v": 2,
                 "base_model": report.path_fingerprint(base_model),
                 "tok_path": report.path_fingerprint(tok_path),
                 "efforts": list(efforts),
@@ -1871,6 +1871,18 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         ]
         print(f"[distill/harvest] Reusing {len(reused_anchors)} cached base anchors from {reuse_anchors_from}",
               flush=True)
+        if any(e != "off" for e in efforts) and not any(
+            a.get("effort") != "off"
+            and str(a.get("kind", "")).startswith(("stem_", "code_", "moral_", "multiturn_"))
+            for a in reused_anchors
+        ):
+            print(
+                f"[distill/harvest] WARNING: reused anchors from {reuse_anchors_from} contain zero "
+                f"reasoning-ON stem/code/moral/multiturn anchors for efforts={efforts}; "
+                "re-harvest anchors (without --reuse-anchors / fresh Round 1) to pick up the "
+                "binary-thinking anchor fix.",
+                flush=True,
+            )
     elif anchor_cache_path is not None and Path(anchor_cache_path).is_file():
         try:
             cached_anc = json.loads(Path(anchor_cache_path).read_text(encoding="utf-8"))
