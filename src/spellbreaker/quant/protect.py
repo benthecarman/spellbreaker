@@ -31,7 +31,11 @@ _ROUTER_RE = re.compile(
 # treated as a quantizable weight regardless of architecture naming (e.g. suffix-less 3D
 # stacked MoE experts like `experts.gate_up_proj` or `local_experts.w13`).
 _NON_WEIGHT_RE = re.compile(
-    r"(?:^|[._])(?:bias|scales?|scale_inv|scale_2|zero_points?|qzeros|g_idx|inv_freq|rotary_emb)$"
+    r"(?:^|[._])(?:bias|scales?|scale_inv|scale_2|qscale_weight|zero_points?|qzeros|g_idx|inv_freq|rotary_emb)$"
+)
+# Non-tensor quantization sidecar / rotary buffers that are never standalone model weights.
+_SIDECAR_RE = re.compile(
+    r"(?:^|[._])(?:scales?|scale_inv|scale_2|qscale_weight|zero_points?|qzeros|g_idx|inv_freq|rotary_emb)$"
 )
 
 
@@ -43,14 +47,20 @@ def is_quantizable_weight(key: str) -> bool:
     return _NON_WEIGHT_RE.search(key) is None and not is_router(key)
 
 
+def is_splice_tensor(key: str) -> bool:
+    """Any model tensor (including 1D norms, biases, and routers), excluding quant sidecars."""
+    return _SIDECAR_RE.search(key) is None
+
+
 class _StaleIndexError(Exception):
     """Raised when a safetensors shard's actual keys disagree with model.safetensors.index.json."""
 
 
-def from_base(source: Path, base: Path, key_filter=None) -> list[str]:
-    """The weight matrices of `source` that differ from the same-named ones of `base`, in
+def from_base(source: Path, base: Path, key_filter=None, *, include_1d: bool = False) -> list[str]:
+    """The tensors of `source` that differ from the same-named ones of `base`, in
     `source`'s dtype (a BF16 export of an FP32 tensor is not an edit). When `key_filter`
-    is given, only keys with `key_filter(key)` truthy are compared."""
+    is given, only keys with `key_filter(key)` truthy are compared. By default skips <2D
+    tensors (for `--protect-edited`); pass `include_1d=True` to include 1D norms/biases."""
     import torch
     from safetensors import safe_open
 
@@ -97,13 +107,20 @@ def from_base(source: Path, base: Path, key_filter=None) -> list[str]:
                 for key in keys:
                     sa = a.get_slice(key)
                     shape = sa.get_shape()
-                    if len(shape) < 2:
+                    if not include_1d and len(shape) < 2:
                         continue
                     sb = b.get_slice(key)
                     if shape != sb.get_shape():
                         diff.append(key)
                         continue
-                    if 0 in shape:
+                    if 0 in shape or len(shape) == 0:
+                        if len(shape) == 0:
+                            va = a.get_tensor(key)
+                            vb = b.get_tensor(key)
+                            if vb.dtype != va.dtype:
+                                vb = vb.to(va.dtype)
+                            if not torch.equal(va, vb):
+                                diff.append(key)
                         continue
                     elem_bytes = max(_DTYPE_BYTES.get(sa.get_dtype(), 4), _DTYPE_BYTES.get(sb.get_dtype(), 4))
                     row_bytes = max(1, math.prod(shape[1:]) * elem_bytes)
@@ -144,8 +161,8 @@ def from_base(source: Path, base: Path, key_filter=None) -> list[str]:
         return compare_all(use_index=False)
 
 
-def _from_manifest(source: Path) -> list[str] | None:
-    """Read edited weight keys from a spellbreaker merge `MANIFEST.json` when present."""
+def _from_manifest(source: Path, *, key_filter=is_quantizable_weight) -> list[str] | None:
+    """Read edited tensor keys from a spellbreaker merge `MANIFEST.json` when present."""
     manifest_path = source / "MANIFEST.json"
     if not manifest_path.exists():
         return None
@@ -156,28 +173,43 @@ def _from_manifest(source: Path) -> list[str] | None:
     tensors = data.get("tensors")
     if not isinstance(tensors, dict) or not tensors:
         return None
-    return sorted(k for k in tensors if isinstance(k, str) and is_quantizable_weight(k))
+    return sorted(k for k in tensors if isinstance(k, str) and (key_filter is None or key_filter(k)))
 
 
-def edited(source: Path, base: str | None = None) -> list[str]:
-    """The quantizable weights changed in `source` relative to `base`, by `source`'s own names.
+def edited(
+    source: Path,
+    base: str | None = None,
+    *,
+    include_all_tensors: bool = False,
+    log_prefix: str = "--protect-edited",
+) -> list[str]:
+    """The tensors changed in `source` relative to `base`, by `source`'s own names.
+
+    By default returns only 2D+ quantizable weights (for `--protect-edited`). With
+    `include_all_tensors=True` (for `--gguf-onto` splicing), includes edited 1D norms,
+    biases, and routers as well.
 
     When `base` is omitted and `source/MANIFEST.json` (written by `spellbreaker merge`) records
     the exact merged tensors, reads them directly without scanning shards.
     """
+    key_filter = is_splice_tensor if include_all_tensors else is_quantizable_weight
+    noun = "edited tensors" if include_all_tensors else "edited weights"
     if base is None:
-        from_manifest = _from_manifest(source)
+        from_manifest = _from_manifest(source, key_filter=key_filter)
         if from_manifest is not None:
-            print(f"--protect-edited: {len(from_manifest)} edited weights loaded from MANIFEST.json", flush=True)
+            print(f"{log_prefix}: {len(from_manifest)} {noun} loaded from MANIFEST.json", flush=True)
             return from_manifest
-        raise SystemExit(f"--protect-edited: give --base, the model {source} was edited from, "
-                         "to find the edited weights by comparison")
+        raise SystemExit(
+            f"{log_prefix}: give --base, the model {source} was edited from, "
+            f"to find the {noun} by comparison"
+        )
     from huggingface_hub import snapshot_download
 
     base_path = Path(base) if Path(base).exists() else Path(snapshot_download(base))
-    protected = from_base(source, base_path, key_filter=is_quantizable_weight)
-    print(f"--protect-edited: {len(protected)} edited weights kept at high precision", flush=True)
-    return protected
+    found = from_base(source, base_path, key_filter=key_filter, include_1d=include_all_tensors)
+    tail = "found by comparison" if include_all_tensors else "kept at high precision"
+    print(f"{log_prefix}: {len(found)} {noun} {tail}", flush=True)
+    return found
 
 
 def layer_tail(key: str) -> str:

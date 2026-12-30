@@ -1104,31 +1104,36 @@ def quantize(
     return out
 
 
+def _norm_shape(shape) -> tuple[int, ...]:
+    dims = [int(x) for x in shape]
+    while len(dims) > 1 and dims[-1] == 1:
+        dims.pop()
+    return tuple(dims)
+
+
 def verify_gguf(
     gguf: Path,
     *,
     ref_gguf: Path | None = None,
     expected_high_precision: list[str] | None = None,
+    expected_types: dict[str, str] | None = None,
 ) -> dict:
-    """Verify GGUF tensor completeness, finiteness of float tensors, and protected tensor types."""
+    """Verify GGUF tensor completeness, finiteness of float tensors, and protected/exact tensor types."""
     import numpy as np
 
     reader = _gguf_py().GGUFReader(str(gguf))
-    if not reader.tensors:
-        raise SystemExit(f"GGUF verification failed: {gguf} has 0 tensors")
-
     by_name = {t.name: t for t in reader.tensors}
-
-    def _norm_shape(shape) -> tuple[int, ...]:
-        dims = [int(x) for x in shape]
-        while len(dims) > 1 and dims[-1] == 1:
-            dims.pop()
-        return tuple(dims)
 
     if ref_gguf is not None:
         if not ref_gguf.exists():
             raise SystemExit(f"GGUF verification failed: reference GGUF {ref_gguf} does not exist")
         ref_reader = _gguf_reader(ref_gguf)
+        if not reader.tensors and ref_reader.tensors:
+            raise SystemExit(f"GGUF verification failed: {gguf} has 0 tensors")
+        if reader.tensors and not ref_reader.tensors:
+            raise SystemExit(
+                f"GGUF verification failed: {gguf} has {len(reader.tensors)} tensors, expected 0"
+            )
         missing_tensors: list[str] = []
         shape_mismatches: list[str] = []
         for rt in ref_reader.tensors:
@@ -1141,6 +1146,22 @@ def verify_gguf(
             raise SystemExit(
                 f"GGUF verification failed for {gguf.name}: missing={missing_tensors[:3]}, "
                 f"shape_mismatches={shape_mismatches[:3]}"
+            )
+    elif not reader.tensors:
+        raise SystemExit(f"GGUF verification failed: {gguf} has 0 tensors")
+
+    if expected_types:
+        bad_types: list[str] = []
+        for name, want in expected_types.items():
+            qt = by_name.get(name)
+            if qt is None:
+                bad_types.append(f"{name}=missing(want {want})")
+            elif qt.tensor_type.name.upper() != want.upper():
+                bad_types.append(f"{name}={qt.tensor_type.name}(want {want})")
+        if bad_types:
+            raise SystemExit(
+                f"GGUF verification failed: {len(bad_types)} tensors in {gguf.name} did not match "
+                f"expected types (e.g. {bad_types[:3]})"
             )
 
     if expected_high_precision:

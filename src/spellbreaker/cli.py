@@ -28,7 +28,7 @@ Additional commands:
   spellbreaker compare BASE_RUN EDITED_RUN [--judge systemone]
       two runs on the same prompt set side by side (evals/compare.py).
 
-  spellbreaker quantize CHECKPOINT [--gguf TYPE ...] [--nvfp4]
+  spellbreaker quantize CHECKPOINT [--gguf TYPE ...] [--gguf-onto GGUF ...] [--nvfp4]
       build and qualify GGUF or NVFP4 quants of any checkpoint.
 
   spellbreaker drafting MODEL [MODEL ...] --draft JSON [--draft JSON ...] --name NAME
@@ -43,6 +43,7 @@ Additional commands:
 
 import argparse
 import functools
+import hashlib
 import json
 import os
 import platform
@@ -134,6 +135,14 @@ def add_quant_options(p: argparse.ArgumentParser) -> None:
                    help="make a GGUF at this llama-quantize type (e.g. Q4_K_M, IQ4_XS, "
                         "MXFP4_MOE, Q8_0) and qualify it (repeatable). Below 8 bits it is calibrated with an "
                         "importance matrix and keeps everything but routed experts at Q8_0")
+    p.add_argument("--gguf-onto", action="append", default=[], metavar="GGUF",
+                   help="splice edited weights from CHECKPOINT onto an existing donor GGUF (single file, "
+                        "any shard of a split set, or directory) instead of re-quantizing unmodified "
+                        "tensors (repeatable). Preserves donor per-tensor types and split layout "
+                        "(with --protect-edited, promotes edited tensors below Q8_0 to Q8_0)")
+    p.add_argument("--gguf-imatrix", type=Path, default=None, metavar="FILE",
+                   help="existing importance matrix GGUF for --gguf-onto when edited tensors use "
+                        "sub-6-bit / IQ types that need or benefit from an imatrix")
     p.add_argument("--gguf-recipe", metavar="OPTIONS",
                    help="llama-quantize options replacing the default per-tensor choices, e.g. "
                         "\"--tensor-type attn=q6_k\" (\"\" for llama.cpp's own mixture)")
@@ -182,7 +191,7 @@ def check_quant_tools(args: argparse.Namespace, source: Path | None = None) -> N
     import importlib.util
     import shutil
 
-    if getattr(args, "gguf", None) and source is not None:
+    if (getattr(args, "gguf", None) or getattr(args, "gguf_onto", None)) and source is not None:
         from .quant import llamacpp
 
         llamacpp._require_mistral_common(source)
@@ -230,20 +239,16 @@ def _edited(source: Path, base: str | None) -> list[str]:
     return protect.edited(source, base)
 
 
+@functools.cache
+def _splice_edited(source: Path, base: str | None) -> list[str]:
+    from .quant import protect
+
+    return protect.edited(source, base, include_all_tensors=True, log_prefix="--gguf-onto")
+
+
 def protected(args: argparse.Namespace, source: Path, base: str | None) -> list[str] | None:
     """With --protect-edited, the weights of `source` that differ from `base`."""
     return _edited(source, base) if args.protect_edited else None
-
-
-def qualify_nvfp4(source: Path, out: Path, run: Path, label: str, name: str, recipe: str | None,
-                  options: dict, protect: list[str] | None = None) -> dict:
-    """An NVFP4 checkpoint of `source` in `out`, qualified in vLLM. No KL: transformers
-    cannot load ModelOpt's NVFP4 layout."""
-    from .quant import modelopt
-
-    modelopt.build(source, out, out.with_suffix(".log"), recipe, protect)
-    return qualify(str(out), run / "evals" / label, kl=False, name=f"{name}/{label}",
-                   **{**options, "backend": "vllm"})
 
 
 def rate(s: dict, judge: str) -> str:
@@ -269,10 +274,60 @@ def final_table(final: dict, options: dict) -> list[str]:
 
 
 def quantize(args: argparse.Namespace) -> None:
-    from .quant import llamacpp, mlx
+    from .quant import gguf_splice, llamacpp, mlx
 
-    if not args.gguf and not args.nvfp4 and not args.mlx:
-        raise SystemExit("give at least one format, e.g. --gguf Q4_K_M, --nvfp4, or --mlx 4bit")
+    if not args.gguf and not args.gguf_onto and not args.nvfp4 and not args.mlx:
+        raise SystemExit(
+            "give at least one format, e.g. --gguf Q4_K_M, --gguf-onto donor.gguf, --nvfp4, or --mlx 4bit"
+        )
+    if args.gguf_imatrix is not None:
+        if not args.gguf_onto:
+            raise SystemExit(
+                "--gguf-imatrix only applies to --gguf-onto "
+                "(for --gguf, spellbreaker generates an imatrix automatically)"
+            )
+        if not args.gguf_imatrix.is_file():
+            raise SystemExit(f"--gguf-imatrix: file does not exist: {args.gguf_imatrix}")
+    if args.gguf_onto and not args.gguf:
+        gguf_only = [
+            flag for flag, active in (
+                ("--gguf-recipe", args.gguf_recipe is not None),
+                ("--gguf-dry-run", args.gguf_dry_run),
+                ("--gguf-verify-kld", args.gguf_verify_kld),
+                ("--gguf-max-kld", args.gguf_max_kld is not None),
+                ("--gguf-imatrix-chunks", args.gguf_imatrix_chunks is not None),
+                ("--gguf-mmproj", args.gguf_mmproj),
+                ("--gguf-mtp", args.gguf_mtp),
+                ("--gguf-lora", args.gguf_lora is not None),
+                ("--allow-zero-experts", args.allow_zero_experts),
+                ("--allow-gguf-fallback", args.allow_gguf_fallback),
+            )
+            if active
+        ]
+        if gguf_only:
+            raise SystemExit(
+                f"{', '.join(gguf_only)} only apply to --gguf, not --gguf-onto "
+                "(pass --gguf TYPE too, or drop those flags)"
+            )
+    # Validate and key --gguf-onto donors up front (before slow source evals or --gguf builds).
+    # Always include a short donor+imatrix hash in `onto_key` so separate runs with the same
+    # --name and different donors/imatrices never overwrite files or reuse stale qualify caches.
+    onto_plan: list[tuple[str, object]] = []
+    if args.gguf_onto:
+        im_fp = (
+            f"{args.gguf_imatrix.resolve()}:{args.gguf_imatrix.stat().st_size}:{args.gguf_imatrix.stat().st_mtime_ns}"
+            if args.gguf_imatrix is not None
+            else ""
+        )
+        seen_keys: set[str] = set()
+        for donor_str in args.gguf_onto:
+            donor_gguf = gguf_splice.open_donor(Path(donor_str))
+            key_hash = hashlib.sha256(f"{donor_gguf.fingerprint()}:{im_fp}".encode()).hexdigest()[:8]
+            onto_key = f"onto-{donor_gguf.label}-{key_hash}"
+            if onto_key in seen_keys:
+                raise SystemExit(f"--gguf-onto: duplicate donor GGUF passed twice: {donor_gguf.shards[0].path}")
+            seen_keys.add(onto_key)
+            onto_plan.append((onto_key, donor_gguf))
     name = args.name or Path(args.checkpoint.rstrip("/")).name + "-quants"
     runs_dir = Path(args.runs) if args.runs else (config.path_setting("runs_dir") or Path("runs"))
     run = runs_dir / name
@@ -285,9 +340,13 @@ def quantize(args: argparse.Namespace) -> None:
     check_quant_tools(args, source=source)
     options = eval_kwargs(args)
     final = {}
+    gguf_built: dict[str, str] = {}
+    spliced_built: dict[str, list[str]] = {}
+    nvfp4_built: dict[str, str] = {}
     stem = Path(args.checkpoint.rstrip("/")).name
     tag = PROTECTED if args.protect_edited else ""
-    needs_gpu_eval = bool(args.gguf or args.nvfp4)
+    run_eval = not args.no_eval
+    needs_gpu_eval = run_eval and bool(args.gguf or args.gguf_onto or args.nvfp4)
     # The checkpoint itself, the reference each quant is measured against.
     if needs_gpu_eval and not args.no_source:
         final["source"] = qualify(str(source), run / "evals" / "source", kl=False, name=f"{name}/source", **options)
@@ -309,16 +368,47 @@ def quantize(args: argparse.Namespace) -> None:
             mtp=args.gguf_mtp,
             lora=gguf_lora,
         ).items():
-            final[qtype + tag] = qualify(str(gguf), run / "evals" / (qtype + tag), kl=False,
-                                         name=f"{name}/{qtype}{tag}", server_launcher=llamacpp.serve,
-                                         **{**options, "backend": "llamacpp", "tokenizer": str(source)})
-    if getattr(args, "gguf", None) and source is not None:
-        from .quant import llamacpp
-
-        llamacpp._require_mistral_common(source)
+            gguf_built[qtype + tag] = str(gguf)
+            if run_eval:
+                final[qtype + tag] = qualify(str(gguf), run / "evals" / (qtype + tag), kl=False,
+                                             name=f"{name}/{qtype}{tag}", server_launcher=llamacpp.serve,
+                                             **{**options, "backend": "llamacpp", "tokenizer": str(source)})
+    if onto_plan:
+        edited_keys = _splice_edited(source, args.base)
+        for onto_key, donor_gguf in onto_plan:
+            out_dir = run / f"gguf-onto{tag}" / onto_key
+            res = gguf_splice.splice(
+                source,
+                donor_gguf,
+                out_dir,
+                stem,
+                edited=edited_keys,
+                protect_edited=args.protect_edited,
+                allow_protect_experts=args.allow_protect_experts,
+                imatrix_path=args.gguf_imatrix,
+                verify=True,
+                verify_smoke=args.gguf_verify_smoke,
+            )
+            label = onto_key + tag
+            spliced_built[label] = [str(p) for p in res["shards"]]
+            if run_eval:
+                final[label] = qualify(
+                    str(res["first_shard"]), run / "evals" / label, kl=False,
+                    name=f"{name}/{label}", server_launcher=llamacpp.serve,
+                    **{**options, "backend": "llamacpp", "tokenizer": str(source)},
+                )
     if args.nvfp4:
-        final["NVFP4" + tag] = qualify_nvfp4(source, run / f"nvfp4{tag}", run, "NVFP4" + tag, name, args.nvfp4_recipe,
-                                             options, protected(args, source, args.base))
+        from .quant import modelopt
+
+        out_nv = run / f"nvfp4{tag}"
+        modelopt.build(source, out_nv, out_nv.with_suffix(".log"), args.nvfp4_recipe,
+                       protected(args, source, args.base))
+        nvfp4_built["NVFP4" + tag] = str(out_nv)
+        if run_eval:
+            final["NVFP4" + tag] = qualify(
+                str(out_nv), run / "evals" / ("NVFP4" + tag), kl=False,
+                name=f"{name}/NVFP4{tag}", **{**options, "backend": "vllm"},
+            )
     mlx_built: dict[str, str] = {}
     if args.mlx:
         prot = protected(args, source, args.base)
@@ -334,18 +424,32 @@ def quantize(args: argparse.Namespace) -> None:
                 log=out_dir.with_suffix(".log"),
             )
             mlx_built[f"MLX-{spec}{tag}"] = str(out_dir)
+    summary = {
+        "checkpoint": args.checkpoint,
+        "final": final,
+        "gguf": gguf_built,
+        "gguf_onto": spliced_built,
+        "nvfp4": nvfp4_built,
+        "mlx": mlx_built,
+    }
     if final:
         lines = [f"# {name}", "", f"Quants of {args.checkpoint}, qualified on the held-out final set"
                  + (f" ({args.limit} prompts)" if args.limit else "") + "."
-                 + (" GGUFs ran in llama-server and have no KL." if args.gguf else "")
+                 + (" GGUFs ran in llama-server and have no KL." if (args.gguf or args.gguf_onto) else "")
                  + (" NVFP4 ran in vLLM and has no KL." if args.nvfp4 else ""),
                  "", *final_table(final, options)]
         (run / "report.md").write_text("\n".join(lines) + "\n")
-        write_json(run / "summary.json", {"checkpoint": args.checkpoint, "final": final, "mlx": mlx_built})
+        write_json(run / "summary.json", summary)
         print((run / "report.md").read_text())
-    elif mlx_built:
+    elif gguf_built or spliced_built or nvfp4_built or mlx_built:
         run.mkdir(parents=True, exist_ok=True)
-        write_json(run / "summary.json", {"checkpoint": args.checkpoint, "final": {}, "mlx": mlx_built})
+        write_json(run / "summary.json", summary)
+        for label, path in gguf_built.items():
+            print(f"{label}: {path} (verified)")
+        for label, shards in spliced_built.items():
+            print(f"{label}: {shards[0]} ({len(shards)} shard(s), verified)")
+        for label, path in nvfp4_built.items():
+            print(f"{label}: {path}")
         for label, path in mlx_built.items():
             print(f"{label}: {path} (verified via mlx_vlm.load)")
 
@@ -736,8 +840,9 @@ def main() -> None:
     q.add_argument("checkpoint", help="local folder or Hub id")
     q.add_argument("--name", help="run name (default: <checkpoint>-quants)")
     q.add_argument("--no-source", action="store_true", help="do not qualify the checkpoint itself")
-    q.add_argument("--base", help="with --protect-edited, the base model the checkpoint was edited from: the "
-                                  "weights that differ from it are kept at high precision")
+    q.add_argument("--no-eval", action="store_true", help="build and verify quants without running final-set evals")
+    q.add_argument("--base", help="base model the checkpoint was edited from (used by --protect-edited and "
+                                  "--gguf-onto when MANIFEST.json is not present)")
     add_quant_options(q)
     add_eval_options(q)
     d = commands.add_parser("drafting", help="draft acceptance and speed of each model with each drafter")
