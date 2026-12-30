@@ -81,6 +81,7 @@ class SiblingDSparkSpec(SpeculativeSpec):
     attention_backend: str = "FLASH_ATTN"
     draft_sample_method: str = "probabilistic"
     rejection_sample_method: str = "block"
+    moe_backend: str | None = None
 
     @staticmethod
     def _is_draft_checkpoint(folder: Path) -> bool:
@@ -126,7 +127,7 @@ class SiblingDSparkSpec(SpeculativeSpec):
                     break
         if not draft:
             return None
-        return {
+        cfg = {
             "method": "dspark",
             "model": draft,
             "num_speculative_tokens": self.num_tokens,
@@ -134,6 +135,9 @@ class SiblingDSparkSpec(SpeculativeSpec):
             "draft_sample_method": self.draft_sample_method,
             "rejection_sample_method": self.rejection_sample_method,
         }
+        if self.moe_backend:
+            cfg["moe_backend"] = self.moe_backend
+        return cfg
 
 
 @dataclass(frozen=True)
@@ -2266,25 +2270,29 @@ MODEL_FAMILIES: list[ModelFamily] = [
         # Top-level `bailing_moe_v3_vl` wraps the `bailing_hybrid` text config.
         model_types=("bailing_moe_v3_vl", "bailing_hybrid"),
         # Official vLLM recipe: `ling3` reasoning/tool parsers, expert parallel,
-        # trust_remote_code (checkpoint `auto_map`), model-card sampling
-        # (`temperature=1.0`, `top_p=0.95`, `top_k=20`), and the separately
+        # text-only `language_model_only` when no images are passed, `trust_remote_code`
+        # (checkpoint `auto_map`), model-card sampling (`temperature=1.0`, `top_p=0.95`,
+        # `top_k=20`), unbatched KL for stateful KDA conv1d layers, and the separately
         # published DSpark draft (`Ling-3.3-flash-dspark`, 5 speculative tokens).
         serving=VLLMServingProfile(
             enable_expert_parallel=True,
+            language_model_only=True,
             trust_remote_code=True,
             tool_call_parser="ling3",
             reasoning_parser="ling3",
             default_sampling={"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+            unbatched_kl=True,
             speculative=SiblingDSparkSpec(
                 dir_name="Ling-3.3-flash-dspark",
                 env_var="SPELLBREAKER_LING_DRAFT_MODEL",
                 num_tokens=5,
                 attention_backend="TRITON_MLA",
+                moe_backend="triton",
             ),
         ),
         # Chat template opens `\n<think>` when `enable_thinking` (default on) and
-        # closes the block with a bare `</think>`; `<think>` is plain text, not a
-        # special token.
+        # closes the block with a bare `</think>`; `<think>` and `</think>` are
+        # `special=False` added tokens in `tokenizer.json`.
         thinking=ThinkingSpec(
             open_tag="<think>",
             close_tags=("</think>",),
@@ -2295,8 +2303,8 @@ MODEL_FAMILIES: list[ModelFamily] = [
             plain_text_fallback=True,
         ),
         tools=LingToolSpec(
-            call_markers=("<tool_call>",),
-            call_patterns=("<tool_call>{name}",),
+            call_markers=("<tool_call>", "<arg_key>"),
+            call_patterns=("<tool_call>{name}", "<tool_call>\n{name}"),
         ),
         weights=WeightMapSpec(
             # Hybrid stack: most layers carry `q/k/v/o_proj` plus the `b_proj` /

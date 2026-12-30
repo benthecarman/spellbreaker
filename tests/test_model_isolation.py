@@ -223,6 +223,25 @@ def _build_families() -> list[_FamilySpec]:
         ),
         eos_token="<｜hy_end:opensource｜>",
     )
+    ling_tok = _FamilyTokenizer(
+        name="ling",
+        specials=("<|startoftext|>", "<|endoftext|>", "<|role_end|>", "<role>", "</role>"),
+        added=(
+            _AddedTok("<think>", special=False, normalized=False),
+            _AddedTok("</think>", special=False, normalized=False),
+            _AddedTok("<tool_call>", special=False, normalized=False),
+            _AddedTok("</tool_call>", special=False, normalized=False),
+            _AddedTok("<arg_key>", special=False, normalized=False),
+            _AddedTok("</arg_key>", special=False, normalized=False),
+            _AddedTok("<arg_value>", special=False, normalized=False),
+            _AddedTok("</arg_value>", special=False, normalized=False),
+        ),
+        chat_template=(
+            "<role>ASSISTANT</role>\n<think>"
+            "<tool_call>fn\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>"
+        ),
+        eos_token="<|role_end|>",
+    )
     plain_tok = _FamilyTokenizer(
         name="plain",
         specials=("<|begin_of_text|>", "<|eot_id|>"),
@@ -337,6 +356,17 @@ def _build_families() -> list[_FamilySpec]:
             wrap_unclosed=lambda r: f"{r}",
             wrap_off=lambda a: f"{a}<｜hy_end:opensource｜>",
             own_markers=("<think:opensource>", "</think:opensource>"),
+        ),
+        _FamilySpec(
+            name="ling",
+            tok=ling_tok,
+            prompt_on="<role>USER</role>hi<|role_end|><role>ASSISTANT</role>\n<think>",
+            prompt_off="<role>USER</role>hi<|role_end|><role>ASSISTANT</role>\n<think></think>",
+            expected_opened_on="<think>",
+            wrap_on=lambda r, a: f"{r}</think>{a}<|role_end|>",
+            wrap_unclosed=lambda r: f"{r}",
+            wrap_off=lambda a: f"{a}<|role_end|>",
+            own_markers=("<think>", "</think>"),
         ),
         _FamilySpec(
             name="plain",
