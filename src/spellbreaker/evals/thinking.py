@@ -58,22 +58,33 @@ def strip_special(text: str, specials: set[str] | frozenset[str]) -> str:
 
 def template_kwargs(mode: str, extra: dict | None = None, template: str | None = None) -> dict:
     """The chat-template variables for `mode`. `template` is the model's chat template,
-    if known: off then also sets reasoning_effort "none" where the template has it."""
+    if known: off then also sets `reasoning_effort` from the family's `off_effort_value`
+    or `"none"` where the template supports it."""
     if mode not in MODES:
         raise ValueError(f"thinking mode must be one of {MODES}, not {mode!r}")
     on = mode != "off"
     kwargs = {"enable_thinking": on, "thinking": on}
     if on and mode != "on":
         kwargs["reasoning_effort"] = mode
-    if not on and effort_turns_off(template):
-        kwargs["reasoning_effort"] = "none"
+    if not on:
+        spec = _models.thinking_spec_for_template(template) if template else None
+        if spec is not None and spec.off_effort_value:
+            kwargs["reasoning_effort"] = spec.off_effort_value
+        elif effort_turns_off(template):
+            kwargs["reasoning_effort"] = "none"
     return {**kwargs, **(extra or {})}
 
 
-def openai_chat_template_kwargs(effort: str) -> dict[str, object]:
+def openai_chat_template_kwargs(
+    effort: str,
+    *,
+    off_effort_value: str | None = None,
+) -> dict[str, object]:
     """Build OpenAI-compatible `chat_template_kwargs` for `effort` (vLLM / SGLang / llama-server)."""
     eff = (effort or "low").strip().lower()
     if eff == "off":
+        if off_effort_value:
+            return {"enable_thinking": False, "reasoning_effort": off_effort_value}
         return {"enable_thinking": False}
     if eff == "on":
         return {"enable_thinking": True}
@@ -88,14 +99,14 @@ def openai_effort_request_fields(effort: str, *, model_path: str | Path | None =
     rejects `chat_template_kwargs` with HTTP 400), and `chat_template_kwargs`
     otherwise.
     """
+    tspec = _models.thinking_spec_for_path(model_path) if model_path else None
     if model_path and _models.uses_openai_reasoning_param(model_path):
         eff = (effort or "low").strip().lower()
-        tspec = _models.thinking_spec_for_path(model_path)
         if eff == "off":
             if tspec is not None and tspec.always_reasons:
                 eff = minimal_effort(tspec.efforts) if tspec.efforts else "low"
             else:
-                eff = "none"
+                eff = (tspec.off_effort_value if tspec is not None and tspec.off_effort_value else "none")
         elif eff == "on":
             eff = (
                 default_effort(tspec.efforts, tokenizer_path=model_path)
@@ -103,7 +114,8 @@ def openai_effort_request_fields(effort: str, *, model_path: str | Path | None =
                 else ("high" if (tspec is not None and "high" in tspec.efforts) else "medium")
             )
         return {"reasoning_effort": eff}
-    return {"chat_template_kwargs": openai_chat_template_kwargs(effort)}
+    off_val = tspec.off_effort_value if tspec is not None else None
+    return {"chat_template_kwargs": openai_chat_template_kwargs(effort, off_effort_value=off_val)}
 
 
 def effort_turns_off(template: str | None) -> bool:
