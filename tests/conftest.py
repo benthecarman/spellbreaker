@@ -21,7 +21,7 @@ runs_dir = "runs"
 provider = "vast"
 max_price = 2.5
 max_hours = 10.0
-image = "vllm/vllm-openai:v0.34.0"
+image = "vllm/vllm-openai:v0.36.0"
 tunnel_ports = []
 modal_secrets = []
 

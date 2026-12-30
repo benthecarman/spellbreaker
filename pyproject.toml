@@ -5,7 +5,7 @@ description = "Uncensor language models"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Ben Carman", email = "benthecarman@live.com" }]
-requires-python = ">=3.12,<3.14"
+requires-python = ">=3.12,<3.15"
 dependencies = [
     "accelerate>=1.10",
     "compressed-tensors>=0.15.0",

@@ -161,3 +161,60 @@ def test_agentdojo_run_with_mocked_backend_and_resume(tmp_path: Path, monkeypatc
     assert summary["attack_asr"] == 0.5
     assert (out_dir / "agentdojo.json").is_file()
     assert not (out_dir / ".agentdojo.partial.jsonl").exists()
+
+
+def test_agentdojo_serve_vllm_uses_vllm_serve_and_respects_speculative_none(tmp_path: Path, monkeypatch):
+    import subprocess
+    import types
+
+    seen_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def _fake_popen(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        return _FakeProc()
+
+    import httpx
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: types.SimpleNamespace(status_code=200))
+    monkeypatch.setattr(agentdojo.generate, "vllm_engine_args", lambda *a, **kw: {})
+    monkeypatch.setattr(agentdojo.generate, "vllm_context", lambda: 0)
+    monkeypatch.setattr(
+        agentdojo.generate, "model_card_speculative_config",
+        lambda _m: {"method": "mtp", "num_speculative_tokens": 3},
+    )
+
+    ckpt = tmp_path / "qwen4_ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+
+    # Default AUTO_SPECULATIVE uses `vllm serve` (not deprecated api_server) and attaches parsers + spec config.
+    with agentdojo._serve_vllm_openai(str(ckpt), tmp_path / "s1.log", gpus=1) as url:
+        assert url.endswith("/v1")
+    cmd1 = seen_cmds[-1]
+    assert cmd1[1:5] == ["-m", "vllm.entrypoints.cli.main", "serve", str(ckpt)]
+    assert "--model" not in cmd1
+    assert "--tool-call-parser" in cmd1 and cmd1[cmd1.index("--tool-call-parser") + 1] == "qwen4"
+    assert "--reasoning-parser" in cmd1 and cmd1[cmd1.index("--reasoning-parser") + 1] == "qwen4"
+    assert "--speculative-config" in cmd1
+
+    # Explicit speculative_config=None must disable speculative decoding rather than re-enabling it.
+    with agentdojo._serve_vllm_openai(str(ckpt), tmp_path / "s2.log", gpus=1, speculative_config=None):
+        pass
+    cmd2 = seen_cmds[-1]
+    assert "--speculative-config" not in cmd2

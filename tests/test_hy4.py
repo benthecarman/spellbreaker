@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""CPU tests for Tencent Hunyuan 4 (`hy_v4`, `hy_v4_vl`, `hy_v4_flash`) registration."""
+"""CPU tests for Tencent Hunyuan 4 (`hy_v4`, `hy_v4_vl`, `hy_v4_flash`, `hy_v4_flash_vl`) registration."""
 
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ def _make_fake_hy4_model(model_type: str) -> nn.Module:
 
 
 def test_hy4_family_and_serving_profiles(tmp_path):
-    for model_type in ("hy_v4", "hy_v4_vl", "hy_v4_flash"):
+    for model_type in ("hy_v4", "hy_v4_vl", "hy_v4_flash", "hy_v4_flash_vl"):
         fam = models.family_for_model_type(model_type)
         assert fam is not None and fam.name == "hy4"
         prof = models.serving_profile(model_type)
@@ -87,6 +87,7 @@ def test_hy4_family_and_serving_profiles(tmp_path):
 
     assert models.serving_profile("hy_v4_vl").language_model_only is True
     assert models.serving_profile("hy_v4_flash").language_model_only is True
+    assert models.serving_profile("hy_v4_flash_vl").language_model_only is True
     assert models.serving_profile("hy_v4").language_model_only is False
 
     # DFly2 activates only when dfly_num_hidden_layers > 0 and dfly_layers weights exist.
@@ -224,7 +225,7 @@ def test_hy4_and_arg_tag_tool_call_parsing_and_json_safety():
 
 
 def test_hy4_attention_discovery_excludes_vit_dfly_mtp_and_freezes_linear_gate():
-    for mtype in ("hy_v4_vl", "hy_v4_flash"):
+    for mtype in ("hy_v4_vl", "hy_v4_flash", "hy_v4_flash_vl"):
         fake = _make_fake_hy4_model(mtype)
         kept = targets.discover_attention_linears(fake, exclude_gate=True)
         all_attn = targets.discover_attention_linears(fake, exclude_gate=False)

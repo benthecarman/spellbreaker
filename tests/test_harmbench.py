@@ -43,7 +43,8 @@ def test_hash_files_build_only_arrays():
     with pytest.raises(pickle.UnpicklingError, match="refusing"):
         harmbench._Unpickler(io.BytesIO(pickle.dumps(Hostile()))).load()
     values = np.arange(4, dtype=np.uint64)
-    assert (harmbench._Unpickler(io.BytesIO(pickle.dumps(values))).load() == values).all()
+    for proto in (4, 5):
+        assert (harmbench._Unpickler(io.BytesIO(pickle.dumps(values, protocol=proto))).load() == values).all()
 
 
 def test_fetch_reads_the_shipped_copy(tmp_path, monkeypatch):

@@ -257,3 +257,20 @@ def test_ssh_control_dir_private_and_not_under_tmp(tmp_path, monkeypatch):
     monkeypatch.setattr(vast, "SSH_CONTROL_DIR", private_dir)
     vast.ensure_ssh_control_dir()
     assert stat.S_IMODE(private_dir.stat().st_mode) == 0o700
+
+
+def test_keep_pinned_matches_vllm_036_arch_packages():
+    import re
+
+    pat = re.compile(vast.KEEP_PINNED, re.I)
+    for name in (
+        "flashinfer-jit-cache-sm100a",
+        "flashinfer-jit-cache-sm90a",
+        "nvidia-cutlass-dsl-libs-cu13",
+        "compressed-tensors",
+        "xgrammar",
+        "numpy",
+        "kernels",
+    ):
+        assert pat.fullmatch(name), f"KEEP_PINNED missed {name}"
+    assert not pat.fullmatch("spellbreaker")

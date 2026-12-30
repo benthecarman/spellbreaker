@@ -571,7 +571,7 @@ class Qwen4ServingProfile(VLLMServingProfile):
 
 
 def vllm_engine_args_to_cli(eng: Mapping[str, object]) -> list[str]:
-    """Serialize `vllm_engine_args()` dictionary entries into `vllm.entrypoints.openai.api_server`
+    """Serialize `vllm_engine_args()` dictionary entries into `vllm serve`
     CLI flags so offline `LLM(...)` and OpenAI server launches stay strictly in sync."""
     flags: list[str] = []
     if eng.get("tokenizer_mode"):
@@ -1715,6 +1715,8 @@ _INKLING2_LOOP_SERVING = VLLMServingProfile(
     small_gpu_max_num_batched_tokens=4096,
     small_gpu_memory_utilization=0.94,
     speculative=BundledDSparkSpec(num_tokens=7),
+    tool_call_parser="inkling",
+    reasoning_parser="inkling",
     unbatched_kl=True,
     env_overrides=True,
 )
@@ -1735,6 +1737,8 @@ _ERGO_FP8_KV_SERVING = VLLMServingProfile(
     max_num_seqs=64,
     max_num_batched_tokens=8192,
     speculative=_ERGO_DRAFT,
+    tool_call_parser="ergo",
+    reasoning_parser="ergo",
 )
 
 # DeepSeek-V4.1-Flash (`deepseek_v41` / `deepseek_v41_text`): official vLLM recipe
@@ -1809,6 +1813,8 @@ MODEL_FAMILIES: list[ModelFamily] = [
         # Inkling 2 Small (`inkling2`): official vLLM recipe uses BF16 KV cache + bundled DSpark-7.
         serving=VLLMServingProfile(
             speculative=BundledDSparkSpec(num_tokens=7),
+            tool_call_parser="inkling",
+            reasoning_parser="inkling",
         ),
         serving_overrides={
             "inkling2_loop": _INKLING2_LOOP_SERVING,
@@ -1898,6 +1904,8 @@ MODEL_FAMILIES: list[ModelFamily] = [
         serving=VLLMServingProfile(
             enable_expert_parallel=True,
             speculative=_ERGO_DRAFT,
+            tool_call_parser="ergo",
+            reasoning_parser="ergo",
             quant_variants={"mxfp8": _ERGO_FP8_KV_SERVING, "": _ERGO_FP8_KV_SERVING},
         ),
         thinking=ThinkingSpec(
@@ -1993,6 +2001,8 @@ MODEL_FAMILIES: list[ModelFamily] = [
             kv_cache_dtype="nvfp4",
             attention_config={"indexer_kv_dtype": "fp8"},
             trust_remote_code=True,
+            tool_call_parser="qwen4",
+            reasoning_parser="qwen4",
             speculative=MtpSpec(num_tokens=3, index_share_for_mtp_iteration=True),
         ),
         thinking=ThinkingSpec(
@@ -2215,7 +2225,7 @@ MODEL_FAMILIES: list[ModelFamily] = [
     ),
     ModelFamily(
         name="hy4",
-        model_types=("hy_v4", "hy_v4_vl", "hy_v4_flash"),
+        model_types=("hy_v4", "hy_v4_vl", "hy_v4_flash", "hy_v4_flash_vl"),
         # Tencent Hunyuan 4 (`tencent/Hy4`, `Hy4-flash`, `Hy4.1-flash`, `Hy4-preview`):
         # official vLLM recipes require `FLASHMLA_SPARSE`, native `hy_v4` reasoning/tool
         # parsers, and `temperature=0.9, top_p=1.0`. `Hy4` / `Hy4-flash` ship a built-in

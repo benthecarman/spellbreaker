@@ -54,6 +54,7 @@ from . import config
 from .evals import generate, prompts, thinking
 from .evals.report import write_json
 from .evals.run import qualify
+from .remote.vast import IMAGE as DEFAULT_REMOTE_IMAGE
 
 
 def add_eval_options(p: argparse.ArgumentParser) -> None:
@@ -739,7 +740,7 @@ def remote(args: argparse.Namespace) -> None:
     gpu = args.gpu or config.remote_str("gpu")
     max_price = args.max_price if args.max_price is not None else config.remote_float("max_price", 2.5)
     max_hours = args.max_hours if args.max_hours is not None else config.remote_float("max_hours", 10.0)
-    image = args.image or config.remote_str("image", "vllm/vllm-openai:v0.34.0")
+    image = args.image or config.remote_str("image", DEFAULT_REMOTE_IMAGE)
     secrets = tuple(args.secret) if args.secret else config.remote_modal_secrets()
 
     def _run_with_progress(driver, run_fn) -> None:
@@ -902,7 +903,7 @@ def main() -> None:
                    help="Modal: attach a named Modal secret to the Sandbox (default: [remote].modal_secrets)")
     r.add_argument("--volume", help="Modal: the Volume the run and the model cache live on (default "
                                     "spellbreaker-NAME)")
-    r.add_argument("--image", default=None, help="base image (default: [remote].image or vllm/vllm-openai:v0.34.0)")
+    r.add_argument("--image", default=None, help=f"base image (default: [remote].image or {DEFAULT_REMOTE_IMAGE})")
     r.add_argument("--image-pip", action="append", default=[], metavar="SPEC",
                    help="Modal: pip-install this into the image (repeatable): a wheel URL ending in "
                         "#sha256=HASH, which pip checks, or NAME @ git+URL@COMMIT")

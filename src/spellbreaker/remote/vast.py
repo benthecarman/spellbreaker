@@ -29,7 +29,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-IMAGE = "vllm/vllm-openai:v0.34.0"
+IMAGE = "vllm/vllm-openai:v0.36.0"
 AVOID_MACHINES = {"44351"}  # throttled to 607 MHz (Oct 20)
 SSH_CONTROL_DIR = Path.home() / ".cache" / "spellbreaker" / "ssh"
 SSH_CONTROL = ["-o", "ControlMaster=auto", "-o", f"ControlPath={SSH_CONTROL_DIR / 'sb-%C'}", "-o", "ControlPersist=60"]
@@ -63,7 +63,7 @@ COPY_BACK_FILTER = [
     "--exclude", "*.bin",
 ]
 # What the image brings and the install must not move.
-KEEP_PINNED = r"vllm|torch|torchvision|torchaudio|transformers|tokenizers|triton|xformers|flashinfer[a-z_-]*|humming-kernels|nvidia-cudnn-frontend|nvidia-cutlass-dsl"
+KEEP_PINNED = r"vllm|torch|torchvision|torchaudio|transformers|tokenizers|triton|xformers|flashinfer[a-z0-9_-]*|humming-kernels|nvidia-cudnn-frontend|nvidia-cutlass-dsl[a-z0-9_-]*|compressed-tensors|xgrammar|numpy|kernels"
 
 
 def pinned_model(spec: str, root: str = "/vol/models") -> tuple[str, str, str]:
@@ -220,7 +220,7 @@ class Driver:
         # Big models dequantized in RAM need far more CPU memory than a single-GPU job.
         ram = 96 if self.gpus == 1 else 192 * self.gpus
         query = (f"gpu_name={self.gpu} num_gpus={self.gpus} rentable=true verified=true reliability>0.98 "
-                 f"disk_space>={self.disk} inet_down>=1500 cuda_vers>=13.0 cpu_ram>={ram}")
+                 f"disk_space>={self.disk} inet_down>=1500 cuda_vers>=13.2 cpu_ram>={ram}")
         try:
             offers = json.loads(self.vast("search", "offers", query, "-o", "dph_total", "--raw") or "[]")
         except json.JSONDecodeError:

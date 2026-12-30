@@ -4,6 +4,7 @@ import types
 
 import pytest
 
+from spellbreaker import models
 from spellbreaker.evals import generate
 
 
@@ -105,6 +106,11 @@ def test_inkling2_loop_model_card_defaults(monkeypatch, tmp_path):
 
     spec = generate.model_card_speculative_config(str(tmp_path))
     assert spec["method"] == "dspark" and spec["num_speculative_tokens"] > 0
+    for mtype in ("inkling2", "inkling2_loop"):
+        prof = models.serving_profile(mtype)
+        assert prof is not None
+        assert prof.tool_call_parser == "inkling"
+        assert prof.reasoning_parser == "inkling"
     ns = types.SimpleNamespace(text_config=types.SimpleNamespace(model_max_length=1048576))
     assert generate.context_length(ns) == 1048576
 

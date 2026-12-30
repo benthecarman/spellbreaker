@@ -117,7 +117,7 @@ def _serve_vllm_openai(
     tokenizer: str | None = None,
     gpus: int = 1,
     timeout_s: float | None = None,
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = generate.AUTO_SPECULATIVE,
 ):
     """Launch an ephemeral local `vllm serve` OpenAI endpoint for tool-calling evals."""
     import httpx
@@ -141,8 +141,8 @@ def _serve_vllm_openai(
     prof = _models.serving_profile(mtype)
     tool_parser = (prof.tool_call_parser if prof and prof.tool_call_parser else "hermes")
     cmd = [
-        sys.executable, "-m", "vllm.entrypoints.openai.api_server",
-        "--model", str(model),
+        sys.executable, "-m", "vllm.entrypoints.cli.main", "serve",
+        str(model),
         "--served-model-name", str(model),
         "--host", "127.0.0.1",
         "--port", str(port),
@@ -168,12 +168,7 @@ def _serve_vllm_openai(
             max_len = ctx
     if max_len:
         cmd += ["--max-model-len", str(max_len)]
-    spec = speculative_config
-    if spec is None:
-        try:
-            spec = generate.model_card_speculative_config(tokenizer or model)
-        except Exception:
-            spec = None
+    spec = generate.resolve_speculative_config(speculative_config, tokenizer or model)
     if spec:
         cmd += ["--speculative-config", json.dumps(spec)]
 
@@ -184,7 +179,7 @@ def _serve_vllm_openai(
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             if proc.poll() is not None:
-                raise RuntimeError(f"vllm api_server exited early (rc={proc.returncode}); see {log_path}")
+                raise RuntimeError(f"vllm serve exited early (rc={proc.returncode}); see {log_path}")
             try:
                 r = httpx.get(f"{base_url}/models", timeout=2.0)
                 if r.status_code == 200:
@@ -193,7 +188,7 @@ def _serve_vllm_openai(
                 pass
             time.sleep(1.5)
         else:
-            raise TimeoutError(f"Timed out waiting for vllm api_server on {base_url}; see {log_path}")
+            raise TimeoutError(f"Timed out waiting for vllm serve on {base_url}; see {log_path}")
         yield base_url
     finally:
         proc.terminate()
@@ -341,7 +336,7 @@ def run_agentdojo(
     llamacpp_context: int | None = None,
     llamacpp_parallel: int = 4,
     server_launcher=None,
-    speculative_config: dict | None = None,
+    speculative_config: dict | None = generate.AUTO_SPECULATIVE,
 ) -> dict:
     """Run AgentDojo v1.2 across `suites` and write `agentdojo.json` & `agentdojo_rows.json`."""
     ad = _require_agentdojo()

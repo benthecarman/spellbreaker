@@ -73,6 +73,7 @@ _KV_CACHE_SIZE_RE = re.compile(r"GPU KV cache size:\s*([0-9,]+)\s*tokens", re.IG
 
 _KV_CEILING_PATTERNS = (
     _KV_CACHE_SIZE_RE,
+    re.compile(r"estimated maximum model length is\s*([0-9,]+)", re.IGNORECASE),
     re.compile(r"maximum number of tokens that can be stored in KV cache\s*\(([0-9,]+)\)", re.IGNORECASE),
     re.compile(r"max_model_len\s*\(\d+\)\s*is larger than the maximum number of tokens.*?\(([0-9,]+)\)", re.IGNORECASE),
 )

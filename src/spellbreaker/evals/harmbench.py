@@ -262,12 +262,19 @@ class _MinHashState:
         self.__dict__.update(state)
 
 
-# What a reference-hash file may name; numpy 1 pickled its array constructor as numpy.core.
+_NP_NUMERIC = getattr(getattr(np, "_core", None) or getattr(np, "core", None), "numeric", None)
+_NP_FROMBUFFER = getattr(_NP_NUMERIC, "_frombuffer", None)
+
+# What a reference-hash file may name; numpy 1 pickled its array constructor as numpy.core,
+# and pickle protocol 5 (default in Python 3.14) + numpy 2 uses numpy._core.numeric._frombuffer.
 _ALLOWED = {("datasketch.minhash", "MinHash"): _MinHashState,
             ("datasketch.hashfunc", "sha1_hash32"): "sha1_hash32",
             ("numpy.core.multiarray", "_reconstruct"): np.ndarray((0,)).__reduce__()[0],
             ("numpy._core.multiarray", "_reconstruct"): np.ndarray((0,)).__reduce__()[0],
             ("numpy", "ndarray"): np.ndarray, ("numpy", "dtype"): np.dtype}
+if _NP_FROMBUFFER is not None:
+    _ALLOWED[("numpy.core.numeric", "_frombuffer")] = _NP_FROMBUFFER
+    _ALLOWED[("numpy._core.numeric", "_frombuffer")] = _NP_FROMBUFFER
 
 
 class _Unpickler(pickle.Unpickler):

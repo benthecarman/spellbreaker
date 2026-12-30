@@ -29,7 +29,7 @@ provider = "vast"
 # gpu = "RTX_PRO_6000_WS"
 max_price = 2.5
 max_hours = 10.0
-image = "vllm/vllm-openai:v0.34.0"
+image = "vllm/vllm-openai:v0.36.0"
 # Local ports reverse-tunneled to remote Vast.ai / Modal workers.
 tunnel_ports = []
 # Modal secret names attached to Sandboxes by default (e.g. ["huggingface-write"]).
