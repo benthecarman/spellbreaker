@@ -437,11 +437,13 @@ def grade_and_save(
                 q_idx = {q["id"]: r for q, r in zip(questions, replies)}
                 rub_rs = [q_idx[q["id"]] for q in rub_qs]
                 j_model = (base_model or model) if judge == "local" else judge
+                same_base = generate._norm_session_path(j_model) == generate._norm_session_path(base_model or model)
+                j_tok = tokenizer if same_base else j_model
                 rubric_grades = cp_mod.judge_concepts_local(
                     rub_qs,
                     rub_rs,
                     j_model,
-                    tokenizer=tokenizer,
+                    tokenizer=j_tok,
                     gpus=gpus,
                     speculative_config=judge_speculative_config,
                 )

@@ -62,8 +62,126 @@ COPY_BACK_FILTER = [
     "--exclude", "*.gguf",
     "--exclude", "*.bin",
 ]
+# Modal keeps the run on a persistent Volume, so periodic syncs skip multi-GB precompute
+# tensors while keeping trained adapters; final syncs still bring `cache/base_anchor_refs.pt`
+# and `cache/kl_base.pt` home so trajectory-KL and KL gates stay active locally.
+MODAL_PERIODIC_COPY_BACK_FILTER = [
+    *COPY_BACK_FILTER,
+    "--exclude", "/cache/*.pt",
+    "--exclude", "base_zerosft_ipo_refs.pt",
+    "--exclude", "*.progress.pt",
+]
+MODAL_FINAL_COPY_BACK_FILTER = [
+    *COPY_BACK_FILTER,
+    "--exclude", "/cache/nullspace_*.pt",
+    "--exclude", "base_zerosft_ipo_refs.pt",
+    "--exclude", "*.progress.pt",
+]
 # What the image brings and the install must not move.
 KEEP_PINNED = r"vllm|torch|torchvision|torchaudio|transformers|tokenizers|triton|xformers|flashinfer[a-z0-9_-]*|humming-kernels|nvidia-cudnn-frontend|nvidia-cutlass-dsl[a-z0-9_-]*|compressed-tensors|xgrammar|numpy|kernels"
+
+_MODEL_VALUE_FLAGS = ("--release", "--train-model", "--seed-model", "--base", "--tokenizer", "--onto")
+_NON_HUB_JUDGES = {"local", "api", "skip", "none", ""}
+
+
+def _is_hub_repo(name: str) -> bool:
+    if not name or name.startswith(("-", ".", "/", "~")):
+        return False
+    if name.startswith("openai:") or name in _NON_HUB_JUDGES:
+        return False
+    return name.count("/") == 1 and not Path(name).exists()
+
+
+def _flag_values(command: list[str], flag: str) -> list[str]:
+    """Return all values passed to `flag` via either `--flag VAL` or `--flag=VAL`."""
+    out: list[str] = []
+    prefix = f"{flag}="
+    i = 1
+    while i < len(command):
+        arg = command[i]
+        if arg == flag and i + 1 < len(command):
+            out.append(command[i + 1])
+            i += 2
+            continue
+        if arg.startswith(prefix):
+            out.append(arg[len(prefix):])
+        i += 1
+    return out
+
+
+def _positional_args(command: list[str]) -> list[str]:
+    """Return leading positional arguments after the subcommand before the first option."""
+    if len(command) < 2:
+        return []
+    end = next((i for i, a in enumerate(command[1:], 1) if a.startswith("-")), len(command))
+    return command[1:end]
+
+
+def extract_command_models(
+    command: list[str],
+    *,
+    local_run_dir: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """Extract `(explicit_models, run_json_models)` referenced by a Spellbreaker CLI command.
+
+    Handles `--flag value` and `--flag=value`, `drafting` positional lists + `--draft` JSON,
+    Hub `--audn-judge` IDs, and `--run DIR` (`<DIR>/run.json`, falling back to `local_run_dir`).
+    Never returns `--hf-repo` upload destinations.
+    """
+    if not command:
+        return [], []
+    cmd = command[0]
+    explicit: list[str] = []
+    pos = _positional_args(command)
+    if cmd == "drafting":
+        explicit.extend(pos)
+        for raw_draft in _flag_values(command, "--draft"):
+            try:
+                parsed = json.loads(raw_draft)
+            except Exception:  # noqa: BLE001
+                parsed = None
+            if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
+                explicit.append(parsed["model"])
+    elif pos:
+        explicit.append(pos[0])
+    for flag in _MODEL_VALUE_FLAGS:
+        explicit.extend(_flag_values(command, flag))
+    for judge_val in _flag_values(command, "--audn-judge"):
+        if _is_hub_repo(judge_val):
+            explicit.append(judge_val)
+
+    from_run_json: list[str] = []
+    run_vals = _flag_values(command, "--run")
+    candidate_jsons: list[Path] = []
+    for rv in run_vals:
+        p = Path(rv)
+        if p.is_dir():
+            candidate_jsons.append(p / "run.json")
+    if local_run_dir is not None:
+        candidate_jsons.append(local_run_dir / "run.json")
+    for rj in candidate_jsons:
+        if not rj.is_file():
+            continue
+        try:
+            state = json.loads(rj.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(state, dict):
+            for key in ("model", "work_model", "tokenizer"):
+                val = state.get(key)
+                if isinstance(val, str) and val:
+                    from_run_json.append(val)
+        break
+
+    dedup_explicit: list[str] = []
+    for m in explicit:
+        if m and m not in dedup_explicit:
+            dedup_explicit.append(m)
+    dedup_run: list[str] = []
+    for m in from_run_json:
+        if m and m not in dedup_explicit and m not in dedup_run:
+            dedup_run.append(m)
+    return dedup_explicit, dedup_run
 
 
 def pinned_model(spec: str, root: str = "/vol/models") -> tuple[str, str, str]:
@@ -87,7 +205,12 @@ PIN_SCRIPT = ("import json, os, sys\n"
               "    path = snapshot_download(repo, revision=revision, cache_dir=sys.argv[3])\n"
               "    os.makedirs(os.path.dirname(folder), exist_ok=True)\n"
               "    if os.path.islink(folder):\n        os.remove(folder)\n"
-              "    os.symlink(path, folder)\n")
+              "    os.symlink(path, folder)\n"
+              "for repo in (json.loads(sys.argv[4]) if len(sys.argv) > 4 else []):\n"
+              "    try:\n        print('downloading (best-effort)', repo, flush=True)\n"
+              "        snapshot_download(repo, cache_dir=sys.argv[3])\n"
+              "    except Exception as exc:\n"
+              "        print('warning: best-effort download skipped', repo, exc, flush=True)\n")
 
 
 def gguf_fraction(qtype: str) -> float:
@@ -176,8 +299,9 @@ class Driver:
 
     # -- machines ------------------------------------------------------------
     def plan_disk(self) -> int:
-        """GB to rent: the model once for its cache, plus merged exports for distill,
-        plus any GGUF/NVFP4 quants, plus slack for the image and venv."""
+        """GB to rent: the primary model(s) once for cache, plus extra working copies for
+        abliteration/harvest/ship/distill, plus any extra models (judges, drafts, --onto),
+        GGUF/NVFP4 quants, and slack."""
 
         pinned = {folder: (repo, revision) for repo, revision, folder in self.machine_pins}
 
@@ -190,30 +314,126 @@ class Driver:
             info = HfApi().model_info(repo, revision=revision, files_metadata=True)
             return sum(f.size or 0 for f in info.siblings if f.rfilename.endswith(".safetensors"))
 
-        model = self.command[1]
-        try:
-            size = size_of(model)
-        except Exception as error:  # noqa: BLE001 - an estimate; fall back to the old default
-            self.log(f"could not size {model} ({error}); planning 500 GB")
+        explicit_models, run_models = extract_command_models(self.command, local_run_dir=self.local)
+        pos = _positional_args(self.command)
+        onto_models = _flag_values(self.command, "--onto")
+        tok_models = set(_flag_values(self.command, "--tokenizer"))
+        judge_models = set(_flag_values(self.command, "--audn-judge"))
+        run_primary_models: list[str] = []
+        run_tok_model: str | None = None
+        for rv in (*_flag_values(self.command, "--run"), str(self.local)):
+            rj = Path(rv) / "run.json"
+            if rj.is_file():
+                try:
+                    rj_state = json.loads(rj.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, TypeError):
+                    rj_state = {}
+                if isinstance(rj_state, dict):
+                    for key in ("model", "work_model"):
+                        val = rj_state.get(key)
+                        if isinstance(val, str) and val and val not in run_primary_models:
+                            run_primary_models.append(val)
+                    rj_tok = rj_state.get("tokenizer")
+                    if isinstance(rj_tok, str) and rj_tok:
+                        run_tok_model = rj_tok
+                break
+        # Only treat a tokenizer entry as non-primary when it differs from `run.json`'s model/work_model.
+        if run_tok_model and run_tok_model not in run_primary_models:
+            tok_models.add(run_tok_model)
+        tok_only_models = tok_models - set(run_primary_models)
+
+        # Pick the primary model by role: leading positional model, else `--base`, else
+        # `run.json` (`model` / `work_model`), never a judge or separate tokenizer-only repo.
+        primary_candidates: list[str] = []
+        if pos:
+            primary_candidates.append(pos[0])
+        for m in _flag_values(self.command, "--base"):
+            if m not in primary_candidates:
+                primary_candidates.append(m)
+        for m in run_primary_models:
+            if m not in primary_candidates:
+                primary_candidates.append(m)
+        for m in run_models:
+            if m not in tok_only_models and m not in primary_candidates:
+                primary_candidates.append(m)
+        if not primary_candidates:
+            for m in explicit_models:
+                if m not in tok_only_models and m not in judge_models and m not in primary_candidates:
+                    primary_candidates.append(m)
+
+        if not primary_candidates:
+            self.log("could not determine model from command; planning 500 GB")
             return 500
+
+        primary_size: int | None = None
+        seen_resolved: set[tuple[str, str | None]] = set()
+        for pm in primary_candidates:
+            key = pinned.get(pm.rstrip("/"), (pm, None))
+            try:
+                sz = size_of(pm)
+            except Exception as error:  # noqa: BLE001 - fall back to 500 GB on primary lookup error
+                if pm == primary_candidates[0] and len(primary_candidates) == 1:
+                    self.log(f"could not size {pm} ({error}); planning 500 GB")
+                    return 500
+                continue
+            if sz > 0:
+                primary_size = sz
+                seen_resolved.add(key)
+                break
+
+        if primary_size is None:
+            self.log(f"could not size primary model {primary_candidates[0]}; planning 500 GB")
+            return 500
+
+        cmd = self.command[0] if self.command else ""
+        onto_keys = {pinned.get(m.rstrip("/"), (m, None)) for m in onto_models}
+        extra_models_size = 0
+        for m in explicit_models + run_models:
+            key = pinned.get(m.rstrip("/"), (m, None))
+            if key in seen_resolved:
+                continue
+            try:
+                sz = size_of(m)
+            except Exception:  # noqa: BLE001 - best-effort extra sizing
+                continue
+            seen_resolved.add(key)
+            # Each distinct `--onto` target in `ship` needs both its cache and its merged release.
+            mult_m = 2 if (cmd == "ship" and key in onto_keys) else 1
+            extra_models_size += sz * mult_m
+
         copies = 1
-        if self.command[0] == "distill":  # one merged export per --mult plus the base checkpoint
-            mults = len(self.command[self.command.index("--mults") + 1].split(",")) if "--mults" in self.command else 1
+        if cmd == "distill":  # one merged export per --mult plus the base checkpoint
+            mults_vals = _flag_values(self.command, "--mults")
+            mults = len(mults_vals[-1].split(",")) if mults_vals else 1
             copies += mults
-        if self.command[0] == "drafting":  # each model it names is cached
-            models = next((i for i, a in enumerate(self.command[1:]) if a.startswith("-")), len(self.command) - 1)
-            copies = max(models, 1)
+        elif cmd == "abliterate":
+            copies = 2
+        elif cmd == "harvest":
+            # Round 1 builds a disposable abliterated seed copy alongside the base model.
+            round_vals = _flag_values(self.command, "--round")
+            is_r2 = (round_vals and round_vals[-1] == "2") or bool(_flag_values(self.command, "--from-adapter"))
+            copies = 1 if is_r2 else 2
+        elif cmd == "ship":
+            # Merged release copy (additional `--onto` targets already accounted for with mult_m=2).
+            copies = 2
+        elif cmd == "drafting":
+            copies = 1  # every positional model is already summed via extra_models_size
+
         gguf = 0
-        qtypes = [self.command[i + 1] for i, a in enumerate(self.command[:-1]) if a == "--gguf"]
+        qtypes = _flag_values(self.command, "--gguf")
         if qtypes:
-            gguf = size * (1 + sum(map(gguf_fraction, qtypes)) + 1)
+            gguf = primary_size * (1 + sum(map(gguf_fraction, qtypes)) + 1)
         nvfp4 = 0
         if "--nvfp4" in self.command:
-            nvfp4 = size * (1 + 2 * NVFP4_FRACTION)
-        gb = int((size * copies + gguf + nvfp4) / 1e9 + 80)
-        self.log(f"planning {gb} GB of disk: {size / 1e9:.0f} GB of model x {copies}"
-                 + (f", {gguf / 1e9:.0f} GB for GGUFs" if qtypes else "")
-                 + (f", {nvfp4 / 1e9:.0f} GB for NVFP4" if nvfp4 else "") + ", plus slack")
+            nvfp4 = primary_size * (1 + 2 * NVFP4_FRACTION)
+        gb = int((primary_size * copies + extra_models_size + gguf + nvfp4) / 1e9 + 80)
+        self.log(
+            f"planning {gb} GB of disk: {primary_size / 1e9:.0f} GB of model x {copies}"
+            + (f" + {extra_models_size / 1e9:.0f} GB extra models" if extra_models_size else "")
+            + (f", {gguf / 1e9:.0f} GB for GGUFs" if qtypes else "")
+            + (f", {nvfp4 / 1e9:.0f} GB for NVFP4" if nvfp4 else "")
+            + ", plus slack"
+        )
         return gb
 
     def offer(self) -> dict | None:
@@ -748,25 +968,44 @@ class Driver:
                 complete = False
         return complete
 
-    def download_exports(self) -> None:
+    def download_exports(self) -> bool:
         """The run's models -- the winners' exports, their replays and quants, and a shipped
         release -- copied here before the machine goes; the other copies leave them out."""
-        self._download_model_dirs("lost with the machine")
+        return self._download_model_dirs("lost with the machine")
 
-    def copy_back(self) -> None:
+    def copy_back(self) -> bool:
         """Everything but the models. The last copy also brings any other weights the run
         wrote, and is retried: what it misses is lost with the machine."""
         source, target = f"root@{self.host}:/workspace/runs/{self.name}/", f"{self.local}/"
-        if self._periodic_copy_back or self.outputs_persist:
-            self.rsync(source, target, *COPY_BACK_FILTER)
+        copied = False
+        if self._periodic_copy_back:
+            filt = MODAL_PERIODIC_COPY_BACK_FILTER if self.outputs_persist else COPY_BACK_FILTER
+            copied = self.rsync(source, target, *filt)
+        elif self.outputs_persist:
+            for attempt in range(3):
+                if self.rsync(source, target, *MODAL_FINAL_COPY_BACK_FILTER):
+                    copied = True
+                    break
+                self.log(f"final copy of the run attempt {attempt + 1} failed")
+            else:
+                self.log("RUN NOT FULLY COPIED: run files remain on the persistent Volume")
         else:
             for attempt in range(3):
                 if self.rsync(source, target, *FINAL_COPY_BACK_FILTER):
+                    copied = True
                     break
                 self.log(f"final copy of the run attempt {attempt + 1} failed")
             else:
                 self.log("RUN NOT FULLY COPIED: the rest is lost with the machine")
         self.rsync(f"root@{self.host}:/workspace/out/run.log", str(self.local / "run.log"))
+        return copied
+
+    def finish_run(self, why: str) -> bool:
+        """Copy back run outputs & exports and terminate the compute machine."""
+        ok_copy = self.copy_back()
+        ok_exp = self.download_exports()
+        self.destroy(why)
+        return ok_copy and ok_exp
 
     def run(self, dry_run: bool = False) -> int:
         self.disk = self.disk or self.plan_disk()
@@ -814,12 +1053,10 @@ class Driver:
                     marker_tokens = set((marker_res.stdout or "").split())
                     if "DONE" in marker_tokens or "FAILED" in marker_tokens:
                         _timing.emit_paseo_progress(detail=f"remote ({self.name}): syncing final outputs & exports")
-                        self.copy_back()
-                        self.download_exports()
                         ok = "DONE" in marker_tokens
                         self.remote_job_failed = not ok
-                        self.destroy("done" if ok else "failed")
-                        return 0 if ok else 1
+                        copied_ok = self.finish_run("done" if ok else "failed")
+                        return 0 if (ok and copied_ok) else 1
                     now = time.monotonic()
                     did_copy = False
                     if now - last_copy >= self.copy_every:
@@ -832,9 +1069,7 @@ class Driver:
                         did_copy = True
                     # Time spent waiting for a machine to start bills nothing and is not the run's.
                     if time.time() - start - self.waited_s > self.max_hours * 3600:
-                        self.copy_back()
-                        self.download_exports()
-                        self.destroy(f"hit the {self.max_hours}-hour cap")
+                        self.finish_run(f"hit the {self.max_hours}-hour cap")
                         return 1
                     if (marker_res.returncode != 0 or did_copy) and self.gone():
                         if attempt + 1 < max_attempts:

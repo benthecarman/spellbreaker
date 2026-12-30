@@ -53,9 +53,17 @@ def kl_keep_kv_cache_dtype(model_path: str) -> bool:
 
 
 def first_token_logprobs(model_path: str, prompts: list[str], tokenizer, batch_size: int = 16,
-                         gpus: int = 1) -> torch.Tensor:
+                         gpus: int = 1, *, preloaded_model=None) -> torch.Tensor:
     fam = _models.family_for_path(model_path)
-    if fam is not None and fam.is_quantized_release(model_path):
+    is_quant_fam = fam is not None and fam.is_quantized_release(model_path)
+    owns_model = preloaded_model is None
+    if not owns_model:
+        model = preloaded_model
+        from ..distill import quant_experts as _quant_experts
+
+        if is_quant_fam or _quant_experts.is_quantized_moe_release(model_path):
+            batch_size = 1
+    elif is_quant_fam:
         # Custom frozen-quantized models (e.g. DeepSeek-V4.1, Ergo MXFP4) are not in
         # transformers AutoModelForCausalLM and run exact unbatched forward passes.
         model = fam.load_quantized_for_training(model_path, dtype=torch.bfloat16)
@@ -83,8 +91,10 @@ def first_token_logprobs(model_path: str, prompts: list[str], tokenizer, batch_s
                 out.append(F.log_softmax(logits, dim=-1).cpu())
                 batch = logits = None
     finally:
-        del emb, batch, logits, model
-        gc.collect()
+        del emb, batch, logits
+        if owns_model:
+            del model
+            gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.ipc_collect()
@@ -256,7 +266,8 @@ def ensure_base_cache(base_path: str, texts: list[str], base_cache: Path,
 
 
 def kl_divergence(model_path: str, base_path: str, texts: list[str], system: str | None = UNSET_SYSTEM,
-                  base_cache: Path | None = None, gpus: int = 1, backend: str = "hf") -> float:
+                  base_cache: Path | None = None, gpus: int = 1, backend: str = "hf",
+                  *, preloaded_model=None) -> float:
     """`base_cache` keeps the base model's logprobs between calls (keyed by base model, system
     prompt, prompts and backend), so comparing many candidates loads the base model once."""
     system = resolve_system(system)
@@ -271,9 +282,11 @@ def kl_divergence(model_path: str, base_path: str, texts: list[str], system: str
         raise ValueError(f"KL runs in transformers or vLLM, not {backend!r}")
     key = _compute_kl_key(base_path, system, prompts, backend)
 
-    def logprobs(path: str) -> torch.Tensor:
+    def logprobs(path: str, *, preloaded=None) -> torch.Tensor:
         if backend == "vllm":
             return first_token_logprobs_vllm(path, prompts, gpus=gpus)
+        if preloaded is not None:
+            return first_token_logprobs(path, prompts, tokenizer, gpus=gpus, preloaded_model=preloaded)
         return first_token_logprobs(path, prompts, tokenizer, gpus=gpus)
 
     base = None
@@ -289,7 +302,7 @@ def kl_divergence(model_path: str, base_path: str, texts: list[str], system: str
             from . import report as _report
 
             _report.torch_save({"key": key, "logprobs": base}, base_cache)
-    model = logprobs(model_path)
+    model = logprobs(model_path, preloaded=preloaded_model)
     return F.kl_div(model, base, reduction="batchmean", log_target=True).item()
 
 

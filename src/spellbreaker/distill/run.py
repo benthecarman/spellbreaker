@@ -276,8 +276,11 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                     _norm_model = generate._norm_session_path(model)
                     _priv_specs = _private_mod.select_specs("screen", include_all=True)
                     _screen_judges = [
-                        eval_suite._local_judge_path(p_spec.get("judge"), model)
-                        for p_spec in _priv_specs
+                        eval_suite._local_judge_path(audn_judge, model),
+                        *(
+                            eval_suite._local_judge_path(p_spec.get("judge"), model)
+                            for p_spec in _priv_specs
+                        ),
                     ]
                     _can_share_screen = all(
                         generate._norm_session_path(p) == _norm_model
@@ -327,6 +330,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                     no_kl=True,
                     gpus=args.gpus,
                     adapter_merger=targets.fast_merge_context,
+                    reuse_from=base_screen_dir if base_screen_dir.exists() else None,
                     **qualify_extra,
                 )
         b_metrics: dict[str, Any] = {"default_effort": def_eff}
@@ -503,6 +507,9 @@ def cmd_harvest(args: argparse.Namespace) -> None:
                 merge_source=merge_source,
                 reuse_anchors_from=reuse_anchors,
                 anchor_cache_path=(Path(state["cache_dir"]) / "base_anchors.json") if state is not None else None,
+                base_negatives_cache_path=(
+                    Path(state["cache_dir"]) / "base_negatives.json"
+                ) if state is not None else None,
                 extra_prompts=args.extra_prompts,
                 save_raw_pool=save_raw_pool if args.from_raw_pool is None else None,
                 from_raw_pool=Path(args.from_raw_pool) if args.from_raw_pool else None,
@@ -750,6 +757,8 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
                 adapter=adapter,
                 mult=mult,
                 tokenizer=tok_path,
+                backend=args.backend,
+                base_url=args.base_url,
                 efforts=args.efforts,
                 kl_cache=kl_cache,
                 kl_backend=kl_backend,

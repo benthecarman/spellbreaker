@@ -40,7 +40,17 @@ import time
 import tomllib
 from pathlib import Path
 
-from .vast import IMAGE, KEEP_PINNED, PIN_SCRIPT, SSH_CONTROL, Driver, pinned_model
+from .vast import (
+    IMAGE,
+    KEEP_PINNED,
+    MODAL_FINAL_COPY_BACK_FILTER,
+    PIN_SCRIPT,
+    SSH_CONTROL,
+    Driver,
+    _is_hub_repo,
+    extract_command_models,
+    pinned_model,
+)
 
 APP = "spellbreaker"
 MOUNT = "/vol"
@@ -220,23 +230,42 @@ def keypair(folder: Path, name: str) -> tuple[str, str]:
     return path.read_text(), path.with_suffix(".pub").read_text().strip()
 
 
-def hub_models(command: list[str]) -> list[str]:
+def hub_models(
+    command: list[str],
+    *,
+    local_run_dir: Path | None = None,
+    include_run_json: bool = True,
+) -> list[str]:
     """The Hugging Face repos the command loads, for the CPU Sandbox to download first:
     the model and every release it replays onto or makes quants from. Local folders and
     trials of earlier runs are not on the Hub and are left out."""
-    if command[0] == "drafting":
-        end = next((i for i, a in enumerate(command[1:], 1) if a.startswith("-")), len(command))
-        names = command[1:end]
-    else:
-        names = command[1:2]
-    for flag in ("--release", "--train-model", "--seed-model", "--base", "--tokenizer", "--onto"):
-        names += [command[i + 1] for i, a in enumerate(command[:-1]) if a == flag]
-    models = []
+    explicit, from_run = extract_command_models(command, local_run_dir=local_run_dir)
+    names = explicit + (from_run if include_run_json else [])
+    models: list[str] = []
     for name in names:
-        if name.count("/") == 1 and not Path(name).exists() and not name.startswith((".", "/")) \
-                and name not in models:
+        if _is_hub_repo(name) and name not in models:
             models.append(name)
     return models
+
+
+def _split_hub_models(
+    command: list[str],
+    *,
+    local_run_dir: Path | None = None,
+    pinned_repos: set[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return `(required_hub_models, best_effort_run_json_models)` excluding pinned repos."""
+    pinned_repos = pinned_repos or set()
+    explicit, from_run = extract_command_models(command, local_run_dir=local_run_dir)
+    req: list[str] = []
+    for name in explicit:
+        if _is_hub_repo(name) and name not in pinned_repos and name not in req:
+            req.append(name)
+    best: list[str] = []
+    for name in from_run:
+        if _is_hub_repo(name) and name not in pinned_repos and name not in req and name not in best:
+            best.append(name)
+    return req, best
 
 
 class ModalDriver(Driver):
@@ -259,8 +288,10 @@ class ModalDriver(Driver):
         self.volume_name = volume or f"spellbreaker-{name}"
         self.image_ref, self.image_pip, self.image_run = image, tuple(image_pip), tuple(image_run)
         # Requests, billed whether used or not; a container may use more if its host has it.
-        self.cpu = cpu if cpu is not None else (4.0 * gpus if gpus else 2.0)
-        self.memory_gb = memory_gb if memory_gb is not None else (32 * gpus if gpus else 8)
+        # CPU-only jobs (`--gpus 0`, e.g. `inspect` loading fp32 lm_head or `ship` merges)
+        # default to 8 vCPU / 32 GiB so they don't OOM at 8 GiB.
+        self.cpu = cpu if cpu is not None else (4.0 * gpus if gpus else 8.0)
+        self.memory_gb = memory_gb if memory_gb is not None else (32 * gpus if gpus else 32)
         self.prepare_models = prepare
         self.pins = [pinned_model(spec, f"{MOUNT}/models") for spec in pin_models]
         self.modal_secrets = tuple(modal_secrets)
@@ -341,10 +372,11 @@ class ModalDriver(Driver):
     def plan_disk(self) -> int:
         return 0  # the run is on the Volume, which grows as needed
 
-    def create(self, gpu: str | None, hours: float, helper: bool = False):
+    def create(self, gpu: str | None, hours: float, helper: bool = False, *, attach_secrets: bool = False):
         """A Sandbox serving SSH on a pinned host key, with the Volume mounted; None if
         Modal would not start one. A helper (the model download, the exports download)
-        gets a slim CPU-only image and 8 vCPUs instead of the job's."""
+        gets a slim CPU-only image and 8 vCPUs instead of the job's. `attach_secrets`
+        explicitly opts a `prepare()` helper into `self.modal_secrets` for gated repos."""
         import modal
 
         if self.keys is None:
@@ -356,7 +388,7 @@ class ModalDriver(Driver):
                                          "SPELLBREAKER_HOST_KEY": host_key, "VOL": MOUNT,
                                          "HF_XET_HIGH_PERFORMANCE": "1"})
         secrets = [secret]
-        if not helper and self.modal_secrets:
+        if (not helper or attach_secrets) and self.modal_secrets:
             secrets.extend(modal.Secret.from_name(s) for s in self.modal_secrets)
         create_kwargs = dict(
             app=self.app(), image=self.helper_image() if helper else self.image(), name=None, secrets=secrets,
@@ -455,10 +487,11 @@ class ModalDriver(Driver):
         except Exception:  # noqa: BLE001
             return False
 
-    def sync(self) -> None:
+    def sync(self) -> bool:
         """Commit the Volume's pending writes (Modal also commits every few seconds)."""
         if self.sandbox is not None and self.host:
-            self.ssh(f"sync {MOUNT}", timeout=900)
+            return self.ssh(f"sync {MOUNT}", timeout=900).returncode == 0
+        return True
 
     def destroy(self, why: str) -> None:
         self.tunnel_stop.set()
@@ -546,21 +579,37 @@ class ModalDriver(Driver):
     def prepare(self) -> bool:
         """Download the command's Hub models into the Volume from a CPU Sandbox, driven
         over SSH like the job (a download of hundreds of GB outlives any one connection)."""
-        models = hub_models(self.command) if self.prepare_models else []
-        if not models and not self.pins:
+        if self.prepare_models:
+            pinned_repos = {repo for repo, _, _ in self.pins}
+            models, best_effort = _split_hub_models(
+                self.command, local_run_dir=self.local, pinned_repos=pinned_repos,
+            )
+        else:
+            models, best_effort = [], []
+        if not models and not best_effort and not self.pins:
             return True
-        names = models + [f"{repo}@{revision} (as {folder})" for repo, revision, folder in self.pins]
+        names = (
+            models
+            + [f"{m} (from run.json)" for m in best_effort]
+            + [f"{repo}@{revision} (as {folder})" for repo, revision, folder in self.pins]
+        )
         self.log(f"downloading {', '.join(names)} into Volume {self.volume_name} from a CPU Sandbox")
-        self.sandbox = self.create(None, MAX_SANDBOX_HOURS, helper=True)
+        if self.modal_secrets:
+            self.sandbox = self.create(None, MAX_SANDBOX_HOURS, helper=True, attach_secrets=True)
+        else:
+            self.sandbox = self.create(None, MAX_SANDBOX_HOURS, helper=True)
         self.instance = self.sandbox and self.sandbox.object_id
         try:
             if self.sandbox is None or not self.reachable():
                 return False
             # A pinned revision shares the cache's blobs with any other revision of its repo;
             # its folder is a link to the snapshot, replaced if it pointed elsewhere.
-            job = (f"cd /workspace && HF_XET_HIGH_PERFORMANCE=1 python3 -c {shlex.quote(PIN_SCRIPT)} "
-                   f"{shlex.quote(json.dumps(models))} {shlex.quote(json.dumps(self.pins))} {MOUNT}/hf/hub "
-                   f"> out/prepare.log 2>&1 && sync {MOUNT} && touch out/PREPARED || touch out/PREPARE_FAILED")
+            job = (
+                f"cd /workspace && HF_XET_HIGH_PERFORMANCE=1 python3 -c {shlex.quote(PIN_SCRIPT)} "
+                f"{shlex.quote(json.dumps(models))} {shlex.quote(json.dumps(self.pins))} {MOUNT}/hf/hub "
+                f"{shlex.quote(json.dumps(best_effort))} "
+                f"> out/prepare.log 2>&1 && sync {MOUNT} && touch out/PREPARED || touch out/PREPARE_FAILED"
+            )
             self.ssh(f"setsid nohup bash -c {shlex.quote(job)} > /dev/null 2>&1 < /dev/null &", timeout=60)
             last_gone_check = time.monotonic()
             while not self.stop.wait(5):
@@ -582,55 +631,125 @@ class ModalDriver(Driver):
         finally:
             self.destroy("model download ended")
 
-    def download_exports(self) -> None:
+    def _copy_back_run_files_only(self) -> bool:
+        """Copy run metadata/reports/logs (preserving `cache/base_anchor_refs.pt` and
+        `cache/kl_base.pt`) from `/workspace/runs/<name>/` with retries."""
+        source, target = f"root@{self.host}:/workspace/runs/{self.name}/", f"{self.local}/"
+        for attempt in range(3):
+            if self.rsync(source, target, *MODAL_FINAL_COPY_BACK_FILTER):
+                return True
+            self.log(f"final copy of the run attempt {attempt + 1} failed")
+        self.log("RUN NOT FULLY COPIED: run files remain on the persistent Volume")
+        return False
+
+    def finish_run(self, why: str) -> bool:
+        """Flush `run.log` and commit the Volume, terminate the billed GPU Sandbox
+        immediately, then copy run files and exports from a single CPU helper Sandbox."""
+        if not self.gpus:
+            # Already running on a CPU Sandbox — copy directly without booting a second CPU helper.
+            if self.sandbox is not None and self.host:
+                self.rsync(f"root@{self.host}:/workspace/out/run.log", str(self.local / "run.log"))
+                ok = self._copy_back_run_files_only()
+                if not self.fetch_exports_on_finish:
+                    self.log("skipping export download (--no-fetch-exports or --hf-repo; exports remain on Volume)")
+                elif self._model_dirs() != []:
+                    kept = (f"still on Volume {self.volume_name}, under runs/{self.name} (spellbreaker remote "
+                            f"--provider modal --fetch-exports --name {self.name})")
+                    ok = self._download_model_dirs(kept) and ok
+                self.sync()
+                self.destroy(why)
+                return ok
+            return self.fetch_exports(include_run_files=True, download_models=self.fetch_exports_on_finish)
+
+        if self.sandbox is not None and self.host:
+            # `/workspace/out/run.log` is container-local (not on the Volume), so grab it first.
+            self.rsync(f"root@{self.host}:/workspace/out/run.log", str(self.local / "run.log"))
+            if not self.sync():
+                self.log("Volume sync failed on GPU Sandbox; copying run files and exports directly before teardown")
+                ok_copy = self.copy_back()
+                ok_exp = True
+                if not self.fetch_exports_on_finish:
+                    self.log("skipping export download (--no-fetch-exports or --hf-repo; exports may not be synced to Volume)")
+                elif self._model_dirs() != []:
+                    kept = (f"Volume sync failed; check Volume {self.volume_name} under runs/{self.name} "
+                            f"(spellbreaker remote --provider modal --fetch-exports --name {self.name})")
+                    ok_exp = self._download_model_dirs(kept)
+                self.destroy(why)
+                return ok_copy and ok_exp
+            self.destroy(f"{why} (transferring outputs via CPU Sandbox)")
+        return self.fetch_exports(include_run_files=True, download_models=self.fetch_exports_on_finish)
+
+    def download_exports(self) -> bool:
         """The run's models, copied here from a CPU Sandbox after the GPU Sandbox is
         terminated: they are on the Volume, so no GPU waits for the transfer."""
         if not self.fetch_exports_on_finish:
             if self.sandbox is not None:
                 self.sync()
             self.log("skipping export download (--no-fetch-exports or --hf-repo; exports remain on Volume)")
-            return
+            return True
         if self.sandbox is not None:
             self.sync()
             if self._model_dirs() == []:
-                return  # nothing exported (an eval run)
+                return True  # nothing exported (an eval run)
             self.destroy("the exports download from a CPU Sandbox")
-        self.fetch_exports()
+        return self.fetch_exports()
 
-    def fetch_exports(self) -> bool:
-        """Download the run's exports and release from its Volume through a CPU Sandbox."""
+    def fetch_exports(self, *, include_run_files: bool = False, download_models: bool = True) -> bool:
+        """Download the run's exports/release (and optionally final run files) from its
+        Volume through a single CPU Sandbox."""
         kept = (f"still on Volume {self.volume_name}, under runs/{self.name} (spellbreaker remote "
                 f"--provider modal --fetch-exports --name {self.name})")
         try:
-            self.log("starting a CPU Sandbox to download the exports")
+            self.log("starting a CPU Sandbox to download "
+                     + ("run files and exports" if (include_run_files and download_models)
+                        else ("run files" if include_run_files else "the exports")))
             self.sandbox = self.create(None, MAX_SANDBOX_HOURS, helper=True)
             self.instance = self.sandbox and self.sandbox.object_id
             if self.sandbox is None or not self.reachable(stoppable=False):
-                self.log(f"EXPORTS NOT DOWNLOADED: no Sandbox to download from; {kept}")
+                label = (
+                    "RUN FILES AND EXPORTS NOT DOWNLOADED"
+                    if (include_run_files and download_models)
+                    else ("RUN FILES NOT DOWNLOADED" if include_run_files else "EXPORTS NOT DOWNLOADED")
+                )
+                self.log(f"{label}: no Sandbox to download from; {kept}")
                 return False
+            ok = True
+            if include_run_files:
+                ok = self._copy_back_run_files_only() and ok
+            if not download_models:
+                self.log("skipping export download (--no-fetch-exports or --hf-repo; exports remain on Volume)")
+                return ok
             if self._model_dirs() == []:
                 self.log("no exports on the Volume")
-                return True
-            return self._download_model_dirs(kept)
+                return ok
+            return self._download_model_dirs(kept) and ok
         finally:
             self.destroy("exports download ended")
 
     def run(self, dry_run: bool = False, fetch_exports: bool = False) -> int:
         if dry_run:
             price = GPU_PRICES.get(self.gpu)
+            if self.prepare_models:
+                pinned_repos = {repo for repo, _, _ in self.pins}
+                req_m, best_m = _split_hub_models(
+                    self.command, local_run_dir=self.local, pinned_repos=pinned_repos,
+                )
+                prep_downloads = req_m + best_m
+            else:
+                prep_downloads = []
             print(json.dumps({"provider": "modal", "gpu": self.gpu_spec(), "cpu": self.cpu,
                               "memory_gib": self.memory_gb, "gpu_dollars_per_hour":
                                   price * self.gpus if price and self.gpus else None,
                               "volume": self.volume_name, "image": self.image_ref, "image_pip": self.image_pip,
-                              "image_run": self.image_run, "prepare_downloads": hub_models(self.command)
-                              if self.prepare_models else [], "pinned_models": self.pins, "command": self.command,
+                              "image_run": self.image_run, "prepare_downloads": prep_downloads,
+                              "pinned_models": self.pins, "command": self.command,
                               "local_run": str(self.local), "exports_to": str(self.exports_to),
                               "max_hours": self.max_hours, "tunnel_ports": self.tunnel_ports}, indent=1))
             return 0
         self._install_signal_handlers()
         try:
             if fetch_exports:
-                return 0 if self.fetch_exports() else 1
+                return 0 if self.fetch_exports(include_run_files=True) else 1
             if not self.prepare():
                 return 1
             return super().run()

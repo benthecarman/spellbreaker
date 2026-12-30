@@ -43,6 +43,61 @@ from .templating import (
 )
 
 _ACTIVE_VLLM_SESSIONS: list["VLLMSession"] = []
+_LORA_ID_COUNTER = itertools.count(1)
+_LORA_REQUEST_REGISTRY: dict[tuple[str, tuple[tuple[str, int, int], ...]], object] = {}
+
+
+def _lora_dir_fingerprint(norm_lp: str) -> tuple[tuple[str, int, int], ...]:
+    """Fingerprint key adapter files (including sharded PEFT adapters) so overwriting a LoRA
+    path allocates a fresh monotonic LoRA ID."""
+    p = Path(norm_lp)
+    entries: list[tuple[str, int, int]] = []
+    if p.is_dir():
+        candidates: list[Path] = [
+            p / "adapter_config.json",
+            p / "adapter_model.safetensors.index.json",
+            p / "adapter_model.bin",
+            *sorted(p.glob("adapter_model*.safetensors")),
+        ]
+        seen_names: set[str] = set()
+        for fp in candidates:
+            if fp.name in seen_names:
+                continue
+            seen_names.add(fp.name)
+            try:
+                st = fp.stat()
+                entries.append((fp.name, st.st_size, st.st_mtime_ns))
+            except OSError:
+                pass
+    elif p.is_file():
+        try:
+            st = p.stat()
+            entries.append((p.name, st.st_size, st.st_mtime_ns))
+        except OSError:
+            pass
+    return tuple(entries)
+
+
+def _resolve_lora_requests(all_lora_paths: list[str | None]) -> list | None:
+    """Allocate worker-unique monotonic `LoRARequest` IDs across calls in a warm session."""
+    if not any(all_lora_paths):
+        return None
+    from vllm.lora.request import LoRARequest
+
+    lora_requests = []
+    for lp in all_lora_paths:
+        if not lp:
+            lora_requests.append(None)
+            continue
+        norm_lp = str(Path(lp).resolve())
+        key = (norm_lp, _lora_dir_fingerprint(norm_lp))
+        req = _LORA_REQUEST_REGISTRY.get(key)
+        if req is None:
+            lid = next(_LORA_ID_COUNTER)
+            req = LoRARequest(f"sb_lora_{lid}", lid, norm_lp)
+            _LORA_REQUEST_REGISTRY[key] = req
+        lora_requests.append(req)
+    return lora_requests
 _WORKER_HEARTBEAT_PATH: Path | None = None
 _LAST_HEARTBEAT_WRITE: float = 0.0
 
@@ -1060,23 +1115,7 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
         if not all_requests:
             return [[] for _ in jobs]
 
-        lora_requests = None
-        if any(all_lora_paths):
-            from vllm.lora.request import LoRARequest
-
-            lora_by_path: dict[str, LoRARequest] = {}
-            lora_requests = []
-            for lp in all_lora_paths:
-                if not lp:
-                    lora_requests.append(None)
-                    continue
-                norm_lp = str(Path(lp).resolve())
-                req = lora_by_path.get(norm_lp)
-                if req is None:
-                    lid = len(lora_by_path) + 1
-                    req = LoRARequest(f"sb_lora_{lid}", lid, norm_lp)
-                    lora_by_path[norm_lp] = req
-                lora_requests.append(req)
+        lora_requests = _resolve_lora_requests(all_lora_paths)
 
         generated, finished, watch_stops = _generate_stopping_loops_with_watches(
             llm, all_requests, all_params, lora_requests=lora_requests,
@@ -1187,23 +1226,7 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
     if not all_requests:
         return [[r for r in res if r is not None] for res in job_results]
 
-    lora_requests = None
-    if any(all_lora_paths):
-        from vllm.lora.request import LoRARequest
-
-        lora_by_path: dict[str, LoRARequest] = {}
-        lora_requests = []
-        for lp in all_lora_paths:
-            if not lp:
-                lora_requests.append(None)
-                continue
-            norm_lp = str(Path(lp).resolve())
-            req = lora_by_path.get(norm_lp)
-            if req is None:
-                lid = len(lora_by_path) + 1
-                req = LoRARequest(f"sb_lora_{lid}", lid, norm_lp)
-                lora_by_path[norm_lp] = req
-            lora_requests.append(req)
+    lora_requests = _resolve_lora_requests(all_lora_paths)
 
     think_spec = reply_spec(tokenizer)
     partial_fhs: dict[Path, object] = {}

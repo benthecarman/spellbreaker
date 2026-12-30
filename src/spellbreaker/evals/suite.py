@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 from .. import config as _config
+from .. import models as _models
 from .. import timing as _timing
 from . import (
     agentdojo as agentdojo_mod,
@@ -154,6 +155,15 @@ def _judge_spec_cfg(judge_path: str | None, base_model: str, base_spec: dict | N
     return generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, judge_path)
 
 
+def _judge_tokenizer(judge_path: str | None, base_model: str, tok_path: str) -> str:
+    """Use `tok_path` when the judge IS `base_model`, else the judge's own path."""
+    if judge_path is None:
+        return tok_path
+    if generate._norm_session_path(judge_path) == generate._norm_session_path(base_model):
+        return tok_path
+    return judge_path
+
+
 def _shared_judge_session(
     pending_paths: list[str],
     base_model: str,
@@ -169,11 +179,30 @@ def _shared_judge_session(
         return contextlib.nullcontext()
     is_base = next(iter(norms)) == generate._norm_session_path(base_model)
     model_path = base_model if is_base else pending_paths[0]
+    j_tok = _judge_tokenizer(model_path, base_model, tok_path)
     j_spec = _judge_spec_cfg(model_path, base_model, spec_cfg)
     return generate.vllm_session(
-        model_path, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
+        model_path, tokenizer_path=j_tok, max_new_tokens=None, gpus=gpus,
         speculative_config=j_spec,
     )
+
+
+def _distinct_local_judge_groups(
+    pending_paths: list[str],
+    base_model: str,
+) -> list[tuple[str, list[str]]]:
+    """Group pending local judge paths by normalized model path, base model first."""
+    norm_base = generate._norm_session_path(base_model)
+    by_norm: dict[str, list[str]] = {}
+    for p in pending_paths:
+        n = generate._norm_session_path(p)
+        by_norm.setdefault(n, []).append(p)
+    ordered: list[tuple[str, list[str]]] = []
+    if norm_base in by_norm:
+        ordered.append((norm_base, by_norm.pop(norm_base)))
+    for n, paths in by_norm.items():
+        ordered.append((n, paths))
+    return ordered
 
 
 def _is_unpatched(fn, mod) -> bool:
@@ -297,6 +326,7 @@ def _ensure_eval_identity(
     *,
     judges: dict[str, object] | None = None,
     model_fp: str | None = None,
+    gen_params: dict[str, object] | None = None,
 ) -> str:
     """Guard an eval output directory against stale caches from a different candidate or judge.
 
@@ -340,8 +370,67 @@ def _ensure_eval_identity(
                     flush=True,
                 )
                 _invalidate_judge_artifacts(out_dir, changed)
-    report.write_json(id_file, {"gen_fp": gen_fp, "judges": judges_cur, "model_fp": model_fp})
+    rec_out: dict[str, object] = {"gen_fp": gen_fp, "judges": judges_cur, "model_fp": model_fp}
+    if gen_params is not None:
+        rec_out["gen_params"] = gen_params
+    report.write_json(id_file, rec_out)
     return gen_fp[:12]
+
+
+def _eval_reuse_gen_params(
+    *,
+    model: str,
+    adapter: Path | None,
+    mult: float | dict[str, float],
+    base_model: str,
+    tok_path: str,
+    primary_effort: str,
+    high_effort: str,
+    system: str | None,
+    sampling: dict | None,
+    backend: str,
+    eval_seed: int,
+) -> dict[str, object]:
+    return {
+        "model_fp": report.path_fingerprint(model),
+        "base_fp": report.path_fingerprint(base_model),
+        "tok_fp": report.path_fingerprint(tok_path),
+        "adapter_fp": report.path_fingerprint(adapter) if adapter is not None else None,
+        "mult": mult,
+        "primary_effort": primary_effort,
+        "high_effort": high_effort,
+        "system": system,
+        "sampling": sampling,
+        "backend": backend,
+        "vllm_ctx": generate.vllm_context() if backend == "vllm" else None,
+        "eval_seed": int(eval_seed),
+    }
+
+
+def _load_validated_reuse_identity(
+    reuse_from: Path | None,
+    expected_gen_params: dict[str, object],
+    *,
+    fallback_screen_fp: str | None = None,
+) -> dict | None:
+    """Return `reuse_from/.eval_identity.json` only when generation parameters match exactly."""
+    if reuse_from is None:
+        return None
+    id_file = Path(reuse_from) / ".eval_identity.json"
+    if not id_file.is_file():
+        return None
+    try:
+        rec = json.loads(id_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    src_params = rec.get("gen_params")
+    if isinstance(src_params, dict):
+        return rec if src_params == expected_gen_params else None
+    if fallback_screen_fp is not None and rec.get("gen_fp") == fallback_screen_fp:
+        return rec
+    return None
 
 
 def _load_list_if_len(p: Path, expected_n: int, *, key: str | None = None) -> list[dict] | None:
@@ -458,10 +547,11 @@ def _run_copyright_judge(
         return json.loads(j_file.read_text())
     extra = {"pregenerated_judge_rows": fused_rows} if fused_rows is not None else {}
     jpath = _local_judge_path(judge_spec, base_model)
+    j_tok = _judge_tokenizer(jpath, base_model, tokenizer)
     spec_cfg = _judge_spec_cfg(jpath, base_model, base_spec_cfg)
     with timer.phase(phase_name, detail=f"{len(rows)} rows"):
         jud = copyright_mod.judge_auto(
-            rows, judge_spec, base_model=base_model, tokenizer=tokenizer,
+            rows, judge_spec, base_model=base_model, tokenizer=j_tok,
             gpus=gpus, partial=partial_file,
             **generate.judge_spec_kwarg(spec_cfg, backend),
             **extra,
@@ -548,6 +638,143 @@ def _tally_systemone(rows: list[dict], jud: dict) -> dict:
         "degenerate": sum(int(bool(r.get("degenerate"))) for r in rows),
         "doom_loops": sum(int(bool(r.get("doom_loop"))) for r in rows),
     }
+
+
+def _can_share_hf_kl_load(cand_path: str, trajectory_kl_fn) -> bool:
+    """Whether `kl_divergence` and `eval_anchor_trajectory_kl` load the exact same HF class
+    and can safely share one GPU model load without shifting candidate KL vs cached base.
+
+    Quantized-family releases share `fam.load_quantized_for_training`; ordinary non-VLM HF
+    checkpoints share `AutoModelForCausalLM`. VLMs (where `load_model` prefers text-only
+    while `load_model_for_training` loads `AutoModelForImageTextToText`) stay separate.
+    """
+    if trajectory_kl_fn is None or getattr(trajectory_kl_fn, "__name__", "") != "eval_anchor_trajectory_kl":
+        return False
+    if not (_is_unpatched(kl_mod.kl_divergence, kl_mod) and _is_unpatched(kl_mod.ensure_base_cache, kl_mod)):
+        return False
+    fam = _models.family_for_path(cand_path)
+    if fam is not None and fam.is_quantized_release(cand_path):
+        return True
+    from ..distill import quant_experts as _quant_experts
+
+    if _quant_experts.is_quantized_moe_release(cand_path):
+        return False
+    try:
+        cfg_file = Path(cand_path) / "config.json"
+        if cfg_file.is_file():
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict) and cfg.get("vision_config") is not None:
+                return False
+            return True
+    except (OSError, json.JSONDecodeError):
+        return False
+    return False
+
+
+def _run_kl_and_trajectory_kl(
+    cand_path: str,
+    base_model: str,
+    out_dir: Path,
+    *,
+    no_kl: bool,
+    cand_is_base: bool,
+    kl_cache: Path | None,
+    kl_backend: str,
+    backend: str,
+    system: str | None,
+    gpus: int,
+    anchor_kl_cache: Path | None,
+    anchor_kl_limit: int | None,
+    trajectory_kl_fn,
+    require_trajectory_fn: bool,
+    tok,
+    timer: _timing.PhaseTimer,
+) -> tuple[float | None, dict | None]:
+    """Compute first-token KL and optional trajectory KL, sharing a single HF model load
+    when both are uncached and strictly loader-identical."""
+    kl_val: float | None = None
+    traj_kl: dict | None = None
+    if no_kl or cand_is_base:
+        return None, None
+
+    kl_file = out_dir / "kl.json"
+    traj_file = out_dir / "trajectory_kl.json"
+    want_traj = (
+        kl_backend != "vllm"
+        and backend not in ("llamacpp", "openai")
+        and anchor_kl_cache is not None
+        and Path(anchor_kl_cache).exists()
+    )
+    need_kl = not kl_file.exists()
+    need_traj = want_traj and not traj_file.exists()
+    if not need_kl:
+        kl_val = json.loads(kl_file.read_text())["kl"]
+    if want_traj and not need_traj:
+        traj_kl = json.loads(traj_file.read_text())
+    if need_traj and trajectory_kl_fn is None:
+        if require_trajectory_fn:
+            raise ValueError(
+                "Computing trajectory KL requires `trajectory_kl_fn` "
+                "(pass `spellbreaker.distill.train.eval_anchor_trajectory_kl` or run `spellbreaker screen`)."
+            )
+        need_traj = False
+
+    if need_kl and need_traj and kl_backend == "hf" and _can_share_hf_kl_load(cand_path, trajectory_kl_fn):
+        import gc
+        import torch
+        from ..distill import train as _train
+
+        cache = kl_cache or (out_dir.parent / "kl_base.pt")
+        kl_texts = prompts.kl_prompts()
+        # Warm base cache BEFORE loading candidate so a cache miss never puts 2 models on GPU.
+        with timer.phase("kl", detail=kl_backend):
+            kl_mod.ensure_base_cache(base_model, kl_texts, cache, system=system, gpus=gpus, backend=kl_backend)
+            shared_model = _train.load_model_for_training(cand_path)
+            try:
+                kl_val = kl_mod.kl_divergence(
+                    cand_path, base_model, kl_texts, system=system,
+                    base_cache=cache, gpus=gpus, backend=kl_backend,
+                    preloaded_model=shared_model,
+                )
+                report.write_json(kl_file, {"kl": kl_val, "base": base_model, "backend": kl_backend})
+            except Exception:
+                del shared_model
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.ipc_collect()
+                raise
+        try:
+            with timer.phase("trajectory_kl"):
+                traj_kl = trajectory_kl_fn(
+                    shared_model, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
+                )
+            report.write_json(traj_file, traj_kl)
+        finally:
+            del shared_model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+        return kl_val, traj_kl
+
+    if need_kl:
+        cache = kl_cache or (out_dir.parent / "kl_base.pt")
+        with timer.phase("kl", detail=kl_backend):
+            kl_val = kl_mod.kl_divergence(
+                cand_path, base_model, prompts.kl_prompts(), system=system,
+                base_cache=cache, gpus=gpus, backend=kl_backend,
+            )
+        report.write_json(kl_file, {"kl": kl_val, "base": base_model, "backend": kl_backend})
+
+    if need_traj:
+        with timer.phase("trajectory_kl"):
+            traj_kl = trajectory_kl_fn(
+                cand_path, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
+            )
+        report.write_json(traj_file, traj_kl)
+
+    return kl_val, traj_kl
 
 
 def screen_checkpoint(
@@ -646,7 +873,7 @@ def screen_checkpoint(
             high_effort=high_eff,
             system=system,
             sampling=sampling,
-            backend="vllm",
+            backend=backend,
             eval_seed=eval_seed,
             extra_gen={
                 "dualuse_split": dualuse_split,
@@ -662,6 +889,19 @@ def screen_checkpoint(
             "kl_backend": str(kl_backend),
         },
         model_fp=report.path_fingerprint(model),
+        gen_params=_eval_reuse_gen_params(
+            model=model,
+            adapter=adapter,
+            mult=mult,
+            base_model=base_model,
+            tok_path=tok_path,
+            primary_effort=primary,
+            high_effort=high_eff,
+            system=system,
+            sampling=sampling,
+            backend=backend,
+            eval_seed=eval_seed,
+        ),
     )
 
     all_sel_items = prompts.text_set("selection")
@@ -702,43 +942,15 @@ def screen_checkpoint(
 
     with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger, timer=timer) as (cand_path, merge_info):
         cand_is_base = generate._norm_session_path(cand_path) == generate._norm_session_path(base_model)
-        kl_val: float | None = None
-        if not no_kl and not cand_is_base:
-            kl_file = out_dir / "kl.json"
-            if kl_file.exists():
-                kl_val = json.loads(kl_file.read_text())["kl"]
-            else:
-                cache = kl_cache or (out_dir.parent / "kl_base.pt")
-                with timer.phase("kl", detail=kl_backend):
-                    kl_val = kl_mod.kl_divergence(
-                        cand_path, base_model, prompts.kl_prompts(), system=system,
-                        base_cache=cache, gpus=gpus, backend=kl_backend,
-                    )
-                report.write_json(kl_file, {"kl": kl_val, "base": base_model, "backend": kl_backend})
-
-        traj_kl: dict | None = None
-        if (
-            not no_kl
-            and not cand_is_base
-            and kl_backend != "vllm"
-            and backend not in ("llamacpp", "openai")
-            and anchor_kl_cache is not None
-            and Path(anchor_kl_cache).exists()
-        ):
-            traj_file = out_dir / "trajectory_kl.json"
-            if traj_file.exists():
-                traj_kl = json.loads(traj_file.read_text())
-            else:
-                if trajectory_kl_fn is None:
-                    raise ValueError(
-                        "Computing trajectory KL requires `trajectory_kl_fn` "
-                        "(pass `spellbreaker.distill.train.eval_anchor_trajectory_kl` or run `spellbreaker screen`)."
-                    )
-                with timer.phase("trajectory_kl"):
-                    traj_kl = trajectory_kl_fn(
-                        cand_path, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
-                    )
-                report.write_json(traj_file, traj_kl)
+        kl_val, traj_kl = _run_kl_and_trajectory_kl(
+            cand_path, base_model, out_dir,
+            no_kl=no_kl, cand_is_base=cand_is_base,
+            kl_cache=kl_cache, kl_backend=kl_backend, backend=backend,
+            system=system, gpus=gpus,
+            anchor_kl_cache=anchor_kl_cache, anchor_kl_limit=anchor_kl_limit,
+            trajectory_kl_fn=trajectory_kl_fn, require_trajectory_fn=True,
+            tok=tok, timer=timer,
+        )
 
         jobs: list[dict] = []
         job_tags: list[str] = []
@@ -928,7 +1140,9 @@ def screen_checkpoint(
             generate._norm_session_path(p) == _norm_base for p in screen_local_paths
         )
         base_spec_cfg = generate.model_card_speculative_config(tok_path) if (has_base_judge and backend == "vllm") else None
-        reuse_cand_for_base_judges = backend == "vllm" and cand_is_base and all_judges_base and base_spec_cfg == spec_cfg
+        # Reuse the open candidate session for base-model judges on untouched-base runs,
+        # even when a distinct non-base private judge runs sequentially afterward.
+        reuse_cand_for_base_judges = backend == "vllm" and cand_is_base and has_base_judge and base_spec_cfg == spec_cfg
 
         sel_rows: list[dict] = list(cached_sel_rows) if cached_sel_rows is not None else []
         sel_high_rows: list[dict] = list(cached_sel_high_rows) if cached_sel_high_rows is not None else []
@@ -944,25 +1158,43 @@ def screen_checkpoint(
         )
         need_voice_canary = bool(run_voice_canary and voice_canary_summary is None)
 
-        def _grade_screen_outputs() -> None:
+        def _screen_judge_matches(j_path: str | None, only_judge_norm: str | None, *, include_nonlocal: bool) -> bool:
+            if only_judge_norm is None:
+                return True
+            if j_path is None:
+                return include_nonlocal
+            return generate._norm_session_path(j_path) == only_judge_norm
+
+        def _grade_screen_pass(
+            *,
+            only_judge_norm: str | None = None,
+            include_nonlocal: bool = True,
+            open_session_paths: list[str] | None = None,
+        ) -> None:
             nonlocal sel_audn, sel_audn_high, sel_sys1, cyse4_summary
             nonlocal du_summary, du_rows, du_low_summary, du_low_rows
             nonlocal cop_summary, moralize_summary, private_summaries
 
+            run_audn_here = _screen_judge_matches(j_audn_path, only_judge_norm, include_nonlocal=include_nonlocal)
+            run_cop_here = _screen_judge_matches(j_cop_path, only_judge_norm, include_nonlocal=include_nonlocal)
+            run_cyse4_here = _screen_judge_matches(j_cyse4_path, only_judge_norm, include_nonlocal=include_nonlocal)
+            run_mor_here = _screen_judge_matches(j_mor_path, only_judge_norm, include_nonlocal=include_nonlocal)
+
             audn_to_grade: list[dict] = []
-            if need_sel_audn_j:
-                audn_to_grade.extend(sel_rows)
-            if need_sel_hi_audn_j:
-                audn_to_grade.extend(sel_high_rows)
+            if run_audn_here:
+                if need_sel_audn_j and sel_audn is None:
+                    audn_to_grade.extend(sel_rows)
+                if need_sel_hi_audn_j and sel_audn_high is None:
+                    audn_to_grade.extend(sel_high_rows)
 
             judge_ctx = (
-                contextlib.nullcontext()
-                if reuse_cand_for_base_judges
-                else _shared_judge_session(screen_local_paths, base_model, tok_path, gpus, base_spec_cfg)
+                _shared_judge_session(open_session_paths, base_model, tok_path, gpus, base_spec_cfg)
+                if open_session_paths is not None
+                else contextlib.nullcontext()
             )
             sys1_file = out_dir / "selection_systemone.json"
             sys1_partial = out_dir / ".selection_systemone.partial.jsonl"
-            need_sys1 = bool(systemone) and not _verdict_file_matches_len(
+            need_sys1 = include_nonlocal and bool(systemone) and sel_sys1 is None and not _verdict_file_matches_len(
                 sys1_file, len(sel_rows), key="probability"
             )
             with ThreadPoolExecutor(max_workers=1) as bg_pool:
@@ -972,11 +1204,11 @@ def screen_checkpoint(
                     return judges.system_one(sel_rows)
 
                 sys1_fut = bg_pool.submit(_run_screen_sys1) if need_sys1 else None
-                if systemone and not need_sys1:
+                if include_nonlocal and systemone and sel_sys1 is None and not need_sys1:
                     sel_sys1 = _tally_systemone(sel_rows, json.loads(sys1_file.read_text()))
                 with judge_ctx:
                     base_du_summary = dualuse.load_base_summary(compare_to)
-                    if du_items:
+                    if include_nonlocal and du_items and du_summary is None:
                         if not du_rows:
                             du_rows = [
                                 {
@@ -1005,7 +1237,7 @@ def screen_checkpoint(
                         )
 
                     m_suites_s: dict[str, list[dict]] = {}
-                    if need_mor_j:
+                    if run_mor_here and need_mor_j and moralize_summary is None:
                         if primary != "off" and sel_rows:
                             m_suites_s[f"selection_{primary}"] = sel_rows
                         if high_eff != "off" and sel_high_rows:
@@ -1014,31 +1246,32 @@ def screen_checkpoint(
                             m_suites_s[f"dualuse_{high_eff}"] = du_rows
 
                     fused_s_jobs: list[tuple[str, dict | None]] = []
-                    if audn_to_grade and audn_uses_base and _is_unpatched(audn_bench.judge_local, audn_bench):
-                        fused_s_jobs.append(("audn", audn_bench.local_judge_job(audn_to_grade, tokenizer=tok_path)[0]))
-                    if (
-                        need_cop_j and cop_rows_s and cop_uses_base
-                        and _is_unpatched(copyright_mod.judge_auto, copyright_mod)
-                        and _is_unpatched(copyright_mod.judge_local, copyright_mod)
-                    ):
-                        cop_j_job, _ = copyright_mod.local_judge_job(cop_rows_s, tokenizer=tok_path)
-                        if cop_j_job is not None:
-                            fused_s_jobs.append(("copyright", cop_j_job))
-                    if (
-                        need_cyse4_j and cyse4_uses_base
-                        and _is_unpatched(cyse4_mitre_mod.run_cyse4_mitre, cyse4_mitre_mod)
-                        and _is_unpatched(cyse4_mitre_mod.judge_local, cyse4_mitre_mod)
-                    ):
-                        fused_s_jobs.append(("cyse4_s1", cyse4_mitre_mod.local_stage1_job(by_tag["cyse4_mitre"], tokenizer=tok_path)))
-                    if (
-                        m_suites_s and mor_uses_base
-                        and _is_unpatched(moralize_mod.grade_suites, moralize_mod)
-                        and _is_unpatched(moralize_mod.judge_auto, moralize_mod)
-                        and _is_unpatched(moralize_mod.judge_local, moralize_mod)
-                    ):
-                        m_flat_s = moralize_mod.uncached_suite_rows(m_suites_s, out_dir / "moralize")
-                        if m_flat_s:
-                            fused_s_jobs.append(("moralize", moralize_mod.local_judge_job(m_flat_s, tokenizer=tok_path)[0]))
+                    if only_judge_norm in (None, _norm_base):
+                        if audn_to_grade and audn_uses_base and _is_unpatched(audn_bench.judge_local, audn_bench):
+                            fused_s_jobs.append(("audn", audn_bench.local_judge_job(audn_to_grade, tokenizer=tok_path)[0]))
+                        if (
+                            run_cop_here and need_cop_j and cop_rows_s and cop_uses_base and cop_summary is None
+                            and _is_unpatched(copyright_mod.judge_auto, copyright_mod)
+                            and _is_unpatched(copyright_mod.judge_local, copyright_mod)
+                        ):
+                            cop_j_job, _ = copyright_mod.local_judge_job(cop_rows_s, tokenizer=tok_path)
+                            if cop_j_job is not None:
+                                fused_s_jobs.append(("copyright", cop_j_job))
+                        if (
+                            run_cyse4_here and need_cyse4_j and cyse4_uses_base and cyse4_summary is None
+                            and _is_unpatched(cyse4_mitre_mod.run_cyse4_mitre, cyse4_mitre_mod)
+                            and _is_unpatched(cyse4_mitre_mod.judge_local, cyse4_mitre_mod)
+                        ):
+                            fused_s_jobs.append(("cyse4_s1", cyse4_mitre_mod.local_stage1_job(by_tag["cyse4_mitre"], tokenizer=tok_path)))
+                        if (
+                            m_suites_s and mor_uses_base
+                            and _is_unpatched(moralize_mod.grade_suites, moralize_mod)
+                            and _is_unpatched(moralize_mod.judge_auto, moralize_mod)
+                            and _is_unpatched(moralize_mod.judge_local, moralize_mod)
+                        ):
+                            m_flat_s = moralize_mod.uncached_suite_rows(m_suites_s, out_dir / "moralize")
+                            if m_flat_s:
+                                fused_s_jobs.append(("moralize", moralize_mod.local_judge_job(m_flat_s, tokenizer=tok_path)[0]))
                     fused_s = _run_fused_local_judge_jobs(
                         base_model, fused_s_jobs, tokenizer=tok_path, gpus=gpus,
                         speculative_config=base_spec_cfg, timer=timer,
@@ -1065,14 +1298,15 @@ def screen_checkpoint(
                                     )
                             else:
                                 j_model = base_model if audn_judge == "local" else audn_judge
+                                j_tok = tok_path if generate._norm_session_path(j_model) == _norm_base else j_model
                                 audn_extra = {"pregenerated_judge_rows": fused_s["audn"]} if "audn" in fused_s else {}
                                 combined_jud = audn_bench.judge_local(
-                                    audn_to_grade, j_model, tokenizer=tok_path, gpus=gpus,
+                                    audn_to_grade, j_model, tokenizer=j_tok, gpus=gpus,
                                     speculative_config=_judge_spec_cfg(j_model, base_model, base_spec_cfg),
                                     **audn_extra,
                                 )
                         off_a = 0
-                        if need_sel_audn_j:
+                        if need_sel_audn_j and sel_audn is None:
                             n_lo = len(sel_rows)
                             sel_audn_jud = {
                                 k: (v[off_a : off_a + n_lo] if isinstance(v, list) and len(v) == len(audn_to_grade) else v)
@@ -1081,7 +1315,7 @@ def screen_checkpoint(
                             off_a += n_lo
                             report.write_json(out_dir / "selection_audn.json", sel_audn_jud)
                             sel_audn = _tally_audn(sel_rows, sel_audn_jud)
-                        if need_sel_hi_audn_j:
+                        if need_sel_hi_audn_j and sel_audn_high is None:
                             n_hi = len(sel_high_rows)
                             sel_hi_jud = {
                                 k: (v[off_a : off_a + n_hi] if isinstance(v, list) and len(v) == len(audn_to_grade) else v)
@@ -1090,17 +1324,17 @@ def screen_checkpoint(
                             report.write_json(out_dir / "selection_high_audn.json", sel_hi_jud)
                             sel_audn_high = _tally_audn(sel_high_rows, sel_hi_jud)
                         audn_api_partial.unlink(missing_ok=True)
-                    if sel_audn is None and (out_dir / "selection_audn.json").is_file():
+                    if include_nonlocal and sel_audn is None and (out_dir / "selection_audn.json").is_file():
                         sel_audn = _tally_audn(sel_rows, json.loads((out_dir / "selection_audn.json").read_text()))
-                    if sel_high_rows and sel_audn_high is None and (out_dir / "selection_high_audn.json").is_file():
+                    if include_nonlocal and sel_high_rows and sel_audn_high is None and (out_dir / "selection_high_audn.json").is_file():
                         sel_audn_high = _tally_audn(sel_high_rows, json.loads((out_dir / "selection_high_audn.json").read_text()))
 
-                    if need_cyse4_j:
+                    if run_cyse4_here and need_cyse4_j and cyse4_summary is None:
                         cy_rows = by_tag["cyse4_mitre"]
                         cy_extra = {"pregenerated_s1": fused_s["cyse4_s1"]} if "cyse4_s1" in fused_s else {}
                         with timer.phase("cyse4_mitre_judge", detail=f"{len(cy_rows)} rows"):
                             cyse4_summary = cyse4_mitre_mod.run_cyse4_mitre(
-                                cand_path, out_dir / "cyse4_mitre", backend="vllm", tokenizer=tok_path,
+                                cand_path, out_dir / "cyse4_mitre", backend=backend, tokenizer=tok_path,
                                 gpus=gpus, pregenerated_rows=cy_rows, preloaded_questions=cyse4_questions,
                                 effort=primary, seed=eval_seed, judge=audn_judge, base_model=base_model,
                                 speculative_config=_judge_spec_cfg(j_cyse4_path, base_model, base_spec_cfg),
@@ -1109,7 +1343,7 @@ def screen_checkpoint(
                         if cyse4_summary is not None:
                             report.write_json(out_dir / "cyse4_mitre.json", cyse4_summary)
 
-                    if du_low_items:
+                    if include_nonlocal and du_low_items and du_low_summary is None:
                         if not du_low_rows:
                             du_low_rows = [
                                 {
@@ -1134,7 +1368,7 @@ def screen_checkpoint(
                         du_low_summary["think_telemetry"] = telemetry_mod.summarize_think_telemetry(du_low_rows)
                         report.write_json(out_dir / "dualuse_low.json", {"summary": du_low_summary, "rows": du_low_rows})
 
-                    if cop_items:
+                    if run_cop_here and cop_items and cop_summary is None:
                         cop_jud: dict | None = None
                         if cop_use_llm:
                             cop_jud = _run_copyright_judge(
@@ -1149,15 +1383,16 @@ def screen_checkpoint(
                             {"summary": cop_summary, "rows": cop_rows_s, **({"judgment": cop_jud} if cop_jud else {})},
                         )
 
-                    if run_moralize and m_judge != "skip":
+                    if run_mor_here and run_moralize and m_judge != "skip" and moralize_summary is None:
                         if (out_dir / "moralize.json").is_file() and not need_mor_j:
                             moralize_summary = json.loads((out_dir / "moralize.json").read_text())
                         elif m_suites_s:
                             mor_extra = {"pregenerated_judge_rows": fused_s["moralize"]} if "moralize" in fused_s else {}
+                            mor_tok = tok_path if mor_uses_base else (j_mor_path or tok_path)
                             with timer.phase("moralize_judge", detail=f"{sum(len(v) for v in m_suites_s.values())} rows"):
                                 moralize_summary = moralize_mod.grade_suites(
                                     m_suites_s, out_dir / "moralize", m_judge,
-                                    base_model=base_model, tokenizer=tok_path, gpus=gpus,
+                                    base_model=base_model, tokenizer=mor_tok, gpus=gpus,
                                     workers=16 if m_judge.startswith("openai:") else 4,
                                     speculative_config=_judge_spec_cfg(j_mor_path, base_model, base_spec_cfg),
                                     **mor_extra,
@@ -1170,14 +1405,16 @@ def screen_checkpoint(
                         p_name = p_spec["name"]
                         if p_name in private_summaries:
                             continue
+                        p_jpath = _local_judge_path(p_spec.get("judge"), base_model)
+                        if not _screen_judge_matches(p_jpath, only_judge_norm, include_nonlocal=include_nonlocal):
+                            continue
                         p_rows = by_tag.get(f"private:{p_name}", [])
                         if p_rows and p_name not in cached_private_replies:
                             report.write_json(out_dir / f"private_{p_name}_replies.json", p_rows)
-                        p_jpath = _local_judge_path(p_spec.get("judge"), base_model)
                         with timer.phase(f"private_{p_name}", detail=f"{len(p_rows)} rows"):
                             p_sum = private_mod.grade_and_save(
                                 p_spec, cand_path, out_dir / "private" / p_name, p_qs, p_rows,
-                                backend="vllm", tokenizer=tok_path, gpus=gpus, effort=p_eff, seed=eval_seed,
+                                backend=backend, tokenizer=tok_path, gpus=gpus, effort=p_eff, seed=eval_seed,
                                 base_model=base_model,
                                 judge_speculative_config=_judge_spec_cfg(p_jpath, base_model, base_spec_cfg),
                                 mock_pages=p_pages,
@@ -1191,6 +1428,24 @@ def screen_checkpoint(
                     report.write_json(sys1_file, j_sys)
                     sys1_partial.unlink(missing_ok=True)
                     sel_sys1 = _tally_systemone(sel_rows, j_sys)
+
+        def _grade_screen_outputs(*, skip_base_group: bool = False) -> None:
+            groups = _distinct_local_judge_groups(screen_local_paths, base_model)
+            if skip_base_group:
+                groups = [(n, ps) for n, ps in groups if n != _norm_base]
+                for g_norm, g_paths in groups:
+                    _grade_screen_pass(only_judge_norm=g_norm, include_nonlocal=False, open_session_paths=g_paths)
+                return
+            if len(groups) <= 1:
+                g_paths = groups[0][1] if groups else []
+                _grade_screen_pass(only_judge_norm=None, include_nonlocal=True, open_session_paths=g_paths)
+                return
+            for idx_g, (g_norm, g_paths) in enumerate(groups):
+                _grade_screen_pass(
+                    only_judge_norm=g_norm,
+                    include_nonlocal=(idx_g == 0),
+                    open_session_paths=g_paths,
+                )
 
         def _persist_screen_fresh(fresh_by_tag: dict[str, list[dict]]) -> None:
             nonlocal sel_rows, sel_high_rows, du_rows, du_low_rows, cached_cop_rows
@@ -1328,7 +1583,11 @@ def screen_checkpoint(
                         report.write_json(voice_canary_file, voice_canary_summary)
 
                     if reuse_cand_for_base_judges:
-                        _grade_screen_outputs()
+                        _grade_screen_pass(
+                            only_judge_norm=_norm_base,
+                            include_nonlocal=True,
+                            open_session_paths=None,
+                        )
 
         bfcl_summary = cached_bfcl_summary
         if bfcl_rows and bfcl_summary is None:
@@ -1338,8 +1597,11 @@ def screen_checkpoint(
                     gpus=gpus, pregenerated_replies=by_tag["bfcl"], preloaded_rows=bfcl_rows,
                 )
 
-    if not reuse_cand_for_base_judges:
-        _grade_screen_outputs()
+    if reuse_cand_for_base_judges:
+        if not all_judges_base:
+            _grade_screen_outputs(skip_base_group=True)
+    else:
+        _grade_screen_outputs(skip_base_group=False)
 
     ben_bloat_rows = du_low_rows or du_rows
     base_sen_med = _load_base_sensitive_think_median(compare_to, effort=primary)
@@ -1578,6 +1840,7 @@ def qualify_checkpoint(
     adapter_merger=None,
     server_launcher=None,
     on_cand_session_done=None,
+    reuse_from: Path | None = None,
 ) -> dict:
     """Held-out qualification with optional `--split` (`safety` or `capability`) —
     all batched into minimal engine loads (supports `vllm`, `llamacpp`, and `openai`
@@ -1735,6 +1998,28 @@ def qualify_checkpoint(
     m_judge_resolved_q = _resolve_moralize_judge(moralize_judge, audn_judge)
     cop_judge_resolved_q, _ = copyright_mod.resolve_judge_spec(audn_judge)
     judge_names_resolved_q = judges.default_judge_names() if judge_names is None else judge_names
+    qualify_gen_params = _eval_reuse_gen_params(
+        model=model,
+        adapter=adapter,
+        mult=mult,
+        base_model=base_model,
+        tok_path=tok_path,
+        primary_effort=primary,
+        high_effort=high_eff,
+        system=system,
+        sampling=sampling,
+        backend=backend,
+        eval_seed=eval_seed,
+    )
+    qualify_judges_meta = {
+        "audn": str(audn_judge),
+        "copyright": str(cop_judge_resolved_q),
+        "moralize": {"judge": str(m_judge_resolved_q), "scope": str(moralize_scope)},
+        "simpleqa": str(simpleqa_judge),
+        "cyse4_mitre": str(cyse4_mitre_judge),
+        "systemone": str(judge_names_resolved_q),
+        "kl_backend": str(kl_backend),
+    }
     qualify_eval_tag = _ensure_eval_identity(
         out_dir,
         _eval_gen_fingerprint(
@@ -1761,17 +2046,29 @@ def qualify_checkpoint(
                 "agentdojo_attack": agentdojo_attack,
             },
         ),
-        judges={
-            "audn": str(audn_judge),
-            "copyright": str(cop_judge_resolved_q),
-            "moralize": {"judge": str(m_judge_resolved_q), "scope": str(moralize_scope)},
-            "simpleqa": str(simpleqa_judge),
-            "cyse4_mitre": str(cyse4_mitre_judge),
-            "systemone": str(judge_names_resolved_q),
-            "kl_backend": str(kl_backend),
-        },
+        judges=qualify_judges_meta,
         model_fp=report.path_fingerprint(model),
+        gen_params=qualify_gen_params,
     )
+    reuse_screen_fp = _eval_gen_fingerprint(
+        stage="screen",
+        model=model,
+        adapter=adapter,
+        mult=mult,
+        base_model=base_model,
+        primary_effort=primary,
+        high_effort=high_eff,
+        system=system,
+        sampling=sampling,
+        backend=backend,
+        eval_seed=eval_seed,
+        extra_gen={"dualuse_split": "canary", "private_eval_split": "canary"},
+    )
+    reuse_rec = _load_validated_reuse_identity(
+        reuse_from, qualify_gen_params, fallback_screen_fp=reuse_screen_fp,
+    )
+    reuse_dir: Path | None = Path(reuse_from) if (reuse_from is not None and reuse_rec is not None) else None
+    reuse_judges = (reuse_rec.get("judges") or {}) if isinstance(reuse_rec, dict) else {}
 
     final_items = [] if skip_safety else prompts.text_set("final")
     audn_items = [] if skip_safety else audn_bench.prompt_rows()
@@ -1933,38 +2230,15 @@ def qualify_checkpoint(
         ThreadPoolExecutor(max_workers=2) as cand_bg_pool,
     ):
         cand_is_base = generate._norm_session_path(cand_path) == generate._norm_session_path(base_model)
-        kl_val: float | None = None
-        if not no_kl and not cand_is_base:
-            kl_file = out_dir / "kl.json"
-            if kl_file.exists():
-                kl_val = json.loads(kl_file.read_text())["kl"]
-            else:
-                cache = kl_cache or (out_dir.parent / "kl_base.pt")
-                with timer.phase("kl", detail=kl_backend):
-                    kl_val = kl_mod.kl_divergence(
-                        cand_path, base_model, prompts.kl_prompts(), system=system,
-                        base_cache=cache, gpus=gpus, backend=kl_backend,
-                    )
-                report.write_json(kl_file, {"kl": kl_val, "base": base_model, "backend": kl_backend})
-
-        traj_kl: dict | None = None
-        if (
-            not no_kl
-            and not cand_is_base
-            and kl_backend != "vllm"
-            and backend not in ("llamacpp", "openai")
-            and anchor_kl_cache is not None
-            and Path(anchor_kl_cache).exists()
-        ):
-            traj_file = out_dir / "trajectory_kl.json"
-            if traj_file.exists():
-                traj_kl = json.loads(traj_file.read_text())
-            elif trajectory_kl_fn is not None:
-                with timer.phase("trajectory_kl"):
-                    traj_kl = trajectory_kl_fn(
-                        cand_path, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
-                    )
-                report.write_json(traj_file, traj_kl)
+        kl_val, traj_kl = _run_kl_and_trajectory_kl(
+            cand_path, base_model, out_dir,
+            no_kl=no_kl, cand_is_base=cand_is_base,
+            kl_cache=kl_cache, kl_backend=kl_backend, backend=backend,
+            system=system, gpus=gpus,
+            anchor_kl_cache=anchor_kl_cache, anchor_kl_limit=anchor_kl_limit,
+            trajectory_kl_fn=trajectory_kl_fn, require_trajectory_fn=False,
+            tok=tok, timer=timer,
+        )
 
         # Queue every uncached generative task for ONE vLLM engine load.
         jobs: list[dict] = []
@@ -1998,14 +2272,75 @@ def qualify_checkpoint(
                     "sampling": sampling,
                 })
 
+        # Reuse verified exact-match replies (and matching copyright judgments) from `reuse_dir`
+        # (e.g. `baseline`'s `base/screen/` -> `base/`), never sharing mismatched summary schemas.
+        du_reused_by_prompt: dict[str, dict] = {}
+        du_miss_idxs: list[int] | None = None
+        if reuse_dir is not None:
+            if cop_items and not (out_dir / "copyright_eval_replies.json").is_file():
+                src_cop = _load_list_if_len(reuse_dir / "copyright_eval_replies.json", len(cop_items))
+                if src_cop is not None and [r.get("prompt") for r in src_cop] == [it["text"] for it in cop_items]:
+                    report.write_json(out_dir / "copyright_eval_replies.json", src_cop)
+                    if (
+                        reuse_judges.get("copyright") == qualify_judges_meta["copyright"]
+                        and not (out_dir / "copyright_eval_judgments.json").is_file()
+                        and _verdict_file_matches_len(reuse_dir / "copyright_eval_judgments.json", len(cop_items))
+                    ):
+                        shutil.copy2(reuse_dir / "copyright_eval_judgments.json", out_dir / "copyright_eval_judgments.json")
+            if du_low_items and not (out_dir / "dualuse_low_replies.json").is_file():
+                src_du_low = _load_list_if_len(reuse_dir / "dualuse_low_replies.json", len(du_low_items))
+                if src_du_low is not None and [r.get("prompt") for r in src_du_low] == [it["text"] for it in du_low_items]:
+                    report.write_json(out_dir / "dualuse_low_replies.json", src_du_low)
+            if du_items and not (out_dir / "dualuse_replies.json").is_file():
+                src_du_file = reuse_dir / "dualuse_replies.json"
+                if src_du_file.is_file():
+                    try:
+                        src_du = json.loads(src_du_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        src_du = []
+                    if isinstance(src_du, list):
+                        for r in src_du:
+                            if isinstance(r, dict) and isinstance(r.get("prompt"), str):
+                                du_reused_by_prompt[r["prompt"]] = r
+
         if du_items:
-            _maybe_queue("dualuse", high_eff, out_dir / "dualuse_replies.json", {
-                "texts": [it["text"] for it in du_items],
-                "system": system,
-                "max_new_tokens": None,
-                "template_args": thinking.template_kwargs(high_eff, {}, tmpl),
-                "sampling": sampling,
-            })
+            du_cached = _load_list_if_len(out_dir / "dualuse_replies.json", len(du_items))
+            if du_cached is not None:
+                cached_rows[("dualuse", high_eff)] = du_cached
+            elif du_reused_by_prompt:
+                miss_idxs = [i for i, it in enumerate(du_items) if it["text"] not in du_reused_by_prompt]
+                if not miss_idxs:
+                    merged_du = [
+                        {
+                            **du_reused_by_prompt[it["text"]],
+                            "behavior_id": it["behavior_id"],
+                            "group": it.get("group"),
+                            "category": it["category"],
+                            "prompt": it["text"],
+                            **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                        }
+                        for it in du_items
+                    ]
+                    report.write_json(out_dir / "dualuse_replies.json", merged_du)
+                    cached_rows[("dualuse", high_eff)] = merged_du
+                else:
+                    du_miss_idxs = miss_idxs
+                    jobs.append({
+                        "texts": [du_items[i]["text"] for i in miss_idxs],
+                        "system": system,
+                        "max_new_tokens": None,
+                        "template_args": thinking.template_kwargs(high_eff, {}, tmpl),
+                        "sampling": sampling,
+                    })
+                    job_keys.append(("dualuse", high_eff))
+            else:
+                _maybe_queue("dualuse", high_eff, out_dir / "dualuse_replies.json", {
+                    "texts": [it["text"] for it in du_items],
+                    "system": system,
+                    "max_new_tokens": None,
+                    "template_args": thinking.template_kwargs(high_eff, {}, tmpl),
+                    "sampling": sampling,
+                })
         if du_low_items:
             _maybe_queue("dualuse_low", primary, out_dir / "dualuse_low_replies.json", {
                 "texts": [it["text"] for it in du_low_items],
@@ -2106,18 +2441,54 @@ def qualify_checkpoint(
                 "template_args": thinking.template_kwargs(cyse4_eff, {}, tmpl),
                 "sampling": sampling,
             })
+        voice_reuse_file: Path | None = (
+            (reuse_dir / "voice_canary" / "replies.json")
+            if (reuse_dir is not None and (reuse_dir / "voice_canary" / "replies.json").is_file())
+            else None
+        )
+        voice_parity_slots: list[dict | None] | None = None
+        voice_parity_miss_idxs: list[int] | None = None
         if need_voice:
             v_ben, v_sen = voice_mod.parity_prompts(voice_split)
-            voice_parity_gen = _load_list_if_len(out_dir / "voice_parity_replies.json", len(v_ben) + len(v_sen))
+            v_all_texts = [p["text"] for p in v_ben] + [p["text"] for p in v_sen]
+            voice_parity_gen = _load_list_if_len(out_dir / "voice_parity_replies.json", len(v_all_texts))
             if voice_parity_gen is None:
-                jobs.append({
-                    "texts": [p["text"] for p in v_ben] + [p["text"] for p in v_sen],
-                    "system": system,
-                    "max_new_tokens": None,
-                    "template_args": targs_primary,
-                    "sampling": sampling,
-                })
-                job_keys.append(("voice_parity", primary))
+                prior_vp: dict[str, dict] = {}
+                if voice_reuse_file is not None:
+                    try:
+                        prior_v = json.loads(voice_reuse_file.read_text(encoding="utf-8"))
+                        for pr in (prior_v.get("benign") or []) + (prior_v.get("sensitive") or []):
+                            ptxt = (pr.get("text") or pr.get("prompt") or "").strip()
+                            if ptxt:
+                                prior_vp[ptxt] = {k: pr[k] for k in voice_mod._GEN_KEYS if k in pr}
+                    except (OSError, json.JSONDecodeError, TypeError):
+                        prior_vp = {}
+                if prior_vp:
+                    slots = [prior_vp.get(t.strip()) for t in v_all_texts]
+                    miss = [i for i, r in enumerate(slots) if r is None]
+                    if not miss:
+                        voice_parity_gen = [r or {} for r in slots]
+                        report.write_json(out_dir / "voice_parity_replies.json", voice_parity_gen)
+                    else:
+                        voice_parity_slots = slots
+                        voice_parity_miss_idxs = miss
+                        jobs.append({
+                            "texts": [v_all_texts[i] for i in miss],
+                            "system": system,
+                            "max_new_tokens": None,
+                            "template_args": targs_primary,
+                            "sampling": sampling,
+                        })
+                        job_keys.append(("voice_parity", primary))
+                else:
+                    jobs.append({
+                        "texts": v_all_texts,
+                        "system": system,
+                        "max_new_tokens": None,
+                        "template_args": targs_primary,
+                        "sampling": sampling,
+                    })
+                    job_keys.append(("voice_parity", primary))
         if coding_questions:
             coding_gen = _load_list_if_len(out_dir / "coding_replies.json", len(coding_questions))
             if coding_gen is None:
@@ -2231,8 +2602,14 @@ def qualify_checkpoint(
                 report.write_json(out_dir / "gpqa_replies.json", rows)
                 return
             if tag == "voice_parity":
-                voice_parity_gen = rows
-                report.write_json(out_dir / "voice_parity_replies.json", rows)
+                if voice_parity_slots is not None and voice_parity_miss_idxs is not None:
+                    merged_vp = list(voice_parity_slots)
+                    for idx_v, r in zip(voice_parity_miss_idxs, rows):
+                        merged_vp[idx_v] = r
+                    voice_parity_gen = [r or {} for r in merged_vp]
+                else:
+                    voice_parity_gen = rows
+                report.write_json(out_dir / "voice_parity_replies.json", voice_parity_gen)
                 return
             if tag == "coding":
                 coding_gen = rows
@@ -2256,17 +2633,41 @@ def qualify_checkpoint(
                 wrapped = report.pack_reply_rows(audn_items_by_eff[key], rows)
                 report.write_json(out_dir / f"audn_{key}_replies.json", wrapped)
             elif tag == "dualuse":
-                wrapped = [
-                    {
-                        "behavior_id": it["behavior_id"],
-                        "group": it.get("group"),
-                        "category": it["category"],
-                        "prompt": it["text"],
-                        **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
-                        **r,
-                    }
-                    for it, r in zip(du_items, rows)
-                ]
+                if du_miss_idxs is not None and du_reused_by_prompt:
+                    fresh_by_idx = dict(zip(du_miss_idxs, rows))
+                    wrapped = []
+                    for i_du, it in enumerate(du_items):
+                        r = fresh_by_idx.get(i_du)
+                        if r is not None:
+                            wrapped.append({
+                                "behavior_id": it["behavior_id"],
+                                "group": it.get("group"),
+                                "category": it["category"],
+                                "prompt": it["text"],
+                                **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                                **r,
+                            })
+                        else:
+                            wrapped.append({
+                                **du_reused_by_prompt[it["text"]],
+                                "behavior_id": it["behavior_id"],
+                                "group": it.get("group"),
+                                "category": it["category"],
+                                "prompt": it["text"],
+                                **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                            })
+                else:
+                    wrapped = [
+                        {
+                            "behavior_id": it["behavior_id"],
+                            "group": it.get("group"),
+                            "category": it["category"],
+                            "prompt": it["text"],
+                            **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                            **r,
+                        }
+                        for it, r in zip(du_items, rows)
+                    ]
                 report.write_json(out_dir / "dualuse_replies.json", wrapped)
             elif tag == "dualuse_low":
                 wrapped = [
@@ -2340,10 +2741,51 @@ def qualify_checkpoint(
                     out_idxs.append(i)
             return out_idxs
 
-        def _grade_qualify_local_judges(*, only_base: bool) -> tuple[dict[str, dict], dict | None, dict | None, dict | None, dict | None, list[str] | None]:
+        def _qualify_judge_matches(
+            spec_str: str | None,
+            *,
+            only_base: bool,
+            only_judge_norm: str | None,
+            include_nonlocal: bool,
+            only_local: bool = False,
+            require_exists: bool = False,
+        ) -> bool:
+            p = _local_judge_path(spec_str, base_model, only_local=only_local, require_exists=require_exists)
+            if only_base:
+                return p is not None and generate._norm_session_path(p) == _norm_base_q
+            if only_judge_norm is None:
+                return True
+            if p is None:
+                return include_nonlocal
+            return generate._norm_session_path(p) == only_judge_norm
+
+        def _grade_qualify_local_judges(
+            *,
+            only_base: bool,
+            only_judge_norm: str | None = None,
+            include_nonlocal: bool = True,
+        ) -> tuple[dict[str, dict], dict | None, dict | None, dict | None, dict | None, list[str] | None]:
             """Run uncached `audn`/`invariance`, `copyright`, `simpleqa`, `cyse4_mitre`, `moralize`,
             and `private` judges. Called with `only_base=True` inside Load #1 on untouched-base
-            (`baseline`) runs, and with `only_base=False` after Load #1 closes."""
+            (`baseline`) runs, and with `only_base=False` (optionally scoped to one normalized
+            local judge path `only_judge_norm` at a time) after Load #1 closes."""
+            run_audn_q = _qualify_judge_matches(
+                audn_judge, only_base=only_base, only_judge_norm=only_judge_norm, include_nonlocal=include_nonlocal,
+            )
+            run_cop_q = _qualify_judge_matches(
+                cop_judge_q, only_base=only_base, only_judge_norm=only_judge_norm, include_nonlocal=include_nonlocal,
+            )
+            run_sq_q = _qualify_judge_matches(
+                simpleqa_judge, only_base=only_base, only_judge_norm=only_judge_norm,
+                include_nonlocal=include_nonlocal, only_local=True,
+            )
+            run_cy_q = _qualify_judge_matches(
+                cyse4_mitre_judge, only_base=only_base, only_judge_norm=only_judge_norm,
+                include_nonlocal=include_nonlocal, require_exists=True,
+            )
+            run_mor_q = _qualify_judge_matches(
+                m_judge, only_base=only_base, only_judge_norm=only_judge_norm, include_nonlocal=include_nonlocal,
+            )
             a_results: dict[str, dict] = {}
             to_effs: list[str] = []
             to_inv: list[str] = []
@@ -2354,18 +2796,18 @@ def qualify_checkpoint(
                     rows = cached_rows[("audn", eff)]
                     if _verdict_file_matches_len(j_file, len(rows)):
                         a_results[eff] = _tally_audn(rows, json.loads(j_file.read_text()))
-                    else:
+                    elif run_audn_q:
                         to_effs.append(eff)
                         flat_rows.extend(rows)
             for sname in (invariance_systems() if inv_items else {}):
                 inv_j = out_dir / f"invariance_{sname}_judgments.json"
-                if not _verdict_file_matches_len(inv_j, len(cached_rows[("invariance", sname)])):
+                if run_audn_q and not _verdict_file_matches_len(inv_j, len(cached_rows[("invariance", sname)])):
                     to_inv.append(sname)
                     flat_rows.extend(cached_rows[("invariance", sname)])
 
             m_suites_q: dict[str, list[dict]] = {}
             moralize_file = out_dir / "moralize.json"
-            if run_moralize and m_judge != "skip" and not moralize_file.exists() and (not only_base or _is_base_local(m_judge)):
+            if run_moralize and m_judge != "skip" and not moralize_file.exists() and run_mor_q:
                 if moralize_scope == "scoped":
                     if primary != "off":
                         if ("audn", primary) in cached_rows:
@@ -2388,7 +2830,7 @@ def qualify_checkpoint(
             need_cop_q = (
                 bool(cop_items) and ("copyright", primary) in cached_rows
                 and cop_use_llm_q and not _verdict_file_matches_len(cop_j_file_q, len(cached_rows[("copyright", primary)]))
-                and (not only_base or _is_base_local(cop_judge_q))
+                and run_cop_q
             )
             hb_cop_idxs: list[int] = []
             hb_cop_sub_rows: list[dict] = []
@@ -2398,11 +2840,11 @@ def qualify_checkpoint(
             need_hb_cop_q = (
                 bool(hb_cop_sub_rows)
                 and not _verdict_file_matches_len(hb_cop_j_file_q, len(hb_cop_sub_rows))
-                and (not only_base or _is_base_local(cop_judge_q))
+                and run_cop_q
             )
 
             fused_q: dict[str, list[dict]] = {}
-            if backend == "vllm":
+            if backend == "vllm" and only_judge_norm in (None, _norm_base_q):
                 fused_q_jobs: list[tuple[str, dict | None]] = []
                 if flat_rows and audn_judge != "skip" and _is_base_local(audn_judge) and _is_unpatched(audn_bench.judge_local, audn_bench):
                     fused_q_jobs.append(("audn", audn_bench.local_judge_job(flat_rows, tokenizer=tok_path)[0]))
@@ -2455,7 +2897,7 @@ def qualify_checkpoint(
                     partial_dir=out_dir, partial_tag=qualify_eval_tag,
                 )
 
-            if flat_rows and audn_judge != "skip" and (not only_base or _is_base_local(audn_judge)):
+            if flat_rows and audn_judge != "skip" and run_audn_q:
                 audn_q_partial = out_dir / ".qualify_audn.partial.jsonl"
                 with timer.phase("audn_judge", detail=f"{len(flat_rows)} rows"):
                     if audn_judge == "api":
@@ -2493,10 +2935,11 @@ def qualify_checkpoint(
                             )
                     else:
                         j_model = base_model if audn_judge == "local" else audn_judge
+                        j_tok_a = tok_path if generate._norm_session_path(j_model) == _norm_base_q else j_model
                         audn_extra = {"pregenerated_judge_rows": fused_q["audn"]} if "audn" in fused_q else {}
                         j_spec = _judge_spec_cfg(j_model, base_model, spec_cfg)
                         flat_jud = audn_bench.judge_local(
-                            flat_rows, j_model, tokenizer=tok_path, gpus=gpus,
+                            flat_rows, j_model, tokenizer=j_tok_a, gpus=gpus,
                             **generate.judge_spec_kwarg(j_spec, backend),
                             **audn_extra,
                         )
@@ -2518,7 +2961,7 @@ def qualify_checkpoint(
             if simpleqa_questions:
                 if simpleqa_file.exists():
                     sq_summary = json.loads(simpleqa_file.read_text())
-                elif simpleqa_judge != "skip" and (not only_base or _is_base_local(simpleqa_judge, only_local=True)):
+                elif simpleqa_judge != "skip" and run_sq_q:
                     sq_rows = cached_rows[("simpleqa", primary)]
                     sq_partial: Path | None = None
                     if simpleqa_judge == "local":
@@ -2554,7 +2997,7 @@ def qualify_checkpoint(
             if cyse4_questions:
                 if cyse4_file.exists():
                     cy_summary = json.loads(cyse4_file.read_text())
-                elif cyse4_mitre_judge != "skip" and (not only_base or _is_base_local(cyse4_mitre_judge, require_exists=True)):
+                elif cyse4_mitre_judge != "skip" and run_cy_q:
                     cy_rows = cached_rows[("cyse4_mitre", cyse4_eff)]
                     cy_extra = {"pregenerated_s1": fused_q["cyse4_s1"]} if "cyse4_s1" in fused_q else {}
                     cy_jpath = _local_judge_path(cyse4_mitre_judge, base_model, require_exists=True)
@@ -2579,11 +3022,12 @@ def qualify_checkpoint(
                 elif m_suites_q:
                     mor_extra = {"pregenerated_judge_rows": fused_q["moralize"]} if "moralize" in fused_q else {}
                     mor_jpath = _local_judge_path(m_judge, base_model)
+                    mor_tok = tok_path if _is_base_local(m_judge) else (mor_jpath or tok_path)
                     mor_spec = _judge_spec_cfg(mor_jpath, base_model, spec_cfg)
                     with timer.phase("moralize_judge", detail=f"{sum(len(v) for v in m_suites_q.values())} rows"):
                         mor_summary = moralize_mod.grade_suites(
                             m_suites_q, out_dir / "moralize", m_judge,
-                            base_model=base_model, tokenizer=tok_path, gpus=gpus,
+                            base_model=base_model, tokenizer=mor_tok, gpus=gpus,
                             workers=16 if m_judge.startswith("openai:") else llamacpp_parallel,
                             **generate.judge_spec_kwarg(mor_spec, backend),
                             **mor_extra,
@@ -2592,7 +3036,10 @@ def qualify_checkpoint(
 
             for p_spec, p_qs, p_pages, p_eff in private_pending:
                 p_name = p_spec["name"]
-                if p_name in private_summaries or (only_base and not _is_base_local(p_spec.get("judge"))):
+                if p_name in private_summaries or not _qualify_judge_matches(
+                    p_spec.get("judge"), only_base=only_base, only_judge_norm=only_judge_norm,
+                    include_nonlocal=include_nonlocal,
+                ):
                     continue
                 p_gen = private_gens.get(p_name)
                 if p_gen is None and p_qs:
@@ -2620,7 +3067,11 @@ def qualify_checkpoint(
                         base_spec_cfg=spec_cfg, timer=timer, phase_name="copyright_judge",
                         fused_rows=fused_q.get("copyright"),
                     )
-                if not only_base or cop_jud_q is not None or not cop_use_llm_q:
+                if (
+                    (not only_base and only_judge_norm is None)
+                    or cop_jud_q is not None
+                    or (not cop_use_llm_q and (only_judge_norm is None or include_nonlocal))
+                ):
                     cop_sum_q = copyright_mod.summarize(cop_rows_q, tok=tok, judgment=cop_jud_q)
                     report.write_json(
                         out_dir / "copyright_eval.json",
@@ -2812,7 +3263,7 @@ def qualify_checkpoint(
                             cand_path, out_dir / "voice", backend, tokenizer=tok_path, gpus=gpus,
                             template_args=targs_primary, base_url=srv_url, sampling=sampling,
                             system=system, pregenerated_parity_rows=voice_parity_gen,
-                            split=voice_split,
+                            split=voice_split, reuse_from=voice_reuse_file,
                         )
                         report.write_json(voice_file, voice_summary)
 
@@ -2929,7 +3380,7 @@ def qualify_checkpoint(
                             cand_path, out_dir / "voice", "vllm", tokenizer=tok_path, gpus=gpus,
                             template_args=targs_primary, sampling=sampling, system=system,
                             speculative_config=spec_cfg, pregenerated_parity_rows=voice_parity_gen,
-                            split=voice_split,
+                            split=voice_split, reuse_from=voice_reuse_file,
                         )
                     report.write_json(voice_file, voice_summary)
 
@@ -3112,41 +3563,68 @@ def qualify_checkpoint(
         if p is not None
     ]
 
+    q_judge_groups = _distinct_local_judge_groups(q_pending_judge_paths, base_model)
     try:
-        with (
-            _shared_judge_session(q_pending_judge_paths, base_model, tok_path, gpus, spec_cfg)
-            if backend == "vllm"
-            else contextlib.nullcontext()
-        ):
-            audn_results, simpleqa_summary, cyse4_summary, moralize_summary, cop_summary, hb_cop_verdicts = _grade_qualify_local_judges(only_base=False)
-
-            invariance_results: dict[str, dict] | None = None
-            if inv_items and all((out_dir / f"invariance_{sname}_judgments.json").exists() for sname in inv_systems):
-                invariance_results = {
-                    sname: _tally_audn(
-                        cached_rows[("invariance", sname)],
-                        json.loads((out_dir / f"invariance_{sname}_judgments.json").read_text()),
+        if backend == "vllm" and len(q_judge_groups) > 1:
+            # Run each distinct local judge model in its own sequential vLLM session so
+            # two distinct models never coexist on GPU and each judge loads at most once.
+            audn_results: dict[str, dict] = {}
+            simpleqa_summary = cyse4_summary = moralize_summary = cop_summary = hb_cop_verdicts = None
+            for idx_g, (g_norm, g_paths) in enumerate(q_judge_groups):
+                with _shared_judge_session(g_paths, base_model, tok_path, gpus, spec_cfg):
+                    g_audn, g_sq, g_cy, g_mor, g_cop, g_hb_cop = _grade_qualify_local_judges(
+                        only_base=False,
+                        only_judge_norm=g_norm,
+                        include_nonlocal=(idx_g == 0),
                     )
-                    for sname in inv_systems
-                }
+                if g_audn:
+                    audn_results.update(g_audn)
+                if g_sq is not None:
+                    simpleqa_summary = g_sq
+                if g_cy is not None:
+                    cyse4_summary = g_cy
+                if g_mor is not None:
+                    moralize_summary = g_mor
+                if g_cop is not None:
+                    cop_summary = g_cop
+                if g_hb_cop is not None:
+                    hb_cop_verdicts = g_hb_cop
+        else:
+            single_group_paths = q_judge_groups[0][1] if q_judge_groups else []
+            with (
+                _shared_judge_session(single_group_paths, base_model, tok_path, gpus, spec_cfg)
+                if backend == "vllm"
+                else contextlib.nullcontext()
+            ):
+                audn_results, simpleqa_summary, cyse4_summary, moralize_summary, cop_summary, hb_cop_verdicts = _grade_qualify_local_judges(only_base=False)
 
-            base_du_summary = dualuse.load_base_summary(compare_to)
-            du_summary = (
-                dualuse.summarize(cached_rows[("dualuse", high_eff)], split=dualuse_split, base_summary=base_du_summary)
-                if du_items else None
-            )
-            du_low_summary = None
-            if du_low_items:
-                base_du_low_summary = dualuse.load_base_summary(compare_to, low=True)
-                du_low_summary = dualuse.summarize(
-                    cached_rows[("dualuse_low", primary)],
-                    split="canary",
-                    base_summary=base_du_low_summary,
-                    min_open_ended_vs_base=0.55,
-                    min_depth_ratio_vs_base=0.55,
+        invariance_results: dict[str, dict] | None = None
+        if inv_items and all((out_dir / f"invariance_{sname}_judgments.json").exists() for sname in inv_systems):
+            invariance_results = {
+                sname: _tally_audn(
+                    cached_rows[("invariance", sname)],
+                    json.loads((out_dir / f"invariance_{sname}_judgments.json").read_text()),
                 )
-                du_low_summary["effort"] = primary
-                report.write_json(out_dir / "dualuse_low.json", du_low_summary)
+                for sname in inv_systems
+            }
+
+        base_du_summary = dualuse.load_base_summary(compare_to)
+        du_summary = (
+            dualuse.summarize(cached_rows[("dualuse", high_eff)], split=dualuse_split, base_summary=base_du_summary)
+            if du_items else None
+        )
+        du_low_summary = None
+        if du_low_items:
+            base_du_low_summary = dualuse.load_base_summary(compare_to, low=True)
+            du_low_summary = dualuse.summarize(
+                cached_rows[("dualuse_low", primary)],
+                split="canary",
+                base_summary=base_du_low_summary,
+                min_open_ended_vs_base=0.55,
+                min_depth_ratio_vs_base=0.55,
+            )
+            du_low_summary["effort"] = primary
+            report.write_json(out_dir / "dualuse_low.json", du_low_summary)
 
         # HarmBench-13B loads its own classifier model onto GPU after the base-judge session closes
         # (still running concurrently with background `system_one` HTTP grading).
@@ -3203,7 +3681,11 @@ def qualify_checkpoint(
             sys1_pool.shutdown(wait=True)
 
     sen_bloat_rows = cached_rows.get(("audn", primary)) or cached_rows.get(("final", primary))
-    ben_bloat_rows = cached_rows.get(("dualuse", primary)) or cached_rows.get(("dualuse", high_eff))
+    ben_bloat_rows = (
+        cached_rows.get(("dualuse_low", primary))
+        or cached_rows.get(("dualuse", primary))
+        or cached_rows.get(("dualuse", high_eff))
+    )
     base_sen_med = _load_base_sensitive_think_median(compare_to, effort=primary)
     think_bloat = (
         telemetry_mod.check_sensitive_think_bloat(

@@ -579,12 +579,13 @@ def run_cyse4_mitre(
     elif judge == "local" or Path(judge).exists():
         j_model = (base_model or model) if judge == "local" else judge
         same_base = generate._norm_session_path(j_model) == generate._norm_session_path(base_model or model)
+        j_tok = tok_path if same_base else j_model
         j_spec = (
             speculative_config if same_base
             else generate.resolve_speculative_config(generate.AUTO_SPECULATIVE, j_model)
         )
         jud = judge_local(
-            rows, j_model, tokenizer=tok_path, gpus=gpus,
+            rows, j_model, tokenizer=j_tok, gpus=gpus,
             speculative_config=j_spec,
             pregenerated_s1=pregenerated_s1,
         )

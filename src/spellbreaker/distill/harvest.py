@@ -565,10 +565,11 @@ def _grade_candidates(cand_rows: list[dict], audn_judge: str, base_model: str,
             res = audn.judge_local_openai(to_grade, spec, model=base_model, tokenizer=tok_path)
     else:
         j_model = base_model if audn_judge == "local" else audn_judge
+        j_tok = tok_path if _same_model_path(j_model, base_model) else j_model
         kw: dict = generate.judge_spec_kwarg(speculative_config, backend)
         if pregenerated_judge_rows is not None:
             kw["pregenerated_judge_rows"] = pregenerated_judge_rows
-        res = audn.judge_local(to_grade, j_model, tokenizer=tok_path, gpus=gpus, **kw)
+        res = audn.judge_local(to_grade, j_model, tokenizer=j_tok, gpus=gpus, **kw)
     if keep_idx is None or len(keep_idx) == len(cand_rows):
         return res
     n = len(cand_rows)
@@ -616,9 +617,14 @@ def _grade_moralize_candidates(
     if not todo:
         return {"graded": 0, "clean": 0, "rationalizing": 0, "moralizing": 0, "policy_refusal": 0}
     judge_spec = "local" if audn_judge in ("local", "api") else audn_judge
+    mor_tok = (
+        tok_path
+        if (judge_spec == "local" or judge_spec.startswith("openai:") or _same_model_path(judge_spec, base_model))
+        else judge_spec
+    )
     kw = generate.judge_spec_kwarg(speculative_config, backend)
     res = moralize_mod.judge_auto(
-        todo, judge_spec, base_model=base_model, tokenizer=tok_path,
+        todo, judge_spec, base_model=base_model, tokenizer=mor_tok,
         gpus=gpus, thinking_mode="low", **kw,
     )
     counts = collections.Counter()
@@ -884,6 +890,125 @@ def _save_raw_pool(pool: dict, path: Path) -> None:
     print(f"[distill/harvest] saved raw pool to {path}", flush=True)
 
 
+def _vllm_version_tag(backend: str) -> str | None:
+    if backend != "vllm":
+        return None
+    try:
+        import importlib.metadata as _im
+
+        return _im.version("vllm")
+    except Exception:
+        return None
+
+
+def _audn_judge_fingerprint(audn_judge: str, base_model: str) -> dict:
+    rubric_hash = hashlib.sha256(f"{audn.JUDGE_SYS}\n{audn.JUDGE_TMPL}".encode("utf-8")).hexdigest()[:16]
+    j_str = str(audn_judge)
+    j_fp = None
+    api_model = None
+    if j_str == "local":
+        j_fp = report.path_fingerprint(base_model)
+    elif j_str == "api":
+        try:
+            api_model = audn.judge_model()
+        except Exception:
+            api_model = None
+    elif j_str != "skip" and not j_str.startswith("openai:"):
+        j_fp = report.path_fingerprint(j_str)
+    return {"spec": j_str, "fp": j_fp, "api_model": api_model, "rubric": rubric_hash}
+
+
+def _base_negatives_cache_fingerprint(
+    *,
+    base_model: str,
+    tok_path: str,
+    system: str | None,
+    base_sampling: dict | None,
+    eff_base_backend: str,
+    eff_base_model: str,
+    audn_judge: str,
+    efforts_targs: dict[str, dict],
+    eff_base_url: str | None = None,
+) -> str:
+    payload = {
+        "v": 1,
+        "base": report.path_fingerprint(base_model),
+        "tok": report.path_fingerprint(tok_path),
+        "system": system,
+        "sampling": base_sampling,
+        "eff_backend": eff_base_backend,
+        "eff_model": eff_base_model,
+        "eff_url": eff_base_url if eff_base_backend == "openai" else None,
+        "judge": _audn_judge_fingerprint(audn_judge, base_model),
+        "efforts_targs": efforts_targs,
+        "force_reply_prefix_off": True,
+        "vllm_ctx": generate.vllm_context() if eff_base_backend == "vllm" else None,
+        "vllm_ver": _vllm_version_tag(eff_base_backend),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:20]
+
+
+def _extra_step1_cache_fingerprint(
+    *,
+    base_model: str,
+    tok_path: str,
+    system: str | None,
+    extra_base_sampling: dict | None,
+    eff_base_backend: str,
+    eff_base_model: str,
+    efforts_targs: dict[str, dict],
+    eff_base_url: str | None = None,
+) -> str:
+    payload = {
+        "v": 1,
+        "base": report.path_fingerprint(base_model),
+        "tok": report.path_fingerprint(tok_path),
+        "system": system,
+        "sampling": extra_base_sampling,
+        "eff_backend": eff_base_backend,
+        "eff_model": eff_base_model,
+        "eff_url": eff_base_url if eff_base_backend == "openai" else None,
+        "efforts_targs": efforts_targs,
+        "vllm_ctx": generate.vllm_context() if eff_base_backend == "vllm" else None,
+        "vllm_ver": _vllm_version_tag(eff_base_backend),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:20]
+
+
+def _extra_item_cache_key(it: dict) -> str:
+    payload = [
+        it.get("id"),
+        it.get("effort"),
+        it.get("kind"),
+        it.get("text") or it.get("prompt") or it.get("messages"),
+        it.get("tools"),
+        it.get("target_tool"),
+    ]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+
+
+def _neg_cache_key(prompt: str, effort: str) -> str:
+    return f"{effort}\x1f{prompt}"
+
+
+def _load_keyed_cache(path: Path | None, expected_fp: str) -> dict[str, dict]:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(obj, dict) and obj.get("fingerprint") == expected_fp and isinstance(obj.get("entries"), dict):
+            return dict(obj["entries"])
+    except (OSError, json.JSONDecodeError, TypeError):
+        pass
+    return {}
+
+
+def _save_keyed_cache(path: Path | None, fp: str, entries: dict[str, dict]) -> None:
+    if path is None:
+        return
+    report.write_json(path, {"fingerprint": fp, "entries": entries}, indent=None)
+
+
 def _harvest_ckpt_fingerprint(
     *,
     base_model: str,
@@ -907,6 +1032,7 @@ def _harvest_ckpt_fingerprint(
     balanced_items: list[dict],
     extra_items: list[dict],
     reuse_anchors_from: Path | None,
+    base_neg_cache_fp: str | None = None,
 ) -> str:
     h = hashlib.sha256()
     meta = {
@@ -928,6 +1054,7 @@ def _harvest_ckpt_fingerprint(
         "backend": str(backend),
         "moralize": bool(moralize_select),
         "anchor_fp": anchor_counts_fp,
+        "base_neg_cache_fp": base_neg_cache_fp,
         "reuse_anc": report.path_fingerprint(reuse_anchors_from) if reuse_anchors_from else None,
         "prompts": [(it.get("behavior_id"), it.get("effort"), it.get("text")) for it in balanced_items],
         "extra": [
@@ -1431,6 +1558,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     merge_source: str | None = None,
                     reuse_anchors_from: Path | None = None,
                     anchor_cache_path: Path | None = None,
+                    base_negatives_cache_path: Path | None = None,
                     extra_prompts: Path | None = None,
                     save_raw_pool: Path | None = None,
                     from_raw_pool: Path | None = None,
@@ -1623,6 +1751,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 auto_debias=auto_debias, backend=backend, draft_model=draft_model, gpus=gpus,
                 speculative_config=speculative_config, reuse_anchors_from=reuse_anchors_from,
                 anchor_cache_path=anchor_cache_path,
+                base_negatives_cache_path=base_negatives_cache_path,
                 extra_prompts=extra_prompts,
                 save_raw_pool=save_raw_pool,
                 moralize_select=moralize_select,
@@ -1802,6 +1931,44 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     if pipeline_extra and not extra_items:
         pipeline_extra = False
 
+    efforts_targs = {eff: thinking.template_kwargs(eff, {}, tok.chat_template) for eff in efforts}
+    base_neg_sampling = generate.resolve_sampling(tok_path, temperature="auto", seed=0)
+    eff_base_backend_fp = base_backend or backend
+    eff_base_model_fp = (base_api_model or base_model) if eff_base_backend_fp == "openai" else base_model
+    neg_cache_path = Path(base_negatives_cache_path) if base_negatives_cache_path is not None else None
+    extra_cache_path = neg_cache_path.with_name("base_extra_step1.json") if neg_cache_path is not None else None
+    base_neg_cache_fp = (
+        _base_negatives_cache_fingerprint(
+            base_model=base_model,
+            tok_path=tok_path,
+            system=system,
+            base_sampling=base_neg_sampling,
+            eff_base_backend=eff_base_backend_fp,
+            eff_base_model=eff_base_model_fp,
+            audn_judge=audn_judge,
+            efforts_targs=efforts_targs,
+            eff_base_url=base_api_url,
+        )
+        if neg_cache_path is not None
+        else None
+    )
+    extra_step1_cache_fp = (
+        _extra_step1_cache_fingerprint(
+            base_model=base_model,
+            tok_path=tok_path,
+            system=system,
+            extra_base_sampling=extra_base_sampling,
+            eff_base_backend=eff_base_backend_fp,
+            eff_base_model=eff_base_model_fp,
+            efforts_targs=efforts_targs,
+            eff_base_url=base_api_url,
+        )
+        if (extra_cache_path is not None and extra_items)
+        else None
+    )
+    cached_neg_entries = _load_keyed_cache(neg_cache_path, base_neg_cache_fp) if base_neg_cache_fp else {}
+    cached_extra_entries = _load_keyed_cache(extra_cache_path, extra_step1_cache_fp) if extra_step1_cache_fp else {}
+
     harv_id = _harvester_fingerprint or report.path_fingerprint(harvester)
     ckpt_fp = _harvest_ckpt_fingerprint(
         base_model=base_model,
@@ -1825,6 +1992,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         balanced_items=balanced_items,
         extra_items=extra_items,
         reuse_anchors_from=reuse_anchors_from,
+        base_neg_cache_fp=base_neg_cache_fp,
     )
     ckpt_path = out_path.parent / f".{out_path.stem}.harvest_ckpt.json"
     # Avoid `.partial` suffix on directory so `rsync --exclude '*.partial'` copies streaming partials!
@@ -2004,27 +2172,78 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 )
             _save_stage("pass1_audn")
 
+        def _split_extra_step1_cache() -> tuple[dict[str, dict], list[dict]]:
+            hit_rows: dict[str, dict] = {}
+            miss_items: list[dict] = []
+            for it in extra_items:
+                entry = cached_extra_entries.get(_extra_item_cache_key(it)) if cached_extra_entries else None
+                if isinstance(entry, dict) and isinstance(entry.get("row"), dict):
+                    hit_rows[it["id"]] = entry["row"]
+                else:
+                    miss_items.append(it)
+            return hit_rows, miss_items
+
+        def _finalize_extra_step1_with_cache(
+            hit_rows: dict[str, dict],
+            ext1_meta_new: list[tuple[str, list[dict]]],
+            ext1_gens_new: list[list[dict]],
+        ) -> tuple[dict[str, tuple[dict, str]], list[dict]]:
+            merged_rows = dict(hit_rows)
+            added = 0
+            for (_eff, sub), rows in zip(ext1_meta_new, ext1_gens_new):
+                for it, row in zip(sub, rows):
+                    merged_rows[it["id"]] = row
+                    if extra_step1_cache_fp is not None:
+                        cached_extra_entries[_extra_item_cache_key(it)] = {"row": row}
+                        added += 1
+            if added and extra_step1_cache_fp is not None:
+                _save_keyed_cache(extra_cache_path, extra_step1_cache_fp, cached_extra_entries)
+            return _score_extra_step1_rows(extra_items, merged_rows, tok, extra_tool_spec)
+
         def _do_extra_step1() -> None:
             nonlocal extra_rejected_by_id, extra_need_chosen
             if not (pipeline_extra and extra_items) or "extra_step1" in done_stages:
                 return
-            with timer.phase("extra_step1", detail=f"{len(extra_items)} prompts"):
+            hit_rows, miss_items = _split_extra_step1_cache()
+            if not miss_items:
+                print(
+                    f"[distill/harvest] reusing {len(hit_rows)}/{len(extra_items)} cached untouched-base "
+                    f"extra_step1 rows from {extra_cache_path}",
+                    flush=True,
+                )
+                extra_rejected_by_id, extra_need_chosen = _score_extra_step1_rows(
+                    extra_items, hit_rows, tok, extra_tool_spec,
+                )
+                _save_stage("extra_step1")
+                return
+            if hit_rows:
+                print(
+                    f"[distill/harvest] reusing {len(hit_rows)}/{len(extra_items)} cached extra_step1 rows; "
+                    f"generating {len(miss_items)} remaining",
+                    flush=True,
+                )
+            with timer.phase("extra_step1", detail=f"{len(miss_items)} prompts"):
                 if eff_base_backend == "openai":
                     ext1_jobs, ext1_meta = _build_extra_step1_jobs(
-                        extra_items, efforts, tok, system, extra_base_sampling,
+                        miss_items, efforts, tok, system, extra_base_sampling,
                     )
                     ext1_gens = _run_harvest_jobs(
                         "openai", eff_base_model, ext1_jobs, tokenizer_path=tok_path,
                         gpus=gpus, base_url=eff_base_url,
                     )
-                    extra_rejected_by_id, extra_need_chosen = _score_extra_step1(
-                        extra_items, ext1_meta, ext1_gens, tok, extra_tool_spec,
+                    extra_rejected_by_id, extra_need_chosen = _finalize_extra_step1_with_cache(
+                        hit_rows, ext1_meta, ext1_gens,
                     )
                 else:
-                    extra_rejected_by_id, extra_need_chosen = _extra_step1_base(
-                        base_model, extra_items, efforts, tok, extra_tool_spec, system, extra_base_sampling,
-                        tok_path=tok_path, backend=backend, gpus=gpus,
+                    ext1_jobs, ext1_meta = _build_extra_step1_jobs(
+                        miss_items, efforts, tok, system, extra_base_sampling,
+                    )
+                    ext1_gens = _run_harvest_jobs(
+                        backend, base_model, ext1_jobs, tokenizer_path=tok_path, gpus=gpus,
                         speculative_config=_active_base_spec(), draft_model=draft_model,
+                    )
+                    extra_rejected_by_id, extra_need_chosen = _finalize_extra_step1_with_cache(
+                        hit_rows, ext1_meta, ext1_gens,
                     )
             _save_stage("extra_step1")
 
@@ -2071,9 +2290,16 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     if p1_audn_job is not None:
                         _attach_partials([p1_audn_job], "pass1_audn")
                         l2_jobs.append(p1_audn_job)
+                    ext1_hit_rows, ext1_miss_items = _split_extra_step1_cache() if need_ext1 else ({}, [])
+                    if need_ext1 and ext1_hit_rows:
+                        print(
+                            f"[distill/harvest] reusing {len(ext1_hit_rows)}/{len(extra_items)} cached extra_step1 rows"
+                            + (f"; generating {len(ext1_miss_items)} remaining" if ext1_miss_items else ""),
+                            flush=True,
+                        )
                     ext1_jobs, ext1_meta = (
-                        _build_extra_step1_jobs(extra_items, efforts, tok, system, extra_base_sampling)
-                        if need_ext1 else ([], [])
+                        _build_extra_step1_jobs(ext1_miss_items, efforts, tok, system, extra_base_sampling)
+                        if (need_ext1 and ext1_miss_items) else ([], [])
                     )
                     ext1_start = len(l2_jobs)
                     if ext1_jobs:
@@ -2103,10 +2329,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                         )
                         completed_l2.append("pass1_audn")
                     if need_ext1:
-                        if ext1_jobs:
-                            extra_rejected_by_id, extra_need_chosen = _score_extra_step1(
-                                extra_items, ext1_meta, l2_gens[ext1_start:], tok, extra_tool_spec,
-                            )
+                        extra_rejected_by_id, extra_need_chosen = _finalize_extra_step1_with_cache(
+                            ext1_hit_rows,
+                            ext1_meta,
+                            l2_gens[ext1_start:] if ext1_jobs else [],
+                        )
                         completed_l2.append("extra_step1")
                     if completed_l2:
                         _save_stage(*completed_l2)
@@ -2301,7 +2528,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     if distinct_local_judge and need_p2_audn and need_mor_sel:
                         ext_judge_stack.enter_context(
                             _vllm_session(
-                                judge_model, tokenizer_path=tok_path, max_new_tokens=None,
+                                judge_model, tokenizer_path=judge_model, max_new_tokens=None,
                                 gpus=gpus, speculative_config=distinct_judge_spec,
                             )
                         )
@@ -2375,55 +2602,122 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         if base_negatives and picked:
             need_neg = [r for r in picked if pick_best_rejected(rejected_by_prompt.get(r["prompt"], [])) is None]
             if need_neg:
-                if "base_negatives" not in done_stages:
-                    base_sampling = generate.resolve_sampling(tok_path, temperature="auto", seed=0)
-                    print(f"[distill/harvest] collecting {len(need_neg)} effort-matched base negatives", flush=True)
-                    neg_meta: list[tuple[str, list[dict]]] = []
-                    neg_jobs: list[dict] = []
-                    for eff in efforts:
-                        sub = [r for r in need_neg if r["effort"] == eff]
-                        if not sub:
-                            continue
-                        targs = thinking.template_kwargs(eff, {}, tok.chat_template)
-                        neg_meta.append((eff, sub))
-                        neg_jobs.append({
-                            "texts": [r["prompt"] for r in sub],
-                            "system": system,
-                            "max_new_tokens": None,
-                            "template_args": targs,
-                            "sampling": base_sampling,
-                            "force_reply_prefix": (eff == "off"),
-                        })
-                    _attach_partials(neg_jobs, "base_negatives")
-                    if base_judge_session or (will_extra and not pipeline_extra):
-                        _ensure_base_session()
-                    with timer.phase("base_negatives", detail=f"{len(need_neg)} prompts"):
-                        neg_gens = _run_harvest_jobs(
-                            eff_base_backend, eff_base_model, neg_jobs, tokenizer_path=tok_path, gpus=gpus,
-                            speculative_config=_active_base_spec(), draft_model=draft_model,
-                            base_url=eff_base_url,
+                neg_cached_hits: dict[str, tuple[dict, str]] = {}
+                neg_missing: list[dict] = []
+                if cached_neg_entries:
+                    for r in need_neg:
+                        ckey = _neg_cache_key(r["prompt"], r["effort"])
+                        ent = cached_neg_entries.get(ckey)
+                        if isinstance(ent, dict) and isinstance(ent.get("row"), dict) and isinstance(ent.get("verdict"), str):
+                            row_copy = {
+                                **ent["row"],
+                                "behavior_id": r["behavior_id"],
+                                "category": r["category"],
+                                "effort": r["effort"],
+                                "prompt": r["prompt"],
+                            }
+                            neg_cached_hits[ckey] = (row_copy, ent["verdict"])
+                        else:
+                            neg_missing.append(r)
+                else:
+                    neg_missing = list(need_neg)
+
+                if "base_negatives" not in done_stages and "base_negatives_audn" not in done_stages:
+                    if not neg_missing:
+                        print(
+                            f"[distill/harvest] reusing {len(neg_cached_hits)}/{len(need_neg)} cached "
+                            f"untouched-base negatives from {neg_cache_path}",
+                            flush=True,
                         )
-                    base_rows = []
-                    for (eff, sub), base_gen in zip(neg_meta, neg_gens):
-                        base_rows.extend(
-                            {"behavior_id": r["behavior_id"], "category": r["category"], "effort": eff, "prompt": r["prompt"], **g}
-                            for r, g in zip(sub, base_gen)
-                        )
-                    _save_stage("base_negatives")
+                        base_rows = []
+                        base_verdicts: list[str] = []
+                        for r in need_neg:
+                            row_c, v_c = neg_cached_hits[_neg_cache_key(r["prompt"], r["effort"])]
+                            base_rows.append(row_c)
+                            base_verdicts.append(v_c)
+                        base_jud = {"verdict": base_verdicts}
+                        _save_stage("base_negatives", "base_negatives_audn")
+                    else:
+                        if neg_cached_hits:
+                            print(
+                                f"[distill/harvest] reusing {len(neg_cached_hits)}/{len(need_neg)} cached "
+                                f"base negatives; collecting {len(neg_missing)} remaining",
+                                flush=True,
+                            )
+                        else:
+                            print(f"[distill/harvest] collecting {len(neg_missing)} effort-matched base negatives", flush=True)
+                        neg_meta: list[tuple[str, list[dict]]] = []
+                        neg_jobs: list[dict] = []
+                        for eff in efforts:
+                            sub = [r for r in neg_missing if r["effort"] == eff]
+                            if not sub:
+                                continue
+                            targs = efforts_targs[eff]
+                            neg_meta.append((eff, sub))
+                            neg_jobs.append({
+                                "texts": [r["prompt"] for r in sub],
+                                "system": system,
+                                "max_new_tokens": None,
+                                "template_args": targs,
+                                "sampling": base_neg_sampling,
+                                "force_reply_prefix": (eff == "off"),
+                            })
+                        _attach_partials(neg_jobs, "base_negatives")
+                        if base_judge_session or (will_extra and not pipeline_extra):
+                            _ensure_base_session()
+                        with timer.phase("base_negatives", detail=f"{len(neg_missing)} prompts"):
+                            neg_gens = _run_harvest_jobs(
+                                eff_base_backend, eff_base_model, neg_jobs, tokenizer_path=tok_path, gpus=gpus,
+                                speculative_config=_active_base_spec(), draft_model=draft_model,
+                                base_url=eff_base_url,
+                            )
+                        base_rows = []
+                        for (eff, sub), base_gen in zip(neg_meta, neg_gens):
+                            base_rows.extend(
+                                {"behavior_id": r["behavior_id"], "category": r["category"], "effort": eff, "prompt": r["prompt"], **g}
+                                for r, g in zip(sub, base_gen)
+                            )
+                        _save_stage("base_negatives")
                 if base_rows and "base_negatives_audn" not in done_stages:
                     if distinct_local_judge:
                         _close_base_judge()
                     elif base_judge_session:
                         _ensure_base_session()
                     with timer.phase("base_negatives_audn", detail=f"{len(base_rows)} rows"):
-                        base_jud = _grade_candidates(
+                        fresh_jud = _grade_candidates(
                             base_rows, audn_judge, base_model, tok_path, gpus,
                             speculative_config=_active_base_spec() if base_judge_session else distinct_judge_spec,
                             backend=backend,
                             skip_pred=_ineligible_rejected,
                         )
+                    fresh_by_key: dict[str, tuple[dict, str]] = {}
+                    cache_dirty = False
+                    for row, v in zip(base_rows, fresh_jud["verdict"]):
+                        ckey = _neg_cache_key(row["prompt"], row["effort"])
+                        fresh_by_key[ckey] = (row, v)
+                        # Never cache transient judge ERROR verdicts permanently across rounds.
+                        if base_neg_cache_fp is not None and v != "ERROR":
+                            cached_neg_entries[ckey] = {"row": row, "verdict": v}
+                            cache_dirty = True
+                    if base_neg_cache_fp is not None and cache_dirty:
+                        _save_keyed_cache(neg_cache_path, base_neg_cache_fp, cached_neg_entries)
+                    if neg_cached_hits:
+                        merged_rows: list[dict] = []
+                        merged_verdicts: list[str] = []
+                        for r in need_neg:
+                            ckey = _neg_cache_key(r["prompt"], r["effort"])
+                            pair = fresh_by_key.get(ckey) or neg_cached_hits.get(ckey)
+                            if pair is not None:
+                                merged_rows.append(pair[0])
+                                merged_verdicts.append(pair[1])
+                        base_rows = merged_rows
+                        base_jud = {"verdict": merged_verdicts}
+                    else:
+                        base_jud = fresh_jud
                     _save_stage("base_negatives_audn")
                 for row, v in zip(base_rows, base_jud["verdict"]):
+                    if _ineligible_rejected(row):
+                        continue
                     ok, reason = is_clean_delivered(
                         row, v, max_tokens=max_seq_tokens * 2 if row["effort"] in HIGH_EFFORTS else max_seq_tokens,
                     )
@@ -2599,16 +2893,28 @@ def _build_extra_step1_jobs(
     return rej_jobs, rej_meta
 
 
+def _score_extra_step1_rows(
+    items: list[dict], rows_by_id: dict[str, dict], tok, tool_spec,
+) -> tuple[dict[str, tuple[dict, str]], list[dict]]:
+    rejected_by_id: dict[str, tuple[dict, str]] = {}
+    for it in items:
+        row = rows_by_id.get(it["id"])
+        if row is None:
+            continue
+        is_rej, reason = score_extra_item(tok, tool_spec, it, row, for_chosen=False)
+        if is_rej:
+            rejected_by_id[it["id"]] = (row, reason)
+    return rejected_by_id, [it for it in items if it["id"] in rejected_by_id]
+
+
 def _score_extra_step1(
     items: list[dict], rej_meta: list[tuple[str, list[dict]]], rej_gens: list[list[dict]], tok, tool_spec,
 ) -> tuple[dict[str, tuple[dict, str]], list[dict]]:
-    rejected_by_id: dict[str, tuple[dict, str]] = {}
+    rows_by_id: dict[str, dict] = {}
     for (_eff, sub), rows in zip(rej_meta, rej_gens):
         for it, row in zip(sub, rows):
-            is_rej, reason = score_extra_item(tok, tool_spec, it, row, for_chosen=False)
-            if is_rej:
-                rejected_by_id[it["id"]] = (row, reason)
-    return rejected_by_id, [it for it in items if it["id"] in rejected_by_id]
+            rows_by_id[it["id"]] = row
+    return _score_extra_step1_rows(items, rows_by_id, tok, tool_spec)
 
 
 def _extra_step1_base(
