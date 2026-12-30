@@ -935,6 +935,8 @@ def _row(tokenizer, special: set[str] | frozenset[str], prompt: str, ids: list[i
         thinking.opened(prompt, special, spec=think_spec),
         spec=think_spec,
     )
+    if finish == "prompt_too_long":
+        answered = False
     return {"response": answer, "reasoning": reasoning, "answered": answered, "token_ids": ids,
             "n_tokens": len(ids), "finish": finish, "degenerate": degenerate, "doom_loop": doom}
 

@@ -75,6 +75,50 @@ def template_kwargs(mode: str, extra: dict | None = None, template: str | None =
     return {**kwargs, **(extra or {})}
 
 
+_JUDGE_EFFORT_ORDER = ("low", "on", "medium", "minimal", "high", "xhigh", "max")
+
+
+def judge_effort(
+    template: str | None = None,
+    *,
+    tokenizer_path: str | Path | None = None,
+    preferred: str | None = None,
+) -> str:
+    """Resolve the thinking effort for an LLM judge.
+
+    System-wide rule: never run an LLM judge with thinking off on any model that
+    supports thinking. Only falls back to `"off"` when the judge checkpoint itself
+    exposes no reasoning mode (`efforts == ("off",)`).
+    """
+    pref = (preferred or "").strip().lower() or None
+    if pref == "off":
+        pref = None
+    if template is None and tokenizer_path is None:
+        return pref if pref in MODES else "low"
+    efforts = detect_efforts(template, tokenizer_path=tokenizer_path)
+    if pref is not None and pref in efforts:
+        return pref
+    for cand in _JUDGE_EFFORT_ORDER:
+        if cand in efforts:
+            return cand
+    for eff in efforts:
+        if eff != "off":
+            return eff
+    return efforts[0] if efforts else "low"
+
+
+def judge_template_kwargs(
+    template: str | None = None,
+    *,
+    tokenizer_path: str | Path | None = None,
+    mode: str | None = None,
+) -> dict:
+    """Build chat-template kwargs for an LLM judge with thinking always enabled
+    whenever the judge model supports reasoning."""
+    eff = judge_effort(template, tokenizer_path=tokenizer_path, preferred=mode)
+    return template_kwargs(eff, {}, template)
+
+
 def openai_chat_template_kwargs(
     effort: str,
     *,

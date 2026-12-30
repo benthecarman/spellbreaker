@@ -263,3 +263,95 @@ def test_thinking_chat_template_cache_and_invalidation(tmp_path, monkeypatch):
     assert thinking.chat_template_of("org/fake-model") == "HUB:org/fake-model"
     assert thinking.chat_template_of("org/fake-model") == "HUB:org/fake-model"
     assert len(loads) == 3
+
+
+def test_judge_effort_never_turns_off_reasoning_models():
+    # Binary ("off", "on") templates (e.g. Gemma 4 / Qwen3.5) must use "on", never "off"
+    binary_tmpl = "{% if enable_thinking %}<|channel>thought{% endif %}"
+    assert thinking.judge_effort(binary_tmpl) == "on"
+    assert thinking.judge_effort(binary_tmpl, preferred="off") == "on"
+    assert thinking.judge_effort(binary_tmpl, preferred="low") == "on"
+    assert thinking.judge_template_kwargs(binary_tmpl, mode="off") == {"enable_thinking": True, "thinking": True}
+
+    # Multi-effort templates prefer "low" even if caller passes "off"
+    multi_tmpl = "{% if reasoning_effort == 'none' %}{% elif reasoning_effort == 'low' %}{% endif %}"
+    assert thinking.judge_effort(multi_tmpl) == "low"
+    assert thinking.judge_effort(multi_tmpl, preferred="off") == "low"
+    assert thinking.judge_template_kwargs(multi_tmpl, mode="off")["enable_thinking"] is True
+    assert thinking.judge_template_kwargs(multi_tmpl, mode="off")["reasoning_effort"] == "low"
+
+    # Remote/unknown judge defaults to "low", never "off"
+    assert thinking.judge_effort(None) == "low"
+    assert thinking.judge_effort(None, preferred="off") == "low"
+
+    # Non-thinking instruct template falls back to "off" only because it has no thinking mode
+    plain_tmpl = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    assert thinking.judge_effort(plain_tmpl) == "off"
+
+
+def test_vllm_prompt_too_long_string_request_preserves_batch_and_finish(monkeypatch):
+    import sys
+
+    from spellbreaker.evals.generate import templating, vllm as vllm_mod
+
+    fake_vllm = types.ModuleType("vllm")
+    fake_sp = types.ModuleType("vllm.sampling_params")
+    fake_sp.RequestOutputKind = types.SimpleNamespace(DELTA="DELTA")
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params", fake_sp)
+
+    class _FakeVLLMValidationError(Exception):
+        pass
+
+    class _FakeEngine:
+        model_config = types.SimpleNamespace(max_model_len=1024)
+
+        def __init__(self):
+            self.pending = []
+
+        def add_request(self, req_id, request, params, lora_request=None):
+            if isinstance(request, str) and request.startswith("vllm036:"):
+                raise _FakeVLLMValidationError(
+                    "This model's maximum context length is 1024 tokens. However, your prompt contains 2048 tokens."
+                )
+            if isinstance(request, str) and len(request) > 1000:
+                raise ValueError("The prompt (length 2048) is longer than the maximum model length of 1024.")
+            self.pending.append((req_id, request))
+
+        def has_unfinished_requests(self):
+            return bool(self.pending)
+
+        def step(self):
+            req_id, _ = self.pending.pop(0)
+            out = types.SimpleNamespace(
+                request_id=req_id,
+                finished=True,
+                outputs=[types.SimpleNamespace(token_ids=[42], finish_reason="stop")],
+            )
+            return [out]
+
+        def abort_request(self, ids):
+            self.pending.clear()
+
+    llm = types.SimpleNamespace(llm_engine=_FakeEngine())
+    seen_cb = []
+    params = [types.SimpleNamespace(), types.SimpleNamespace(), types.SimpleNamespace()]
+    tokens, finishes, _ = vllm_mod._generate_stopping_loops_with_watches(
+        llm,
+        ["vllm036:" + "x" * 100, "x" * 2000, "short prompt"],
+        params,
+        on_finish=lambda idx, ids, fin, stop, deg: seen_cb.append((idx, ids, fin)),
+    )
+    assert finishes == ["prompt_too_long", "prompt_too_long", "stop"]
+    assert tokens == [[], [], [42]]
+    assert seen_cb == [(0, [], "prompt_too_long"), (1, [], "prompt_too_long"), (2, [42], "stop")]
+    assert vllm_mod._norm_finish(finishes[0]) == "prompt_too_long"
+    assert vllm_mod._norm_finish(finishes[2]) == "stop"
+
+    class _FakeTok:
+        def decode(self, ids, skip_special_tokens=False):
+            return "" if not ids else "ok"
+
+    row = templating._row(_FakeTok(), set(), "p", [], vllm_mod._norm_finish(finishes[0]), False, spec=None)
+    assert row["finish"] == "prompt_too_long"
+    assert row["answered"] is False

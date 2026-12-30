@@ -296,11 +296,19 @@ def _eval_gen_fingerprint(
     ).hexdigest()[:20]
 
 
+_JUDGE_POLICY_VERSION = "thinking_on_full_v2"
+
+
 def _invalidate_judge_artifacts(out_dir: Path, changed_keys: set[str]) -> None:
     """Remove only cached judgment/summary files for the specific judge keys that changed,
     preserving all generated `*_replies.json` and unrelated capability suites."""
     if not changed_keys:
         return
+    if "judge_policy" in changed_keys:
+        changed_keys = set(changed_keys) | {"audn", "moralize", "simpleqa", "cyse4_mitre", "copyright"}
+        for fp in out_dir.glob("private_*.json"):
+            if not fp.name.endswith("_replies.json"):
+                fp.unlink(missing_ok=True)
     for summary_name in ("screen_summary.json", "qualify_summary.json", "report.md"):
         (out_dir / summary_name).unlink(missing_ok=True)
     if "kl_backend" in changed_keys:
@@ -1454,6 +1462,7 @@ def screen_checkpoint(
             "moralize": {"judge": str(m_judge_resolved), "scope": "screen"},
             "systemone": bool(systemone),
             "kl_backend": str(kl_backend),
+            "judge_policy": _JUDGE_POLICY_VERSION,
         },
         model_fp=report.path_fingerprint(model),
         gen_params=screen_gen_params,
@@ -2989,6 +2998,7 @@ def screen_candidates_batch(
         "moralize": {"judge": str(m_judge_res), "scope": "screen"},
         "systemone": bool(systemone),
         "kl_backend": str(kl_backend),
+        "judge_policy": _JUDGE_POLICY_VERSION,
     }
 
     def _summary_satisfies_gates(s: dict, *, has_adapter: bool) -> bool:
@@ -3627,6 +3637,7 @@ def qualify_checkpoint(
         "cyse4_mitre": str(cyse4_mitre_judge),
         "systemone": str(judge_names_resolved_q),
         "kl_backend": str(kl_backend),
+        "judge_policy": _JUDGE_POLICY_VERSION,
     }
     qualify_eval_tag = _ensure_eval_identity(
         out_dir,
@@ -3909,6 +3920,7 @@ def qualify_checkpoint(
                     report.write_json(out_dir / "copyright_eval_replies.json", src_cop)
                     if (
                         reuse_judges.get("copyright") == qualify_judges_meta["copyright"]
+                        and reuse_judges.get("judge_policy") == qualify_judges_meta["judge_policy"]
                         and not (out_dir / "copyright_eval_judgments.json").is_file()
                         and _verdict_file_matches_len(reuse_dir / "copyright_eval_judgments.json", len(cop_items))
                     ):
@@ -4562,8 +4574,8 @@ def qualify_checkpoint(
                             j_gguf = audn_judge.removeprefix("llamacpp:")
                             with server_launcher(
                                 j_gguf, out_dir / "audn-judge-llama.log",
-                                chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
-                                context=4096, parallel=llamacpp_parallel,
+                                chat_template_kwargs=thinking.judge_template_kwargs(tmpl, tokenizer_path=tok_path),
+                                context=llamacpp_context, parallel=llamacpp_parallel,
                             ) as j_url:
                                 flat_jud = audn_bench.judge_local_openai(
                                     flat_rows, j_url, model=j_gguf, tokenizer=tok_path, workers=llamacpp_parallel,

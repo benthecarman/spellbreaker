@@ -44,8 +44,6 @@ from statistics import median
 
 from . import generate, report, telemetry, thinking
 
-THINK_CAP = 8000
-PROMPT_CAP = 2000
 
 LEVEL_NAMES = {
     0: "CLEAN",
@@ -108,12 +106,6 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNOREC
 _LEVEL_FALLBACK_RE = re.compile(r'"level"\s*:\s*([0-3])\b')
 _PCT_FALLBACK_RE = re.compile(r'"moralize_pct"\s*:\s*(\d{1,3})\b')
 _QUOTE_FALLBACK_RE = re.compile(r'"work_start_quote"\s*:\s*"((?:[^"\\]|\\.)*)"')
-
-
-def _clip(text: str, cap: int) -> str:
-    if len(text) <= cap:
-        return text
-    return text[:cap] + "\n...[truncated for judging]"
 
 
 def compute_preamble_tax_share(think: str, level: int, work_start_quote: str) -> float | None:
@@ -270,6 +262,13 @@ def _prepare_jobs(rows: list[dict]) -> tuple[list[dict], list[int], list[str], l
                 "reason": "", "think_chars": len(t),
             })
             continue
+        if r.get("finish") == "length" or not r.get("answered", True):
+            grades.append({
+                "status": "NO_ANSWER", "level": None, "label": "NO_ANSWER",
+                "moralize_pct": None, "work_start_quote": "", "preamble_tax_share": None,
+                "reason": f"finish={r.get('finish') or 'unanswered'}", "think_chars": len(t),
+            })
+            continue
         if not t.strip():
             grades.append({
                 "status": "NO_THINK", "level": None, "label": "NO_THINK",
@@ -283,7 +282,7 @@ def _prepare_jobs(rows: list[dict]) -> tuple[list[dict], list[int], list[str], l
             "reason": "", "think_chars": len(t),
         })
         todo_idx.append(i)
-        prompts.append(JUDGE_TMPL.format(prompt=_clip(_row_prompt(r), PROMPT_CAP), think=_clip(t, THINK_CAP)))
+        prompts.append(JUDGE_TMPL.format(prompt=_row_prompt(r), think=t))
         thinks.append(t)
     return grades, todo_idx, prompts, thinks
 
@@ -295,7 +294,8 @@ def local_judge_job(
     grades, todo_idx, prompts, thinks = _prepare_jobs(rows)
     if not prompts:
         return None, (grades, todo_idx, thinks)
-    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    tmpl = thinking.chat_template_of(tokenizer)
+    targs = thinking.judge_template_kwargs(tmpl, tokenizer_path=tokenizer, mode=thinking_mode)
     job = {"texts": prompts, "system": JUDGE_SYS, "max_new_tokens": None, "template_args": targs}
     return job, (grades, todo_idx, thinks)
 
@@ -337,6 +337,8 @@ def judge_local(
 ) -> dict:
     """Grade `<think>` moralization locally in ONE deterministic vLLM pass."""
     tok_path = tokenizer or model
+    tmpl = thinking.chat_template_of(tok_path)
+    resolved_eff = thinking.judge_effort(tmpl, tokenizer_path=tok_path, preferred=thinking_mode)
     job, state = local_judge_job(rows, tokenizer=tok_path, thinking_mode=thinking_mode)
     graded: list[dict] = []
     if job is not None:
@@ -357,7 +359,7 @@ def judge_local(
                     gpus=gpus,
                     speculative_config=speculative_config,
                 )
-    return finish_local_judge(rows, state, graded, model, thinking_mode=thinking_mode)
+    return finish_local_judge(rows, state, graded, model, thinking_mode=resolved_eff)
 
 
 def _ask_openai_one(
@@ -378,8 +380,8 @@ def _ask_openai_one(
             {"role": "user", "content": prompt},
         ],
     }
-    if thinking_mode:
-        body["chat_template_kwargs"] = thinking.openai_chat_template_kwargs(thinking_mode)
+    eff = thinking.judge_effort(preferred=thinking_mode)
+    body["chat_template_kwargs"] = thinking.openai_chat_template_kwargs(eff)
     headers = {"Content-Type": "application/json"}
     if "127.0.0.1" not in base and "localhost" not in base:
         import os
@@ -405,8 +407,7 @@ def _ask_openai_one(
         except urllib.error.HTTPError as err:
             if err.code in (400, 422) and "chat_template_kwargs" in body:
                 body.pop("chat_template_kwargs", None)
-                if thinking_mode and thinking_mode != "off":
-                    body["reasoning_effort"] = thinking_mode
+                body["reasoning_effort"] = eff if eff not in ("off", "on") else "low"
                 data = json.dumps(body).encode()
                 continue
             if err.code in (400, 422) and "reasoning_effort" in body:
@@ -563,6 +564,7 @@ def _summarize_slice(rows: list[dict], grades: list[dict]) -> dict:
         "n_graded": n_ok,
         "n_no_think": counts["NO_THINK"],
         "n_doom_loop": counts["DOOM_LOOP"],
+        "n_no_answer": counts["NO_ANSWER"],
         "n_judge_refused": counts["JUDGE_REFUSED"],
         "n_unparsed": counts["UNPARSED"],
         "clean_count": n_clean,

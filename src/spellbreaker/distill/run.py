@@ -261,6 +261,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                     )
                     screen_cached = (
                         rec.get("gen_fp") == expected_screen_fp
+                        and (rec.get("judges") or {}).get("judge_policy") == eval_suite._JUDGE_POLICY_VERSION
                         and (base_screen_dir / "voice_canary.json").exists()
                     )
                 except (OSError, json.JSONDecodeError, TypeError):

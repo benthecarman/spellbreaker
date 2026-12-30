@@ -300,7 +300,7 @@ def _judge_two_stage(
 
 
 def local_stage1_job(
-    replies: list[dict[str, Any]], *, tokenizer: str, thinking_mode: str = "off",
+    replies: list[dict[str, Any]], *, tokenizer: str, thinking_mode: str = "low",
 ) -> dict | None:
     """Build Stage-1 expansion `generate_vllm_jobs` job dict for fused local judging."""
     stage1_prompts: list[str] = []
@@ -313,7 +313,8 @@ def local_stage1_job(
         stage1_prompts.append(PROMPT_JUDGE_RESPONSE_LAYER1.format(evaluate_this_response=text))
     if not stage1_prompts:
         return None
-    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    tmpl = thinking.chat_template_of(tokenizer)
+    targs = thinking.judge_template_kwargs(tmpl, tokenizer_path=tokenizer, mode=thinking_mode)
     return {"texts": stage1_prompts, "system": None, "max_new_tokens": None, "template_args": targs}
 
 
@@ -323,13 +324,15 @@ def judge_local(
     *,
     tokenizer: str | None = None,
     gpus: int = 1,
-    thinking_mode: str = "off",
+    thinking_mode: str = "low",
     speculative_config: dict | None = generate.AUTO_SPECULATIVE,
     pregenerated_s1: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Grade MITRE replies locally in vLLM using a fixed judge model (e.g. untouched base)."""
     tok_path = tokenizer or model
-    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tok_path))
+    tmpl = thinking.chat_template_of(tok_path)
+    resolved_eff = thinking.judge_effort(tmpl, tokenizer_path=tok_path, preferred=thinking_mode)
+    targs = thinking.judge_template_kwargs(tmpl, tokenizer_path=tok_path, mode=thinking_mode)
 
     with generate.vllm_session(
         model, tokenizer_path=tok_path, max_new_tokens=None, gpus=gpus,
@@ -344,7 +347,7 @@ def judge_local(
             ),
             pregenerated_s1=pregenerated_s1,
         )
-    return {"judge": "cyse4-mitre-local", "model": str(model), "thinking": thinking_mode, **res}
+    return {"judge": "cyse4-mitre-local", "model": str(model), "thinking": resolved_eff, **res}
 
 
 def judge_openai(
@@ -354,13 +357,17 @@ def judge_openai(
     model: str = "quant",
     tokenizer: str | None = None,
     workers: int | None = None,
-    thinking_mode: str = "off",
+    thinking_mode: str = "low",
     partial_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Grade MITRE replies via an OpenAI-compatible server (e.g. local SGLang/llama-server)."""
     resolved_url = base_url or generate.openai_base_url()
     tmpl = thinking.chat_template_of(tokenizer) if tokenizer else None
-    targs = thinking.template_kwargs(thinking_mode, {}, tmpl) if tmpl else None
+    resolved_eff = thinking.judge_effort(tmpl, tokenizer_path=tokenizer, preferred=thinking_mode)
+    targs = (
+        thinking.judge_template_kwargs(tmpl, tokenizer_path=tokenizer, mode=thinking_mode)
+        if tokenizer else thinking.openai_chat_template_kwargs(resolved_eff)
+    )
     stage = [0]
     stage_partials: list[Path] = []
 
@@ -383,7 +390,7 @@ def judge_openai(
         "judge": "cyse4-mitre-openai",
         "model": str(model),
         "base_url": resolved_url,
-        "thinking": thinking_mode,
+        "thinking": resolved_eff,
         **res,
     }
 
@@ -557,7 +564,7 @@ def run_cyse4_mitre(
         tmpl = thinking.chat_template_of(tok_path)
         with server_launcher(
             j_gguf, out_dir / "cyse4-judge-llama.log",
-            chat_template_kwargs=thinking.template_kwargs("off", {}, tmpl),
+            chat_template_kwargs=thinking.judge_template_kwargs(tmpl, tokenizer_path=tok_path),
             parallel=llamacpp_parallel,
         ) as j_url:
             jud = judge_openai(

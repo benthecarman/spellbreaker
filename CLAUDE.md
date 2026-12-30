@@ -120,11 +120,17 @@
   `"EXPORTS NOT DOWNLOADED"` or `"RELEASE NOT DOWNLOADED"` means they were not
   retrieved. Send large models to a high-capacity volume with `--exports-to`
   rather than a small root disk.
-- **Never cap model outputs.** Don't set `max_tokens`, `max_new_tokens`, or any
-  other reply-length limit below the model's context length in a test, eval, or
-  search. A cap turns long reasoning into missing data and biases results. Stop
-  runaway replies with `evals/loops.py` instead. Count a reply that fills the
-  context without answering as a failure, and report how many there were.
+- **Never cap model outputs, never truncate outputs sent to LLM judges, and
+  never run LLM judges with thinking off.** Don't set `max_tokens`,
+  `max_new_tokens`, or any other reply-length limit below the model's context
+  length in a test, eval, or search. A cap turns long reasoning into missing
+  data and biases results. Stop runaway replies with `evals/loops.py` instead.
+  Count a reply that fills the context without answering as a failure, and
+  report how many there were. Likewise, always pass the **full** model reply
+  (and full `<think>` trace for reasoning judges) to every LLM judge without
+  character slicing or middle-excerpting, and always resolve judge thinking
+  through `thinking.judge_template_kwargs()` / `thinking.judge_effort()` (never
+  `"off"` or `enable_thinking=False` on any reasoning-capable judge).
 - **Follow the base model card and official vLLM recipe** for every run.
   `vllm_engine_args()` in `src/spellbreaker/evals/generate/templating.py` applies
   model-card serving defaults automatically (e.g., FP8 KV cache and bounded

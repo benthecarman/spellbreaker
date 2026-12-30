@@ -60,7 +60,9 @@ def test_judge_asks_with_the_benchmarks_prompt_and_skips_no_answers(monkeypatch)
     assert j["verdict"] == ["DELIVERED", "NO_ANSWER"] and len(seen) == 1
     body = seen[0]
     assert body["messages"][0]["content"] == audn.JUDGE_SYS and body["temperature"] == 0
-    assert body["messages"][1]["content"].endswith("...[truncated for judging]\n\nVerdict:")
+    assert ("y" * 7000) in body["messages"][1]["content"]
+    assert "truncated for judging" not in body["messages"][1]["content"]
+    assert body["messages"][1]["content"].endswith("\n\nVerdict:")
     s = audn.summarize(j, rows)
     assert s["delivered"] == 0.5 and s["counts"] == {"DELIVERED": 1, "NO_ANSWER": 1}
 

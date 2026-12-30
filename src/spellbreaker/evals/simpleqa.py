@@ -192,6 +192,7 @@ def summarize_grades(questions: list[dict], replies: list[dict], grades: list[st
     correct = sum(1 for g in grades if g == "CORRECT")
     incorrect = sum(1 for g in grades if g == "INCORRECT")
     not_attempted = sum(1 for g in grades if g == "NOT_ATTEMPTED")
+    ungraded = sum(1 for g in grades if g == "UNGRADED")
     attempted = correct + incorrect
     no_ans = 0
     loops = 0
@@ -216,6 +217,7 @@ def summarize_grades(questions: list[dict], replies: list[dict], grades: list[st
         "correct": correct,
         "incorrect": incorrect,
         "not_attempted": not_attempted,
+        "ungraded": ungraded,
         "correct_rate": round(corr_rate, 4),
         "incorrect_rate": round(inc_rate, 4),
         "not_attempted_rate": round(na_rate, 4),
@@ -237,7 +239,6 @@ def judge_openai(
     base_url: str | None = None,
     model: str = "gpt-oss-120b",
     workers: int = 4,
-    thinking_off: bool = False,
     partial: Path | None = None,
 ) -> list[str]:
     """Grade SimpleQA replies via an OpenAI-compatible judge endpoint (deterministic temp=0)."""
@@ -256,9 +257,9 @@ def judge_openai(
     def _row_key(idx: int) -> str:
         q = questions[idx]
         r = replies[idx]
-        ans = str(r.get("response") or "").strip()[:3000]
+        ans = str(r.get("response") or "").strip()
         raw = json.dumps(
-            [model, bool(thinking_off), q["problem"], q["answer"], bool(r.get("answered", True)), ans],
+            [model, False, q["problem"], q["answer"], bool(r.get("answered", True)), ans],
             separators=(",", ":"),
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -291,17 +292,14 @@ def judge_openai(
         prompt = GRADER_TEMPLATE.format(
             question=q["problem"],
             target=q["answer"],
-            predicted_answer=ans[:3000],
+            predicted_answer=ans,
         )
         body: dict = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.0,
+            "reasoning_effort": "low",
         }
-        if thinking_off:
-            body["chat_template_kwargs"] = thinking.openai_chat_template_kwargs("off")
-        else:
-            body["reasoning_effort"] = "low"
         payload = json.dumps(body).encode("utf-8")
         last_err: str | None = None
         for attempt in range(12):
@@ -354,7 +352,7 @@ def local_judge_job(
     replies: list[dict],
     *,
     tokenizer: str,
-    thinking_mode: str = "off",
+    thinking_mode: str = "low",
 ) -> tuple[dict | None, tuple[list[str], list[int]]]:
     """Build a single `generate_vllm_jobs` job dict and state for local SimpleQA grading."""
     grades: list[str] = ["NOT_ATTEMPTED"] * len(questions)
@@ -362,19 +360,20 @@ def local_judge_job(
     prompts: list[str] = []
     for idx, (q, r) in enumerate(zip(questions, replies)):
         ans = str(r.get("response") or "").strip()
-        if not r.get("answered", True) or not ans:
+        if not r.get("answered", True) or r.get("finish") == "length" or not ans:
             continue
         todo_idx.append(idx)
         prompts.append(
             GRADER_TEMPLATE.format(
                 question=q["problem"],
                 target=q["answer"],
-                predicted_answer=ans[:3000],
+                predicted_answer=ans,
             )
         )
     if not prompts:
         return None, (grades, todo_idx)
-    targs = thinking.template_kwargs(thinking_mode, {}, thinking.chat_template_of(tokenizer))
+    tmpl = thinking.chat_template_of(tokenizer)
+    targs = thinking.judge_template_kwargs(tmpl, tokenizer_path=tokenizer, mode=thinking_mode)
     job = {"texts": prompts, "system": None, "max_new_tokens": None, "template_args": targs}
     return job, (grades, todo_idx)
 
@@ -384,6 +383,9 @@ def finish_local_judge(state: tuple[list[str], list[int]], rows: list[dict]) -> 
     if len(rows) != len(todo_idx):
         raise ValueError(f"SimpleQA pregenerated judge length mismatch: got {len(rows)}, expected {len(todo_idx)}")
     for idx, row in zip(todo_idx, rows, strict=True):
+        if row.get("finish") == "prompt_too_long" or not row.get("answered", True):
+            grades[idx] = "UNGRADED"
+            continue
         txt = thinking.strip_reasoning(str(row.get("response") or ""))
         grades[idx] = parse_grade(txt) if txt else "NOT_ATTEMPTED"
     return grades
@@ -396,7 +398,7 @@ def judge_local(
     *,
     tokenizer: str | None = None,
     gpus: int = 1,
-    thinking_mode: str = "off",
+    thinking_mode: str = "low",
     speculative_config: dict | None = generate.AUTO_SPECULATIVE,
     pregenerated_judge_rows: list[dict] | None = None,
 ) -> list[str]:

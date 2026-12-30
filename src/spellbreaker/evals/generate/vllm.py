@@ -1616,7 +1616,7 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
             if stop is not None:
                 pending.append((prompt, ids[:stop], "loop", degenerate))
             else:
-                pending.append((prompt, ids, "length" if finish == "length" else "stop", False))
+                pending.append((prompt, ids, _norm_finish(finish), False))
         decoded_batch = _batch_decode(tokenizer, [entry[1] for entry in pending])
         all_rows = [
             _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
@@ -1734,7 +1734,7 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
         for (orig_idx, local_i, req_key, prompt, sliced_ids, fin, deg, p_path), dec in zip(batch, decoded):
             row = _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
             job_results[orig_idx][local_i] = row
-            if p_path is not None:
+            if p_path is not None and fin != "prompt_too_long":
                 fh = _get_fh(p_path)
                 fh.write(json.dumps({"i": local_i, "key": req_key, "row": row}) + "\n")
                 touched.add(p_path)
@@ -1762,7 +1762,7 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
             n_loops_j[0] += 1
             flush_buf.append((orig_idx, local_i, req_key, prompt, ids[:stop], "loop", degenerate, p_path))
         else:
-            fin = "length" if finish_reason == "length" else "stop"
+            fin = _norm_finish(finish_reason)
             if fin == "length":
                 n_len_j[0] += 1
             flush_buf.append((orig_idx, local_i, req_key, prompt, ids, fin, False, p_path))
@@ -2278,7 +2278,7 @@ def _run_vllm_unified_on_llm(
         for (orig_idx, local_i, req_key, prompt, sliced_ids, fin, deg, p_path), dec in zip(batch, decoded):
             row = _row(tokenizer, special, prompt, sliced_ids, fin, deg, spec=think_spec, decoded=dec)
             job_results[orig_idx][local_i] = row
-            if p_path is not None:
+            if p_path is not None and fin != "prompt_too_long":
                 fh = _get_fh(p_path)
                 fh.write(json.dumps({"i": local_i, "key": req_key, "row": row}) + "\n")
                 touched.add(p_path)
@@ -2604,6 +2604,28 @@ def _emit_gen_progress(
     )
 
 
+def _norm_finish(fin: str | None) -> str:
+    if fin in ("length", "prompt_too_long"):
+        return fin
+    return "stop"
+
+
+def _is_prompt_too_long_err(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        s in msg
+        for s in (
+            "maximum context length",
+            "maximum model length",
+            "max seq len",
+            "max_seq_len",
+            "longer than the maximum",
+            "max_model_len",
+            "max_prompt_len",
+        )
+    )
+
+
 def _generate_stopping_loops_with_watches(
     llm, requests: list, params: list, lora_requests: list | None = None, on_finish=None,
 ) -> tuple[list[list[int]], list[str | None], list[tuple[int | None, bool]]]:
@@ -2613,19 +2635,49 @@ def _generate_stopping_loops_with_watches(
     from vllm.sampling_params import RequestOutputKind
 
     engine = llm.llm_engine
+    max_ctx = getattr(getattr(engine, "model_config", None), "max_model_len", None)
     finish: list[str | None] = [None] * len(requests)
     watches = [loops.LoopWatch() for _ in requests]
     req_to_idx: dict[str, int] = {}
     added_ids: list[str] = []
+    done = 0
+
+    def _mark_prompt_too_long(idx: int, detail: str) -> None:
+        nonlocal done
+        print(
+            f"[vllm] prompt {idx} {detail}; marking prompt_too_long (no truncation)",
+            flush=True,
+        )
+        finish[idx] = "prompt_too_long"
+        watches[idx].release()
+        if on_finish is not None:
+            on_finish(idx, [], "prompt_too_long", None, False)
+        done += 1
+
+    has_max_ctx = isinstance(max_ctx, int) and max_ctx > 0
     try:
         for i, (request, p) in enumerate(zip(requests, params)):
+            if (
+                has_max_ctx
+                and isinstance(request, dict)
+                and isinstance(request.get("prompt_token_ids"), (list, tuple))
+                and len(request["prompt_token_ids"]) >= max_ctx
+            ):
+                _mark_prompt_too_long(i, f"length ({len(request['prompt_token_ids'])}t) >= max_model_len ({max_ctx}t)")
+                continue
             p.output_kind = RequestOutputKind.DELTA
             req_id = str(next(_VLLM_REQ_COUNTER))
             lr = lora_requests[i] if lora_requests is not None else None
-            if lr is not None:
-                engine.add_request(req_id, request, p, lora_request=lr)
-            else:
-                engine.add_request(req_id, request, p)
+            try:
+                if lr is not None:
+                    engine.add_request(req_id, request, p, lora_request=lr)
+                else:
+                    engine.add_request(req_id, request, p)
+            except Exception as exc:  # noqa: BLE001 - vLLM 0.36+ raises VLLMValidationError(Exception)
+                if has_max_ctx and _is_prompt_too_long_err(exc):
+                    _mark_prompt_too_long(i, f"exceeded engine context ({exc})")
+                    continue
+                raise
             req_to_idx[req_id] = i
             added_ids.append(req_id)
     except Exception:
@@ -2637,7 +2689,7 @@ def _generate_stopping_loops_with_watches(
         raise
 
     t0 = time.monotonic()
-    done, heartbeat, progress_hb, out_tokens = 0, t0, t0, 0
+    heartbeat, progress_hb, out_tokens = t0, t0, 0
     _touch_worker_heartbeat(force=True)
     while engine.has_unfinished_requests():
         now = time.monotonic()

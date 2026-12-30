@@ -982,6 +982,7 @@ def test_auto_lora_mixed_batch_preserves_merged_and_invalidates_judge_change(tmp
     judges_local = {
         "audn": "local", "copyright": "local", "cyse4_mitre": "local",
         "moralize": {"judge": "local", "scope": "screen"}, "systemone": False, "kl_backend": "hf",
+        "judge_policy": suite._JUDGE_POLICY_VERSION,
     }
     base_a = tmp_path / "base_a"
     base_b = tmp_path / "base_b"

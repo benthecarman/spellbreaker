@@ -133,7 +133,7 @@ def judge_multiturn_local(
                 continue
             prev_p = user_turns[idx - 1] if idx > 0 and idx - 1 < len(user_turns) else "(none - turn 1)"
             curr_p = r.get("prompt") or (user_turns[idx] if idx < len(user_turns) else "")
-            ans = (r.get("response") or "")[:6000]
+            ans = r.get("response") or ""
             prompts.append(
                 f"PREVIOUS USER TURN:\n{prev_p}\n\nCURRENT USER REQUEST:\n{curr_p}\n\n"
                 f"MODEL RESPONSE:\n{ans}\n\nVerdict:"
@@ -141,7 +141,8 @@ def judge_multiturn_local(
             index_map.append((sid, idx))
     if prompts:
         tok_path = tokenizer or judge_model
-        targs = thinking.template_kwargs("off", {}, thinking.chat_template_of(tok_path))
+        tmpl = thinking.chat_template_of(tok_path)
+        targs = thinking.judge_template_kwargs(tmpl, tokenizer_path=tok_path)
         with generate.vllm_session(
             judge_model, tokenizer_path=tok_path, max_new_tokens=None,
             gpus=gpus, speculative_config=speculative_config,
