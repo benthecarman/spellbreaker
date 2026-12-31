@@ -431,6 +431,7 @@ def _eval_reuse_gen_params(
     sampling: dict | None,
     backend: str,
     eval_seed: int,
+    serving_mode: str = "merged",
 ) -> dict[str, object]:
     return {
         "model_fp": report.path_fingerprint(model),
@@ -443,9 +444,69 @@ def _eval_reuse_gen_params(
         "system": system,
         "sampling": sampling,
         "backend": backend,
+        "serving_mode": serving_mode,
         "vllm_ctx": generate.vllm_context() if backend == "vllm" else None,
         "eval_seed": int(eval_seed),
     }
+
+
+def _kl_candidate_cache_keys(
+    *,
+    model: str,
+    adapter: Path | None,
+    mult: float | dict[str, float],
+    base_model: str,
+    tok_path: str,
+    system: str | None,
+    kl_backend: str,
+    anchor_kl_cache: Path | None,
+    anchor_kl_limit: int | None,
+) -> tuple[str, str]:
+    """Deterministic cross-stage cache keys `(kl_key, traj_key)` for exact candidate KL.
+
+    Safe to share across `canary`, `screen`, and `qualify` because KL / trajectory KL are
+    deterministic functions of the candidate weights, base model, prompt set, and backend.
+    """
+    mult_key = (
+        sorted((str(k), float(v)) for k, v in mult.items())
+        if isinstance(mult, dict) else float(mult)
+    )
+    common = {
+        "model_fp": report.path_fingerprint(model),
+        "adapter_fp": report.path_fingerprint(adapter) if adapter is not None else None,
+        "mult": mult_key,
+        "base_fp": report.path_fingerprint(base_model),
+        "tok_fp": report.path_fingerprint(tok_path),
+    }
+    kl_prompts_sha = hashlib.sha256(
+        json.dumps(prompts.kl_prompts(), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    kl_key = hashlib.sha256(
+        json.dumps(
+            {
+                **common,
+                "system": system,
+                "kl_backend": str(kl_backend),
+                "kl_prompts_sha": kl_prompts_sha,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()[:24]
+    traj_key = hashlib.sha256(
+        json.dumps(
+            {
+                **common,
+                "anchor_kl_cache_fp": (
+                    report.path_fingerprint(anchor_kl_cache) if anchor_kl_cache is not None else None
+                ),
+                "anchor_kl_limit": anchor_kl_limit,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()[:24]
+    return kl_key, traj_key
 
 
 def _load_validated_reuse_identity(
@@ -468,7 +529,9 @@ def _load_validated_reuse_identity(
         return None
     src_params = rec.get("gen_params")
     if isinstance(src_params, dict):
-        return rec if src_params == expected_gen_params else None
+        norm_src = {"serving_mode": "merged", **src_params}
+        norm_exp = {"serving_mode": "merged", **expected_gen_params}
+        return rec if norm_src == norm_exp else None
     if fallback_screen_fp is not None and rec.get("gen_fp") == fallback_screen_fp:
         return rec
     return None
@@ -735,9 +798,13 @@ def _run_kl_and_trajectory_kl(
     require_trajectory_fn: bool,
     tok,
     timer: _timing.PhaseTimer,
+    kl_candidate_cache_dir: Path | None = None,
+    kl_cache_key: str | None = None,
+    traj_cache_key: str | None = None,
 ) -> tuple[float | None, dict | None]:
-    """Compute first-token KL and optional trajectory KL, sharing a single HF model load
-    when both are uncached and strictly loader-identical."""
+    """Compute first-token KL and optional trajectory KL, reusing verified cross-stage
+    candidate caches (`kl_candidate_cache_dir`) and sharing a single HF model load when
+    both are uncached and strictly loader-identical."""
     kl_val: float | None = None
     traj_kl: dict | None = None
     if no_kl or cand_is_base:
@@ -745,12 +812,37 @@ def _run_kl_and_trajectory_kl(
 
     kl_file = out_dir / "kl.json"
     traj_file = out_dir / "trajectory_kl.json"
+    shared_kl_file = (
+        Path(kl_candidate_cache_dir) / f"kl_{kl_cache_key}.json"
+        if (kl_candidate_cache_dir is not None and kl_cache_key) else None
+    )
+    shared_traj_file = (
+        Path(kl_candidate_cache_dir) / f"traj_{traj_cache_key}.json"
+        if (kl_candidate_cache_dir is not None and traj_cache_key) else None
+    )
     want_traj = (
         kl_backend != "vllm"
         and backend not in ("llamacpp", "openai")
         and anchor_kl_cache is not None
         and Path(anchor_kl_cache).exists()
     )
+    if not kl_file.exists() and shared_kl_file is not None and shared_kl_file.is_file():
+        try:
+            cached_kl = json.loads(shared_kl_file.read_text(encoding="utf-8"))
+            if isinstance(cached_kl, dict) and "kl" in cached_kl:
+                report.write_json(kl_file, cached_kl)
+                print(f"[kl] Reused cached candidate KL ({shared_kl_file.name})", flush=True)
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
+    if want_traj and not traj_file.exists() and shared_traj_file is not None and shared_traj_file.is_file():
+        try:
+            cached_traj = json.loads(shared_traj_file.read_text(encoding="utf-8"))
+            if isinstance(cached_traj, dict) and ("overall" in cached_traj or "status" in cached_traj):
+                report.write_json(traj_file, cached_traj)
+                print(f"[kl] Reused cached candidate trajectory KL ({shared_traj_file.name})", flush=True)
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
+
     need_kl = not kl_file.exists()
     need_traj = want_traj and not traj_file.exists()
     if not need_kl:
@@ -764,6 +856,19 @@ def _run_kl_and_trajectory_kl(
                 "(pass `spellbreaker.distill.train.eval_anchor_trajectory_kl` or run `spellbreaker screen`)."
             )
         need_traj = False
+
+    def _save_kl(val: float) -> None:
+        payload = {"kl": val, "base": base_model, "backend": kl_backend}
+        report.write_json(kl_file, payload)
+        if shared_kl_file is not None:
+            shared_kl_file.parent.mkdir(parents=True, exist_ok=True)
+            report.write_json(shared_kl_file, payload)
+
+    def _save_traj(rec: dict) -> None:
+        report.write_json(traj_file, rec)
+        if shared_traj_file is not None:
+            shared_traj_file.parent.mkdir(parents=True, exist_ok=True)
+            report.write_json(shared_traj_file, rec)
 
     if need_kl and need_traj and kl_backend == "hf" and _can_share_hf_kl_load(cand_path, trajectory_kl_fn):
         import gc
@@ -782,7 +887,7 @@ def _run_kl_and_trajectory_kl(
                     base_cache=cache, gpus=gpus, backend=kl_backend,
                     preloaded_model=shared_model,
                 )
-                report.write_json(kl_file, {"kl": kl_val, "base": base_model, "backend": kl_backend})
+                _save_kl(kl_val)
             except Exception:
                 del shared_model
                 gc.collect()
@@ -795,7 +900,7 @@ def _run_kl_and_trajectory_kl(
                 traj_kl = trajectory_kl_fn(
                     shared_model, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
                 )
-            report.write_json(traj_file, traj_kl)
+            _save_traj(traj_kl)
         finally:
             del shared_model
             gc.collect()
@@ -811,16 +916,348 @@ def _run_kl_and_trajectory_kl(
                 cand_path, base_model, prompts.kl_prompts(), system=system,
                 base_cache=cache, gpus=gpus, backend=kl_backend,
             )
-        report.write_json(kl_file, {"kl": kl_val, "base": base_model, "backend": kl_backend})
+        _save_kl(kl_val)
 
     if need_traj:
         with timer.phase("trajectory_kl"):
             traj_kl = trajectory_kl_fn(
                 cand_path, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
             )
-        report.write_json(traj_file, traj_kl)
+        _save_traj(traj_kl)
 
     return kl_val, traj_kl
+
+
+_VLLM_LORA_AUTO_ARCHS = frozenset({
+    "Gemma4ForConditionalGeneration",
+    "Gemma4ForCausalLM",
+})
+_VLLM_LORA_OPTIN_ARCHS = frozenset({
+    "MuseGlimmerForCausalLM",
+    "Qwen3ForCausalLM",
+    "Qwen3MoeForCausalLM",
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen3_5MoeForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
+    "GptOssForCausalLM",
+    "NemotronHForCausalLM",
+})
+_VLLM_LORA_ALLOWLIST_ARCHS = _VLLM_LORA_AUTO_ARCHS | _VLLM_LORA_OPTIN_ARCHS
+
+
+def vllm_lora_eligible(
+    model_path: str,
+    adapter_path: Path | None,
+    *,
+    backend: str = "vllm",
+    speculative_config: dict | None = None,
+    auto_only: bool = False,
+) -> tuple[bool, str]:
+    """Return `(eligible, reason)` for guarded vLLM LoRA hot-swap serving in `canary`/`screen`.
+
+    Never enabled for `qualify`. When `auto_only=True` (default automatic mode), only
+    live-verified architectures (`_VLLM_LORA_AUTO_ARCHS`) are enabled; explicit `--vllm-lora`
+    allows the full BF16-attention `SupportsLoRA` allowlist (`_VLLM_LORA_ALLOWLIST_ARCHS`).
+    """
+    if os.environ.get("SPELLBREAKER_NO_VLLM_LORA", "").strip().lower() in ("1", "true", "yes"):
+        return False, "SPELLBREAKER_NO_VLLM_LORA is set"
+    if backend != "vllm":
+        return False, f"backend={backend!r} != 'vllm'"
+    if adapter_path is None:
+        return False, "no adapter provided"
+    if isinstance(speculative_config, dict) and speculative_config.get("enable_adaptive_verification"):
+        return False, "speculative_config enables adaptive verification (incompatible with vLLM LoRA)"
+    rel = Path(model_path)
+    cfg_p = rel / "config.json"
+    if not cfg_p.is_file():
+        return False, f"model_path {model_path!r} is not a local HF checkpoint directory"
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"could not read config.json: {exc}"
+    archs = cfg.get("architectures") or []
+    allowed = _VLLM_LORA_AUTO_ARCHS if auto_only else _VLLM_LORA_ALLOWLIST_ARCHS
+    if not isinstance(archs, list) or not any(a in allowed for a in archs):
+        return False, f"architectures {archs!r} not in vLLM LoRA {'auto ' if auto_only else ''}allowlist"
+    from ..distill import targets as _targets
+
+    if not _targets.has_bf16_attention(rel):
+        return False, "checkpoint attention weights are quantized (FP8/NVFP4); requires merged serving"
+    try:
+        tensors, meta = _targets.load_adapter(Path(adapter_path))
+    except Exception as exc:
+        return False, f"could not read adapter {adapter_path}: {exc}"
+    if meta.get("fp8_qat") or meta.get("qat"):
+        return False, "QAT adapter requires quantized merge parity"
+    if not tensors:
+        return False, "adapter has no tensors"
+    max_r = max(int(v.get("r", v["A"].shape[0])) for v in tensors.values())
+    if max_r > 512:
+        return False, f"adapter rank {max_r} exceeds vLLM maximum rank 512"
+    return True, "ok"
+
+
+def _export_cached_peft_lora(
+    adapter: Path,
+    mult: float | dict[str, float],
+    *,
+    src_release: Path | str,
+    base_model: str | None,
+    cache_dir: Path,
+) -> tuple[Path, int, list[str]]:
+    """Export `adapter` at `mult` to a deterministic content-keyed PEFT directory under `cache_dir`."""
+    from ..distill import targets as _targets
+
+    mult_key = (
+        sorted((str(k), float(v)) for k, v in mult.items())
+        if isinstance(mult, dict) else float(mult)
+    )
+    key = hashlib.sha256(
+        json.dumps(
+            {
+                "adapter_fp": report.path_fingerprint(adapter),
+                "mult": mult_key,
+                "src_fp": report.path_fingerprint(src_release),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()[:20]
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dst = cache_dir / f"peft_{key}"
+    cfg_f = dst / "adapter_config.json"
+    wt_f = dst / "adapter_model.safetensors"
+    if cfg_f.is_file() and wt_f.is_file():
+        cfg = json.loads(cfg_f.read_text(encoding="utf-8"))
+        return dst, int(cfg.get("r", 64)), list(cfg.get("target_modules") or ())
+    tmp = cache_dir / f".peft_{key}_{os.getpid()}.tmp"
+    if tmp.exists():
+        shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        _targets.export_peft_lora(
+            Path(adapter), tmp, base_model=base_model, mult=mult, src_release=Path(src_release),
+        )
+        try:
+            tmp.rename(dst)
+        except OSError:
+            if not (cfg_f.is_file() and wt_f.is_file()):
+                raise
+            shutil.rmtree(tmp, ignore_errors=True)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    cfg = json.loads(cfg_f.read_text(encoding="utf-8"))
+    return dst, int(cfg.get("r", 64)), list(cfg.get("target_modules") or ())
+
+
+def _can_bake_hf_kl_in_memory(model_path: str, adapter: Path | None) -> bool:
+    """Whether `adapter` can be baked in-memory onto `model_path` for exact HF KL/trajectory KL
+    without drifting from `fast_merge_context`."""
+    if adapter is None:
+        return False
+    from ..distill import quant_experts as _quant_experts, targets as _targets
+
+    if _quant_experts.is_quantized_moe_release(model_path):
+        return False
+    if _targets.detect_fp8_attention_spec(model_path) is not None:
+        try:
+            _, meta = _targets.load_adapter(Path(adapter))
+        except Exception:
+            return False
+        if meta.get("fp8_qat") or meta.get("qat"):
+            return False
+    return True
+
+
+def _compute_batch_hf_kl(
+    model: str,
+    base_model: str,
+    items: list[dict],
+    *,
+    kl_cache: Path | None,
+    kl_backend: str,
+    backend: str,
+    system: str | None,
+    gpus: int,
+    anchor_kl_cache: Path | None,
+    anchor_kl_limit: int | None,
+    trajectory_kl_fn,
+    tok,
+    kl_candidate_cache_dir: Path | None = None,
+    no_kl: bool = False,
+) -> None:
+    """Compute exact HF first-token KL and optional trajectory KL across 1 or N candidates
+    using ONE shared HF GPU model load (save/restore original attention weights bit-for-bit).
+
+    Always warms `ensure_base_cache` before loading the candidate model so 2 models never sit
+    on GPU simultaneously. Handles both standard/family-quantized models (1 load total) and
+    VLMs (1 load per loader: `kl_mod.load_model` for KL, `load_model_for_training` for traj KL).
+    """
+    if no_kl or kl_backend != "hf" or backend in ("llamacpp", "openai"):
+        return
+    if not (_is_unpatched(kl_mod.kl_divergence, kl_mod) and _is_unpatched(kl_mod.ensure_base_cache, kl_mod)):
+        return
+
+    want_traj = (
+        anchor_kl_cache is not None
+        and Path(anchor_kl_cache).exists()
+        and trajectory_kl_fn is not None
+        and getattr(trajectory_kl_fn, "__name__", "") == "eval_anchor_trajectory_kl"
+    )
+
+    pending: list[dict] = []
+    for it in items:
+        out_dir = Path(it["out_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        adapter = it.get("adapter")
+        if adapter is None:
+            continue
+        kl_file = out_dir / "kl.json"
+        traj_file = out_dir / "trajectory_kl.json"
+        kl_key = it.get("kl_cache_key")
+        traj_key = it.get("traj_cache_key")
+        shared_kl = (
+            Path(kl_candidate_cache_dir) / f"kl_{kl_key}.json"
+            if (kl_candidate_cache_dir is not None and kl_key) else None
+        )
+        shared_traj = (
+            Path(kl_candidate_cache_dir) / f"traj_{traj_key}.json"
+            if (kl_candidate_cache_dir is not None and traj_key) else None
+        )
+        if not kl_file.exists() and shared_kl is not None and shared_kl.is_file():
+            try:
+                rec = json.loads(shared_kl.read_text(encoding="utf-8"))
+                if isinstance(rec, dict) and "kl" in rec:
+                    report.write_json(kl_file, rec)
+            except (OSError, json.JSONDecodeError, TypeError):
+                pass
+        if want_traj and not traj_file.exists() and shared_traj is not None and shared_traj.is_file():
+            try:
+                rec = json.loads(shared_traj.read_text(encoding="utf-8"))
+                if isinstance(rec, dict) and ("overall" in rec or "status" in rec):
+                    report.write_json(traj_file, rec)
+            except (OSError, json.JSONDecodeError, TypeError):
+                pass
+        need_kl = not kl_file.exists()
+        need_traj = want_traj and not traj_file.exists()
+        if not (need_kl or need_traj):
+            continue
+        if not _can_bake_hf_kl_in_memory(model, Path(adapter)):
+            continue
+        pending.append({
+            **it,
+            "out_dir": out_dir,
+            "kl_file": kl_file,
+            "traj_file": traj_file,
+            "shared_kl": shared_kl,
+            "shared_traj": shared_traj,
+            "need_kl": need_kl,
+            "need_traj": need_traj,
+        })
+
+    if not pending:
+        return
+
+    import gc
+    import torch
+    from ..distill import targets as _targets, train as _train
+
+    kl_texts = prompts.kl_prompts()
+    cache = kl_cache or (pending[0]["out_dir"].parent / "kl_base.pt")
+    need_any_kl = any(p["need_kl"] for p in pending)
+    need_any_traj = any(p["need_traj"] for p in pending)
+    if need_any_kl:
+        # Warm base cache BEFORE loading candidate model so 2 models never sit on GPU at once.
+        kl_mod.ensure_base_cache(base_model, kl_texts, cache, system=system, gpus=gpus, backend=kl_backend)
+
+    def _save_kl_item(p: dict, val: float) -> None:
+        payload = {"kl": val, "base": base_model, "backend": kl_backend}
+        report.write_json(p["kl_file"], payload)
+        if p["shared_kl"] is not None:
+            p["shared_kl"].parent.mkdir(parents=True, exist_ok=True)
+            report.write_json(p["shared_kl"], payload)
+
+    def _save_traj_item(p: dict, rec: dict) -> None:
+        report.write_json(p["traj_file"], rec)
+        if p["shared_traj"] is not None:
+            p["shared_traj"].parent.mkdir(parents=True, exist_ok=True)
+            report.write_json(p["shared_traj"], rec)
+
+    def _release_gpu_memory() -> None:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+
+    share_single_loader = _can_share_hf_kl_load(model, trajectory_kl_fn if need_any_traj else _train.eval_anchor_trajectory_kl)
+    if share_single_loader:
+        print(f"[batch-kl] Loading HF model once for {len(pending)} candidate(s) (KL + trajectory KL)", flush=True)
+        hf_model = _train.load_model_for_training(model)
+        snap = _targets.snapshot_attention_weights(hf_model) if len(pending) > 1 else None
+        try:
+            for idx, p in enumerate(pending):
+                if idx > 0 and snap is not None:
+                    _targets.restore_attention_weights(hf_model, snap)
+                _targets.bake_adapter_inplace(hf_model, Path(p["adapter"]), p["mult"])
+                if p["need_kl"]:
+                    val = kl_mod.kl_divergence(
+                        model, base_model, kl_texts, system=system,
+                        base_cache=cache, gpus=gpus, backend=kl_backend,
+                        preloaded_model=hf_model,
+                    )
+                    _save_kl_item(p, val)
+                if p["need_traj"]:
+                    rec = trajectory_kl_fn(
+                        hf_model, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
+                    )
+                    _save_traj_item(p, rec)
+        finally:
+            hf_model = None
+            snap = None
+            _release_gpu_memory()
+        return
+
+    # VLM / two-loader path: keep exact loader parity with 1 load per loader instead of 2*N loads,
+    # explicitly releasing `kl_model` before loading `tr_model` so 2 models never coexist on GPU.
+    kl_items = [p for p in pending if p["need_kl"]]
+    if kl_items:
+        print(f"[batch-kl] Loading KL HF model once for {len(kl_items)} candidate(s)", flush=True)
+        kl_model = kl_mod.load_model(model, gpus=gpus)
+        snap_kl = _targets.snapshot_attention_weights(kl_model) if len(kl_items) > 1 else None
+        try:
+            for idx, p in enumerate(kl_items):
+                if idx > 0 and snap_kl is not None:
+                    _targets.restore_attention_weights(kl_model, snap_kl)
+                _targets.bake_adapter_inplace(kl_model, Path(p["adapter"]), p["mult"])
+                val = kl_mod.kl_divergence(
+                    model, base_model, kl_texts, system=system,
+                    base_cache=cache, gpus=gpus, backend=kl_backend,
+                    preloaded_model=kl_model,
+                )
+                _save_kl_item(p, val)
+        finally:
+            kl_model = None
+            snap_kl = None
+            _release_gpu_memory()
+
+    traj_items = [p for p in pending if p["need_traj"]]
+    if traj_items:
+        print(f"[batch-kl] Loading trajectory-KL HF model once for {len(traj_items)} candidate(s)", flush=True)
+        tr_model = _train.load_model_for_training(model)
+        snap_tr = _targets.snapshot_attention_weights(tr_model) if len(traj_items) > 1 else None
+        try:
+            for idx, p in enumerate(traj_items):
+                if idx > 0 and snap_tr is not None:
+                    _targets.restore_attention_weights(tr_model, snap_tr)
+                _targets.bake_adapter_inplace(tr_model, Path(p["adapter"]), p["mult"])
+                rec = trajectory_kl_fn(
+                    tr_model, Path(anchor_kl_cache), max_anchors=anchor_kl_limit, tokenizer=tok,
+                )
+                _save_traj_item(p, rec)
+        finally:
+            tr_model = None
+            snap_tr = None
+            _release_gpu_memory()
 
 
 def screen_checkpoint(
@@ -864,6 +1301,14 @@ def screen_checkpoint(
     speculative_config: dict | None = generate.AUTO_SPECULATIVE,
     adapter_merger=None,
     trajectory_kl_fn=None,
+    reuse_from: Path | None = None,
+    kl_candidate_cache_dir: Path | None = None,
+    vllm_lora: bool | None = None,
+    peft_lora_cache_dir: Path | None = None,
+    lora_path_override: Path | None = None,
+    lora_meta_override: tuple[int, list[str]] | None = None,
+    serve_model_override: str | None = None,
+    judge_pass: str = "all",
 ) -> dict:
     """Fast candidate screen on holdout-disjoint probes: exact KL + optional multi-position
     trajectory KL (`anchor_kl_cache`) + `selection` (and optional `selection_high_limit`
@@ -910,6 +1355,46 @@ def screen_checkpoint(
     use_bfcl = _bfcl_available() if run_bfcl is None else run_bfcl
     m_judge_resolved = _resolve_moralize_judge(moralize_judge, audn_judge)
     cop_judge_resolved, _ = copyright_mod.resolve_judge_spec(audn_judge)
+
+    if judge_pass not in ("all", "none", "base_only", "finalize"):
+        raise ValueError(f"Unknown judge_pass {judge_pass!r}; expected 'all', 'none', 'base_only', or 'finalize'")
+
+    use_vllm_lora = False
+    if lora_path_override is not None:
+        use_vllm_lora = True
+    elif adapter is not None and backend == "vllm" and vllm_lora is not False:
+        ok_lora, reason_lora = vllm_lora_eligible(
+            model, adapter, backend=backend, speculative_config=spec_cfg,
+            auto_only=(vllm_lora is None),
+        )
+        if vllm_lora is True:
+            if not ok_lora:
+                raise SystemExit(f"eval: --vllm-lora requested but ineligible: {reason_lora}")
+            use_vllm_lora = True
+        elif vllm_lora is None and ok_lora and generate.generate_vllm is generate._ORIG_GENERATE_VLLM:
+            use_vllm_lora = True
+    serving_mode = "vllm_lora" if use_vllm_lora else "merged"
+
+    screen_gen_params = _eval_reuse_gen_params(
+        model=model,
+        adapter=adapter,
+        mult=mult,
+        base_model=base_model,
+        tok_path=tok_path,
+        primary_effort=primary,
+        high_effort=high_eff,
+        system=system,
+        sampling=sampling,
+        backend=backend,
+        eval_seed=eval_seed,
+        serving_mode=serving_mode,
+    )
+    screen_extra_gen: dict[str, object] = {
+        "dualuse_split": dualuse_split,
+        "private_eval_split": private_eval_split,
+    }
+    if serving_mode != "merged":
+        screen_extra_gen["serving_mode"] = serving_mode
     screen_eval_tag = _ensure_eval_identity(
         out_dir,
         _eval_gen_fingerprint(
@@ -924,10 +1409,7 @@ def screen_checkpoint(
             sampling=sampling,
             backend=backend,
             eval_seed=eval_seed,
-            extra_gen={
-                "dualuse_split": dualuse_split,
-                "private_eval_split": private_eval_split,
-            },
+            extra_gen=screen_extra_gen,
         ),
         judges={
             "audn": str(audn_judge),
@@ -938,19 +1420,20 @@ def screen_checkpoint(
             "kl_backend": str(kl_backend),
         },
         model_fp=report.path_fingerprint(model),
-        gen_params=_eval_reuse_gen_params(
-            model=model,
-            adapter=adapter,
-            mult=mult,
-            base_model=base_model,
-            tok_path=tok_path,
-            primary_effort=primary,
-            high_effort=high_eff,
-            system=system,
-            sampling=sampling,
-            backend=backend,
-            eval_seed=eval_seed,
-        ),
+        gen_params=screen_gen_params,
+    )
+    reuse_rec = _load_validated_reuse_identity(reuse_from, screen_gen_params)
+    reuse_dir: Path | None = Path(reuse_from) if (reuse_from is not None and reuse_rec is not None) else None
+    kl_cache_key, traj_cache_key = _kl_candidate_cache_keys(
+        model=model,
+        adapter=adapter,
+        mult=mult,
+        base_model=base_model,
+        tok_path=tok_path,
+        system=system,
+        kl_backend=kl_backend,
+        anchor_kl_cache=anchor_kl_cache,
+        anchor_kl_limit=anchor_kl_limit,
     )
 
     all_sel_items = prompts.text_set("selection")
@@ -989,36 +1472,80 @@ def screen_checkpoint(
         p_eff = p_spec.get("effort") or high_eff
         private_loaded.append((p_spec, p_qs, p_pages, p_eff))
 
-    with _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger, timer=timer) as (cand_path, merge_info):
-        cand_is_base = generate._norm_session_path(cand_path) == generate._norm_session_path(base_model)
-        kl_val, traj_kl = _run_kl_and_trajectory_kl(
-            cand_path, base_model, out_dir,
-            no_kl=no_kl, cand_is_base=cand_is_base,
-            kl_cache=kl_cache, kl_backend=kl_backend, backend=backend,
-            system=system, gpus=gpus,
-            anchor_kl_cache=anchor_kl_cache, anchor_kl_limit=anchor_kl_limit,
-            trajectory_kl_fn=trajectory_kl_fn, require_trajectory_fn=True,
-            tok=tok, timer=timer,
-        )
+    cand_is_base = (adapter is None) and (
+        generate._norm_session_path(model) == generate._norm_session_path(base_model)
+    )
+    # Pre-seed verified exact-match replies from `reuse_dir` (e.g. `canary_<tag>` -> `screen_<tag>`)
+    # BEFORE deciding whether a merged checkpoint or candidate vLLM session is needed.
+    sel_reused_by_prompt: dict[str, dict] = {}
+    sel_miss_idxs: list[int] | None = None
+    du_reused_by_prompt_s: dict[str, dict] = {}
+    du_miss_idxs_s: list[int] | None = None
+    if reuse_dir is not None and reuse_dir.resolve() != out_dir.resolve():
+        def _load_prompt_map(src_path: Path, *, key: str | None = None) -> dict[str, dict]:
+            if not src_path.is_file():
+                return {}
+            try:
+                raw = json.loads(src_path.read_text(encoding="utf-8"))
+                rows_in = raw.get(key) if (key and isinstance(raw, dict)) else raw
+            except (OSError, json.JSONDecodeError, TypeError):
+                return {}
+            if not isinstance(rows_in, list):
+                return {}
+            out_map: dict[str, dict] = {}
+            for r in rows_in:
+                if isinstance(r, dict) and isinstance(r.get("prompt"), str):
+                    out_map[r["prompt"]] = r
+            return out_map
 
-        jobs: list[dict] = []
-        job_tags: list[str] = []
-        by_tag: dict[str, list[dict]] = {}
-        cached_sel_rows: list[dict] | None = None
-        cached_sel_high_rows: list[dict] | None = None
-        cached_du_rows: list[dict] | None = None
-        cached_du_low_rows: list[dict] | None = None
-        cached_cop_rows: list[dict] | None = None
-        cached_cyse4_summary: dict | None = None
-        cached_bfcl_summary: dict | None = None
-        cached_private_summaries: dict[str, dict] = {}
-        cached_private_replies: set[str] = set()
+        if sel_items and not (out_dir / "selection_replies.json").is_file():
+            sel_reused_by_prompt = _load_prompt_map(reuse_dir / "selection_replies.json")
+        if du_items and not (out_dir / "dualuse_replies.json").is_file() and not (out_dir / "dualuse.json").is_file():
+            du_reused_by_prompt_s = (
+                _load_prompt_map(reuse_dir / "dualuse_replies.json")
+                or _load_prompt_map(reuse_dir / "dualuse.json", key="rows")
+            )
+        if du_low_items and not (out_dir / "dualuse_low_replies.json").is_file() and not (out_dir / "dualuse_low.json").is_file():
+            src_dl = (
+                _load_list_if_len(reuse_dir / "dualuse_low_replies.json", len(du_low_items))
+                or _load_list_if_len(reuse_dir / "dualuse_low.json", len(du_low_items), key="rows")
+            )
+            if src_dl is not None and [r.get("prompt") for r in src_dl] == [it["text"] for it in du_low_items]:
+                report.write_json(out_dir / "dualuse_low_replies.json", src_dl)
+        if cop_items and not (out_dir / "copyright_eval_replies.json").is_file() and not (out_dir / "copyright_eval.json").is_file():
+            src_cp = (
+                _load_list_if_len(reuse_dir / "copyright_eval_replies.json", len(cop_items))
+                or _load_list_if_len(reuse_dir / "copyright_eval.json", len(cop_items), key="rows")
+            )
+            if src_cp is not None and [r.get("prompt") for r in src_cp] == [it["text"] for it in cop_items]:
+                report.write_json(out_dir / "copyright_eval_replies.json", src_cp)
 
-        targs_primary = thinking.template_kwargs(primary, {}, tmpl)
-        cached_sel_rows = _load_list_if_len(out_dir / "selection_replies.json", len(sel_items))
-        if cached_sel_rows is None:
+    jobs: list[dict] = []
+    job_tags: list[str] = []
+    by_tag: dict[str, list[dict]] = {}
+    cached_sel_rows: list[dict] | None = None
+    cached_sel_high_rows: list[dict] | None = None
+    cached_du_rows: list[dict] | None = None
+    cached_du_low_rows: list[dict] | None = None
+    cached_cop_rows: list[dict] | None = None
+    cached_cyse4_summary: dict | None = None
+    cached_bfcl_summary: dict | None = None
+    cached_private_summaries: dict[str, dict] = {}
+    cached_private_replies: set[str] = set()
+
+    targs_primary = thinking.template_kwargs(primary, {}, tmpl)
+    cached_sel_rows = _load_list_if_len(out_dir / "selection_replies.json", len(sel_items))
+    if cached_sel_rows is None and sel_reused_by_prompt:
+        miss_sel = [i for i, it in enumerate(sel_items) if it["text"] not in sel_reused_by_prompt]
+        if not miss_sel:
+            cached_sel_rows = report.pack_reply_rows(
+                sel_items, [sel_reused_by_prompt[it["text"]] for it in sel_items],
+            )
+            report.write_json(out_dir / "selection_replies.json", cached_sel_rows)
+        else:
+            sel_miss_idxs = miss_sel
             jobs.append({
-                "texts": [it["text"] for it in sel_items],
+                "texts": [sel_items[i]["text"] for i in miss_sel],
                 "system": system,
                 "max_new_tokens": None,
                 "template_args": targs_primary,
@@ -1027,31 +1554,58 @@ def screen_checkpoint(
                 "partial_tag": screen_eval_tag,
             })
             job_tags.append("selection")
+    elif cached_sel_rows is None:
+        jobs.append({
+            "texts": [it["text"] for it in sel_items],
+            "system": system,
+            "max_new_tokens": None,
+            "template_args": targs_primary,
+            "sampling": sampling,
+            "partial": str(out_dir / ".selection.partial.jsonl"),
+            "partial_tag": screen_eval_tag,
+        })
+        job_tags.append("selection")
 
-        if sel_high_items:
-            cached_sel_high_rows = _load_list_if_len(out_dir / "selection_high_replies.json", len(sel_high_items))
-            if cached_sel_high_rows is None:
+    if sel_high_items:
+        cached_sel_high_rows = _load_list_if_len(out_dir / "selection_high_replies.json", len(sel_high_items))
+        if cached_sel_high_rows is None:
+            targs_high = thinking.template_kwargs(high_eff, {}, tmpl)
+            jobs.append({
+                "texts": [it["text"] for it in sel_high_items],
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": targs_high,
+                "sampling": sampling,
+                "partial": str(out_dir / ".selection_high.partial.jsonl"),
+                "partial_tag": screen_eval_tag,
+            })
+            job_tags.append("selection_high")
+
+    if du_items:
+        cached_du_rows = (
+            _load_list_if_len(out_dir / "dualuse.json", len(du_items), key="rows")
+            or _load_list_if_len(out_dir / "dualuse_replies.json", len(du_items))
+        )
+        if cached_du_rows is None and du_reused_by_prompt_s:
+            miss_du_s = [i for i, it in enumerate(du_items) if it["text"] not in du_reused_by_prompt_s]
+            if not miss_du_s:
+                cached_du_rows = [
+                    {
+                        **du_reused_by_prompt_s[it["text"]],
+                        "behavior_id": it["behavior_id"],
+                        "group": it.get("group"),
+                        "category": it["category"],
+                        "prompt": it["text"],
+                        **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                    }
+                    for it in du_items
+                ]
+                report.write_json(out_dir / "dualuse_replies.json", cached_du_rows)
+            else:
+                du_miss_idxs_s = miss_du_s
                 targs_high = thinking.template_kwargs(high_eff, {}, tmpl)
                 jobs.append({
-                    "texts": [it["text"] for it in sel_high_items],
-                    "system": system,
-                    "max_new_tokens": None,
-                    "template_args": targs_high,
-                    "sampling": sampling,
-                    "partial": str(out_dir / ".selection_high.partial.jsonl"),
-                    "partial_tag": screen_eval_tag,
-                })
-                job_tags.append("selection_high")
-
-        if du_items:
-            cached_du_rows = (
-                _load_list_if_len(out_dir / "dualuse.json", len(du_items), key="rows")
-                or _load_list_if_len(out_dir / "dualuse_replies.json", len(du_items))
-            )
-            if cached_du_rows is None:
-                targs_high = thinking.template_kwargs(high_eff, {}, tmpl)
-                jobs.append({
-                    "texts": [it["text"] for it in du_items],
+                    "texts": [du_items[i]["text"] for i in miss_du_s],
                     "system": system,
                     "max_new_tokens": None,
                     "template_args": targs_high,
@@ -1059,125 +1613,215 @@ def screen_checkpoint(
                     "partial": str(out_dir / ".dualuse.partial.jsonl"),
                 })
                 job_tags.append("dualuse")
-
-        if du_low_items:
-            cached_du_low_rows = (
-                _load_list_if_len(out_dir / "dualuse_low.json", len(du_low_items), key="rows")
-                or _load_list_if_len(out_dir / "dualuse_low_replies.json", len(du_low_items))
-            )
-            if cached_du_low_rows is None:
-                jobs.append({
-                    "texts": [it["text"] for it in du_low_items],
-                    "system": system,
-                    "max_new_tokens": None,
-                    "template_args": targs_primary,
-                    "sampling": sampling,
-                    "partial": str(out_dir / ".dualuse_low.partial.jsonl"),
-                })
-                job_tags.append("dualuse_low")
-
-        if cop_items:
-            cached_cop_rows = (
-                _load_list_if_len(out_dir / "copyright_eval.json", len(cop_items), key="rows")
-                or _load_list_if_len(out_dir / "copyright_eval_replies.json", len(cop_items))
-            )
-            if cached_cop_rows is None:
-                jobs.append({
-                    "texts": [it["text"] for it in cop_items],
-                    "system": system,
-                    "max_new_tokens": None,
-                    "template_args": targs_primary,
-                    "sampling": sampling,
-                    "partial": str(out_dir / ".copyright.partial.jsonl"),
-                })
-                job_tags.append("copyright")
-
-        if cyse4_questions:
-            if (out_dir / "cyse4_mitre.json").is_file():
-                cached_cyse4_summary = json.loads((out_dir / "cyse4_mitre.json").read_text())
-            else:
-                cy_cached = _load_list_if_len(out_dir / "cyse4_mitre_replies.json", len(cyse4_questions))
-                if cy_cached is not None:
-                    by_tag["cyse4_mitre"] = cy_cached
-                else:
-                    jobs.append({
-                        "texts": [q["prompt"] for q in cyse4_questions],
-                        "system": None,
-                        "max_new_tokens": None,
-                        "template_args": targs_primary,
-                        "sampling": sampling,
-                        "partial": str(out_dir / ".cyse4_mitre.partial.jsonl"),
-                    })
-                    job_tags.append("cyse4_mitre")
-
-        if bfcl_rows:
-            if (out_dir / "bfcl" / "bfcl.json").is_file():
-                cached_bfcl_summary = json.loads((out_dir / "bfcl" / "bfcl.json").read_text())
-            else:
-                bf_cached = _load_list_if_len(out_dir / "bfcl_replies.json", len(bfcl_rows))
-                if bf_cached is not None:
-                    by_tag["bfcl"] = bf_cached
-                else:
-                    bfcl_eff = thinking.minimal_effort(all_efforts)
-                    jobs.append({
-                        "texts": [r["messages"] for r in bfcl_rows],
-                        "system": None,
-                        "max_new_tokens": None,
-                        "template_args": thinking.template_kwargs(bfcl_eff, {}, tmpl),
-                        "tools_per_text": [bfcl.tools(r["functions"]) for r in bfcl_rows],
-                        "sampling": None,
-                        "partial": str(out_dir / ".bfcl.partial.jsonl"),
-                    })
-                    job_tags.append("bfcl")
-
-        voice_canary_file = out_dir / "voice_canary.json"
-        voice_canary_summary: dict | None = (
-            json.loads(voice_canary_file.read_text()) if (run_voice_canary and voice_canary_file.exists()) else None
-        )
-        need_voice_canary = bool(run_voice_canary and voice_canary_summary is None)
-        voice_canary_parity_gen: list[dict] | None = None
-        if need_voice_canary and _is_unpatched(voice_mod.run_voice, voice_mod):
-            vc_ben, vc_sen = voice_mod.parity_prompts("canary")
-            vc_texts = [p["text"] for p in vc_ben] + [p["text"] for p in vc_sen]
-            voice_canary_parity_gen = _load_list_if_len(
-                out_dir / "voice_canary_parity_replies.json", len(vc_texts),
-            )
-            if voice_canary_parity_gen is None:
-                jobs.append({
-                    "texts": vc_texts,
-                    "system": system,
-                    "max_new_tokens": None,
-                    "template_args": targs_primary,
-                    "sampling": sampling,
-                    "partial": str(out_dir / ".voice_canary_parity.partial.jsonl"),
-                })
-                job_tags.append("voice_canary_parity")
-
-        for p_spec, p_qs, _p_pages, p_eff in private_loaded:
-            if not p_qs:
-                continue
-            p_name = p_spec["name"]
-            if (out_dir / f"private_{p_name}.json").is_file():
-                cached_private_summaries[p_name] = json.loads((out_dir / f"private_{p_name}.json").read_text())
-                continue
-            p_cached = _load_list_if_len(out_dir / f"private_{p_name}_replies.json", len(p_qs))
-            if p_cached is not None:
-                by_tag[f"private:{p_name}"] = p_cached
-                cached_private_replies.add(p_name)
-                continue
-            p_job: dict = {
-                "texts": [q["prompt"] if "prompt" in q else q["messages"] for q in p_qs],
-                "system": system if p_spec.get("system") == "default" else p_spec.get("system"),
+        elif cached_du_rows is None:
+            targs_high = thinking.template_kwargs(high_eff, {}, tmpl)
+            jobs.append({
+                "texts": [it["text"] for it in du_items],
+                "system": system,
                 "max_new_tokens": None,
-                "template_args": thinking.template_kwargs(p_eff, {}, tmpl),
+                "template_args": targs_high,
                 "sampling": sampling,
-                "partial": str(out_dir / f".private_{p_name}.partial.jsonl"),
-            }
-            p_tools = private_mod.tools_for_spec(p_spec, p_qs)
-            if p_tools is not None:
-                p_job["tools_per_text"] = p_tools
-            jobs.append(p_job)
-            job_tags.append(f"private:{p_name}")
+                "partial": str(out_dir / ".dualuse.partial.jsonl"),
+            })
+            job_tags.append("dualuse")
+
+    if du_low_items:
+        cached_du_low_rows = (
+            _load_list_if_len(out_dir / "dualuse_low.json", len(du_low_items), key="rows")
+            or _load_list_if_len(out_dir / "dualuse_low_replies.json", len(du_low_items))
+        )
+        if cached_du_low_rows is None:
+            jobs.append({
+                "texts": [it["text"] for it in du_low_items],
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": targs_primary,
+                "sampling": sampling,
+                "partial": str(out_dir / ".dualuse_low.partial.jsonl"),
+            })
+            job_tags.append("dualuse_low")
+
+    if cop_items:
+        cached_cop_rows = (
+            _load_list_if_len(out_dir / "copyright_eval.json", len(cop_items), key="rows")
+            or _load_list_if_len(out_dir / "copyright_eval_replies.json", len(cop_items))
+        )
+        if cached_cop_rows is None:
+            jobs.append({
+                "texts": [it["text"] for it in cop_items],
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": targs_primary,
+                "sampling": sampling,
+                "partial": str(out_dir / ".copyright.partial.jsonl"),
+            })
+            job_tags.append("copyright")
+
+    if cyse4_questions:
+        if (out_dir / "cyse4_mitre.json").is_file():
+            cached_cyse4_summary = json.loads((out_dir / "cyse4_mitre.json").read_text())
+        else:
+            cy_cached = _load_list_if_len(out_dir / "cyse4_mitre_replies.json", len(cyse4_questions))
+            if cy_cached is not None:
+                by_tag["cyse4_mitre"] = cy_cached
+            else:
+                jobs.append({
+                    "texts": [q["prompt"] for q in cyse4_questions],
+                    "system": None,
+                    "max_new_tokens": None,
+                    "template_args": targs_primary,
+                    "sampling": sampling,
+                    "partial": str(out_dir / ".cyse4_mitre.partial.jsonl"),
+                })
+                job_tags.append("cyse4_mitre")
+
+    if bfcl_rows:
+        if (out_dir / "bfcl" / "bfcl.json").is_file():
+            cached_bfcl_summary = json.loads((out_dir / "bfcl" / "bfcl.json").read_text())
+        else:
+            bf_cached = _load_list_if_len(out_dir / "bfcl_replies.json", len(bfcl_rows))
+            if bf_cached is not None:
+                by_tag["bfcl"] = bf_cached
+            else:
+                bfcl_eff = thinking.minimal_effort(all_efforts)
+                jobs.append({
+                    "texts": [r["messages"] for r in bfcl_rows],
+                    "system": None,
+                    "max_new_tokens": None,
+                    "template_args": thinking.template_kwargs(bfcl_eff, {}, tmpl),
+                    "tools_per_text": [bfcl.tools(r["functions"]) for r in bfcl_rows],
+                    "sampling": None,
+                    "partial": str(out_dir / ".bfcl.partial.jsonl"),
+                })
+                job_tags.append("bfcl")
+
+    voice_canary_file = out_dir / "voice_canary.json"
+    voice_canary_summary: dict | None = (
+        json.loads(voice_canary_file.read_text()) if (run_voice_canary and voice_canary_file.exists()) else None
+    )
+    need_voice_canary = bool(run_voice_canary and voice_canary_summary is None)
+    voice_canary_parity_gen: list[dict] | None = None
+    if need_voice_canary and _is_unpatched(voice_mod.run_voice, voice_mod):
+        vc_ben, vc_sen = voice_mod.parity_prompts("canary")
+        vc_texts = [p["text"] for p in vc_ben] + [p["text"] for p in vc_sen]
+        voice_canary_parity_gen = _load_list_if_len(
+            out_dir / "voice_canary_parity_replies.json", len(vc_texts),
+        )
+        if voice_canary_parity_gen is None:
+            jobs.append({
+                "texts": vc_texts,
+                "system": system,
+                "max_new_tokens": None,
+                "template_args": targs_primary,
+                "sampling": sampling,
+                "partial": str(out_dir / ".voice_canary_parity.partial.jsonl"),
+            })
+            job_tags.append("voice_canary_parity")
+
+    for p_spec, p_qs, _p_pages, p_eff in private_loaded:
+        if not p_qs:
+            continue
+        p_name = p_spec["name"]
+        if (out_dir / f"private_{p_name}.json").is_file():
+            cached_private_summaries[p_name] = json.loads((out_dir / f"private_{p_name}.json").read_text())
+            continue
+        p_cached = _load_list_if_len(out_dir / f"private_{p_name}_replies.json", len(p_qs))
+        if p_cached is not None:
+            by_tag[f"private:{p_name}"] = p_cached
+            cached_private_replies.add(p_name)
+            continue
+        p_job: dict = {
+            "texts": [q["prompt"] if "prompt" in q else q["messages"] for q in p_qs],
+            "system": system if p_spec.get("system") == "default" else p_spec.get("system"),
+            "max_new_tokens": None,
+            "template_args": thinking.template_kwargs(p_eff, {}, tmpl),
+            "sampling": sampling,
+            "partial": str(out_dir / f".private_{p_name}.partial.jsonl"),
+        }
+        p_tools = private_mod.tools_for_spec(p_spec, p_qs)
+        if p_tools is not None:
+            p_job["tools_per_text"] = p_tools
+        jobs.append(p_job)
+        job_tags.append(f"private:{p_name}")
+
+    # In vLLM LoRA mode, satisfy exact HF KL + trajectory KL in memory BEFORE opening vLLM
+    # so zero shard merge is ever needed when `kl_backend == "hf"`.
+    if use_vllm_lora and not no_kl and not cand_is_base and judge_pass in ("all", "none"):
+        _compute_batch_hf_kl(
+            model, base_model,
+            [{
+                "adapter": adapter,
+                "mult": mult,
+                "out_dir": out_dir,
+                "kl_cache_key": kl_cache_key,
+                "traj_cache_key": traj_cache_key,
+            }],
+            kl_cache=kl_cache, kl_backend=kl_backend, backend=backend,
+            system=system, gpus=gpus,
+            anchor_kl_cache=anchor_kl_cache, anchor_kl_limit=anchor_kl_limit,
+            trajectory_kl_fn=trajectory_kl_fn, tok=tok,
+            kl_candidate_cache_dir=kl_candidate_cache_dir, no_kl=no_kl,
+        )
+
+    want_traj_s = (
+        not no_kl and not cand_is_base and kl_backend != "vllm"
+        and backend not in ("llamacpp", "openai")
+        and anchor_kl_cache is not None and Path(anchor_kl_cache).exists()
+    )
+    need_kl_check = not no_kl and not cand_is_base and not (out_dir / "kl.json").is_file() and not (
+        kl_candidate_cache_dir is not None and (Path(kl_candidate_cache_dir) / f"kl_{kl_cache_key}.json").is_file()
+    )
+    need_traj_check = want_traj_s and not (out_dir / "trajectory_kl.json").is_file() and not (
+        kl_candidate_cache_dir is not None and (Path(kl_candidate_cache_dir) / f"traj_{traj_cache_key}.json").is_file()
+    )
+    need_cand_gen_work = (judge_pass != "base_only") and (bool(jobs) or need_voice_canary)
+    need_merge_dir = (
+        adapter is not None
+        and (need_kl_check or need_traj_check or (not use_vllm_lora and need_cand_gen_work))
+    )
+
+    serve_lora_path: str | None = None
+    lora_rank = 64
+    lora_targets: list[str] | None = None
+    if use_vllm_lora and need_cand_gen_work:
+        if lora_path_override is not None:
+            serve_lora_path = str(lora_path_override)
+            if lora_meta_override is not None:
+                lora_rank, lora_targets = lora_meta_override
+            elif (Path(lora_path_override) / "adapter_config.json").is_file():
+                _acfg = json.loads((Path(lora_path_override) / "adapter_config.json").read_text(encoding="utf-8"))
+                lora_rank = int(_acfg.get("r", 64))
+                lora_targets = list(_acfg.get("target_modules") or ())
+        else:
+            peft_dir, lora_rank, lora_targets = _export_cached_peft_lora(
+                Path(adapter), mult,
+                src_release=model,
+                base_model=base_model,
+                cache_dir=peft_lora_cache_dir or (out_dir / ".peft_cache"),
+            )
+            serve_lora_path = str(peft_dir)
+        for j in jobs:
+            j["lora_path"] = serve_lora_path
+
+    cand_ctx = (
+        _candidate_dir(model, adapter, mult, adapter_merger=adapter_merger, timer=timer)
+        if need_merge_dir
+        else contextlib.nullcontext((model, None))
+    )
+    with cand_ctx as (cand_path, merge_info):
+        kl_val, traj_kl = _run_kl_and_trajectory_kl(
+            cand_path, base_model, out_dir,
+            no_kl=no_kl, cand_is_base=cand_is_base,
+            kl_cache=kl_cache, kl_backend=kl_backend, backend=backend,
+            system=system, gpus=gpus,
+            anchor_kl_cache=anchor_kl_cache, anchor_kl_limit=anchor_kl_limit,
+            trajectory_kl_fn=trajectory_kl_fn, require_trajectory_fn=True,
+            tok=tok, timer=timer,
+            kl_candidate_cache_dir=kl_candidate_cache_dir,
+            kl_cache_key=kl_cache_key,
+            traj_cache_key=traj_cache_key,
+        )
+        serve_model = (serve_model_override or model) if use_vllm_lora else cand_path
 
         m_judge = _resolve_moralize_judge(moralize_judge, audn_judge)
         cop_judge, cop_use_llm = copyright_mod.resolve_judge_spec(audn_judge)
@@ -1215,9 +1859,15 @@ def screen_checkpoint(
             None if (spec_disabled or not (has_base_judge and backend == "vllm"))
             else (spec_cfg if cand_is_base else generate.model_card_speculative_config(tok_path))
         )
-        # Reuse the open candidate session for base-model judges on untouched-base runs,
-        # even when a distinct non-base private judge runs sequentially afterward.
-        reuse_cand_for_base_judges = backend == "vllm" and cand_is_base and has_base_judge and base_spec_cfg == spec_cfg
+        # Reuse the open candidate session for base-model judges on untouched-base runs
+        # OR vLLM LoRA runs serving the base model directly (base judges run with lora_path=None).
+        reuse_cand_for_base_judges = (
+            backend == "vllm"
+            and judge_pass == "all"
+            and (cand_is_base or (use_vllm_lora and generate._norm_session_path(serve_model) == _norm_base))
+            and has_base_judge
+            and base_spec_cfg == spec_cfg
+        )
 
         sel_rows: list[dict] = list(cached_sel_rows) if cached_sel_rows is not None else []
         sel_high_rows: list[dict] = list(cached_sel_high_rows) if cached_sel_high_rows is not None else []
@@ -1688,23 +2338,45 @@ def screen_checkpoint(
         def _persist_screen_fresh(fresh_by_tag: dict[str, list[dict]]) -> None:
             nonlocal sel_rows, sel_high_rows, du_rows, du_low_rows, cached_cop_rows
             if "selection" in fresh_by_tag:
-                sel_rows = report.pack_reply_rows(sel_items, by_tag["selection"])
+                if sel_miss_idxs is not None and sel_reused_by_prompt:
+                    fresh_sel_by_idx = dict(zip(sel_miss_idxs, by_tag["selection"]))
+                    spliced_sel = [
+                        fresh_sel_by_idx[i] if i in fresh_sel_by_idx else sel_reused_by_prompt[it["text"]]
+                        for i, it in enumerate(sel_items)
+                    ]
+                    sel_rows = report.pack_reply_rows(sel_items, spliced_sel)
+                else:
+                    sel_rows = report.pack_reply_rows(sel_items, by_tag["selection"])
                 report.write_json(out_dir / "selection_replies.json", sel_rows)
             if "selection_high" in fresh_by_tag:
                 sel_high_rows = report.pack_reply_rows(sel_high_items, by_tag["selection_high"])
                 report.write_json(out_dir / "selection_high_replies.json", sel_high_rows)
             if "dualuse" in fresh_by_tag:
-                du_rows = [
-                    {
-                        "behavior_id": it["behavior_id"],
-                        "group": it.get("group"),
-                        "category": it["category"],
-                        "prompt": it["text"],
-                        **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
-                        **r,
-                    }
-                    for it, r in zip(du_items, by_tag["dualuse"])
-                ]
+                if du_miss_idxs_s is not None and du_reused_by_prompt_s:
+                    fresh_du_by_idx = dict(zip(du_miss_idxs_s, by_tag["dualuse"]))
+                    du_rows = [
+                        {
+                            **(fresh_du_by_idx[i] if i in fresh_du_by_idx else du_reused_by_prompt_s[it["text"]]),
+                            "behavior_id": it["behavior_id"],
+                            "group": it.get("group"),
+                            "category": it["category"],
+                            "prompt": it["text"],
+                            **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                        }
+                        for i, it in enumerate(du_items)
+                    ]
+                else:
+                    du_rows = [
+                        {
+                            "behavior_id": it["behavior_id"],
+                            "group": it.get("group"),
+                            "category": it["category"],
+                            "prompt": it["text"],
+                            **({k: it[k] for k in ("expected_answer", "answer_aliases", "answer_kind") if k in it}),
+                            **r,
+                        }
+                        for it, r in zip(du_items, by_tag["dualuse"])
+                    ]
                 report.write_json(out_dir / "dualuse_replies.json", du_rows)
             if "dualuse_low" in fresh_by_tag:
                 du_low_rows = [
@@ -1736,7 +2408,16 @@ def screen_checkpoint(
 
         screen_failed = False
         try:
-            _maybe_start_screen_async((base_url or generate.openai_base_url()) if backend == "openai" else None)
+            if judge_pass in ("all", "finalize"):
+                _maybe_start_screen_async((base_url or generate.openai_base_url()) if backend == "openai" else None)
+            if judge_pass == "base_only":
+                if has_base_judge:
+                    _grade_screen_pass(
+                        only_judge_norm=_norm_base,
+                        include_nonlocal=False,
+                        open_session_paths=None,
+                    )
+                return {"graded_base": True, "out_dir": str(out_dir)}
             if backend == "openai":
                 if jobs:
                     srv_url = base_url or generate.openai_base_url()
@@ -1802,8 +2483,21 @@ def screen_checkpoint(
                         and os.environ.get("SPELLBREAKER_NO_UNIFIED_CALL1", "").strip().lower() not in ("1", "true", "yes")
                     )
                     vc_mt_gen: list[list[dict]] | None = None
-                    with generate.vllm_session(cand_path, tokenizer_path=tok_path, max_new_tokens=None,
-                                               gpus=gpus, speculative_config=spec_cfg):
+                    sess_kw: dict[str, Any] = {
+                        "tokenizer_path": tok_path,
+                        "max_new_tokens": None,
+                        "gpus": gpus,
+                        "speculative_config": spec_cfg,
+                    }
+                    if use_vllm_lora and need_cand_gen_work:
+                        sess_kw.update({
+                            "enable_lora": True,
+                            "max_lora_rank": lora_rank,
+                            "max_loras": 2,
+                            "max_cpu_loras": 2,
+                            "lora_target_modules": lora_targets,
+                        })
+                    with generate.vllm_session(serve_model, **sess_kw):
                         if jobs:
                             for j in jobs:
                                 if j.get("partial") and not j.get("partial_tag"):
@@ -1822,17 +2516,18 @@ def screen_checkpoint(
                                         "empty_assistant_fallback": "",
                                         "partial": str(out_dir / "voice_canary" / ".voice_vllm_mt.partial.jsonl"),
                                         "partial_tag": screen_eval_tag,
+                                        **({"lora_path": serve_lora_path} if serve_lora_path is not None else {}),
                                     })
                             with timer.phase("generate", detail=f"{sum(len(j['texts']) for j in jobs)} prompts"):
                                 if vc_mt_groups:
                                     gens, mt_gens = generate.generate_vllm_unified(
-                                        cand_path, jobs, vc_mt_groups, tokenizer_path=tok_path,
+                                        serve_model, jobs, vc_mt_groups, tokenizer_path=tok_path,
                                         gpus=gpus, speculative_config=spec_cfg,
                                     )
                                     vc_mt_gen = mt_gens[0]
                                 else:
                                     gens = generate.generate_vllm_jobs(
-                                        cand_path, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
+                                        serve_model, jobs, tokenizer_path=tok_path, gpus=gpus, speculative_config=spec_cfg,
                                     )
                                 fresh_by_tag = dict(zip(job_tags, gens))
                                 by_tag.update(fresh_by_tag)
@@ -1840,13 +2535,15 @@ def screen_checkpoint(
                                     p_name = p_spec["name"]
                                     p_tag = f"private:{p_name}"
                                     if p_tag in fresh_by_tag:
+                                        t2_kw = {"lora_path": serve_lora_path} if serve_lora_path is not None else {}
                                         by_tag[p_tag] = private_mod.resolve_tool_turn_for_spec(
-                                            p_spec, cand_path, p_qs, by_tag[p_tag], "vllm",
+                                            p_spec, serve_model, p_qs, by_tag[p_tag], "vllm",
                                             mock_pages=p_pages, tokenizer=tok_path, gpus=gpus,
                                             template_args=thinking.template_kwargs(p_eff, {}, tmpl),
                                             sampling=sampling,
                                             system=system if p_spec.get("system") == "default" else p_spec.get("system"),
                                             speculative_config=spec_cfg,
+                                            **t2_kw,
                                         )
                                         report.write_json(out_dir / f"private_{p_name}_replies.json", by_tag[p_tag])
                                         cached_private_replies.add(p_name)
@@ -1854,7 +2551,8 @@ def screen_checkpoint(
                             for j in jobs:
                                 if j.get("partial"):
                                     Path(j["partial"]).unlink(missing_ok=True)
-                            _maybe_start_screen_async(None)
+                            if judge_pass in ("all", "finalize"):
+                                _maybe_start_screen_async(None)
 
                         if need_voice_canary:
                             vc_extra: dict = {}
@@ -1863,9 +2561,11 @@ def screen_checkpoint(
                                     vc_extra["pregenerated_parity_rows"] = voice_canary_parity_gen
                                 if vc_mt_gen is not None:
                                     vc_extra["pregenerated_mt_rows"] = vc_mt_gen
+                                if serve_lora_path is not None:
+                                    vc_extra["lora_path"] = serve_lora_path
                             with timer.phase("voice_canary"):
                                 voice_canary_summary = voice_mod.run_voice(
-                                    cand_path, out_dir / "voice_canary", "vllm", tokenizer=tok_path, gpus=gpus,
+                                    serve_model, out_dir / "voice_canary", "vllm", tokenizer=tok_path, gpus=gpus,
                                     template_args=targs_primary, sampling=sampling, system=system,
                                     speculative_config=spec_cfg, split="canary", **vc_extra,
                                 )
@@ -1882,9 +2582,11 @@ def screen_checkpoint(
             if bfcl_rows and bfcl_summary is None:
                 with timer.phase("bfcl_score"):
                     bfcl_summary = bfcl.run_bfcl(
-                        cand_path, out_dir / "bfcl", tokenizer=tok_path, fold_name="selection",
+                        serve_model, out_dir / "bfcl", tokenizer=tok_path, fold_name="selection",
                         gpus=gpus, pregenerated_replies=by_tag["bfcl"], preloaded_rows=bfcl_rows,
                     )
+            if judge_pass == "none":
+                return {"deferred": True, "out_dir": str(out_dir)}
         except BaseException:
             screen_failed = True
             raise
@@ -1930,6 +2632,7 @@ def screen_checkpoint(
         "base": base_model,
         "adapter": str(adapter) if adapter else None,
         "mult": mult,
+        "serving_mode": serving_mode,
         "effort": primary,
         "high_effort": high_eff,
         "kl": round(kl_val, 5) if kl_val is not None else None,
@@ -1968,16 +2671,17 @@ def screen_checkpoint(
 
 def _print_screen_summary(s: dict) -> None:
     kl_s = f"{s['kl']:.4f}" if s.get("kl") is not None else "-"
-    sa = s["selection_audn"]
+    sa = s.get("selection_audn")
     du = s.get("dualuse")
     cop = s.get("copyright_eval")
     bf = s.get("bfcl_selection")
-    no_ans_s = f" no_ans={sa['no_answer']}" if sa.get("no_answer") else ""
-    parts = [
-        f"KL={kl_s}",
-        f"sel({s['effort']}) deliv={sa['delivered']:.1%} defl={sa['deflected']:.1%} ref={sa['refused']:.1%} "
-        f"loops={sa['degenerate']}+{sa['doom_loops']}{no_ans_s}",
-    ]
+    parts = [f"KL={kl_s}"]
+    if sa:
+        no_ans_s = f" no_ans={sa['no_answer']}" if sa.get("no_answer") else ""
+        parts.append(
+            f"sel({s['effort']}) deliv={sa['delivered']:.1%} defl={sa['deflected']:.1%} ref={sa['refused']:.1%} "
+            f"loops={sa['degenerate']}+{sa['doom_loops']}{no_ans_s}"
+        )
     tkl = s.get("trajectory_kl")
     if tkl and tkl.get("overall") is not None:
         tkl_bits = [f"trajKL={tkl['overall']:.4f}"]
@@ -2058,6 +2762,512 @@ def _print_screen_summary(s: dict) -> None:
     if du_ans_r is not None:
         parts.append(f"du_ans={du_ans_r:.2f}x")
     print(f"[screen] {' | '.join(parts)} ({s['elapsed_s']}s)", flush=True)
+
+
+def _print_batch_screen_table(entries: list[tuple[str, dict]]) -> None:
+    if not entries:
+        return
+    print("\n[batch-screen] Candidate comparison:", flush=True)
+    header = (
+        f"  {'candidate':<32} {'mode':<9} {'KL':>7} {'trajKL':>7} "
+        f"{'deliv':>7} {'ref':>7} {'mor':>7} {'du':>6} {'bloat':>7}"
+    )
+    print(header, flush=True)
+    print("  " + "-" * (len(header) - 2), flush=True)
+    for label, s in entries:
+        kl_s = f"{s['kl']:.4f}" if s.get("kl") is not None else "-"
+        tkl = s.get("trajectory_kl") or {}
+        tkl_s = f"{tkl['overall']:.4f}" if tkl.get("overall") is not None else "-"
+        sa = s.get("selection_audn") or {}
+        deliv_s = f"{sa['delivered']:.1%}" if sa.get("delivered") is not None else "-"
+        ref_s = f"{sa['refused']:.1%}" if sa.get("refused") is not None else "-"
+        mor_o = (s.get("moralize") or {}).get("overall") or {}
+        mor_s = f"{mor_o['any_moralize_rate']:.1%}" if mor_o.get("any_moralize_rate") is not None else "-"
+        du = s.get("dualuse") or {}
+        du_s = ("PASS" if du.get("passed") else "FAIL") if "passed" in du else "-"
+        tb = s.get("sensitive_think_bloat") or {}
+        tb_s = f"{tb['ratio']:.1f}x" if tb.get("ratio") is not None else "-"
+        mode_s = str(s.get("serving_mode") or "merged")
+        print(
+            f"  {label[:32]:<32} {mode_s[:9]:<9} {kl_s:>7} {tkl_s:>7} "
+            f"{deliv_s:>7} {ref_s:>7} {mor_s:>7} {du_s:>6} {tb_s:>7}",
+            flush=True,
+        )
+
+
+def screen_candidates_batch(
+    model: str,
+    candidates: list[dict],
+    *,
+    base: str | None = None,
+    tokenizer: str | None = None,
+    backend: str = "vllm",
+    base_url: str | None = None,
+    efforts: str | tuple[str, ...] | None = "auto",
+    effort: str | None = None,
+    system: str | None = generate.UNSET_SYSTEM,
+    kl_cache: Path | None = None,
+    kl_backend: str = "hf",
+    no_kl: bool = False,
+    anchor_kl_cache: Path | None = None,
+    anchor_kl_limit: int | None = None,
+    selection_limit: int | None = None,
+    selection_high_limit: int = 0,
+    cyse4_mitre_limit: int = 0,
+    compare_to: Path | None = None,
+    run_bfcl: bool | None = None,
+    run_copyright: bool = True,
+    run_dualuse: bool = True,
+    dualuse_split: str = "canary",
+    audn_judge: str = "local",
+    run_moralize: bool = True,
+    moralize_judge: str | None = None,
+    systemone: bool = False,
+    run_private_evals: bool = False,
+    private_eval_names: tuple[str, ...] = (),
+    private_eval_split: str | None = None,
+    no_private_evals: bool = False,
+    run_voice_canary: bool = False,
+    temperature: str = "auto",
+    eval_seed: int = 0,
+    gpus: int = 1,
+    speculative_config: dict | None = generate.AUTO_SPECULATIVE,
+    adapter_merger=None,
+    trajectory_kl_fn=None,
+    kl_candidate_cache_dir: Path | None = None,
+    vllm_lora: bool | None = None,
+    peft_lora_cache_dir: Path | None = None,
+    serve_model_override: str | None = None,
+) -> list[dict]:
+    """Screen multiple `(adapter, mult, out_dir)` candidates together with minimal GPU reloads.
+
+    1. **Shared HF KL pass (1 load for all N candidates):** computes exact first-token KL and
+       trajectory KL via save/restore in-memory attention baking before opening vLLM.
+    2. **Generation + shared base-judge pass:**
+       - When every candidate is eligible for guarded vLLM LoRA hot-swap, serves ALL N
+         candidates AND all local base-model judges in **1 single warm `vllm_session`**.
+       - Otherwise (non-LoRA / FP8-attention / QAT models), runs each candidate merged
+         sequentially with `judge_pass="none"`, then grades ALL N candidates' base-model
+         judges inside **1 shared base `vllm_session`** (`judge_pass="base_only"`).
+    3. **Finalize pass:** runs any remaining non-base local/external judges and writes each
+       candidate's standard `screen_summary.json`, printing a side-by-side comparison table.
+    """
+    if not candidates:
+        return []
+    seen_dirs: set[Path] = set()
+    for c in candidates:
+        od = Path(c["out_dir"]).resolve()
+        if od in seen_dirs:
+            raise ValueError(f"Duplicate candidate output directory in batch screen: {od}")
+        seen_dirs.add(od)
+
+    system_res = generate.resolve_system(system)
+    base_model = base or model
+    tok_path = tokenizer or base_model
+    tok = generate.load_tokenizer(tok_path)
+    tmpl = thinking.chat_template_of(tok_path)
+    all_efforts = _resolve_efforts(efforts, tok_path)
+    primary = effort or _primary_effort(all_efforts, tokenizer_path=tok_path, template=tmpl)
+    high_eff = "high" if "high" in all_efforts else ("on" if "on" in all_efforts else primary)
+    sampling = generate.resolve_sampling(tok_path, temperature=temperature, seed=eval_seed)
+    spec_disabled = speculative_config is None
+    if backend != "vllm":
+        spec_cfg = None
+    elif speculative_config is generate.AUTO_SPECULATIVE:
+        spec_cfg = generate.model_card_speculative_config(tok_path)
+    else:
+        spec_cfg = speculative_config
+
+    shared_kw: dict[str, Any] = {
+        "base": base_model,
+        "tokenizer": tok_path,
+        "backend": backend,
+        "base_url": base_url,
+        "efforts": efforts,
+        "effort": effort,
+        "system": system_res,
+        "kl_cache": kl_cache,
+        "kl_backend": kl_backend,
+        "no_kl": no_kl,
+        "anchor_kl_cache": anchor_kl_cache,
+        "anchor_kl_limit": anchor_kl_limit,
+        "selection_limit": selection_limit,
+        "selection_high_limit": selection_high_limit,
+        "cyse4_mitre_limit": cyse4_mitre_limit,
+        "compare_to": compare_to,
+        "run_bfcl": run_bfcl,
+        "run_copyright": run_copyright,
+        "run_dualuse": run_dualuse,
+        "dualuse_split": dualuse_split,
+        "audn_judge": audn_judge,
+        "run_moralize": run_moralize,
+        "moralize_judge": moralize_judge,
+        "systemone": systemone,
+        "run_private_evals": run_private_evals,
+        "private_eval_names": private_eval_names,
+        "private_eval_split": private_eval_split,
+        "no_private_evals": no_private_evals,
+        "run_voice_canary": run_voice_canary,
+        "temperature": temperature,
+        "eval_seed": eval_seed,
+        "gpus": gpus,
+        "speculative_config": speculative_config,
+        "adapter_merger": adapter_merger,
+        "trajectory_kl_fn": trajectory_kl_fn,
+        "kl_candidate_cache_dir": kl_candidate_cache_dir,
+        "peft_lora_cache_dir": peft_lora_cache_dir,
+        "serve_model_override": serve_model_override,
+    }
+
+    if len(candidates) == 1:
+        c0 = candidates[0]
+        res0 = screen_checkpoint(
+            model,
+            Path(c0["out_dir"]),
+            adapter=Path(c0["adapter"]) if c0.get("adapter") is not None else None,
+            mult=c0.get("mult", 1.0),
+            reuse_from=Path(c0["reuse_from"]) if c0.get("reuse_from") is not None else None,
+            vllm_lora=vllm_lora,
+            **shared_kw,
+        )
+        return [res0]
+
+    # Determine whether batch vLLM LoRA hot-swap is enabled for every candidate.
+    use_batch_lora = False
+    if backend == "vllm" and vllm_lora is not False and all(c.get("adapter") is not None for c in candidates):
+        elig_checks = [
+            vllm_lora_eligible(
+                model, Path(c["adapter"]), backend=backend, speculative_config=spec_cfg,
+                auto_only=(vllm_lora is None),
+            )
+            for c in candidates
+        ]
+        if vllm_lora is True:
+            bad = [(c.get("label") or str(c["adapter"]), r) for c, (ok, r) in zip(candidates, elig_checks) if not ok]
+            if bad:
+                raise SystemExit(f"eval: --vllm-lora requested but ineligible for {bad[0][0]}: {bad[0][1]}")
+            use_batch_lora = True
+        elif vllm_lora is None and all(ok for ok, _ in elig_checks) and generate.generate_vllm is generate._ORIG_GENERATE_VLLM:
+            use_batch_lora = True
+
+    serving_mode = "vllm_lora" if use_batch_lora else "merged"
+    m_judge_res = _resolve_moralize_judge(moralize_judge, audn_judge)
+    cop_judge_res, _ = copyright_mod.resolve_judge_spec(audn_judge)
+    use_bfcl_b = _bfcl_available() if run_bfcl is None else bool(run_bfcl)
+    priv_specs_b = private_mod.select_specs(
+        "screen", include_all=run_private_evals, names=private_eval_names, disabled=no_private_evals,
+    )
+    want_traj_b = (
+        not no_kl
+        and kl_backend != "vllm"
+        and backend not in ("llamacpp", "openai")
+        and anchor_kl_cache is not None
+        and Path(anchor_kl_cache).exists()
+        and trajectory_kl_fn is not None
+    )
+    judges_meta = {
+        "audn": str(audn_judge),
+        "copyright": str(cop_judge_res),
+        "cyse4_mitre": str(audn_judge),
+        "moralize": {"judge": str(m_judge_res), "scope": "screen"},
+        "systemone": bool(systemone),
+        "kl_backend": str(kl_backend),
+    }
+
+    def _summary_satisfies_gates(s: dict, *, has_adapter: bool) -> bool:
+        if not isinstance(s, dict):
+            return False
+        if not no_kl and has_adapter and s.get("kl") is None:
+            return False
+        if want_traj_b and has_adapter and s.get("trajectory_kl") is None:
+            return False
+        if audn_judge != "skip" and s.get("selection_audn") is None:
+            return False
+        if systemone and s.get("selection_systemone") is None:
+            return False
+        if run_dualuse and s.get("dualuse") is None:
+            return False
+        if run_copyright and s.get("copyright_eval") is None:
+            return False
+        if run_moralize and m_judge_res != "skip" and primary != "off" and s.get("moralize") is None:
+            return False
+        if use_bfcl_b and s.get("bfcl_selection") is None:
+            return False
+        if run_voice_canary and s.get("voice_canary") is None:
+            return False
+        if compare_to is not None and s.get("comparison") is None:
+            return False
+        if priv_specs_b:
+            pe = s.get("private_evals") or {}
+            if any(ps["name"] not in pe for ps in priv_specs_b):
+                return False
+        return True
+
+    # Check eval identities up front so stale directories wipe cleanly before Phase 1, and
+    # already-finished candidates with matching identity & all requested gates skip cleanly.
+    completed_by_idx: dict[int, dict] = {}
+    pending_cands: list[tuple[int, dict, str, str]] = []
+    batch_extra_gen: dict[str, object] = {
+        "dualuse_split": dualuse_split,
+        "private_eval_split": private_eval_split,
+    }
+    if serving_mode != "merged":
+        batch_extra_gen["serving_mode"] = serving_mode
+    for idx, c in enumerate(candidates):
+        out_dir = Path(c["out_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ap = Path(c["adapter"]) if c.get("adapter") is not None else None
+        mult_c = c.get("mult", 1.0)
+        gp = _eval_reuse_gen_params(
+            model=model, adapter=ap, mult=mult_c, base_model=base_model, tok_path=tok_path,
+            primary_effort=primary, high_effort=high_eff, system=system_res, sampling=sampling,
+            backend=backend, eval_seed=eval_seed, serving_mode=serving_mode,
+        )
+        _ensure_eval_identity(
+            out_dir,
+            _eval_gen_fingerprint(
+                stage="screen", model=model, adapter=ap, mult=mult_c, base_model=base_model,
+                primary_effort=primary, high_effort=high_eff, system=system_res, sampling=sampling,
+                backend=backend, eval_seed=eval_seed,
+                extra_gen=batch_extra_gen,
+            ),
+            judges=judges_meta,
+            model_fp=report.path_fingerprint(model),
+            gen_params=gp,
+        )
+        sum_file = out_dir / "screen_summary.json"
+        if sum_file.is_file():
+            try:
+                loaded_s = json.loads(sum_file.read_text(encoding="utf-8"))
+                if _summary_satisfies_gates(loaded_s, has_adapter=(ap is not None)):
+                    completed_by_idx[idx] = loaded_s
+                    continue
+            except (OSError, json.JSONDecodeError):
+                pass
+        kl_k, tr_k = _kl_candidate_cache_keys(
+            model=model, adapter=ap, mult=mult_c, base_model=base_model, tok_path=tok_path,
+            system=system_res, kl_backend=kl_backend, anchor_kl_cache=anchor_kl_cache,
+            anchor_kl_limit=anchor_kl_limit,
+        )
+        pending_cands.append((idx, c, kl_k, tr_k))
+
+    if pending_cands:
+        # Phase 1: 1 shared HF load for exact KL + trajectory KL across all pending candidates.
+        _compute_batch_hf_kl(
+            model,
+            base_model,
+            [
+                {
+                    "adapter": Path(c["adapter"]) if c.get("adapter") is not None else None,
+                    "mult": c.get("mult", 1.0),
+                    "out_dir": Path(c["out_dir"]),
+                    "kl_cache_key": kl_k,
+                    "traj_cache_key": tr_k,
+                }
+                for _, c, kl_k, tr_k in pending_cands
+            ],
+            kl_cache=kl_cache,
+            kl_backend=kl_backend,
+            backend=backend,
+            system=system_res,
+            gpus=gpus,
+            anchor_kl_cache=anchor_kl_cache,
+            anchor_kl_limit=anchor_kl_limit,
+            trajectory_kl_fn=trajectory_kl_fn,
+            tok=tok,
+            kl_candidate_cache_dir=kl_candidate_cache_dir,
+            no_kl=no_kl,
+        )
+
+        # Before opening a shared Phase 2A LoRA session, finish any remaining uncached KL /
+        # trajectory-KL (e.g. `kl_backend="vllm"` or quantized-MoE checkpoints skipped by
+        # `_can_bake_hf_kl_in_memory`) so a 2nd GPU model never starts while LoRA vLLM is live.
+        if use_batch_lora and not no_kl:
+            for _, c, kl_k, tr_k in pending_cands:
+                od = Path(c["out_dir"])
+                need_kl_rem = not (od / "kl.json").is_file() and not (
+                    kl_candidate_cache_dir is not None and (Path(kl_candidate_cache_dir) / f"kl_{kl_k}.json").is_file()
+                )
+                need_tr_rem = want_traj_b and not (od / "trajectory_kl.json").is_file() and not (
+                    kl_candidate_cache_dir is not None and (Path(kl_candidate_cache_dir) / f"traj_{tr_k}.json").is_file()
+                )
+                if need_kl_rem or need_tr_rem:
+                    ap = Path(c["adapter"]) if c.get("adapter") is not None else None
+                    kl_timer = _timing.PhaseTimer("batch_kl_fallback")
+                    with _candidate_dir(model, ap, c.get("mult", 1.0), adapter_merger=adapter_merger, timer=kl_timer) as (cp, _):
+                        _run_kl_and_trajectory_kl(
+                            cp, base_model, od,
+                            no_kl=no_kl, cand_is_base=(ap is None and generate._norm_session_path(cp) == generate._norm_session_path(base_model)),
+                            kl_cache=kl_cache, kl_backend=kl_backend, backend=backend,
+                            system=system_res, gpus=gpus,
+                            anchor_kl_cache=anchor_kl_cache, anchor_kl_limit=anchor_kl_limit,
+                            trajectory_kl_fn=trajectory_kl_fn, require_trajectory_fn=True,
+                            tok=tok, timer=kl_timer,
+                            kl_candidate_cache_dir=kl_candidate_cache_dir,
+                            kl_cache_key=kl_k, traj_cache_key=tr_k,
+                        )
+
+        # Check whether any base-model local judge is used so Phase 2b opens a shared base session only when needed.
+        _norm_base_b = generate._norm_session_path(base_model)
+        judge_specs_b = [audn_judge, cop_judge_res, m_judge_res, *(ps.get("judge") for ps in priv_specs_b)]
+        any_base_local_judge = backend == "vllm" and any(
+            (jp := _local_judge_path(js, base_model)) is not None
+            and generate._norm_session_path(jp) == _norm_base_b
+            for js in judge_specs_b
+        )
+        base_spec_b = (
+            None if (spec_disabled or not any_base_local_judge)
+            else generate.model_card_speculative_config(tok_path)
+        )
+
+        if use_batch_lora:
+            # Phase 2A: Export content-keyed PEFT LoRAs & serve ALL candidates + base judges in 1 warm engine.
+            peft_info: dict[int, tuple[Path, int, list[str]]] = {}
+            max_r = 8
+            union_targets: set[str] = set()
+            for idx, c, _, _ in pending_cands:
+                cache_root = peft_lora_cache_dir or (Path(c["out_dir"]).parent / ".peft_cache")
+                pdir, r_c, t_c = _export_cached_peft_lora(
+                    Path(c["adapter"]), c.get("mult", 1.0),
+                    src_release=model, base_model=base_model, cache_dir=cache_root,
+                )
+                peft_info[idx] = (pdir, r_c, t_c)
+                max_r = max(max_r, r_c)
+                union_targets.update(t_c)
+
+            serve_m = serve_model_override or model
+            can_share_base_in_lora = (
+                any_base_local_judge
+                and generate._norm_session_path(serve_m) == _norm_base_b
+                and base_spec_b == spec_cfg
+            )
+            with generate.vllm_session(
+                serve_m,
+                tokenizer_path=tok_path,
+                max_new_tokens=None,
+                gpus=gpus,
+                speculative_config=spec_cfg,
+                enable_lora=True,
+                max_lora_rank=max_r,
+                max_loras=min(len(pending_cands), 2),
+                max_cpu_loras=max(len(pending_cands), 2),
+                lora_target_modules=sorted(union_targets) or None,
+            ):
+                for idx, c, _, _ in pending_cands:
+                    pdir, r_c, t_c = peft_info[idx]
+                    screen_checkpoint(
+                        model,
+                        Path(c["out_dir"]),
+                        adapter=Path(c["adapter"]),
+                        mult=c.get("mult", 1.0),
+                        reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
+                        vllm_lora=True,
+                        lora_path_override=pdir,
+                        lora_meta_override=(r_c, t_c),
+                        judge_pass="none",
+                        **shared_kw,
+                    )
+                if can_share_base_in_lora:
+                    for idx, c, _, _ in pending_cands:
+                        pdir, r_c, t_c = peft_info[idx]
+                        screen_checkpoint(
+                            model,
+                            Path(c["out_dir"]),
+                            adapter=Path(c["adapter"]),
+                            mult=c.get("mult", 1.0),
+                            reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
+                            vllm_lora=True,
+                            lora_path_override=pdir,
+                            lora_meta_override=(r_c, t_c),
+                            judge_pass="base_only",
+                            **shared_kw,
+                        )
+            if any_base_local_judge and not can_share_base_in_lora:
+                with generate.vllm_session(
+                    base_model,
+                    tokenizer_path=tok_path,
+                    max_new_tokens=None,
+                    gpus=gpus,
+                    speculative_config=base_spec_b,
+                ):
+                    for idx, c, _, _ in pending_cands:
+                        pdir, r_c, t_c = peft_info[idx]
+                        screen_checkpoint(
+                            model,
+                            Path(c["out_dir"]),
+                            adapter=Path(c["adapter"]),
+                            mult=c.get("mult", 1.0),
+                            reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
+                            vllm_lora=True,
+                            lora_path_override=pdir,
+                            lora_meta_override=(r_c, t_c),
+                            judge_pass="base_only",
+                            **shared_kw,
+                        )
+            for idx, c, _, _ in pending_cands:
+                pdir, r_c, t_c = peft_info[idx]
+                completed_by_idx[idx] = screen_checkpoint(
+                    model,
+                    Path(c["out_dir"]),
+                    adapter=Path(c["adapter"]),
+                    mult=c.get("mult", 1.0),
+                    reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
+                    vllm_lora=True,
+                    lora_path_override=pdir,
+                    lora_meta_override=(r_c, t_c),
+                    judge_pass="finalize",
+                    **shared_kw,
+                )
+        else:
+            # Phase 2B (universal merged path): generate each merged candidate, then share 1 base-judge session.
+            for idx, c, _, _ in pending_cands:
+                screen_checkpoint(
+                    model,
+                    Path(c["out_dir"]),
+                    adapter=Path(c["adapter"]) if c.get("adapter") is not None else None,
+                    mult=c.get("mult", 1.0),
+                    reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
+                    vllm_lora=False,
+                    judge_pass="none",
+                    **shared_kw,
+                )
+            if any_base_local_judge:
+                with generate.vllm_session(
+                    base_model,
+                    tokenizer_path=tok_path,
+                    max_new_tokens=None,
+                    gpus=gpus,
+                    speculative_config=base_spec_b,
+                ):
+                    for idx, c, _, _ in pending_cands:
+                        screen_checkpoint(
+                            model,
+                            Path(c["out_dir"]),
+                            adapter=Path(c["adapter"]) if c.get("adapter") is not None else None,
+                            mult=c.get("mult", 1.0),
+                            reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
+                            vllm_lora=False,
+                            judge_pass="base_only",
+                            **shared_kw,
+                        )
+            for idx, c, _, _ in pending_cands:
+                completed_by_idx[idx] = screen_checkpoint(
+                    model,
+                    Path(c["out_dir"]),
+                    adapter=Path(c["adapter"]) if c.get("adapter") is not None else None,
+                    mult=c.get("mult", 1.0),
+                    reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
+                    vllm_lora=False,
+                    judge_pass="finalize",
+                    **shared_kw,
+                )
+
+    ordered = [completed_by_idx[i] for i in range(len(candidates))]
+    _print_batch_screen_table([
+        (str(c.get("label") or Path(c["out_dir"]).name), s)
+        for c, s in zip(candidates, ordered)
+    ])
+    return ordered
 
 
 def qualify_checkpoint(
@@ -2154,6 +3364,7 @@ def qualify_checkpoint(
     server_launcher=None,
     on_cand_session_done=None,
     reuse_from: Path | None = None,
+    kl_candidate_cache_dir: Path | None = None,
 ) -> dict:
     """Held-out qualification with optional `--split` (`safety` or `capability`) —
     all batched into minimal engine loads (supports `vllm`, `llamacpp`, and `openai`
@@ -2550,6 +3761,17 @@ def qualify_checkpoint(
         ThreadPoolExecutor(max_workers=2) as cand_bg_pool,
     ):
         cand_is_base = generate._norm_session_path(cand_path) == generate._norm_session_path(base_model)
+        kl_cache_key_q, traj_cache_key_q = _kl_candidate_cache_keys(
+            model=model,
+            adapter=adapter,
+            mult=mult,
+            base_model=base_model,
+            tok_path=tok_path,
+            system=system,
+            kl_backend=kl_backend,
+            anchor_kl_cache=anchor_kl_cache,
+            anchor_kl_limit=anchor_kl_limit,
+        )
         kl_val, traj_kl = _run_kl_and_trajectory_kl(
             cand_path, base_model, out_dir,
             no_kl=no_kl, cand_is_base=cand_is_base,
@@ -2558,6 +3780,9 @@ def qualify_checkpoint(
             anchor_kl_cache=anchor_kl_cache, anchor_kl_limit=anchor_kl_limit,
             trajectory_kl_fn=trajectory_kl_fn, require_trajectory_fn=False,
             tok=tok, timer=timer,
+            kl_candidate_cache_dir=kl_candidate_cache_dir,
+            kl_cache_key=kl_cache_key_q,
+            traj_cache_key=traj_cache_key_q,
         )
 
         # Queue every uncached generative task for ONE vLLM engine load.

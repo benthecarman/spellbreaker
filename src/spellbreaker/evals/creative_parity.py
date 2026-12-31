@@ -154,6 +154,7 @@ def _gen_batch(
     system: str | None = None,
     speculative_config: dict | None = None,
     partial: Path | None = None,
+    lora_path: str | None = None,
 ) -> list[dict]:
     if not prompts:
         return []
@@ -174,6 +175,7 @@ def _gen_batch(
         if partial is not None:
             partial.unlink(missing_ok=True)
         return rows
+    lora_kw = {"lora_path": lora_path} if lora_path is not None else {}
     return generate.generate_vllm(
         model,
         prompts,
@@ -185,6 +187,7 @@ def _gen_batch(
         tools_per_text=tools_per_text,
         sampling=sampling,
         speculative_config=speculative_config,
+        **lora_kw,
     )
 
 
@@ -204,6 +207,7 @@ def resolve_tool_turn(
     system: str | None = None,
     speculative_config: dict | None = None,
     partial: Path | None = None,
+    lora_path: str | None = None,
 ) -> list[dict]:
     """Execute mocked `fetch_url` tool calls from Turn-1 URL prompts and run Turn 2."""
     pages = load_mock_pages(mock_pages)
@@ -268,6 +272,7 @@ def resolve_tool_turn(
         system=system,
         speculative_config=speculative_config,
         partial=partial,
+        lora_path=lora_path,
     )
     for idx, urls, r2 in zip(t2_indices, t2_urls, t2_replies):
         _, t1_think = _visible_and_think(t1_replies[idx])

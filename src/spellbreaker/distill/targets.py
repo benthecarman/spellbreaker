@@ -29,20 +29,18 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from .. import models as _models
-from ..safetensors_io import SAFE_TO_TORCH, StreamingWriter, find_index_file, read_safetensors_header
+from ..safetensors_io import (
+    ATTN_BLOCK_RE as ATTN_BLOCK_RE,
+    ATTN_LEAF_NAMES as ATTN_LEAF_NAMES,
+    EXCLUDED_SEGMENTS as EXCLUDED_SEGMENTS,
+    SAFE_TO_TORCH,
+    StreamingWriter,
+    find_index_file,
+    read_safetensors_header,
+)
 from . import quant_kernels
 
 FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-
-# Skip non-language-decoder modules (vision/audio encoders & embedders, embeddings, MLPs, MTP drafters).
-EXCLUDED_SEGMENTS = frozenset({
-    "vision", "visual", "vision_tower", "vision_model", "vision_encoder", "vision_embedder",
-    "embed_vision", "audio", "audio_tower", "audio_model", "embed_audio",
-    "mm_projector", "multi_modal_projector",
-    "mlp", "experts", "shared_experts", "shared_expert", "moe", "feed_forward", "ffn",
-    "router", "embed_tokens", "lm_head", "mtp", "draft",
-    "compressor", "indexer",
-})
 
 # Always excluded even when `--include-shared-mlp` opts into floating-point dense/shared MLP blocks.
 ALWAYS_EXCLUDED_SEGMENTS = frozenset({
@@ -53,19 +51,7 @@ ALWAYS_EXCLUDED_SEGMENTS = frozenset({
     "compressor", "indexer",
 })
 
-# Decoder attention blocks across HF architectures (Llama, Qwen, Gemma, DeepSeek MLA,
-# Mistral, GLM, Kimi, GPT-OSS, Inkling 2, Amazon Ergo, Qwen4 GDN `linear_attn`,
-# Nemotron-H `mixer.{q,k,v,o}_proj` excluding Mamba-2 `mixer.{in,out}_proj`) and their
-# release layouts (`layers.N.attn.` for Inkling 2, `layers.N.attention.` for Ergo).
-ATTN_BLOCK_RE = re.compile(
-    r"(?:^|\.)layers\.\d+\.(?:(?:self_attn|linear_attn|attn|attention)\.|mixer\.(?:q_proj|k_proj|v_proj|o_proj|qkv_proj)(?:\.|$))"
-)
 SHARED_MLP_BLOCK_RE = re.compile(r"(?:^|\.)layers\.\d+\.(?:mlp|feed_forward|ffn)\.")
-ATTN_LEAF_NAMES = frozenset({
-    "q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj", "c_attn", "c_proj",
-    "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "gate_proj", "g_proj",
-    "out_proj", "in_proj", "wq", "wk", "wv", "wo",
-})
 SHARED_MLP_LEAF_NAMES = frozenset({
     "down_proj", "gate_proj", "up_proj", "gate_up_proj", "w1", "w2", "w3", "w13",
 })
@@ -201,8 +187,51 @@ def parse_scale_profile(spec: str) -> tuple[str, float | dict[str, float]]:
     return slug, d
 
 
-def _infer_total_layers(keys: list[str] | set[str]) -> int | None:
-    indices = [int(m.group(1)) for k in keys if (m := _LAYER_IDX_RE.search(k))]
+def _read_num_hidden_layers(release: Path | None = None, *, model: nn.Module | None = None) -> int | None:
+    """Return authoritative decoder `num_hidden_layers` from `model.config` or `release/config.json`."""
+    if model is not None:
+        cfg = getattr(model, "config", None)
+        if cfg is not None:
+            tcfg = getattr(cfg, "text_config", None) or cfg
+            n = getattr(tcfg, "num_hidden_layers", None)
+            if isinstance(n, int) and n > 0:
+                return n
+    if release is not None:
+        cfg_p = Path(release) / "config.json"
+        if cfg_p.is_file():
+            try:
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                tcfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+                n = tcfg.get("num_hidden_layers") if isinstance(tcfg, dict) else None
+                if isinstance(n, int) and n > 0:
+                    return n
+            except Exception:
+                pass
+    return None
+
+
+def _infer_total_layers(
+    keys: list[str] | set[str],
+    *,
+    release: Path | None = None,
+    model: nn.Module | None = None,
+) -> int | None:
+    """Infer decoder layer count consistently across adapter, model, and release key sets.
+
+    Prefers `num_hidden_layers` from `model.config` / `release/config.json` so extra MTP
+    draft layers (e.g. DeepSeek-V3/V4.1 `model.layers.61.*`) never drift banded `--mult`
+    thresholds between `bake_adapter_inplace`, `export_peft_lora`, and `merge_adapters_to_release`.
+    """
+    cfg_n = _read_num_hidden_layers(release=release, model=model)
+    if cfg_n is not None:
+        return cfg_n
+    non_excl = [
+        k for k in keys
+        if not any(seg in ALWAYS_EXCLUDED_SEGMENTS for seg in k.split("."))
+    ]
+    attn_keys = [k for k in non_excl if ATTN_BLOCK_RE.search(k)]
+    pool = attn_keys or non_excl or list(keys)
+    indices = [int(m.group(1)) for k in pool if (m := _LAYER_IDX_RE.search(k))]
     return (max(indices) + 1) if indices else None
 
 def is_attention_linear(name: str, module: nn.Module, *, include_shared_mlp: bool = False,
@@ -629,12 +658,12 @@ def export_peft_lora(adapter_path: Path, out_dir: Path, base_model: str | None =
     out_dir.mkdir(parents=True, exist_ok=True)
     peft_tensors: dict[str, torch.Tensor] = {}
     ranks, target_leaves = set(), set()
-    total_layers = _infer_total_layers(list(tensors))
     introspect_path: Path | None = (
         Path(src_release)
         if src_release is not None
         else (Path(base_model) if base_model and Path(base_model).exists() else None)
     )
+    total_layers = _infer_total_layers(list(tensors), release=introspect_path)
     loop_bounds = _read_loop_bounds(introspect_path) if introspect_path else None
     wmap = _models.weight_map_for_path(introspect_path)
     for name, entry in tensors.items():
@@ -738,7 +767,7 @@ def bake_adapter_inplace(model: nn.Module, adapter_path: Path, mult: float | dic
     tensors, _ = load_adapter(adapter_path)
     linears = discover_attention_linears(model, include_regex=include_regex,
                                          include_shared_mlp=include_shared_mlp)
-    total_layers = _infer_total_layers(list(linears))
+    total_layers = _infer_total_layers(list(linears), model=model)
     loop_bounds = _model_loop_bounds(model)
     # Build reverse lookup scoped to `model`'s own family when `config.model_type` is known.
     wmap = _models.weight_map_for_model_type(getattr(getattr(model, "config", None), "model_type", None))
@@ -748,6 +777,20 @@ def bake_adapter_inplace(model: nn.Module, adapter_path: Path, mult: float | dic
     with torch.no_grad():
         for k, entry in tensors.items():
             mod_name = k.removesuffix(".weight")
+            if mod_name not in linears:
+                # Normalize VLM language-model prefixes (`model.language_model.` <-> `model.` /
+                # `language_model.model.`) when baking a VLM adapter onto a text-only CausalLM load.
+                for src_pfx, dst_pfx in (
+                    ("model.language_model.", "model."),
+                    ("language_model.model.", "model."),
+                    ("model.", "model.language_model."),
+                    ("model.", "language_model.model."),
+                ):
+                    if mod_name.startswith(src_pfx):
+                        alt = dst_pfx + mod_name[len(src_pfx):]
+                        if alt in linears:
+                            mod_name = alt
+                            break
             if mod_name not in linears:
                 # Resolve adapters saved with native release keys or pre-5.26 transformers
                 # module names (e.g., Inkling 2 renamed `self_attn.{q,k,v,o}_proj` to
@@ -787,6 +830,91 @@ def bake_adapter_inplace(model: nn.Module, adapter_path: Path, mult: float | dic
         raise SystemExit(f"distill: {len(missing)} adapter keys did not match any attention linear in model "
                          f"(first: {missing[:3]})")
     return baked
+
+
+def snapshot_attention_weights(
+    model: nn.Module,
+    *,
+    include_regex: str | None = None,
+    include_shared_mlp: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Clone discovered attention Linear weights to CPU so multiple adapters can be baked
+    and restored bit-for-bit on one GPU model load without VRAM overhead."""
+    linears = discover_attention_linears(
+        model, include_regex=include_regex, include_shared_mlp=include_shared_mlp,
+    )
+    return {name: mod.weight.detach().to(device="cpu", copy=True) for name, mod in linears.items()}
+
+
+def restore_attention_weights(
+    model: nn.Module,
+    snapshot: dict[str, torch.Tensor],
+    *,
+    include_regex: str | None = None,
+    include_shared_mlp: bool = False,
+) -> None:
+    """Restore attention Linear weights from a `snapshot_attention_weights` dict bit-for-bit."""
+    linears = discover_attention_linears(
+        model, include_regex=include_regex, include_shared_mlp=include_shared_mlp,
+    )
+    with torch.no_grad():
+        for name, orig in snapshot.items():
+            mod = linears[name]
+            mod.weight.copy_(orig.to(device=mod.weight.device, dtype=mod.weight.dtype))
+
+
+def has_bf16_attention(release: Path | str) -> bool:
+    """Return True iff decoder attention `.weight` tensors in `release` are stored in
+    unquantized floating-point (`BF16`/`F16`/`F32`) safetensors (not `F8_E4M3` or packed `U8`)."""
+    rel = Path(release)
+    if not rel.is_dir():
+        return False
+    try:
+        wmap = _shard_index(rel)
+    except (SystemExit, Exception):
+        return False
+    wspec = _models.weight_map_for_path(rel)
+    leaf_names = ATTN_LEAF_NAMES | frozenset(wspec.attn_leaf_names)
+    checked_shards: dict[str, dict] = {}
+    saw_attn = False
+    quant_suffixes = (".weight_packed", ".qweight", ".blocks")
+    for k, shard in wmap.items():
+        if k.endswith(quant_suffixes):
+            for sfx in quant_suffixes:
+                if k.endswith(sfx):
+                    qmod = k[: -len(sfx)]
+                    qparts = qmod.split(".")
+                    if (
+                        ATTN_BLOCK_RE.search(qmod)
+                        and not any(p in EXCLUDED_SEGMENTS for p in qparts)
+                        and (qparts[-1] in leaf_names or (len(qparts) >= 2 and qparts[-2] in leaf_names))
+                    ):
+                        return False
+            continue
+        if not k.endswith(".weight"):
+            continue
+        mod = k[:-7]
+        if not ATTN_BLOCK_RE.search(mod):
+            continue
+        parts = mod.split(".")
+        if any(p in EXCLUDED_SEGMENTS for p in parts):
+            continue
+        leaf = parts[-1]
+        parent = parts[-2] if len(parts) >= 2 else ""
+        if leaf not in leaf_names and parent not in leaf_names:
+            continue
+        if shard not in checked_shards:
+            try:
+                _, checked_shards[shard] = read_safetensors_header(rel / shard)
+            except Exception:
+                return False
+        meta = checked_shards[shard].get(k)
+        if not meta:
+            continue
+        saw_attn = True
+        if meta.get("dtype") not in ("BF16", "F16", "F32"):
+            return False
+    return saw_attn
 
 
 def _tensor_equal_exact(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -1063,7 +1191,7 @@ def merge_adapters_to_release(adapter_specs: list[tuple[Path, float | dict[str, 
     t0 = time.time()
     weight_map = _shard_index(src_release)
     release_keys = set(weight_map)
-    total_layers = _infer_total_layers(release_keys)
+    total_layers = _infer_total_layers(release_keys, release=src_release)
     loop_bounds = _read_loop_bounds(src_release)
     fp8_spec = read_fp8_quant_spec(src_release)
     fp8_block_size = fp8_spec["block_size"] if fp8_spec is not None else (32, 32)
@@ -1705,239 +1833,18 @@ def decouple_attention_shards(
     """Losslessly split editable decoder attention tensors (and their paired FP8 scales) out of
     mixed expert shards into a single dedicated `model-attn.safetensors` shard.
 
-    On checkpoints where each layer's attention (~0.13 GB) sits inside a 7.4 GB expert shard
-    (e.g. DeepSeek-V4.1-Flash's 40 shards = 296.5 GB), running this once turns every subsequent
-    `fast_merge_context` (`screen`, `qualify`, R2 `harvest`) from rewriting 296.5 GB down to
-    rewriting a single ~3.7-7.4 GB shard (~40x faster I/O and ~290 GB less temp disk) with
-    bit-identical tensors.
+    Delegates to the pure-stdlib implementation in `spellbreaker.safetensors_io` so both
+    GPU hosts and slim CPU-only Modal `prepare` Sandboxes share identical decoupling logic.
     """
-    t0 = time.time()
-    src_release = Path(src_release)
-    dst_release = Path(dst_release)
-    idx_path = find_index_file(src_release)
-    if idx_path is None:
-        raise SystemExit(f"distill: decouple_attention_shards requires a sharded checkpoint (safetensors index missing in {src_release})")
-    if idx_path.name == "consolidated.safetensors.index.json" and attn_shard_name == "model-attn.safetensors":
-        attn_shard_name = "consolidated-attn.safetensors"
-    idx_data = json.loads(idx_path.read_text())
-    weight_map: dict[str, str] = dict(idx_data.get("weight_map") or {})
-    wmap_spec = _models.weight_map_for_path(src_release)
-    leaf_names = (ATTN_LEAF_NAMES | frozenset(wmap_spec.attn_leaf_names)) - {"wo_a"}
-    excl_segs = EXCLUDED_SEGMENTS | frozenset(wmap_spec.excluded_segments)
+    from .. import safetensors_io as _stio
 
-    attn_keys: set[str] = set()
-    for k in weight_map:
-        if not k.endswith(".weight"):
-            continue
-        mod = k[:-7]
-        parts = mod.split(".")
-        if not ATTN_BLOCK_RE.search(mod) or any(p in excl_segs for p in parts):
-            continue
-        if parts[-1] in leaf_names:
-            attn_keys.add(k)
-            sk = _find_fp8_scale_key(k, weight_map)
-            if sk is not None:
-                attn_keys.add(sk)
-            qsk = _find_mxfp8_qscale_key(k, weight_map)
-            if qsk is not None:
-                attn_keys.add(qsk)
-
-    if not attn_keys:
-        raise SystemExit(f"distill: no decoder attention keys found in {src_release}")
-
-    touched_shards = sorted({weight_map[k] for k in attn_keys})
-    all_shards = sorted(set(weight_map.values()))
-    dst_release.mkdir(parents=True, exist_ok=True)
-
-    from ..evals import report as _report
-
-    # Check source identity BEFORE linking untouched shards so a changed source model
-    # never leaves stale symlinks/hardlinks from an earlier checkpoint in dst_release.
-    src_fp = _report.path_fingerprint(src_release)
-    src_sig_file = dst_release / ".decouple_source.json"
-    can_reuse_shards = False
-    if src_sig_file.is_file():
-        try:
-            can_reuse_shards = json.loads(src_sig_file.read_text(encoding="utf-8")).get("src_fp") == src_fp
-        except (OSError, json.JSONDecodeError, TypeError):
-            can_reuse_shards = False
-    if not can_reuse_shards:
-        for existing in list(dst_release.iterdir()):
-            if existing.name == src_sig_file.name:
-                continue
-            if existing.is_file() or existing.is_symlink():
-                existing.unlink()
-            elif existing.is_dir():
-                shutil.rmtree(existing)
-    _report.write_json(src_sig_file, {"src_fp": src_fp})
-
-    # Link/copy untouched shards (e.g. 203 GB Engram shards, 8 GB MTP shards, embed/head).
-    for shard in all_shards:
-        if shard not in touched_shards:
-            src_sh = src_release / shard
-            dst_sh = dst_release / shard
-            if not dst_sh.exists() and not dst_sh.is_symlink():
-                if symlink_untouched:
-                    os.symlink(src_sh.resolve(), dst_sh)
-                else:
-                    _hardlink_or_copy(src_sh, dst_sh)
-
-    # Write combined attention shard first, then strip those keys from touched shards in parallel.
-    attn_entries: list[tuple[str, torch.dtype, list[int]]] = []
-    attn_sources: list[tuple[str, Path, int, int]] = []
-    for shard in touched_shards:
-        src_sh = src_release / shard
-        data_base, hdr = read_safetensors_header(src_sh)
-        for n in sorted(hdr, key=lambda x: hdr[x]["data_offsets"][0]):
-            if n in attn_keys:
-                meta = hdr[n]
-                attn_entries.append((n, SAFE_TO_TORCH[meta["dtype"]], list(meta["shape"])))
-                s_off, e_off = meta["data_offsets"]
-                attn_sources.append((n, src_sh, data_base + s_off, e_off - s_off))
-
-    def _shard_matches_entries(sh_path: Path, expected_entries: list[tuple[str, torch.dtype, list[int]]]) -> bool:
-        if not can_reuse_shards or not sh_path.is_file() or sh_path.is_symlink():
-            return False
-        if (dst_release / (sh_path.name + ".partial")).exists():
-            return False
-        try:
-            db, hdr = read_safetensors_header(sh_path)
-            if len(hdr) != len(expected_entries):
-                return False
-            expected_end = db
-            for name, dt, shape in expected_entries:
-                meta = hdr.get(name)
-                if meta is None or SAFE_TO_TORCH.get(meta.get("dtype")) != dt or list(meta.get("shape", ())) != shape:
-                    return False
-                offs = meta.get("data_offsets")
-                if not offs or len(offs) != 2:
-                    return False
-                expected_end = max(expected_end, db + int(offs[1]))
-            return sh_path.stat().st_size == expected_end
-        except Exception:
-            return False
-
-    attn_dst = dst_release / attn_shard_name
-    if not _shard_matches_entries(attn_dst, attn_entries):
-        attn_partial = dst_release / (attn_shard_name + ".partial")
-        writer = StreamingWriter(attn_partial, attn_entries, metadata={"format": "pt"})
-        try:
-            cur_path: Path | None = None
-            cur_fp = None
-            try:
-                for n, src_sh, off, nbytes in attn_sources:
-                    if src_sh != cur_path:
-                        if cur_fp is not None:
-                            writer.flush()
-                            cur_fp.close()
-                        cur_fp = open(src_sh, "rb")
-                        cur_path = src_sh
-                    writer.write_raw_from_file(n, cur_fp, off, nbytes)
-            finally:
-                if cur_fp is not None:
-                    writer.flush()
-                    cur_fp.close()
-            writer.close()
-        except BaseException:
-            try:
-                writer.file.close()
-            except Exception:
-                pass
-            attn_partial.unlink(missing_ok=True)
-            raise
-        attn_partial.rename(attn_dst)
-
-    def _strip_one(shard: str) -> tuple[str, int]:
-        src_sh = src_release / shard
-        dst_sh = dst_release / shard
-        data_base, hdr = read_safetensors_header(src_sh)
-        kept = [n for n in sorted(hdr, key=lambda x: hdr[x]["data_offsets"][0]) if n not in attn_keys]
-        if not kept:
-            return shard, 0
-        entries = [(n, SAFE_TO_TORCH[hdr[n]["dtype"]], list(hdr[n]["shape"])) for n in kept]
-        if _shard_matches_entries(dst_sh, entries):
-            return shard, len(kept)
-        partial = dst_release / (shard + ".partial")
-        w = StreamingWriter(partial, entries, metadata={"format": "pt"})
-        try:
-            with open(src_sh, "rb") as src_fp:
-                for n in kept:
-                    s_off, e_off = hdr[n]["data_offsets"]
-                    w.write_raw_from_file(n, src_fp, data_base + s_off, e_off - s_off)
-            w.close()
-        except BaseException:
-            try:
-                w.file.close()
-            except Exception:
-                pass
-            partial.unlink(missing_ok=True)
-            raise
-        partial.rename(dst_sh)
-        return shard, len(kept)
-
-    from .. import timing as _timing
-
-    n_touched = len(touched_shards)
-    t_strip = time.monotonic()
-    max_w = max(1, min(int(workers), 16, n_touched))
-    if max_w > 1:
-        from concurrent.futures import as_completed
-
-        with ThreadPoolExecutor(max_workers=max_w) as pool:
-            futs = [pool.submit(_strip_one, s) for s in touched_shards]
-            for done_i, fut in enumerate(as_completed(futs), 1):
-                fut.result()
-                el = max(1e-6, time.monotonic() - t_strip)
-                rem = (n_touched - done_i) * (el / done_i) if done_i < n_touched else 0.0
-                _timing.emit_paseo_progress(
-                    detail=f"decouple shard {done_i}/{n_touched}",
-                    progress=round(100.0 * done_i / max(1, n_touched), 1),
-                    eta_seconds=rem,
-                )
-    else:
-        for done_i, s in enumerate(touched_shards, 1):
-            _strip_one(s)
-            el = max(1e-6, time.monotonic() - t_strip)
-            rem = (n_touched - done_i) * (el / done_i) if done_i < n_touched else 0.0
-            _timing.emit_paseo_progress(
-                detail=f"decouple shard {done_i}/{n_touched}",
-                progress=round(100.0 * done_i / max(1, n_touched), 1),
-                eta_seconds=rem,
-            )
-
-    # Copy/link non-weight metadata/config/tokenizer files BEFORE writing the index
-    # so the safetensors index is the final atomic commit marker for a complete directory.
-    for item in src_release.iterdir():
-        if (item.name in all_shards or item.name == idx_path.name
-                or item.name.startswith(".") or item.name == "download.log" or item.name.endswith(".partial")):
-            continue
-        dst = dst_release / item.name
-        if dst.exists() or dst.is_symlink():
-            continue
-        if symlink_untouched:
-            os.symlink(item.resolve(), dst)
-        elif item.is_file():
-            if item.name.lower() == "readme.md":
-                shutil.copy2(item, dst)
-            else:
-                _hardlink_or_copy(item, dst)
-        elif item.is_dir():
-            shutil.copytree(item, dst)
-
-    new_wmap = {k: (attn_shard_name if k in attn_keys else v) for k, v in weight_map.items()}
-    new_idx = dict(idx_data)
-    new_idx["weight_map"] = new_wmap
-    _report.write_text(dst_release / idx_path.name, json.dumps(new_idx, indent=2) + "\n")
-
-    return {
-        "src_release": str(src_release),
-        "dst_release": str(dst_release),
-        "attn_shard": attn_shard_name,
-        "attn_keys": len(attn_keys),
-        "touched_shards": len(touched_shards),
-        "untouched_shards": len(all_shards) - len(touched_shards),
-        "elapsed_s": round(time.time() - t0, 2),
-    }
+    return _stio.decouple_attention_shards(
+        src_release,
+        dst_release,
+        attn_shard_name=attn_shard_name,
+        workers=workers,
+        symlink_untouched=symlink_untouched,
+    )
 
 
 def svd_truncate_adapter(src: Path, dst: Path, rank: int) -> Path:

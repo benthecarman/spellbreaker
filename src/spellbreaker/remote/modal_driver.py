@@ -248,6 +248,81 @@ def hub_models(
     return models
 
 
+def _baseline_decouple_model_arg(command: list[str]) -> str | None:
+    """Return the positional model argument for `baseline MODEL ...` when decoupling is enabled."""
+    if not command or command[0] != "baseline":
+        return None
+    if "--no-decouple" in command:
+        return None
+    for i, arg in enumerate(command[1:], 1):
+        if arg == "--backend" and i + 1 < len(command) and command[i + 1] == "openai":
+            return None
+        if arg == "--backend=openai":
+            return None
+    # First non-flag positional token after `baseline`.
+    i = 1
+    while i < len(command):
+        arg = command[i]
+        if arg in ("--run", "--profile", "--split", "--gpus", "--backend", "--base-url",
+                   "--audn-judge", "--tokenizer", "--kl-backend", "--ticket", "-c", "--config"):
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return arg
+    return None
+
+
+def _baseline_decouple_run_dir(command: list[str], default_run_dir: str) -> str:
+    """Resolve the remote `--run` directory for `baseline MODEL ...` (defaulting to `default_run_dir`)."""
+    for i, arg in enumerate(command[1:], 1):
+        if arg == "--run" and i + 1 < len(command):
+            return command[i + 1]
+        if arg.startswith("--run="):
+            return arg.split("=", 1)[1]
+    return default_run_dir
+
+
+_PREPARE_DECOUPLE_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+
+model_arg, dst_dir = sys.argv[1], Path(sys.argv[2])
+src_dir = Path(model_arg)
+if not src_dir.is_dir():
+    # `cmd_baseline` only decouples local directories (e.g. pinned `/vol/models/...`);
+    # unpinned Hub IDs stay untouched by `run_state.should_decouple`.
+    print(f"[prepare/decouple] skip: {model_arg!r} is not a local checkpoint directory", flush=True)
+    sys.exit(0)
+
+from spellbreaker import safetensors_io
+
+if safetensors_io.find_index_file(src_dir) is None:
+    print(f"[prepare/decouple] skip: {src_dir} is not a sharded safetensors dir", flush=True)
+    sys.exit(0)
+if len(list(src_dir.glob("*.safetensors"))) < 4:
+    print(f"[prepare/decouple] skip: {src_dir} has < 4 shards", flush=True)
+    sys.exit(0)
+
+sig_file = dst_dir / ".decouple_source.json"
+if safetensors_io.is_complete_checkpoint_dir(dst_dir) and sig_file.is_file():
+    try:
+        if json.loads(sig_file.read_text(encoding="utf-8")).get("src_fp") == safetensors_io.path_fingerprint(src_dir):
+            print(f"[prepare/decouple] already decoupled and verified: {dst_dir}", flush=True)
+            sys.exit(0)
+    except Exception:
+        pass
+
+info = safetensors_io.decouple_attention_shards(src_dir, dst_dir)
+print(
+    f"[prepare/decouple] decoupled {src_dir} -> {dst_dir} "
+    f"(attn_keys={info['attn_keys']}, {info['elapsed_s']:.1f}s)",
+    flush=True,
+)
+"""
+
+
 def _split_hub_models(
     command: list[str],
     *,
@@ -586,14 +661,18 @@ class ModalDriver(Driver):
             )
         else:
             models, best_effort = [], []
-        if not models and not best_effort and not self.pins:
+        decouple_model = _baseline_decouple_model_arg(self.command) if self.prepare_models else None
+        if not models and not best_effort and not self.pins and not decouple_model:
             return True
         names = (
             models
             + [f"{m} (from run.json)" for m in best_effort]
             + [f"{repo}@{revision} (as {folder})" for repo, revision, folder in self.pins]
         )
-        self.log(f"downloading {', '.join(names)} into Volume {self.volume_name} from a CPU Sandbox")
+        if names:
+            self.log(f"downloading {', '.join(names)} into Volume {self.volume_name} from a CPU Sandbox")
+        elif decouple_model:
+            self.log(f"decoupling {decouple_model} into Volume {self.volume_name} from a CPU Sandbox")
         if self.modal_secrets:
             self.sandbox = self.create(None, MAX_SANDBOX_HOURS, helper=True, attach_secrets=True)
         else:
@@ -602,13 +681,28 @@ class ModalDriver(Driver):
         try:
             if self.sandbox is None or not self.reachable():
                 return False
+            decouple_step = ""
+            if decouple_model and (decouple_model.startswith("/") or decouple_model.startswith(".")):
+                repo_src = Path(__file__).resolve().parents[3] / "src" / "spellbreaker"
+                if repo_src.is_dir():
+                    remote_run_dir = _baseline_decouple_run_dir(self.command, f"{MOUNT}/runs/{self.name}")
+                    remote_decoupled = f"{remote_run_dir.rstrip('/')}/decoupled"
+                    self.ssh("mkdir -p /workspace/spellbreaker/src", timeout=60)
+                    if self.rsync(f"{repo_src}/", f"root@{self.host}:/workspace/spellbreaker/src/spellbreaker/",
+                                  "--exclude", "__pycache__", "--exclude", "*.pyc"):
+                        decouple_step = (
+                            f" && (PYTHONPATH=/workspace/spellbreaker/src python3 -c "
+                            f"{shlex.quote(_PREPARE_DECOUPLE_SCRIPT)} "
+                            f"{shlex.quote(decouple_model)} {shlex.quote(remote_decoupled)} "
+                            f">> out/prepare.log 2>&1 || echo '[prepare/decouple] ERROR: CPU decouple failed' >> out/prepare.log)"
+                        )
             # A pinned revision shares the cache's blobs with any other revision of its repo;
             # its folder is a link to the snapshot, replaced if it pointed elsewhere.
             job = (
                 f"cd /workspace && HF_XET_HIGH_PERFORMANCE=1 python3 -c {shlex.quote(PIN_SCRIPT)} "
                 f"{shlex.quote(json.dumps(models))} {shlex.quote(json.dumps(self.pins))} {MOUNT}/hf/hub "
                 f"{shlex.quote(json.dumps(best_effort))} "
-                f"> out/prepare.log 2>&1 && sync {MOUNT} && touch out/PREPARED || touch out/PREPARE_FAILED"
+                f"> out/prepare.log 2>&1{decouple_step} && sync {MOUNT} && touch out/PREPARED || touch out/PREPARE_FAILED"
             )
             self.ssh(f"setsid nohup bash -c {shlex.quote(job)} > /dev/null 2>&1 < /dev/null &", timeout=60)
             last_gone_check = time.monotonic()

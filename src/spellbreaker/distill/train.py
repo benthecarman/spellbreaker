@@ -225,10 +225,19 @@ class _CheckpointGate:
 
     MARGIN = 0.8  # share of the free memory a graph may take
 
-    def __init__(self, model: nn.Module, probe_ids: list[int], longest: int):
+    def __init__(
+        self,
+        model: nn.Module,
+        probe_ids: list[int],
+        longest: int,
+        *,
+        probe_cache: Path | None = None,
+        probe_meta: dict | None = None,
+    ):
         self.model = model
         self.peaks: list[tuple[int, dict[torch.device, int]]] = []  # (tokens, bytes per GPU)
         self._on: bool | None = None
+        self.from_cache: bool = False
         self.set(True)
         self.devs = sorted({p.device for p in model.parameters() if p.device.type == "cuda"}, key=str)
         can_disable = (
@@ -240,7 +249,67 @@ class _CheckpointGate:
             for d in self.devs
         )
         if self.devs and probe_ids and can_disable and not any_integrated:
-            self._probe(probe_ids, longest)
+            max_pos = self._max_pos(model)
+            cap = min(longest, max_pos) if max_pos is not None else longest
+            cache_key = self._cache_key(max_pos, probe_meta) if probe_cache is not None else None
+            if probe_cache is not None and cache_key is not None and self._load_cache(probe_cache, cache_key, cap):
+                self.from_cache = True
+            else:
+                hit_ceiling = self._probe(probe_ids, longest)
+                if probe_cache is not None and cache_key is not None and self.peaks:
+                    self._save_cache(probe_cache, cache_key, cap, hit_ceiling)
+
+    def _cache_key(self, max_pos: int | None, probe_meta: dict | None) -> dict:
+        devs_hw = []
+        for d in self.devs:
+            props = torch.cuda.get_device_properties(d)
+            devs_hw.append([str(d), str(getattr(props, "name", "")), int(getattr(props, "total_memory", 0))])
+        return {
+            "v": 1,
+            "devs": devs_hw,
+            "max_pos": max_pos,
+            **(probe_meta or {}),
+        }
+
+    def _load_cache(self, cache_path: Path, expected_key: dict, cap: int) -> bool:
+        if not cache_path.is_file():
+            return False
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(data, dict) or data.get("key") != expected_key:
+            return False
+        cached_cap = int(data.get("cap", 0) or 0)
+        hit_ceiling = bool(data.get("hit_ceiling", False))
+        if cached_cap < cap and not hit_ceiling:
+            return False
+        raw_peaks = data.get("peaks")
+        if not isinstance(raw_peaks, list) or not raw_peaks:
+            return False
+        dev_by_str = {str(d): d for d in self.devs}
+        loaded: list[tuple[int, dict[torch.device, int]]] = []
+        for row in raw_peaks:
+            if not isinstance(row, list) or len(row) != 2:
+                return False
+            n_tok, raw_map = int(row[0]), row[1]
+            if not isinstance(raw_map, dict) or set(raw_map.keys()) != set(dev_by_str.keys()):
+                return False
+            loaded.append((n_tok, {dev_by_str[k]: int(v) for k, v in raw_map.items()}))
+        self.peaks = loaded
+        return True
+
+    def _save_cache(self, cache_path: Path, key: dict, cap: int, hit_ceiling: bool) -> None:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            report.write_json(cache_path, {
+                "key": key,
+                "cap": int(cap),
+                "hit_ceiling": bool(hit_ceiling),
+                "peaks": [[int(n), {str(d): int(b) for d, b in pk.items()}] for n, pk in self.peaks],
+            })
+        except OSError:
+            pass
 
     @staticmethod
     def _max_pos(model: nn.Module) -> int | None:
@@ -304,11 +373,11 @@ class _CheckpointGate:
         after = {d: torch.cuda.memory_allocated(d) for d in self.devs}
         return {d: max(0, torch.cuda.max_memory_allocated(d) - max(before[d], after[d])) for d in self.devs}
 
-    def _probe(self, probe_ids: list[int], longest: int) -> None:
+    def _probe(self, probe_ids: list[int], longest: int) -> bool:
         """Double the length until a graph no longer fits, then close in on the limit."""
         max_pos = self._max_pos(self.model)
         if max_pos is not None and max_pos < 64:
-            return
+            return False
         cap = min(longest, max_pos) if max_pos is not None else longest
         self.set(False)
         n, step, growing, hi = 64, 64, True, None
@@ -340,6 +409,7 @@ class _CheckpointGate:
             n = self.peaks[-1][0] + step
         torch.cuda.empty_cache()
         self.set(True)
+        return hi is not None
 
     def fits(self, tokens: int) -> bool:
         """Whether a graph over `tokens` fits without checkpointing in what is free now."""
@@ -2313,7 +2383,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                            think_open_seqs: tuple[tuple[int, ...], ...] = (),
                            think_close_seqs: tuple[tuple[int, ...], ...] = (),
                            resume: bool = True,
-                           resume_every: int = 15) -> dict:
+                           resume_every: int = 15,
+                           probe_cache: Path | None = None,
+                           probe_model_fp: str | None = None) -> dict:
     """Zero-SFT (or optional minimal opening-only SFT) Symmetric Post-`</think>` Bounded-Margin
     IPO + DPOP + Frozen `gate_proj` + Post-Step Benign Null-Space Projected LoRA trainer.
 
@@ -2352,11 +2424,25 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
             [2 * len(p["prompt_ids"]) + len(p["chosen_ids"]) + len(p["rejected_ids"]) for p in dpo_pairs]
             + [len(a["prompt_ids"]) + len(a["completion_ids"]) for a in general_refs]
         )
-        gate = _CheckpointGate(model, dpo_pairs[0]["prompt_ids"] + dpo_pairs[0]["chosen_ids"], min(longest, 8192))
+        p_meta = {
+            "model_fp": probe_model_fp or str(getattr(getattr(model, "config", None), "_name_or_path", type(model).__name__)),
+            "rank": int(rank),
+            "exclude_gate": bool(exclude_gate),
+            "fp8_qat": bool(fp8_qat_spec is not None),
+            "n_wrapped": len(wrapped),
+        }
+        gate = _CheckpointGate(
+            model,
+            dpo_pairs[0]["prompt_ids"] + dpo_pairs[0]["chosen_ids"],
+            min(longest, 8192),
+            probe_cache=probe_cache,
+            probe_meta=p_meta,
+        )
         if gate.peaks:
             n_max, peak = gate.peaks[-1]
+            src_tag = " [cached]" if gate.from_cache else ""
             print(
-                f"[distill/zerosft] checkpointing off where a graph fits: measured up to {n_max} tokens "
+                f"[distill/zerosft] checkpointing off where a graph fits{src_tag}: measured up to {n_max} tokens "
                 f"({max(peak.values()) / 1024**3:.1f} GiB per GPU)",
                 flush=True,
             )
@@ -3477,6 +3563,8 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
                 flush=True,
             )
 
+    probe_cache = acache.parent / "checkpoint_gate_probe.json"
+    probe_model_fp = report.path_fingerprint(model_path)
     with timer.phase("train_loop"):
         summary = train_zerosft_ipo_loop(
             model, dpo_pairs, ipo_refs, anchor_refs, out_dir,
@@ -3487,6 +3575,7 @@ def train_zerosft_ipo(model_path: str, dataset_path: Path, out_dir: Path,
             fp8_qat_spec=fp8_qat_spec, init_adapter=init_adapter,
             think_policy_span=think_policy_span,
             think_open_seqs=think_open_seqs, think_close_seqs=think_close_seqs,
+            probe_cache=probe_cache, probe_model_fp=probe_model_fp,
             **kwargs,
         )
     timings = {

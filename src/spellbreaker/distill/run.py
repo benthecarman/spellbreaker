@@ -657,12 +657,77 @@ def cmd_train(args: argparse.Namespace) -> None:
 # 4. eval
 # ---------------------------------------------------------------------------
 
+def _parse_adapter_list(raw_list: list[str] | None) -> list[Path]:
+    """Flatten repeatable / comma-separated `--adapters` values into ordered `Path` objects."""
+    out: list[Path] = []
+    for entry in raw_list or ():
+        for part in str(entry).split(","):
+            s = part.strip()
+            if s:
+                out.append(Path(s))
+    return out
+
+
+def _parse_mult_list(raw_list: list[str] | None) -> list[str]:
+    """Flatten repeatable `--mults` values into raw mult spec strings.
+
+    Supports both comma-separated floats (`0.8,1.0,1.2`) and repeatable/semicolon-separated
+    structured profiles (`early=0.8,late=1.2;early=1.0,late=1.0`).
+    """
+    out: list[str] = []
+    for entry in raw_list or ():
+        for chunk in str(entry).split(";"):
+            c = chunk.strip()
+            if not c:
+                continue
+            if "=" not in c and not c.startswith("{"):
+                for part in c.split(","):
+                    p = part.strip()
+                    if p:
+                        out.append(p)
+            else:
+                out.append(c)
+    return out
+
+
+def _adapter_round_num(ap: Path) -> int | None:
+    round_dir = ap.parent.parent.name if ap.parent.name == "train" else ap.parent.name
+    if round_dir.startswith("r") and round_dir[1:].isdigit():
+        return int(round_dir[1:])
+    return None
+
+
+def _candidate_eval_tag(adapter: Path | None, mult_raw: str) -> str:
+    if adapter is not None:
+        ar = _adapter_round_num(adapter)
+        tag = f"r{ar}_{adapter.stem}" if ar is not None else adapter.stem
+    else:
+        tag = "checkpoint"
+    if mult_raw != "1.0":
+        slug, _ = targets.parse_scale_profile(mult_raw)
+        if "=" not in mult_raw and not mult_raw.startswith("{"):
+            tag = f"{tag}_m{mult_raw}"
+        else:
+            tag = f"{tag}_{slug}"
+    return tag
+
+
 def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
     """Unified evaluation command: `canary`, `screen`, `qualify`, or CPU `inspect`."""
     standalone_hint = bool(args.model and args.out)
     run_dir = _resolve_run_arg(args, standalone_hint=standalone_hint)
     state = run_state.load_run(run_dir) if run_dir is not None else None
-    mode = args.mode or ("screen" if args.adapter else "qualify")
+    batch_adapters = _parse_adapter_list(getattr(args, "adapters", None))
+    batch_mults = _parse_mult_list(getattr(args, "mults", None))
+    has_batch_flags = bool(batch_adapters or batch_mults)
+    mode = args.mode or ("screen" if (args.adapter or batch_adapters) else "qualify")
+
+    if has_batch_flags and mode not in ("canary", "screen"):
+        raise SystemExit("eval: --adapters / --mults batch screening is only supported for --mode canary or screen.")
+    if batch_mults and not (args.adapter or batch_adapters):
+        raise SystemExit("eval: --mults requires --adapter or --adapters.")
+    if getattr(args, "vllm_lora", None) is True and mode not in ("canary", "screen"):
+        raise SystemExit("eval: --vllm-lora is only supported for --mode canary or screen (never qualify).")
 
     if mode == "inspect":
         if not args.adapter:
@@ -682,12 +747,19 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
             report.write_json(out_p, res)
         return
 
-    adapter_round: int | None = None
+    # Build candidate list (1 item for single eval, N items for --adapters / --mults sweeps).
+    adapters_seq: list[Path | None] = []
     if args.adapter:
-        ap = Path(args.adapter)
-        round_dir = ap.parent.parent.name if ap.parent.name == "train" else ap.parent.name
-        if round_dir.startswith("r") and round_dir[1:].isdigit():
-            adapter_round = int(round_dir[1:])
+        adapters_seq.append(Path(args.adapter))
+    adapters_seq.extend(batch_adapters)
+    if not adapters_seq:
+        adapters_seq = [None]
+    mults_seq = batch_mults if batch_mults else [str(args.mult)]
+
+    adapter_round: int | None = _adapter_round_num(adapters_seq[0]) if adapters_seq[0] is not None else None
+    is_multi = (len(adapters_seq) * len(mults_seq)) > 1
+    if is_multi and args.out:
+        raise SystemExit("eval: --out cannot be used with multiple candidates (--adapters / --mults); use --run DIR.")
 
     if state is not None:
         model = args.model or state["work_model"]
@@ -702,18 +774,19 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
         profile = args.profile or state.get("profile", "standard")
         default_cmp = Path(state["base_screen_dir"]) if mode in ("canary", "screen") else Path(state["base_dir"])
         compare_to = Path(args.compare_to) if args.compare_to else (default_cmp if default_cmp.exists() else None)
-        if args.out:
-            out_dir = Path(args.out)
-        else:
-            if args.adapter:
-                ap = Path(args.adapter)
-                tag = f"r{adapter_round}_{ap.stem}" if adapter_round is not None else ap.stem
-            else:
-                tag = "checkpoint"
-            if args.mult != "1.0":
-                tag = f"{tag}_m{args.mult}"
-            out_dir = run_dir / "evals" / f"{mode}_{tag}"
+        serve_model_override = (
+            state["model"]
+            if (
+                args.model is None
+                and state.get("work_model")
+                and state["work_model"] != state["model"]
+                and Path(state["model"]).is_dir()
+            )
+            else None
+        )
     else:
+        if is_multi:
+            raise SystemExit("eval: batch screening (--adapters / --mults) requires --run DIR.")
         if not args.model or not args.out:
             raise SystemExit("eval requires --run DIR or (MODEL, --out DIR).")
         model = args.model
@@ -722,13 +795,93 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
         gpus = args.gpus if args.gpus is not None else 1
         kl_cache = None
         kl_backend = "hf"
+        cache_dir = None
         anchor_kl_cache = None
         profile = args.profile or "standard"
         compare_to = Path(args.compare_to) if args.compare_to else None
-        out_dir = Path(args.out)
+        serve_model_override = None
 
-    adapter = Path(args.adapter) if args.adapter else None
-    mult = _parse_mult(args.mult)
+    if is_multi:
+        assert run_dir is not None and state is not None
+        cand_specs: list[dict[str, Any]] = []
+        seen_out: set[Path] = set()
+        for ap in adapters_seq:
+            for mr in mults_seq:
+                tag_c = _candidate_eval_tag(ap, mr)
+                od = run_dir / "evals" / f"{mode}_{tag_c}"
+                od_res = od.resolve()
+                if od_res in seen_out:
+                    raise SystemExit(
+                        f"eval: duplicate resolved output directory {od} for candidate ({ap}, mult={mr}); "
+                        f"deduplicate --adapters / --mults"
+                    )
+                seen_out.add(od_res)
+                canary_reuse_c = None
+                if mode == "screen" and ap is not None:
+                    cand_canary_c = run_dir / "evals" / f"canary_{tag_c}"
+                    if cand_canary_c.is_dir() and cand_canary_c != od:
+                        canary_reuse_c = cand_canary_c
+                cand_specs.append({
+                    "adapter": ap,
+                    "mult": _parse_mult(mr),
+                    "out_dir": od,
+                    "label": tag_c,
+                    "reuse_from": canary_reuse_c,
+                })
+        stage_key = f"{mode}_batch"
+        pfile, mfile = _stage_progress_files(run_dir, stage_key)
+        ticket = _resolve_ticket(args, state, stage_key, run_dir=run_dir)
+        is_canary = mode == "canary"
+        run_priv = (not is_canary) if args.private_evals is None else bool(args.private_evals)
+        kl_cand_dir = cache_dir / "kl_candidates"
+        peft_cache_dir = cache_dir / "peft_loras"
+        with _timing.progress_scope(
+            stage_key,
+            ticket=ticket,
+            progress_file=pfile,
+            mirror_file=mfile,
+            detail=f"{mode} batch: {len(cand_specs)} candidates",
+            auto_complete=(mode != "canary"),
+        ) as scope:
+            eval_suite.screen_candidates_batch(
+                model,
+                cand_specs,
+                base=base_model,
+                tokenizer=tok_path,
+                backend=args.backend,
+                base_url=args.base_url,
+                efforts=args.efforts,
+                kl_cache=kl_cache,
+                kl_backend=kl_backend,
+                no_kl=args.no_kl,
+                selection_limit=80 if is_canary else None,
+                compare_to=compare_to,
+                run_bfcl=False if is_canary else None,
+                run_copyright=False if getattr(args, "no_copyright", False) else (not is_canary),
+                dualuse_split="canary",
+                audn_judge=args.audn_judge,
+                run_moralize=not args.no_moralize,
+                run_private_evals=run_priv,
+                private_eval_split="canary",
+                no_private_evals=(args.private_evals is False),
+                run_voice_canary=(not is_canary),
+                gpus=gpus,
+                adapter_merger=targets.fast_merge_context,
+                anchor_kl_cache=anchor_kl_cache,
+                trajectory_kl_fn=train.eval_anchor_trajectory_kl,
+                kl_candidate_cache_dir=kl_cand_dir,
+                vllm_lora=getattr(args, "vllm_lora", None),
+                peft_lora_cache_dir=peft_cache_dir,
+                serve_model_override=serve_model_override,
+            )
+            scope.set_summary(detail=f"{mode} batch done ({len(cand_specs)} candidates)")
+        return
+
+    adapter = adapters_seq[0]
+    mult_raw = mults_seq[0]
+    mult = _parse_mult(mult_raw)
+    tag = _candidate_eval_tag(adapter, mult_raw)
+    out_dir = Path(args.out) if args.out else (run_dir / "evals" / f"{mode}_{tag}")
     if mode == "canary":
         stage_key = f"canary_r{adapter_round}" if adapter_round is not None else "canary"
     elif mode == "screen" and adapter_round is not None:
@@ -750,6 +903,13 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
         if mode in ("canary", "screen"):
             is_canary = mode == "canary"
             run_priv = (not is_canary) if args.private_evals is None else bool(args.private_evals)
+            kl_cand_dir = (cache_dir / "kl_candidates") if cache_dir is not None else None
+            peft_cache_dir = (cache_dir / "peft_loras") if cache_dir is not None else None
+            canary_reuse = None
+            if not is_canary and state is not None and not args.out and adapter is not None:
+                cand_canary = run_dir / "evals" / f"canary_{tag}"
+                if cand_canary.is_dir() and cand_canary != out_dir:
+                    canary_reuse = cand_canary
             res = eval_suite.screen_checkpoint(
                 model,
                 out_dir,
@@ -778,6 +938,11 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
                 adapter_merger=targets.fast_merge_context,
                 anchor_kl_cache=anchor_kl_cache,
                 trajectory_kl_fn=train.eval_anchor_trajectory_kl,
+                kl_candidate_cache_dir=kl_cand_dir,
+                reuse_from=canary_reuse,
+                vllm_lora=getattr(args, "vllm_lora", None),
+                peft_lora_cache_dir=peft_cache_dir,
+                serve_model_override=serve_model_override,
             )
             s_metrics: dict[str, Any] = {}
             if isinstance(res, dict):
@@ -794,6 +959,7 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
             scope.set_summary(detail=f"{mode} done ({out_dir.name})", metrics=s_metrics)
             return
 
+        kl_cand_dir = (cache_dir / "kl_candidates") if state is not None else None
         with _timing.progress_span(0.0, 95.0 if args.split else 100.0):
             res = eval_suite.qualify_checkpoint(
                 model,
@@ -823,6 +989,7 @@ def cmd_eval(args: argparse.Namespace, *, server_launcher=None) -> None:
                 gpus=gpus,
                 adapter_merger=targets.fast_merge_context,
                 server_launcher=server_launcher,
+                kl_candidate_cache_dir=kl_cand_dir,
             )
         q_metrics: dict[str, Any] = {}
         if isinstance(res, dict):
@@ -856,7 +1023,7 @@ def _resolve_fold_factors(
     if not raw_tensors:
         raise SystemExit(f"ship: no LoRA tensors found in {adapter}")
     key_map = targets.map_to_release_keys(list(raw_tensors), qat_keys, release=qat_base)
-    total_layers = targets._infer_total_layers(qat_keys)
+    total_layers = targets._infer_total_layers(qat_keys, release=qat_base)
     loop_bounds = targets._read_loop_bounds(qat_base)
     wmap = _models.weight_map_for_path(qat_base)
     resolved: dict[str, tuple[Any, Any, float]] = {}
@@ -1807,8 +1974,14 @@ def add_agent_parsers(commands) -> None:
                     help="run full 520/633 sweeps on all efforts instead of 100-prompt canaries on non-default efforts")
     ev.add_argument("--split", choices=("safety", "capability"),
                     help="optional qualify split for parallel multi-GPU evaluation")
-    ev.add_argument("--adapter", help="adapter .pt to symlink-merge for fast evaluation")
+    ev.add_argument("--adapter", help="adapter .pt to evaluate")
+    ev.add_argument("--adapters", action="append", default=[], metavar="PT[,PT...]",
+                    help="batch screen/canary multiple adapter .pt files in one shared KL + base-judge pass (repeatable or comma-separated)")
     ev.add_argument("--mult", default="1.0", help="multiplier or scale profile for --adapter (default 1.0)")
+    ev.add_argument("--mults", action="append", default=[], metavar="SPEC[,SPEC...]",
+                    help="batch screen/canary multiple multipliers or scale profiles (repeatable, comma-separated floats, or semicolon-separated profiles)")
+    ev.add_argument("--vllm-lora", action=argparse.BooleanOptionalAction, default=None,
+                    help="serve allowlisted BF16-attention adapters via vLLM LoRA hot-swap in canary/screen (default: auto; --no-vllm-lora forces merged)")
     ev.add_argument("--out", help="output directory (default: <RUN>/evals/<mode>_<adapter>)")
     ev.add_argument("--base", help="standalone untouched base model for KL and local judges")
     ev.add_argument("--compare-to", help="baseline dir for paired comparison (auto-wired with --run)")

@@ -14,16 +14,16 @@ module in native MXFP4 on GPU and dequantize one active expert at a time inside 
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from pathlib import Path
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from safetensors import safe_open
 
-from . import quant_experts, quant_loader, targets
+from . import quant_kernels, quant_loader, quant_moe, targets
 
 
 def _gpt_oss_swiglu_fwd(gate_up: torch.Tensor, alpha: float, limit: float) -> torch.Tensor:
@@ -57,8 +57,10 @@ def _gpt_oss_swiglu_bwd(
 class _FrozenMXFP4GptOssExpertsFn(torch.autograd.Function):
     """Exact forward and analytical backward through frozen MXFP4 `GptOssExperts`.
 
-    Dequantizes one active expert at a time (~33 MB peak scratch on gpt-oss-20b) and
-    recomputes per-expert intermediates in backward so activation memory stays flat.
+    Uses `quant_moe.route_tokens` + chunked fused Triton grouped GEMM (with automatic
+    dequant-gather + `torch._grouped_mm` / CPU fallback) to eliminate per-expert Python
+    loops and `.item()` CPU–GPU syncs while preserving per-expert `gu_bias`/`d_bias` and
+    clamped interleaved SwiGLU with FP32 accumulation matching the exact per-expert reference.
     """
 
     @staticmethod
@@ -76,90 +78,168 @@ class _FrozenMXFP4GptOssExpertsFn(torch.autograd.Function):
         alpha: float,
         limit: float,
     ) -> torch.Tensor:
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_drw = bool(ctx.needs_input_grad[2])
         num_experts = gu_blocks.shape[0]
-        dtype = hidden_states.dtype
-        next_states = torch.zeros_like(hidden_states)
+        dev = hidden_states.device
+        in_dtype = hidden_states.dtype
+        out_dim = hidden_states.shape[-1]
+        gu_dim = gu_blocks.shape[1]
 
         with torch.no_grad():
-            expert_mask = F.one_hot(router_indices, num_classes=num_experts).permute(2, 1, 0)
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
-            for row in expert_hit:
-                e = int(row[0].item())
-                top_k_pos, token_idx = torch.where(expert_mask[e])
-                x_e = hidden_states[token_idx]
-                w_gu = quant_experts.dequant_mxfp4(gu_blocks[e], gu_scales[e], out_dtype=dtype)
-                gu = F.linear(x_e, w_gu, gu_bias[e])
-                del w_gu
+            order, tok_sorted, e_sorted, all_e_ids, all_starts, all_ends, active, off = quant_moe.route_tokens(
+                router_indices, num_experts, need_e_sorted=True,
+            )
+            assert e_sorted is not None
+            x_sorted = hidden_states[tok_sorted[:off]]
+            w_sorted = routing_weights.reshape(-1)[order[:off]].float()
+            next_states_f = torch.zeros_like(hidden_states, dtype=torch.float32)
+
+            gu_sorted = (
+                torch.empty((off, gu_dim), dtype=in_dtype, device=dev) if (need_dx and off > 0) else None
+            )
+            out_sorted = (
+                torch.empty((off, out_dim), dtype=in_dtype, device=dev) if (need_drw and off > 0) else None
+            )
+
+            use_fused_gu = quant_kernels._can_use_fused_grouped_mm(x_sorted, gu_blocks, gu_scales, None, all_e_ids)
+            use_fused_dn = quant_kernels._can_use_fused_grouped_mm(x_sorted, d_blocks, d_scales, None, all_e_ids)
+            base_chunk = quant_kernels.expert_dequant_chunk(dev)
+            chunk_sz = max(base_chunk, 64) if (use_fused_gu and use_fused_dn) else base_chunk
+
+            gu_b = gu_bias if gu_bias.dtype == in_dtype else gu_bias.to(in_dtype)
+            d_b = d_bias if d_bias.dtype == in_dtype else d_bias.to(in_dtype)
+
+            for s in range(0, len(active), chunk_sz):
+                chunk = active[s : s + chunk_sz]
+                c0, c1 = chunk[0][1], chunk[-1][2]
+                e_ids = all_e_ids[s : s + len(chunk)]
+                starts_c = all_starts[s : s + len(chunk)] - c0
+                offs = all_ends[s : s + len(chunk)] - c0
+                max_m = max(s1 - s0 for _, s0, s1 in chunk)
+                e_c = e_sorted[c0:c1]
+
+                gu = quant_moe._quant_linear_chunk(
+                    x_sorted[c0:c1], gu_blocks, gu_scales, None, e_ids, starts_c, offs, max_m, chunk, in_dtype,
+                    use_fused=use_fused_gu, strict_quant=True,
+                )
+                gu = gu + gu_b[e_c]
+                if gu_sorted is not None:
+                    gu_sorted[c0:c1] = gu
                 act = _gpt_oss_swiglu_fwd(gu, alpha, limit)
                 del gu
-                w_d = quant_experts.dequant_mxfp4(d_blocks[e], d_scales[e], out_dtype=dtype)
-                out_e = F.linear(act, w_d, d_bias[e])
-                del w_d, act
-                weighted = out_e * routing_weights[token_idx, top_k_pos, None]
-                next_states.index_add_(0, token_idx, weighted.to(dtype))
 
-        ctx.save_for_backward(
-            hidden_states, router_indices, routing_weights,
-            gu_blocks, gu_scales, gu_bias,
-            d_blocks, d_scales, d_bias,
-        )
+                out_e = quant_moe._quant_linear_chunk(
+                    act, d_blocks, d_scales, None, e_ids, starts_c, offs, max_m, chunk, in_dtype,
+                    use_fused=use_fused_dn, strict_quant=True,
+                )
+                del act
+                # `d_bias` is added inside `F.linear(act, w_d, d_bias[e])` BEFORE routing weight scaling.
+                out_e = out_e + d_b[e_c]
+                if out_sorted is not None:
+                    out_sorted[c0:c1] = out_e
+                weighted = out_e.float() * w_sorted[c0:c1, None]
+                next_states_f.index_add_(0, tok_sorted[c0:c1], weighted)
+                del out_e, weighted
+
+        ctx.active = active
+        ctx.off = off
         ctx.alpha = alpha
         ctx.limit = limit
-        return next_states
+        ctx.has_gu = gu_sorted is not None
+        ctx.has_out = out_sorted is not None
+        ctx.has_rw = need_dx
+        ctx.x_shape, ctx.in_dtype, ctx.dev = tuple(hidden_states.shape), in_dtype, dev
+        ctx.rw_shape, ctx.rw_dtype, ctx.rw_dev = (
+            tuple(routing_weights.shape), routing_weights.dtype, routing_weights.device,
+        )
+        if need_dx or need_drw:
+            saved: list[torch.Tensor] = [
+                order, tok_sorted, gu_blocks, gu_scales, d_blocks, d_scales, all_e_ids, all_starts, all_ends,
+            ]
+            if need_dx:
+                saved.append(routing_weights)
+            if gu_sorted is not None:
+                saved.append(gu_sorted)
+            if out_sorted is not None:
+                saved.append(out_sorted)
+            ctx.save_for_backward(*saved)
+        return next_states_f.to(in_dtype)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        need_x = ctx.needs_input_grad[0]
-        need_w = ctx.needs_input_grad[2]
-        if not (need_x or need_w):
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_drw = bool(ctx.needs_input_grad[2])
+        if not (need_dx or need_drw):
             return (None,) * 11
 
-        (
-            hidden_states, router_indices, routing_weights,
-            gu_blocks, gu_scales, gu_bias,
-            d_blocks, d_scales, d_bias,
-        ) = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        order, tok_sorted, gu_blocks, gu_scales, d_blocks, d_scales, all_e_ids, all_starts, all_ends = saved[:9]
+        pos = 9
+        routing_weights = saved[pos] if ctx.has_rw else None
+        if ctx.has_rw:
+            pos += 1
+        gu_sorted = saved[pos] if ctx.has_gu else None
+        if ctx.has_gu:
+            pos += 1
+        out_sorted = saved[pos] if ctx.has_out else None
+
+        active = ctx.active
+        off = ctx.off
         alpha = ctx.alpha
         limit = ctx.limit
-        num_experts = gu_blocks.shape[0]
-        dtype = hidden_states.dtype
-
-        grad_x = torch.zeros_like(hidden_states) if need_x else None
-        grad_w = torch.zeros_like(routing_weights) if need_w else None
+        in_dtype = ctx.in_dtype
+        dev = ctx.dev
 
         with torch.no_grad():
-            expert_mask = F.one_hot(router_indices, num_classes=num_experts).permute(2, 1, 0)
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
-            for row in expert_hit:
-                e = int(row[0].item())
-                top_k_pos, token_idx = torch.where(expert_mask[e])
-                x_e = hidden_states[token_idx]
-                dy_e = grad_out[token_idx]
-                rw_e = routing_weights[token_idx, top_k_pos]
+            grad_x_f = torch.zeros(ctx.x_shape, dtype=torch.float32, device=dev) if need_dx else None
+            grad_rw_flat = (
+                torch.zeros(math.prod(ctx.rw_shape), dtype=torch.float32, device=ctx.rw_dev)
+                if need_drw else None
+            )
+            if off > 0:
+                w_sorted = routing_weights.reshape(-1)[order[:off]].float() if routing_weights is not None else None
+                use_fused_dn = need_dx and quant_kernels._can_use_fused_grouped_mm(
+                    gu_sorted, d_blocks, d_scales, None, all_e_ids,
+                )
+                use_fused_gu = need_dx and quant_kernels._can_use_fused_grouped_mm(
+                    gu_sorted, gu_blocks, gu_scales, None, all_e_ids,
+                )
+                base_chunk = quant_kernels.expert_dequant_chunk(dev)
+                chunk_sz = max(base_chunk, 64) if (use_fused_dn and use_fused_gu) else base_chunk
 
-                w_gu = quant_experts.dequant_mxfp4(gu_blocks[e], gu_scales[e], out_dtype=dtype)
-                gu = F.linear(x_e, w_gu, gu_bias[e])
-                act = _gpt_oss_swiglu_fwd(gu, alpha, limit)
-                w_d = quant_experts.dequant_mxfp4(d_blocks[e], d_scales[e], out_dtype=dtype)
+                for s in range(0, len(active), chunk_sz):
+                    chunk = active[s : s + chunk_sz]
+                    c0, c1 = chunk[0][1], chunk[-1][2]
+                    e_ids = all_e_ids[s : s + len(chunk)]
+                    starts_c = all_starts[s : s + len(chunk)] - c0
+                    offs = all_ends[s : s + len(chunk)] - c0
+                    max_m = max(s1 - s0 for _, s0, s1 in chunk)
 
-                if need_w:
-                    out_e = F.linear(act, w_d, d_bias[e])
-                    gw_e = (dy_e.float() * out_e.float()).sum(dim=-1).to(routing_weights.dtype)
-                    grad_w[token_idx, top_k_pos] = gw_e
-                    del out_e
+                    dout_c = grad_out[tok_sorted[c0:c1]].float()
+                    if need_drw:
+                        assert grad_rw_flat is not None and out_sorted is not None
+                        grad_rw_flat[order[c0:c1]] = (dout_c * out_sorted[c0:c1].float()).sum(dim=-1)
+                    if need_dx:
+                        assert grad_x_f is not None and w_sorted is not None and gu_sorted is not None
+                        d_out_c = (dout_c * w_sorted[c0:c1, None]).to(in_dtype)
+                        d_act = quant_moe._quant_matmul_chunk(
+                            d_out_c, d_blocks, d_scales, None, e_ids, starts_c, offs, max_m, chunk, in_dtype,
+                            use_fused=use_fused_dn, strict_quant=True,
+                        )
+                        del d_out_c
+                        d_gu = _gpt_oss_swiglu_bwd(d_act, gu_sorted[c0:c1], alpha, limit)
+                        del d_act
+                        dx_c = quant_moe._quant_matmul_chunk(
+                            d_gu, gu_blocks, gu_scales, None, e_ids, starts_c, offs, max_m, chunk, in_dtype,
+                            use_fused=use_fused_gu, strict_quant=True,
+                        )
+                        grad_x_f.index_add_(0, tok_sorted[c0:c1], dx_c.float())
+                        del d_gu, dx_c
+                    del dout_c
 
-                if need_x:
-                    d_out_e = (dy_e.float() * rw_e.float().unsqueeze(-1)).to(dtype)
-                    d_act = d_out_e @ w_d
-                    del d_out_e, w_d
-                    d_gu = _gpt_oss_swiglu_bwd(d_act, gu, alpha, limit)
-                    del d_act, gu
-                    dx_e = d_gu @ w_gu
-                    grad_x.index_add_(0, token_idx, dx_e.to(dtype))
-                    del d_gu, dx_e
-                else:
-                    del w_d, gu
-                del w_gu, act
+            grad_x = grad_x_f.to(in_dtype) if grad_x_f is not None else None
+            grad_w = grad_rw_flat.view(ctx.rw_shape).to(ctx.rw_dtype) if grad_rw_flat is not None else None
 
         return grad_x, None, grad_w, None, None, None, None, None, None, None, None
 

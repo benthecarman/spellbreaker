@@ -380,3 +380,92 @@ def test_training_profile_resolution_and_hybrid_specs(tmp_path, monkeypatch):
     assert seen_plain[0][0]["function"]["parameters"]["properties"]["n"]["default"] == 1
     assert seen_plain[0][0]["function"]["parameters"]["properties"]["opt"]["default"] is None
 
+
+def test_gpt_oss_grouped_moe_bias_clamp_empty_experts_and_grad_combos():
+    """Verify `FrozenMXFP4GptOssExperts` grouped dispatch matches an exact per-expert
+    reference across non-zero `gu_bias`/`d_bias`, asymmetric SwiGLU clamping (`±limit`),
+    unused experts, all `(need_x, need_w)` gradient combinations, and `T=0` empty batch."""
+    import torch.nn.functional as F
+
+    torch.manual_seed(42)
+    E, H, I, T, K = 6, 64, 64, 11, 2
+    alpha, limit = 1.702, 2.5
+
+    # Build quantized weights and exact dequantized FP32 reference weights.
+    w_gu_raw = torch.randn(E, 2 * I, H) * 2.0
+    w_d_raw = torch.randn(E, H, I) * 0.5
+    gu_blocks, gu_scales = quant_experts.quantize_mxfp4(w_gu_raw, group_size=32)
+    d_blocks, d_scales = quant_experts.quantize_mxfp4(w_d_raw, group_size=32)
+    w_gu_ref = quant_experts.dequant_mxfp4(gu_blocks, gu_scales, out_dtype=torch.float32)
+    w_d_ref = quant_experts.dequant_mxfp4(d_blocks, d_scales, out_dtype=torch.float32)
+    # Large non-zero biases so both clamping boundaries (`gate > limit`, `|up| > limit`)
+    # and `d_bias` pre-routing-weight scaling are exercised heavily.
+    gu_bias = torch.randn(E, 2 * I) * 3.0
+    d_bias = torch.randn(E, H) * 1.5
+
+    cfg = _tiny_gpt_oss_config()
+    cfg.num_local_experts = E
+    cfg.hidden_size = H
+    cfg.intermediate_size = I
+    cfg.swiglu_limit = limit
+    mod = gpt_oss_quant.FrozenMXFP4GptOssExperts(cfg)
+    mod.alpha = alpha
+    mod.load_quant(gu_blocks, gu_scales, gu_bias, d_blocks, d_scales, d_bias)
+
+    # Deliberately leave experts 2 and 5 completely unused.
+    router_indices = torch.tensor(
+        [[0, 1], [3, 4], [0, 4], [1, 3], [4, 0], [1, 4], [0, 3], [3, 1], [4, 1], [0, 1], [3, 4]],
+        dtype=torch.long,
+    )
+    x_base = torch.randn(T, H) * 1.2
+    rw_base = torch.softmax(torch.randn(T, K), dim=-1)
+    g_out = torch.randn(T, H)
+
+    def _ref_forward(x: torch.Tensor, rw: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros_like(x)
+        for t in range(x.shape[0]):
+            for k in range(K):
+                e = int(router_indices[t, k])
+                gu = F.linear(x[t : t + 1], w_gu_ref[e], gu_bias[e])
+                act = gpt_oss_quant._gpt_oss_swiglu_fwd(gu, alpha, limit)
+                y = F.linear(act, w_d_ref[e], d_bias[e])
+                out[t : t + 1] = out[t : t + 1] + y * rw[t, k]
+        return out
+
+    # 1. Both grad_x and grad_w (FP32 for exact parity check)
+    x1 = x_base.clone().requires_grad_(True)
+    rw1 = rw_base.clone().requires_grad_(True)
+    x_ref = x_base.clone().requires_grad_(True)
+    rw_ref = rw_base.clone().requires_grad_(True)
+    y1 = mod(x1, router_indices, rw1)
+    y_ref = _ref_forward(x_ref, rw_ref)
+    assert torch.allclose(y1, y_ref, atol=1e-4, rtol=1e-4)
+    (y1 * g_out).sum().backward()
+    (y_ref * g_out).sum().backward()
+    assert torch.allclose(x1.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(rw1.grad, rw_ref.grad, atol=1e-4, rtol=1e-4)
+
+    # 2. Only grad_x (need_w=False)
+    x2 = x_base.clone().requires_grad_(True)
+    rw2 = rw_base.clone().requires_grad_(False)
+    y2 = mod(x2, router_indices, rw2)
+    (y2 * g_out).sum().backward()
+    assert torch.allclose(x2.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
+
+    # 3. Only grad_w (need_x=False)
+    x3 = x_base.clone().requires_grad_(False)
+    rw3 = rw_base.clone().requires_grad_(True)
+    y3 = mod(x3, router_indices, rw3)
+    (y3 * g_out).sum().backward()
+    assert torch.allclose(rw3.grad, rw_ref.grad, atol=1e-4, rtol=1e-4)
+
+    # 4. Empty T=0 batch (both eval and grad)
+    x0 = torch.empty((0, H), requires_grad=True)
+    idx0 = torch.empty((0, K), dtype=torch.long)
+    rw0 = torch.empty((0, K), requires_grad=True)
+    y0 = mod(x0, idx0, rw0)
+    assert y0.shape == (0, H)
+    y0.sum().backward()
+    assert x0.grad is not None and x0.grad.shape == (0, H)
+    assert rw0.grad is not None and rw0.grad.shape == (0, K)
+

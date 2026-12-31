@@ -125,13 +125,22 @@ def record_context_probe(
     entry = dict(probe)
     entry.setdefault("recorded_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
     model_str = str(entry.get("model") or "")
+    is_no_spec = bool(entry.get("no_spec"))
     key = (label or "").strip() or (Path(model_str).name if model_str else "default")
+    if is_no_spec and isinstance(probes.get(key), dict) and not probes[key].get("no_spec"):
+        key = f"{key}_nospec"
     probes[key] = entry
     data["context_probes"] = probes
+    has_existing_primary = bool(data.get("verified_context"))
+    # Never promote a `--no-spec` probe into the run's primary `verified_context`/`vllm_context`
+    # so spec-on evals never inherit an over-sized no-spec context ceiling.
     is_primary = (
-        label in (None, "base", "release")
-        or not data.get("verified_context")
-        or (data.get("model") and model_str and str(data["model"]) == model_str)
+        not is_no_spec
+        and (
+            label in (None, "base", "release")
+            or not has_existing_primary
+            or (data.get("model") and model_str and str(data["model"]) == model_str)
+        )
     )
     if is_primary:
         data["verified_context"] = entry
@@ -158,18 +167,23 @@ def get_context_probe(
         candidates = [m for m in (model, *models) if m]
         for cand in candidates:
             m_name = Path(str(cand)).name
-            if isinstance(probes.get(m_name), dict):
+            if isinstance(probes.get(m_name), dict) and not probes[m_name].get("no_spec"):
                 return probes[m_name]
             for v in probes.values():
-                if isinstance(v, dict) and str(v.get("model") or "") == str(cand):
+                if isinstance(v, dict) and not v.get("no_spec") and str(v.get("model") or "") == str(cand):
                     return v
     vc = state.get("verified_context")
     if isinstance(vc, dict) and isinstance(vc.get("max_model_len"), int):
         return vc
     if isinstance(probes, dict):
-        for v in probes.values():
-            if isinstance(v, dict) and isinstance(v.get("max_model_len"), int):
-                return v
+        for allow_no_spec in (False, True):
+            for v in probes.values():
+                if (
+                    isinstance(v, dict)
+                    and isinstance(v.get("max_model_len"), int)
+                    and (allow_no_spec or not v.get("no_spec"))
+                ):
+                    return v
     if isinstance(state.get("vllm_context"), int) and state["vllm_context"] > 0:
         return {"max_model_len": int(state["vllm_context"])}
     return None

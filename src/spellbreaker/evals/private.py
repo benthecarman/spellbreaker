@@ -241,6 +241,7 @@ def resolve_tool_turn_for_spec(
     system: str | None = None,
     speculative_config: dict | None = None,
     partial: Path | None = None,
+    lora_path: str | None = None,
 ) -> list[dict]:
     """Run Turn-2 mocked tool resolution if applicable, inside an already-open session."""
     runner = spec["runner"]
@@ -262,9 +263,24 @@ def resolve_tool_turn_for_spec(
             system=system,
             speculative_config=speculative_config,
             partial=partial,
+            lora_path=lora_path,
         )
     plugin = _load_plugin(spec)
     if hasattr(plugin, "resolve_tool_turn"):
+        import inspect
+
+        extra_kw: dict[str, Any] = {}
+        if lora_path is not None:
+            sig = inspect.signature(plugin.resolve_tool_turn)
+            if "lora_path" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                extra_kw["lora_path"] = lora_path
+            else:
+                raise RuntimeError(
+                    f"Private eval plugin '{spec['name']}' resolve_tool_turn does not accept lora_path; "
+                    f"rerun with --no-vllm-lora"
+                )
         return plugin.resolve_tool_turn(
             model,
             questions,
@@ -280,6 +296,7 @@ def resolve_tool_turn_for_spec(
             system=system,
             speculative_config=speculative_config,
             partial=partial,
+            **extra_kw,
         )
     return t1_replies
 

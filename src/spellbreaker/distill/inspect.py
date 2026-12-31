@@ -298,7 +298,7 @@ def inspect_adapter(
         raise ValueError(f"Adapter {adapter_path} contains no module entries")
 
     base_path = Path(base_model) if base_model is not None else None
-    total_layers = targets._infer_total_layers(list(tensors))
+    total_layers = targets._infer_total_layers(list(tensors), release=base_path)
     loop_bounds = targets._read_loop_bounds(base_path) if base_path else None
     wmap = targets._models.weight_map_for_path(base_path) if base_path else None
 

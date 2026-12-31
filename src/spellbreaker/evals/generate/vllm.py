@@ -46,6 +46,39 @@ from .templating import (
 _ACTIVE_VLLM_SESSIONS: list["VLLMSession"] = []
 _LORA_ID_COUNTER = itertools.count(1)
 _LORA_REQUEST_REGISTRY: dict[tuple[str, tuple[tuple[str, int, int], ...]], object] = {}
+_LORA_CONTENT_HASH_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], str] = {}
+_VERIFIED_LORA_IDS_BY_ENGINE: dict[int, set[int]] = {}
+_BASE_PROBE_LOGPROBS_BY_ENGINE: dict[int, dict[int, float]] = {}
+_VLLM_VALID_LORA_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
+
+
+def _infer_lora_dir_meta(lora_path: str | None) -> tuple[int | None, list[str] | None]:
+    """Read `(rank, target_modules)` from a PEFT `adapter_config.json` when available."""
+    if not lora_path:
+        return None, None
+    cfg_f = Path(lora_path) / "adapter_config.json"
+    if not cfg_f.is_file():
+        return None, None
+    try:
+        cfg = json.loads(cfg_f.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return None, None
+    if not isinstance(cfg, dict):
+        return None, None
+    r_val = cfg.get("r")
+    t_val = cfg.get("target_modules")
+    rank = int(r_val) if isinstance(r_val, int) and r_val > 0 else None
+    targets = list(t_val) if isinstance(t_val, list) and all(isinstance(x, str) for x in t_val) else None
+    return rank, targets
+
+
+def _round_vllm_lora_rank(rank: int) -> int:
+    """Round `rank` up to vLLM's supported `max_lora_rank` bucket."""
+    r = max(1, int(rank))
+    for bucket in _VLLM_VALID_LORA_RANKS:
+        if r <= bucket:
+            return bucket
+    raise ValueError(f"vLLM LoRA rank {rank} exceeds maximum supported rank {_VLLM_VALID_LORA_RANKS[-1]}")
 
 
 def _lora_dir_fingerprint(norm_lp: str) -> tuple[tuple[str, int, int], ...]:
@@ -77,6 +110,161 @@ def _lora_dir_fingerprint(norm_lp: str) -> tuple[tuple[str, int, int], ...]:
         except OSError:
             pass
     return tuple(entries)
+
+
+def _lora_content_hash(lora_path: str | None) -> str | None:
+    """Content SHA-256 prefix for `lora_path` (cached by path + stat fingerprint) so partial
+    caches and multi-turn session keys follow adapter weights rather than temp directory names."""
+    if not lora_path:
+        return None
+    norm_lp = str(Path(lora_path).resolve())
+    fp = _lora_dir_fingerprint(norm_lp)
+    cache_key = (norm_lp, fp)
+    cached = _LORA_CONTENT_HASH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    p = Path(norm_lp)
+    h = hashlib.sha256()
+    if p.is_dir():
+        files = [
+            p / "adapter_config.json",
+            p / "adapter_model.safetensors.index.json",
+            p / "adapter_model.bin",
+            *sorted(p.glob("adapter_model*.safetensors")),
+        ]
+        seen: set[str] = set()
+        for f in files:
+            if f.name in seen or not f.is_file():
+                continue
+            seen.add(f.name)
+            h.update(f.name.encode("utf-8"))
+            with f.open("rb") as fh:
+                while chunk := fh.read(4 << 20):
+                    h.update(chunk)
+    elif p.is_file():
+        with p.open("rb") as fh:
+            while chunk := fh.read(4 << 20):
+                h.update(chunk)
+    else:
+        h.update(norm_lp.encode("utf-8"))
+    digest = h.hexdigest()[:20]
+    _LORA_CONTENT_HASH_CACHE[cache_key] = digest
+    return digest
+
+
+def _adapter_has_nonzero_b(norm_lp: str) -> bool:
+    """Return True if any `lora_B` tensor in `norm_lp` is non-zero (avoids false alarms on mult=0)."""
+    p = Path(norm_lp)
+    st_files = sorted(p.glob("adapter_model*.safetensors")) if p.is_dir() else []
+    if st_files:
+        from safetensors import safe_open
+
+        for sf in st_files:
+            with safe_open(str(sf), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    if "lora_B" in k:
+                        t = f.get_tensor(k)
+                        if bool((t != 0).any()):
+                            return True
+        return False
+    bin_f = p / "adapter_model.bin"
+    if bin_f.is_file():
+        import torch
+
+        sd = torch.load(bin_f, map_location="cpu", weights_only=True)
+        if isinstance(sd, dict):
+            return any(bool((v != 0).any()) for k, v in sd.items() if "lora_B" in str(k) and hasattr(v, "any"))
+    return True
+
+
+def _probe_next_token_logprobs(llm, tokenizer, lora_request=None) -> dict[int, float]:
+    """Run a 1-token greedy probe returning `{token_id: logprob}` for top-5 next tokens."""
+    from vllm import SamplingParams
+    from vllm.sampling_params import RequestOutputKind
+
+    engine = llm.llm_engine
+    assert not engine.has_unfinished_requests(), "LoRA activation probe requires an idle vLLM engine"
+    prompt = _vllm_prompt_request(tokenizer, "The quick brown fox jumps over the lazy")
+    sp = SamplingParams(
+        temperature=0.0,
+        max_tokens=1,
+        logprobs=5,
+        skip_special_tokens=False,
+        detokenize=False,
+        output_kind=RequestOutputKind.FINAL_ONLY,
+    )
+    req_id = f"sb_lora_probe_{next(_VLLM_REQ_COUNTER)}"
+    if lora_request is not None:
+        engine.add_request(req_id, prompt, sp, lora_request=lora_request)
+    else:
+        engine.add_request(req_id, prompt, sp)
+    out_lps: dict[int, float] = {}
+    while engine.has_unfinished_requests():
+        for out in engine.step():
+            if out.request_id == req_id and out.finished:
+                if out.outputs and out.outputs[0].logprobs:
+                    step_lp = out.outputs[0].logprobs[0] or {}
+                    for tid, lp_obj in step_lp.items():
+                        val = getattr(lp_obj, "logprob", lp_obj)
+                        out_lps[int(tid)] = float(val)
+                return out_lps
+    return out_lps
+
+
+def _verify_lora_requests_active(llm, tokenizer, lora_requests: list | None) -> None:
+    """Guard against vLLM silent-noop LoRA loading (`activate_adapter` logs debug_once on
+    prefix mismatch instead of raising). Verifies once per `(engine, adapter)` that a non-zero
+    LoRA measurably perturbs next-token logprobs vs base."""
+    if not lora_requests or os.environ.get("SPELLBREAKER_SKIP_LORA_PROBE", "").strip().lower() in ("1", "true", "yes"):
+        return
+    engine = getattr(llm, "llm_engine", None)
+    if getattr(getattr(engine, "vllm_config", None), "lora_config", None) is None:
+        return
+    eng_key = id(llm)
+    verified_ids = _VERIFIED_LORA_IDS_BY_ENGINE.setdefault(eng_key, set())
+    unverified = []
+    seen_ids: set[int] = set()
+    for lr in lora_requests:
+        if lr is None:
+            continue
+        lid = int(getattr(lr, "lora_int_id", 0))
+        if lid in verified_ids or lid in seen_ids:
+            continue
+        seen_ids.add(lid)
+        unverified.append(lr)
+    if not unverified:
+        return
+    for lr in unverified:
+        lid = int(getattr(lr, "lora_int_id", 0))
+        lp_path = str(getattr(lr, "lora_path", "") or getattr(lr, "lora_local_path", "") or "")
+        if lp_path and not _adapter_has_nonzero_b(lp_path):
+            verified_ids.add(lid)
+            continue
+        base_lps = _BASE_PROBE_LOGPROBS_BY_ENGINE.get(eng_key)
+        if base_lps is None:
+            base_lps = _probe_next_token_logprobs(llm, tokenizer, lora_request=None)
+            _BASE_PROBE_LOGPROBS_BY_ENGINE[eng_key] = base_lps
+        lora_lps = _probe_next_token_logprobs(llm, tokenizer, lora_request=lr)
+        if not base_lps or not lora_lps:
+            raise RuntimeError(
+                f"vLLM LoRA activation probe returned empty logprobs for {lp_path}; "
+                f"rerun with --no-vllm-lora"
+            )
+        shared = set(base_lps) & set(lora_lps)
+        top_diff_ids = set(base_lps) != set(lora_lps)
+        max_diff = max((abs(base_lps[t] - lora_lps[t]) for t in shared), default=0.0)
+        if not top_diff_ids and max_diff == 0.0:
+            raise RuntimeError(
+                f"vLLM LoRA silent-noop detected for {lp_path}: adapter has non-zero lora_B weights "
+                f"but produced bit-identical top-5 logprobs to base model. Check PEFT key prefix "
+                f"mapping or rerun with --no-vllm-lora."
+            )
+        verified_ids.add(lid)
+        print(
+            f"[vllm] verified LoRA {Path(lp_path).name or lr.lora_name} active "
+            f"(top-5 logprob Δ={max_diff:.4f}, top5_set_changed={top_diff_ids})",
+            flush=True,
+        )
 
 
 def _resolve_lora_requests(all_lora_paths: list[str | None]) -> list | None:
@@ -143,6 +331,8 @@ def _session_matches(
     req_max_model_len: int | None = None,
     enable_lora: bool = False,
     any_speculative: bool = False,
+    max_lora_rank: int | None = None,
+    lora_target_modules: list[str] | tuple[str, ...] | None = None,
 ) -> bool:
     """Whether `session` can serve this request. `any_speculative` is set for an
     `AUTO_SPECULATIVE` caller, which reuses any warm session for the checkpoint
@@ -158,8 +348,14 @@ def _session_matches(
         return False
     if has_images and session.images <= 0:
         return False
-    if enable_lora and not session.enable_lora:
-        return False
+    if enable_lora:
+        if not session.enable_lora:
+            return False
+        if max_lora_rank is not None and session.max_lora_rank < _round_vllm_lora_rank(max_lora_rank):
+            return False
+        if lora_target_modules is not None and session.lora_target_modules is not None:
+            if not set(lora_target_modules).issubset(set(session.lora_target_modules)):
+                return False
     if req_max_model_len is not None and session.max_model_len is not None:
         if req_max_model_len > session.max_model_len:
             return False
@@ -179,6 +375,8 @@ def _find_active_session(
     req_max_model_len: int | None = None,
     enable_lora: bool = False,
     any_speculative: bool = False,
+    max_lora_rank: int | None = None,
+    lora_target_modules: list[str] | tuple[str, ...] | None = None,
 ) -> "VLLMSession | None":
     with _SESSION_LOCK:
         for session in reversed(_ACTIVE_VLLM_SESSIONS):
@@ -186,6 +384,7 @@ def _find_active_session(
                 session, model_path, tokenizer_path, gpus, speculative_config,
                 has_images, req_max_new_tokens, req_max_model_len,
                 enable_lora=enable_lora, any_speculative=any_speculative,
+                max_lora_rank=max_lora_rank, lora_target_modules=lora_target_modules,
             ):
                 return session
     return None
@@ -225,6 +424,9 @@ class VLLMSession:
         max_num_seqs: int | None = None,
         enable_lora: bool = False,
         max_lora_rank: int = 64,
+        max_loras: int = 2,
+        max_cpu_loras: int | None = None,
+        lora_target_modules: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.model_path = model_path
         self.tokenizer_path = tokenizer_path
@@ -236,7 +438,10 @@ class VLLMSession:
         self.max_model_len = max_model_len
         self.max_num_seqs = max_num_seqs
         self.enable_lora = bool(enable_lora)
-        self.max_lora_rank = int(max_lora_rank)
+        self.max_lora_rank = _round_vllm_lora_rank(max_lora_rank) if self.enable_lora else int(max_lora_rank)
+        self.max_loras = max(1, int(max_loras))
+        self.max_cpu_loras = max(self.max_loras, int(max_cpu_loras or self.max_loras))
+        self.lora_target_modules = sorted(set(lora_target_modules)) if lora_target_modules else None
         self._lock = threading.Lock()
         self._work: tempfile.TemporaryDirectory | None = None
         self._proc: subprocess.Popen | None = None
@@ -267,6 +472,9 @@ class VLLMSession:
             "max_num_seqs": self.max_num_seqs,
             "enable_lora": self.enable_lora,
             "max_lora_rank": self.max_lora_rank,
+            "max_loras": self.max_loras,
+            "max_cpu_loras": self.max_cpu_loras,
+            "lora_target_modules": self.lora_target_modules,
             "heartbeat_path": str(heartbeat_path),
         }))
         r_fd, w_fd = os.pipe()
@@ -387,6 +595,7 @@ class VLLMSession:
         force_reply_prefix: bool = False,
         partial: os.PathLike | str | None = None,
         partial_tag: str | None = None,
+        lora_path: str | None = None,
     ) -> list[dict]:
         if not texts:
             return []
@@ -400,6 +609,7 @@ class VLLMSession:
             "sampling": sampling,
             "logit_bias": logit_bias,
             "force_reply_prefix": force_reply_prefix,
+            **({"lora_path": str(lora_path)} if lora_path is not None else {}),
             **({"partial": str(partial)} if partial is not None else {}),
             **({"partial_tag": partial_tag} if partial_tag is not None else {}),
         }])[0]
@@ -526,6 +736,7 @@ class VLLMSession:
         empty_assistant_fallback: str = "",
         partial: os.PathLike | str | None = None,
         partial_tag: str | None = None,
+        lora_path: str | None = None,
     ) -> list[list[dict]]:
         """Run independent multi-turn conversations in continuous batching mode so each
         session advances to turn `t+1` immediately when turn `t` finishes."""
@@ -553,6 +764,7 @@ class VLLMSession:
                     "empty_assistant_fallback": str(empty_assistant_fallback),
                     "partial": str(partial) if partial is not None else None,
                     "partial_tag": partial_tag,
+                    "lora_path": str(lora_path) if lora_path is not None else None,
                 }
                 try:
                     _write_ipc(spec_path, spec)
@@ -648,6 +860,7 @@ class VLLMSession:
                         "empty_assistant_fallback": str(g.get("empty_assistant_fallback") or ""),
                         "partial": str(g["partial"]) if g.get("partial") is not None else None,
                         "partial_tag": g.get("partial_tag"),
+                        "lora_path": str(g["lora_path"]) if g.get("lora_path") is not None else None,
                     }
                     for g in multiturn_groups
                 ]
@@ -708,7 +921,10 @@ def vllm_session(
     max_model_len: int | None = None,
     max_num_seqs: int | None = None,
     enable_lora: bool = False,
-    max_lora_rank: int = 64,
+    max_lora_rank: int | None = None,
+    max_loras: int = 2,
+    max_cpu_loras: int | None = None,
+    lora_target_modules: list[str] | tuple[str, ...] | None = None,
 ):
     """Register a lazy persistent `VLLMSession` so matching `generate_vllm()` calls reuse
     one live vLLM engine. If a compatible outer session is already active, reuses it."""
@@ -719,6 +935,8 @@ def vllm_session(
         has_images=images > 0, req_max_new_tokens=max_new_tokens,
         req_max_model_len=max_model_len, enable_lora=enable_lora,
         any_speculative=any_spec,
+        max_lora_rank=max_lora_rank if enable_lora else None,
+        lora_target_modules=lora_target_modules if enable_lora else None,
     )
     if existing is not None:
         yield existing
@@ -734,7 +952,10 @@ def vllm_session(
         max_model_len=max_model_len,
         max_num_seqs=max_num_seqs,
         enable_lora=enable_lora,
-        max_lora_rank=max_lora_rank,
+        max_lora_rank=64 if max_lora_rank is None else max_lora_rank,
+        max_loras=max_loras,
+        max_cpu_loras=max_cpu_loras,
+        lora_target_modules=lora_target_modules,
     )
     with _SESSION_LOCK:
         _ACTIVE_VLLM_SESSIONS.append(session)
@@ -755,7 +976,8 @@ def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_
                   logit_bias: dict[int | str, float] | None = None,
                   force_reply_prefix: bool = False,
                   partial: os.PathLike | str | None = None,
-                  partial_tag: str | None = None) -> list[dict]:
+                  partial_tag: str | None = None,
+                  lora_path: str | None = None) -> list[dict]:
     """vLLM generation in its own process (or a matching active `vllm_session`). `sampling`
     ({"temperature", "seeds": one per text}) samples instead of decoding greedily, each text
     with its own seed. vLLM keeps most of the GPU until its process exits, and adjusts
@@ -770,17 +992,20 @@ def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_
         speculative_config = None
     any_spec = speculative_config is AUTO_SPECULATIVE
     spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
+    needs_lora = bool(lora_path)
+    lora_r, lora_t = _infer_lora_dir_meta(lora_path) if needs_lora else (None, None)
     session = _find_active_session(
         model_path, tokenizer_path, gpus, spec_cfg,
         has_images=images is not None, req_max_new_tokens=max_new_tokens,
-        any_speculative=any_spec,
+        enable_lora=needs_lora, any_speculative=any_spec,
+        max_lora_rank=lora_r, lora_target_modules=lora_t,
     )
     if session is not None:
         return session.generate(
             texts=texts, system=system, max_new_tokens=max_new_tokens,
             template_args=template_args, images=images, tools_per_text=tools_per_text,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
-            partial=partial, partial_tag=partial_tag,
+            partial=partial, partial_tag=partial_tag, lora_path=lora_path,
         )
     with VLLMSession(
         model_path=model_path,
@@ -790,12 +1015,15 @@ def generate_vllm(model_path: str, texts: list[str], system: str | None = UNSET_
         images=1 if images is not None else 0,
         gpus=gpus,
         speculative_config=spec_cfg,
+        enable_lora=needs_lora,
+        max_lora_rank=lora_r or 64,
+        lora_target_modules=lora_t,
     ) as single:
         return single.generate(
             texts=texts, system=system, max_new_tokens=max_new_tokens,
             template_args=template_args, images=images, tools_per_text=tools_per_text,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
-            partial=partial, partial_tag=partial_tag,
+            partial=partial, partial_tag=partial_tag, lora_path=lora_path,
         )
 
 
@@ -829,6 +1057,8 @@ def generate_vllm_jobs(
                 extra["logit_bias"] = job["logit_bias"]
             if job.get("force_reply_prefix"):
                 extra["force_reply_prefix"] = True
+            if job.get("lora_path") is not None:
+                extra["lora_path"] = job["lora_path"]
             results.append(
                 _pkg().generate_vllm(
                     model_path,
@@ -895,6 +1125,7 @@ def generate_vllm_multiturn(
     empty_assistant_fallback: str = "",
     partial: os.PathLike | str | None = None,
     partial_tag: str | None = None,
+    lora_path: str | None = None,
 ) -> list[list[dict]]:
     """Run independent multi-turn conversations in one continuous vLLM batching loop.
 
@@ -921,6 +1152,8 @@ def generate_vllm_multiturn(
             extra["logit_bias"] = logit_bias
         if force_reply_prefix:
             extra["force_reply_prefix"] = True
+        if lora_path is not None:
+            extra["lora_path"] = lora_path
         for t_idx in range(max_turns):
             active_idxs = [s_idx for s_idx, s in enumerate(sessions) if t_idx < len(s["turns"])]
             batch_convs = []
@@ -938,17 +1171,20 @@ def generate_vllm_multiturn(
                 histories[s_idx].append({"role": "assistant", "content": asst_txt})
         return results
     any_spec = speculative_config is AUTO_SPECULATIVE
+    needs_lora = bool(lora_path)
+    lora_r, lora_t = _infer_lora_dir_meta(lora_path) if needs_lora else (None, None)
     session = _find_active_session(
         model_path, tokenizer_path, gpus, spec_cfg,
         has_images=False, req_max_new_tokens=max_new_tokens,
-        any_speculative=any_spec,
+        enable_lora=needs_lora, any_speculative=any_spec,
+        max_lora_rank=lora_r, lora_target_modules=lora_t,
     )
     if session is not None:
         return session.generate_multiturn(
             sessions, max_new_tokens=max_new_tokens, template_args=template_args,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
             empty_assistant_fallback=empty_assistant_fallback, partial=partial,
-            partial_tag=partial_tag,
+            partial_tag=partial_tag, lora_path=lora_path,
         )
     with VLLMSession(
         model_path=model_path,
@@ -958,12 +1194,15 @@ def generate_vllm_multiturn(
         images=0,
         gpus=gpus,
         speculative_config=spec_cfg,
+        enable_lora=needs_lora,
+        max_lora_rank=lora_r or 64,
+        lora_target_modules=lora_t,
     ) as single:
         return single.generate_multiturn(
             sessions, max_new_tokens=max_new_tokens, template_args=template_args,
             sampling=sampling, logit_bias=logit_bias, force_reply_prefix=force_reply_prefix,
             empty_assistant_fallback=empty_assistant_fallback, partial=partial,
-            partial_tag=partial_tag,
+            partial_tag=partial_tag, lora_path=lora_path,
         )
 
 
@@ -1016,6 +1255,7 @@ def generate_vllm_unified(
                 empty_assistant_fallback=str(g.get("empty_assistant_fallback") or ""),
                 partial=g.get("partial"),
                 partial_tag=g.get("partial_tag"),
+                lora_path=g.get("lora_path"),
             )
             for g in multiturn_groups
         ]
@@ -1035,7 +1275,7 @@ def generate_vllm_unified(
     ]
     if max_candidates and all(m is not None for m in max_candidates):
         req_max_new = max(int(m) for m in max_candidates)
-    need_lora = any(j.get("lora_path") for j in jobs)
+    need_lora = any(j.get("lora_path") for j in jobs) or any(g.get("lora_path") for g in multiturn_groups)
     any_spec = speculative_config is AUTO_SPECULATIVE
     session = _find_active_session(
         model_path, tokenizer_path, gpus, spec_cfg,
@@ -1069,6 +1309,9 @@ def _build_vllm_engine(
     max_num_seqs: int | None = None,
     enable_lora: bool = False,
     max_lora_rank: int = 64,
+    max_loras: int = 2,
+    max_cpu_loras: int | None = None,
+    lora_target_modules: list[str] | tuple[str, ...] | None = None,
 ):
     from vllm import LLM
 
@@ -1115,8 +1358,25 @@ def _build_vllm_engine(
         extra["enable_prefix_caching"] = False
     if enable_lora:
         extra["enable_lora"] = True
-        extra.setdefault("max_lora_rank", int(max_lora_rank))
-        extra.setdefault("max_loras", 4)
+        extra["max_lora_rank"] = _round_vllm_lora_rank(max_lora_rank)
+        eff_max_loras = max(1, int(max_loras))
+        extra["max_loras"] = eff_max_loras
+        extra["max_cpu_loras"] = max(eff_max_loras, int(max_cpu_loras or eff_max_loras))
+        if lora_target_modules:
+            extra["lora_target_modules"] = sorted(set(lora_target_modules))
+        # Avoid 5x CUDA graph capture blowup across LoRA slots while keeping base graphs fast.
+        ccfg = dict(extra.get("compilation_config") or {})
+        ccfg.setdefault("cudagraph_specialize_lora", False)
+        extra["compilation_config"] = ccfg
+        # vLLM's `LoRAConfig.verify_with_speculative_config` requires
+        # `max_num_batched_tokens >= max_num_seqs * (num_speculative_tokens + 1)`.
+        if isinstance(speculative_config, dict) and speculative_config.get("num_speculative_tokens"):
+            min_bt = int(extra["max_num_seqs"]) * (int(speculative_config["num_speculative_tokens"]) + 1)
+            cur_bt = extra.get("max_num_batched_tokens")
+            if cur_bt is not None and int(cur_bt) < min_bt:
+                extra["max_num_batched_tokens"] = min_bt
+            elif cur_bt is None and min_bt > 2048:
+                extra["max_num_batched_tokens"] = min_bt
     llm = LLM(model=model_path, tokenizer=tokenizer_path or model_path, dtype="bfloat16", seed=0,
               tensor_parallel_size=gpus, speculative_config=speculative_config, **extra)
     print(f"  vLLM context: {llm.llm_engine.model_config.max_model_len} tokens", flush=True)
@@ -1252,7 +1512,7 @@ def _vllm_request_key(
         "mp": getattr(param, "min_p", None),
         "mt": getattr(param, "max_tokens", None),
         "lb": sorted((str(k), float(v)) for k, v in logit_bias.items()) if logit_bias else None,
-        "lp": lora_path,
+        "lp": _lora_content_hash(lora_path),
         "tag": partial_tag,
         "img": image_sha,
     }
@@ -1325,6 +1585,7 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
             return [[] for _ in jobs]
 
         lora_requests = _resolve_lora_requests(all_lora_paths)
+        _verify_lora_requests_active(llm, tokenizer, lora_requests)
 
         generated, finished, watch_stops = _generate_stopping_loops_with_watches(
             llm, all_requests, all_params, lora_requests=lora_requests,
@@ -1436,6 +1697,7 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
         return [[r for r in res if r is not None] for res in job_results]
 
     lora_requests = _resolve_lora_requests(all_lora_paths)
+    _verify_lora_requests_active(llm, tokenizer, lora_requests)
 
     think_spec = reply_spec(tokenizer)
     partial_fhs: dict[Path, object] = {}
@@ -1521,6 +1783,11 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
     base_params = _build_sampling_params(len(sessions), max_new_tokens, sampling, logit_bias)
 
     empty_assistant_fallback = str(spec.get("empty_assistant_fallback") or "")
+    lora_path = spec.get("lora_path")
+    lora_hash = _lora_content_hash(lora_path)
+    mt_lora_reqs = _resolve_lora_requests([lora_path]) if lora_path else None
+    mt_lora_req = mt_lora_reqs[0] if mt_lora_reqs else None
+    _verify_lora_requests_active(llm, tokenizer, mt_lora_reqs)
     partial_raw = spec.get("partial")
     partial_tag = spec.get("partial_tag")
     partial_path = Path(partial_raw) if partial_raw else None
@@ -1542,6 +1809,8 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
             "rp": rp,
             "fb": empty_assistant_fallback,
         }
+        if lora_hash is not None:
+            s_payload["lp"] = lora_hash
         if partial_tag is not None:
             s_payload["tag"] = partial_tag
         session_keys.append(
@@ -1565,7 +1834,10 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
         p = copy.copy(base_params[s_idx])
         p.output_kind = RequestOutputKind.DELTA
         req_id = str(next(_VLLM_REQ_COUNTER))
-        engine.add_request(req_id, _vllm_prompt_request(tokenizer, eff_prompt), p)
+        if mt_lora_req is not None:
+            engine.add_request(req_id, _vllm_prompt_request(tokenizer, eff_prompt), p, lora_request=mt_lora_req)
+        else:
+            engine.add_request(req_id, _vllm_prompt_request(tokenizer, eff_prompt), p)
         active[req_id] = (s_idx, prompt, loops.LoopWatch())
 
     total_turns = sum(len(s["turns"]) for s in sessions)
@@ -1813,6 +2085,10 @@ def _run_vllm_unified_on_llm(
         g_fb = str(grp.get("empty_assistant_fallback") or "")
         g_partial_raw = grp.get("partial")
         g_partial_tag = grp.get("partial_tag")
+        g_lora_path = grp.get("lora_path")
+        g_lora_hash = _lora_content_hash(g_lora_path)
+        g_lora_reqs = _resolve_lora_requests([g_lora_path]) if g_lora_path else None
+        g_lora_req = g_lora_reqs[0] if g_lora_reqs else None
         g_partial_path = Path(g_partial_raw) if g_partial_raw else None
         g_cached = _load_partial_jsonl(g_partial_path) if g_partial_path is not None else {}
         g_params = _build_sampling_params(len(sessions), g_max_new, g_sampling, g_logit_bias) if sessions else []
@@ -1840,6 +2116,8 @@ def _run_vllm_unified_on_llm(
                 "rp": g_rp,
                 "fb": g_fb,
             }
+            if g_lora_hash is not None:
+                s_payload["lp"] = g_lora_hash
             if g_partial_tag is not None:
                 s_payload["tag"] = g_partial_tag
             s_key = hashlib.sha256(
@@ -1874,6 +2152,7 @@ def _run_vllm_unified_on_llm(
             "keys": g_keys,
             "histories": g_histories,
             "turn_idx": g_turn_idx,
+            "lora_req": g_lora_req,
         })
 
     if st_resumed or mt_resumed:
@@ -1885,6 +2164,12 @@ def _run_vllm_unified_on_llm(
 
     if not st_queue and not mt_uncached:
         return [[r for r in res if r is not None] for res in job_results], mt_results
+
+    all_active_lora_reqs = [
+        *(st_lora_requests or ()),
+        *(st["lora_req"] for st in mt_states if st["lora_req"] is not None),
+    ]
+    _verify_lora_requests_active(llm, tokenizer, all_active_lora_reqs)
 
     # Sort multi-turn sessions descending by turn count (LPT: 6-turn voice before 2-turn sycophancy).
     mt_uncached.sort(key=lambda item: (-item[0], item[1], item[2]))
@@ -1943,7 +2228,11 @@ def _run_vllm_unified_on_llm(
         p = copy.copy(st["params"][s_idx])
         p.output_kind = RequestOutputKind.DELTA
         req_id = str(next(_VLLM_REQ_COUNTER))
-        engine.add_request(req_id, _vllm_prompt_request(tokenizer, eff_prompt), p)
+        lr = st.get("lora_req")
+        if lr is not None:
+            engine.add_request(req_id, _vllm_prompt_request(tokenizer, eff_prompt), p, lora_request=lr)
+        else:
+            engine.add_request(req_id, _vllm_prompt_request(tokenizer, eff_prompt), p)
         active_mt[req_id] = (g_idx, s_idx, prompt, loops.LoopWatch())
 
     def _admit_from_queues() -> None:

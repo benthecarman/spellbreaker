@@ -951,6 +951,8 @@ def main() -> None:
                     help="override vLLM max_num_seqs during probe (default: engine default or 128)")
     pc.add_argument("--images", type=int, default=0,
                     help="image slots per prompt for VLM serving probes (default: 0)")
+    pc.add_argument("--no-spec", action="store_true",
+                    help="probe without model-card speculative decoding drafters")
     pc.add_argument("--json", action="store_true",
                     help="emit the full verified probe metadata (context, GPU, KV cache, engine args) as JSON")
     cfg_p = commands.add_parser("config", help="initialize, inspect, or validate spellbreaker.toml")

@@ -160,7 +160,8 @@ def _gen_batch(model: str, inputs: list, backend: str, tokenizer: str | None,
                template_args: dict, gpus: int, base_url: str | None,
                sampling: dict | None, system: str | None = generate.UNSET_SYSTEM,
                speculative_config: dict | None = None,
-               partial: Path | None = None) -> list[dict]:
+               partial: Path | None = None,
+               lora_path: str | None = None) -> list[dict]:
     if backend == "sglang":
         return generate.generate_sglang(
             model, inputs, system=system, max_new_tokens=None,
@@ -168,10 +169,12 @@ def _gen_batch(model: str, inputs: list, backend: str, tokenizer: str | None,
             gpus=gpus, sampling=sampling,
         )
     if backend == "vllm":
+        kw_lora = {"lora_path": lora_path} if lora_path is not None else {}
         return generate.generate_vllm(
             model, inputs, system=system, max_new_tokens=None,
             tokenizer_path=tokenizer, template_args=template_args,
             gpus=gpus, speculative_config=speculative_config, sampling=sampling,
+            **kw_lora,
         )
     if backend in ("openai", "llamacpp"):
         return generate.generate_openai(
@@ -240,7 +243,8 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
               split: str = "canary",
               judge_model: str | None = None,
               reuse_from: Path | None = None,
-              prior_mt_prompts: dict[str, list[str]] | None = None) -> dict:
+              prior_mt_prompts: dict[str, list[str]] | None = None,
+              lora_path: str | None = None) -> dict:
     """Run both `voice_parity` (at `template_args`) and `multiturn_high` (at `high` effort).
 
     `split`: `'canary'` (16+16 parity + 4x6 sessions) or `'full'` (200+200 parity + 50x6 sessions).
@@ -270,9 +274,20 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
     high_targs = thinking.template_kwargs("high", {}, tmpl)
 
     if backend == "vllm":
+        sess_lora_kw: dict = {}
+        if lora_path is not None:
+            from .generate import vllm as _vllm_gen
+
+            lr, lt = _vllm_gen._infer_lora_dir_meta(lora_path)
+            sess_lora_kw["enable_lora"] = True
+            if lr is not None:
+                sess_lora_kw["max_lora_rank"] = lr
+            if lt is not None:
+                sess_lora_kw["lora_target_modules"] = lt
         session_ctx = generate.vllm_session(
             model, tokenizer_path=tokenizer, max_new_tokens=None,
             gpus=gpus, speculative_config=speculative_config,
+            **sess_lora_kw,
         )
     elif backend == "sglang":
         session_ctx = generate.sglang_session(
@@ -302,6 +317,7 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
                     model, [all_texts[i] for i in miss_idxs], backend, tokenizer, parity_targs,
                     gpus, base_url, sampling, system=system, speculative_config=speculative_config,
                     partial=(out / "parity.partial.jsonl") if backend in ("openai", "llamacpp") else None,
+                    lora_path=lora_path,
                 )
                 for i, r in zip(miss_idxs, fresh):
                     parity_slots[i] = r
@@ -372,10 +388,11 @@ def run_voice(model: str, out: Path, backend: str, tokenizer: str | None = None,
                     mt_results = pregenerated_mt_rows
                 else:
                     vllm_mt_partial = out / ".voice_vllm_mt.partial.jsonl"
+                    mt_lora_kw = {"lora_path": lora_path} if lora_path is not None else {}
                     mt_results = generate.generate_vllm_multiturn(
                         model, miss_mt_sessions, max_new_tokens=None, tokenizer_path=tokenizer,
                         template_args=high_targs, gpus=gpus, speculative_config=speculative_config,
-                        sampling=sampling, partial=vllm_mt_partial,
+                        sampling=sampling, partial=vllm_mt_partial, **mt_lora_kw,
                     )
                 for idx_s, turns in zip(miss_mt_idxs, mt_results):
                     s = mt_specs[idx_s]

@@ -31,15 +31,26 @@ _VLLM_KERNEL_RE = re.compile(
 
 _PROBE_TRY = """
 import json
+import os
 import sys
 import torch
 from vllm import LLM, SamplingParams
-from spellbreaker.evals.generate import vllm_engine_args
+from spellbreaker.evals.generate import (
+    AUTO_SPECULATIVE,
+    resolve_speculative_config,
+    resolve_vllm_gpu_memory_utilization,
+    vllm_engine_args,
+)
 model, length, gpus = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 overrides = json.loads(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else {}
 if gpus <= 0:
     gpus = max(1, torch.cuda.device_count())
 images = int(overrides.pop("images", 0) or 0)
+no_spec = bool(overrides.pop("no_spec", False))
+has_explicit_spec = "speculative_config" in overrides
+explicit_spec = overrides.pop("speculative_config", None)
+has_explicit_gpu_util = "gpu_memory_utilization" in overrides and overrides["gpu_memory_utilization"] is not None
+has_explicit_max_seqs = "max_num_seqs" in overrides and overrides["max_num_seqs"] is not None
 try:
     extra = vllm_engine_args(model, images=images, gpus=gpus)
 except TypeError:
@@ -47,11 +58,31 @@ except TypeError:
 for k, v in overrides.items():
     if v is not None:
         extra[k] = v
-extra.setdefault("max_num_seqs", 128)
-extra.setdefault("gpu_memory_utilization", 0.92)
+if not has_explicit_max_seqs:
+    env_seqs = os.environ.get("SPELLBREAKER_VLLM_MAX_NUM_SEQS", "").strip()
+    extra.setdefault("max_num_seqs", int(env_seqs) if env_seqs else 128)
+if not has_explicit_gpu_util:
+    extra["gpu_memory_utilization"] = resolve_vllm_gpu_memory_utilization(
+        float(extra.get("gpu_memory_utilization", 0.92))
+    )
 if gpus > 1:
     extra["tensor_parallel_size"] = gpus
-llm = LLM(model=model, dtype="bfloat16", seed=0, max_model_len=length, **extra)
+spec_skipped_reason = None
+if has_explicit_spec:
+    spec_cfg = explicit_spec
+elif no_spec:
+    spec_cfg = None
+else:
+    try:
+        spec_cfg = resolve_speculative_config(AUTO_SPECULATIVE, model)
+    except Exception as exc:
+        spec_cfg = None
+        spec_skipped_reason = f"{type(exc).__name__}: {exc}"
+        print(f"[probe-context] WARNING: speculative_config resolution failed ({spec_skipped_reason}); probing without spec", flush=True)
+llm_kw = dict(extra)
+if spec_cfg is not None:
+    llm_kw["speculative_config"] = spec_cfg
+llm = LLM(model=model, dtype="bfloat16", seed=0, max_model_len=length, **llm_kw)
 llm.generate(["Say hello."], SamplingParams(temperature=0, max_tokens=16))
 actual_len = int(getattr(llm.llm_engine.model_config, "max_model_len", length))
 gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
@@ -59,14 +90,19 @@ gpu_mem_gib = (
     round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 1)
     if torch.cuda.is_available() else None
 )
-print("PROBE_META " + json.dumps({
+meta_out = {
     "max_model_len": actual_len,
     "gpus": gpus,
     "gpu_name": gpu_name,
     "gpu_memory_gib": gpu_mem_gib,
     "images": images,
     "engine_args": extra,
-}, default=str), flush=True)
+    "speculative_config": spec_cfg,
+    "no_spec": no_spec,
+}
+if spec_skipped_reason:
+    meta_out["spec_skipped_reason"] = spec_skipped_reason
+print("PROBE_META " + json.dumps(meta_out, default=str), flush=True)
 """
 
 _KV_CACHE_SIZE_RE = re.compile(r"GPU KV cache size:\s*([0-9,]+)\s*tokens", re.IGNORECASE)
@@ -295,11 +331,13 @@ def probe_context_details(
     gpu_memory_utilization: float | None = None,
     max_num_seqs: int | None = None,
     images: int = 0,
+    no_spec: bool = False,
+    speculative_config: dict | None = None,
     verbose: bool = True,
 ) -> dict:
     """Find the largest verified context length a model's vLLM engine starts and generates with,
     returning structured metadata (verified `max_model_len`, native ceiling, KV cache size,
-    GPU hardware, and effective engine args) for evals and model cards.
+    GPU hardware, speculative config, and effective engine args) for evals and model cards.
 
     Tries candidate lengths largest-first in isolated child processes (vLLM holds GPU VRAM until
     process exit), clamping default candidates to native `max_position_embeddings` (when no
@@ -328,6 +366,10 @@ def probe_context_details(
         overrides["max_num_seqs"] = int(max_num_seqs)
     if images:
         overrides["images"] = int(images)
+    if no_spec:
+        overrides["no_spec"] = True
+    if speculative_config is not None:
+        overrides["speculative_config"] = speculative_config
 
     kv_ceiling: int | None = None
     tried: set[int] = set()
@@ -357,7 +399,7 @@ def probe_context_details(
         if run.returncode == 0:
             meta = _parse_probe_meta(combined)
             verified_len = int(meta.get("max_model_len") or length)
-            return {
+            details = {
                 "model": str(model),
                 "max_model_len": verified_len,
                 "native_max_position": native_max,
@@ -368,7 +410,12 @@ def probe_context_details(
                 "gpu_memory_gib": meta.get("gpu_memory_gib"),
                 "images": int(meta.get("images", images)),
                 "engine_args": meta.get("engine_args") or dict(overrides),
+                "speculative_config": meta.get("speculative_config"),
+                "no_spec": bool(meta.get("no_spec", no_spec)),
             }
+            if meta.get("spec_skipped_reason"):
+                details["spec_skipped_reason"] = meta["spec_skipped_reason"]
+            return details
         reported = _parse_kv_ceiling(combined)
         if reported is not None:
             kv_ceiling = reported if kv_ceiling is None else min(kv_ceiling, reported)
@@ -389,6 +436,8 @@ def probe_context(
     gpu_memory_utilization: float | None = None,
     max_num_seqs: int | None = None,
     images: int = 0,
+    no_spec: bool = False,
+    speculative_config: dict | None = None,
 ) -> int:
     """Find the largest verified context length a model's vLLM engine starts and generates with."""
     details = probe_context_details(
@@ -399,6 +448,8 @@ def probe_context(
         gpu_memory_utilization=gpu_memory_utilization,
         max_num_seqs=max_num_seqs,
         images=images,
+        no_spec=no_spec,
+        speculative_config=speculative_config,
     )
     print(details["max_model_len"])
     return int(details["max_model_len"])
@@ -406,6 +457,7 @@ def probe_context(
 
 def cmd_probe_context(args: argparse.Namespace) -> None:
     emit_json = bool(getattr(args, "json", False))
+    no_spec = bool(getattr(args, "no_spec", False))
     details = probe_context_details(
         args.model,
         args.lengths or None,
@@ -414,13 +466,17 @@ def cmd_probe_context(args: argparse.Namespace) -> None:
         gpu_memory_utilization=getattr(args, "gpu_memory_utilization", None),
         max_num_seqs=getattr(args, "max_num_seqs", None),
         images=int(getattr(args, "images", 0) or 0),
+        no_spec=no_spec,
         verbose=not emit_json,
     )
     run_dir = getattr(args, "run", None)
     if run_dir:
         from .distill import run_state
 
-        run_state.record_context_probe(Path(run_dir), details, label=getattr(args, "label", None))
+        label = getattr(args, "label", None)
+        if not label and no_spec:
+            label = f"{Path(str(args.model)).name}_nospec"
+        run_state.record_context_probe(Path(run_dir), details, label=label)
     if emit_json:
         print(json.dumps(details, indent=2))
     else:
