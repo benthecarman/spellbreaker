@@ -344,6 +344,7 @@ def _split_hub_models(
 
 
 class ModalDriver(Driver):
+    PROVIDER = "modal"
     outputs_persist = True
 
     def __init__(self, command: list[str], name: str, runs: Path, gpu: str | None, max_hours: float,
@@ -756,10 +757,21 @@ class ModalDriver(Driver):
             return self.fetch_exports(include_run_files=True, download_models=self.fetch_exports_on_finish)
 
         if self.sandbox is not None and self.host:
+            from .. import timing as _timing
+
+            rate = self._remote_hourly_rate()
             # `/workspace/out/run.log` is container-local (not on the Volume), so grab it first.
             self.rsync(f"root@{self.host}:/workspace/out/run.log", str(self.local / "run.log"))
-            if not self.sync():
+            _t_sync0 = time.monotonic()
+            sync_ok = self.sync()
+            _timing.record_remote_phase(
+                self.PROVIDER, "volume_sync", time.monotonic() - _t_sync0,
+                gpu_billed=True, hourly_rate=rate, detail=self.name, succeeded=sync_ok,
+                analytics_file=self._remote_analytics_file(),
+            )
+            if not sync_ok:
                 self.log("Volume sync failed on GPU Sandbox; copying run files and exports directly before teardown")
+                _t_fb0 = time.monotonic()
                 ok_copy = self.copy_back()
                 ok_exp = True
                 if not self.fetch_exports_on_finish:
@@ -768,10 +780,24 @@ class ModalDriver(Driver):
                     kept = (f"Volume sync failed; check Volume {self.volume_name} under runs/{self.name} "
                             f"(spellbreaker remote --provider modal --fetch-exports --name {self.name})")
                     ok_exp = self._download_model_dirs(kept)
+                _timing.record_remote_phase(
+                    self.PROVIDER, "fallback_gpu_download", time.monotonic() - _t_fb0,
+                    gpu_billed=True, hourly_rate=rate, detail=self.name, succeeded=(ok_copy and ok_exp),
+                    analytics_file=self._remote_analytics_file(),
+                )
                 self.destroy(why)
                 return ok_copy and ok_exp
             self.destroy(f"{why} (transferring outputs via CPU Sandbox)")
-        return self.fetch_exports(include_run_files=True, download_models=self.fetch_exports_on_finish)
+        from .. import timing as _timing
+
+        _t_fetch0 = time.monotonic()
+        ok_fetch = self.fetch_exports(include_run_files=True, download_models=self.fetch_exports_on_finish)
+        _timing.record_remote_phase(
+            self.PROVIDER, "download_exports", time.monotonic() - _t_fetch0,
+            gpu_billed=False, detail=self.name, succeeded=ok_fetch,
+            analytics_file=self._remote_analytics_file(),
+        )
+        return ok_fetch
 
     def download_exports(self) -> bool:
         """The run's models, copied here from a CPU Sandbox after the GPU Sandbox is
@@ -820,6 +846,10 @@ class ModalDriver(Driver):
         finally:
             self.destroy("exports download ended")
 
+    def _remote_hourly_rate(self) -> float | None:
+        price = GPU_PRICES.get(self.gpu)
+        return float(price * self.gpus) if (price and self.gpus > 0) else None
+
     def run(self, dry_run: bool = False, fetch_exports: bool = False) -> int:
         if dry_run:
             price = GPU_PRICES.get(self.gpu)
@@ -844,7 +874,16 @@ class ModalDriver(Driver):
         try:
             if fetch_exports:
                 return 0 if self.fetch_exports(include_run_files=True) else 1
-            if not self.prepare():
+            from .. import timing as _timing
+
+            _t_prep0 = time.monotonic()
+            prep_ok = self.prepare()
+            _timing.record_remote_phase(
+                self.PROVIDER, "prepare", time.monotonic() - _t_prep0,
+                gpu_billed=False, detail=self.name, succeeded=prep_ok,
+                analytics_file=self._remote_analytics_file(),
+            )
+            if not prep_ok:
                 return 1
             return super().run()
         finally:

@@ -238,6 +238,8 @@ class _CheckpointGate:
         self.peaks: list[tuple[int, dict[torch.device, int]]] = []  # (tokens, bytes per GPU)
         self._on: bool | None = None
         self.from_cache: bool = False
+        self.skipped_passes: int = 0
+        self.enabled_passes: int = 0
         self.set(True)
         self.devs = sorted({p.device for p in model.parameters() if p.device.type == "cuda"}, key=str)
         can_disable = (
@@ -424,7 +426,12 @@ class _CheckpointGate:
 
     def prepare(self, tokens: int) -> None:
         """Set checkpointing for the next pass, whose graph is alone in memory."""
-        self.set(not self.fits(tokens))
+        need_ckpt = not self.fits(tokens)
+        if need_ckpt:
+            self.enabled_passes += 1
+        else:
+            self.skipped_passes += 1
+        self.set(need_ckpt)
 
 
 def _make_adamw(params, lr: float, weight_decay: float = 0.01) -> torch.optim.Optimizer:
@@ -2656,6 +2663,19 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 prev_handlers.pop(int(sig), None)
 
     steps_before_session = global_step
+    step_times_s: list[float] = []
+    tot_ipo_s = 0.0
+    tot_anchor_kl_s = 0.0
+    tot_opt_proj_s = 0.0
+    tot_ckpt_save_s = 0.0
+    tot_train_tokens = 0
+    if torch.cuda.is_available():
+        for _d in range(torch.cuda.device_count()):
+            try:
+                torch.cuda.reset_peak_memory_stats(_d)
+            except RuntimeError:
+                pass
+    peak_vram_gb: float | None = None
     try:
         for epoch in range(start_epoch, epochs + 1):
             if epoch == start_epoch and saved_dperm is not None:
@@ -2673,6 +2693,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 acur = 0
                 ep_s_start = 0
             for s_idx in range(ep_s_start, steps_per_epoch):
+                _t_step0 = time.monotonic()
                 opt.zero_grad(set_to_none=True)
                 batch = dperm[s_idx * pairs_per_step : (s_idx + 1) * pairs_per_step]
                 w_sum = sum(float(dpo_pairs[i].get("weight", 1.0)) for i in batch)
@@ -2742,7 +2763,14 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
 
                     def prepare(n_tokens: int) -> None:
                         if gate is not None:
-                            gate.prepare(n_tokens) if pair_ckpt is None else gate.set(pair_ckpt)
+                            if pair_ckpt is None:
+                                gate.prepare(n_tokens)
+                            else:
+                                if pair_ckpt:
+                                    gate.enabled_passes += 1
+                                else:
+                                    gate.skipped_passes += 1
+                                gate.set(pair_ckpt)
 
                     def c_logp_both():
                         prepare(c_fwd_len)
@@ -2804,6 +2832,7 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         else 0
                     )
                     pair_len = c_fwd_len + r_fwd_len + sib_fwd_len
+                    tot_train_tokens += pair_len
                     hold_graphs = two_pass_ipo and pair_len <= 6144
                     if gate is not None and not split_ipo:
                         if gate.fits(pair_len):
@@ -3022,6 +3051,8 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 st_th_dr_t = st_th_dr_t / max(1e-6, st_th_w)
                 st_sib_dr_t = st_sib_dr_t / max(1e-6, st_sib_w)
 
+                _t_ipo_done = time.monotonic()
+                tot_ipo_s += _t_ipo_done - _t_step0
                 st_kl_t = torch.zeros((), device=stat_dev, dtype=torch.float32)
                 if general_refs and lambda_kl > 0:
                     for _ in range(anchors_per_step):
@@ -3029,13 +3060,17 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         acur += 1
                         if acur % len(aperm) == 0:
                             aperm = torch.randperm(len(general_refs), generator=rng).tolist()
+                        anc_len = len(general_refs[a_idx]["prompt_ids"]) + len(general_refs[a_idx]["completion_ids"])
+                        tot_train_tokens += anc_len
                         if gate is not None:
-                            gate.prepare(len(general_refs[a_idx]["prompt_ids"]) + len(general_refs[a_idx]["completion_ids"]))
+                            gate.prepare(anc_len)
                         kl_t = anchor_kl_backward(
                             model, general_refs[a_idx], lambda_kl / anchors_per_step, return_tensor=True,
                         )
                         st_kl_t = st_kl_t + kl_t.to(stat_dev, non_blocking=True)
                     st_kl_t = st_kl_t / anchors_per_step
+                _t_kl_done = time.monotonic()
+                tot_anchor_kl_s += _t_kl_done - _t_ipo_done
 
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 opt.step()
@@ -3054,6 +3089,9 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         st_th_dc_t, st_th_dr_t, st_sib_dr_t,
                     ]).tolist()
                 ]
+                _t_opt_done = time.monotonic()
+                tot_opt_proj_s += _t_opt_done - _t_kl_done
+                step_times_s.append(_t_opt_done - _t_step0)
                 last_ipo, last_margin, last_kl = st_ipo, st_m, st_kl
                 last_th_dc, last_th_dr, last_sib_dr = st_th_dc, st_th_dr, st_sib_dr
                 if not (math.isfinite(st_ipo) and math.isfinite(st_kl)):
@@ -3103,8 +3141,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                         },
                     )
                 if global_step in save_steps:
+                    _t_sv0 = time.monotonic()
                     p = out_dir / f"{tag}_step{global_step}.pt"
                     st = targets.save_adapter(wrapped, p, metadata={**meta, "step": global_step, "epoch": epoch})
+                    tot_ckpt_save_s += time.monotonic() - _t_sv0
                     checkpoints.append({"label": f"step{global_step}", "path": str(p), **st})
                     fp8_s = f", fp8_changed={st['fp8_changed_frac']:.1%}" if "fp8_changed_frac" in st else ""
                     print(
@@ -3127,8 +3167,10 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
                 if global_step >= total_steps:
                     break
 
+            _t_sv0 = time.monotonic()
             p = out_dir / f"{tag}_ep{epoch}.pt"
             st = targets.save_adapter(wrapped, p, metadata={**meta, "step": global_step, "epoch": epoch})
+            tot_ckpt_save_s += time.monotonic() - _t_sv0
             checkpoints.append({"label": f"ep{epoch}", "path": str(p), **st})
             if resume and global_step < total_steps and epoch < epochs:
                 _save_resume_state(epoch + 1, 0, None, None, 0)
@@ -3148,7 +3190,33 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
             except (ValueError, OSError):
                 pass
         ns_plan.clear()
+        if torch.cuda.is_available():
+            try:
+                peaks_b = [torch.cuda.max_memory_allocated(_d) for _d in range(torch.cuda.device_count())]
+                if peaks_b:
+                    peak_vram_gb = round(max(peaks_b) / (1024 ** 3), 2)
+            except RuntimeError:
+                pass
+        if step_times_s:
+            from .. import timing as _timing_rec
 
+            _timing_rec.record_train_breakdown(
+                tag=tag,
+                total_steps=total_steps,
+                steps_run=len(step_times_s),
+                total_s=time.time() - t_start,
+                step_times_s=step_times_s,
+                ipo_s=tot_ipo_s,
+                anchor_kl_s=tot_anchor_kl_s,
+                opt_proj_s=tot_opt_proj_s,
+                ckpt_save_s=tot_ckpt_save_s,
+                total_tokens=tot_train_tokens,
+                peak_vram_gb=peak_vram_gb,
+                ckpt_gate_skipped=gate.skipped_passes if gate is not None else 0,
+                ckpt_gate_enabled=gate.enabled_passes if gate is not None else 0,
+            )
+
+    session_train_s = time.time() - t_start
     summary = {
         **meta,
         "n_dpo_pairs": len(dpo_pairs),
@@ -3159,7 +3227,21 @@ def train_zerosft_ipo_loop(model: nn.Module, dpo_pairs: list[dict],
         "final_kl": round(last_kl, 5),
         **({"final_think_dc": round(last_th_dc, 4), "final_think_dr": round(last_th_dr, 4)} if use_think_ipo else {}),
         **({"final_sib_dr": round(last_sib_dr, 4)} if use_think_sib else {}),
-        "elapsed_min": round((prior_elapsed_s + (time.time() - t_start)) / 60, 2),
+        "elapsed_min": round((prior_elapsed_s + session_train_s) / 60, 2),
+        "step_breakdown": {
+            "steps_run": len(step_times_s),
+            "ipo_s": round(tot_ipo_s, 2),
+            "anchor_kl_s": round(tot_anchor_kl_s, 2),
+            "opt_proj_s": round(tot_opt_proj_s, 2),
+            "ckpt_save_s": round(tot_ckpt_save_s, 2),
+            "total_tokens": tot_train_tokens,
+            **({"peak_vram_gb": peak_vram_gb} if peak_vram_gb is not None else {}),
+            **(
+                {"ckpt_gate_skipped": gate.skipped_passes, "ckpt_gate_enabled": gate.enabled_passes}
+                if gate is not None
+                else {}
+            ),
+        },
         "final_adapter": checkpoints[-1]["path"],
         "checkpoints": checkpoints,
     }

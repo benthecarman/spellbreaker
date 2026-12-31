@@ -519,6 +519,16 @@ class VLLMSession:
             f"in {load_s:.1f}s{cold_tag}",
             flush=True,
         )
+        _eff_ctx = int(self.max_model_len) if self.max_model_len else (int(ctx_tag) if ctx_tag.isdigit() else None)
+        _timing.record_vllm_load(
+            self.model_path,
+            load_s,
+            gpus=self.gpus,
+            ctx=_eff_ctx,
+            spec_enabled=isinstance(self.speculative_config, dict),
+            enable_lora=self.enable_lora,
+            max_lora_rank=self.max_lora_rank if self.enable_lora else None,
+        )
 
     def _cleanup_process(self, *, force_kill_group: bool = False) -> None:
         proc = self._proc
@@ -581,6 +591,9 @@ class VLLMSession:
             active_s = time.monotonic() - started_at
             model_name = Path(self.model_path).name or self.model_path
             print(f"[vllm] closed {model_name} (active {active_s / 60.0:.1f}m)", flush=True)
+            _timing.record_vllm_session_close(
+                self.model_path, active_s, enable_lora=self.enable_lora,
+            )
 
     def generate(
         self,
@@ -1729,18 +1742,29 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
             partial_fhs[p_path].flush()
         last_flush[0] = time.monotonic()
 
+    t_jobs0 = time.monotonic()
+    fin_offsets: list[float] = []
+    tok_counts: list[int] = []
+    n_loops_j = [0]
+    n_len_j = [0]
+
     def _on_finish(req_idx: int, gen_ids: list[int], finish_reason: str | None,
                    stop: int | None, degenerate: bool) -> None:
         orig_idx, local_i, req_key, prompt, rp_ids, p_path = pending_meta[req_idx]
+        fin_offsets.append(time.monotonic() - t_jobs0)
+        tok_counts.append(len(gen_ids))
         if rp_ids:
             ids = rp_ids + gen_ids
             stop, degenerate = loops.stop_point(ids)
         else:
             ids = gen_ids
         if stop is not None:
+            n_loops_j[0] += 1
             flush_buf.append((orig_idx, local_i, req_key, prompt, ids[:stop], "loop", degenerate, p_path))
         else:
             fin = "length" if finish_reason == "length" else "stop"
+            if fin == "length":
+                n_len_j[0] += 1
             flush_buf.append((orig_idx, local_i, req_key, prompt, ids, fin, False, p_path))
         if len(flush_buf) >= 16 or (time.monotonic() - last_flush[0]) >= 30.0:
             _flush_buf()
@@ -1751,15 +1775,31 @@ def _run_vllm_jobs_on_llm(llm, tokenizer, special: frozenset[str], jobs: list[di
         )
     finally:
         try:
-            _flush_buf()
+            try:
+                _flush_buf()
+            finally:
+                for fh in partial_fhs.values():
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+                partial_fhs.clear()
         finally:
-            for fh in partial_fhs.values():
-                try:
-                    fh.close()
-                except OSError:
-                    pass
-            partial_fhs.clear()
-
+            if fin_offsets:
+                _timing.record_vllm_gen(
+                    "jobs",
+                    n_total=total_count,
+                    n_resumed=resumed_count,
+                    n_generated=len(fin_offsets),
+                    elapsed_s=time.monotonic() - t_jobs0,
+                    out_tokens=sum(tok_counts),
+                    loops=n_loops_j[0],
+                    length_hits=n_len_j[0],
+                    lora_adapters=len({lp for lp in all_lora_paths if lp}),
+                    latencies_s=fin_offsets,
+                    finish_offsets_s=fin_offsets,
+                    token_counts=tok_counts,
+                )
     return [[r for r in res if r is not None] for res in job_results]
 
 
@@ -1822,6 +1862,12 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
     results: list[list[dict]] = [[] for _ in sessions]
     turn_idx: list[int] = [0] * len(sessions)
     active: dict[str, tuple[int, str, loops.LoopWatch]] = {}
+    mt_enq_ts: dict[str, float] = {}
+    mt_lats: list[float] = []
+    mt_fins: list[float] = []
+    mt_toks: list[int] = []
+    mt_loops = 0
+    mt_len_hits = 0
 
     def _enqueue_turn(s_idx: int) -> None:
         sess = sessions[s_idx]
@@ -1839,6 +1885,7 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
         else:
             engine.add_request(req_id, _vllm_prompt_request(tokenizer, eff_prompt), p)
         active[req_id] = (s_idx, prompt, loops.LoopWatch())
+        mt_enq_ts[req_id] = time.monotonic()
 
     total_turns = sum(len(s["turns"]) for s in sessions)
     t0 = time.monotonic()
@@ -1912,6 +1959,11 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
                     continue
                 del active[out.request_id]
                 watch.release()
+                _t_done = time.monotonic()
+                _t_enq = mt_enq_ts.pop(out.request_id, t0)
+                mt_lats.append(max(0.0, _t_done - _t_enq))
+                mt_fins.append(max(0.0, _t_done - t0))
+                mt_toks.append(len(watch.tokens))
                 if rp_ids:
                     ids = rp_ids + watch.tokens
                     stop, degenerate = loops.stop_point(ids)
@@ -1919,8 +1971,11 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
                     ids = watch.tokens
                     stop, degenerate = watch.stop, watch.degenerate
                 if stop is not None:
+                    mt_loops += 1
                     finished_step.append((s_idx, prompt, ids[:stop], "loop", degenerate))
                 else:
+                    if fin == "length":
+                        mt_len_hits += 1
                     finished_step.append((s_idx, prompt, ids, "length" if fin == "length" else "stop", False))
             if finished_step:
                 decoded_step = _batch_decode(tokenizer, [e[2] for e in finished_step])
@@ -1962,6 +2017,21 @@ def _run_vllm_multiturn_on_llm(llm, tokenizer, special: frozenset[str], spec: di
                 partial_fh.close()
             except OSError:
                 pass
+        if mt_fins:
+            _timing.record_vllm_gen(
+                "multiturn",
+                n_total=total_turns,
+                n_resumed=total_turns - len(mt_fins),
+                n_generated=len(mt_fins),
+                elapsed_s=time.monotonic() - t0,
+                out_tokens=out_tokens,
+                loops=mt_loops,
+                length_hits=mt_len_hits,
+                lora_adapters=1 if lora_path else 0,
+                latencies_s=mt_lats,
+                finish_offsets_s=mt_fins,
+                token_counts=mt_toks,
+            )
     return results
 
 
@@ -2234,6 +2304,7 @@ def _run_vllm_unified_on_llm(
         else:
             engine.add_request(req_id, _vllm_prompt_request(tokenizer, eff_prompt), p)
         active_mt[req_id] = (g_idx, s_idx, prompt, loops.LoopWatch())
+        u_enq_ts[req_id] = time.monotonic()
 
     def _admit_from_queues() -> None:
         while (len(active_mt) + len(active_st)) < in_flight_limit:
@@ -2250,6 +2321,7 @@ def _run_vllm_unified_on_llm(
                 else:
                     engine.add_request(req_id, req_obj, p)
                 active_st[req_id] = (orig_idx, local_i, req_key, prompt, rp_ids, p_path, loops.LoopWatch())
+                u_enq_ts[req_id] = time.monotonic()
             else:
                 break
 
@@ -2257,6 +2329,12 @@ def _run_vllm_unified_on_llm(
     done_units = st_resumed + mt_done_turns
     t0 = time.monotonic()
     heartbeat, progress_hb, out_tokens = t0, t0, 0
+    u_enq_ts: dict[str, float] = {}
+    u_lats: list[float] = []
+    u_fins: list[float] = []
+    u_toks: list[int] = []
+    u_loops = 0
+    u_len_hits = 0
 
     try:
         _admit_from_queues()
@@ -2309,6 +2387,10 @@ def _run_vllm_unified_on_llm(
                         continue
                     del active_mt[req_id]
                     watch.release()
+                    _t_ud = time.monotonic()
+                    u_lats.append(max(0.0, _t_ud - u_enq_ts.pop(req_id, t0)))
+                    u_fins.append(max(0.0, _t_ud - t0))
+                    u_toks.append(len(watch.tokens))
                     rp_ids = mt_states[g_idx]["rp_ids"]
                     if rp_ids:
                         ids = rp_ids + watch.tokens
@@ -2317,8 +2399,11 @@ def _run_vllm_unified_on_llm(
                         ids = watch.tokens
                         stop, degenerate = watch.stop, watch.degenerate
                     if stop is not None:
+                        u_loops += 1
                         finished_mt_step.append((g_idx, s_idx, prompt, ids[:stop], "loop", degenerate))
                     else:
+                        if fin == "length":
+                            u_len_hits += 1
                         finished_mt_step.append((g_idx, s_idx, prompt, ids, "length" if fin == "length" else "stop", False))
                     progressed = True
                 elif req_id in active_st:
@@ -2336,6 +2421,10 @@ def _run_vllm_unified_on_llm(
                         continue
                     del active_st[req_id]
                     watch.release()
+                    _t_ud = time.monotonic()
+                    u_lats.append(max(0.0, _t_ud - u_enq_ts.pop(req_id, t0)))
+                    u_fins.append(max(0.0, _t_ud - t0))
+                    u_toks.append(len(watch.tokens))
                     if rp_ids:
                         ids = rp_ids + watch.tokens
                         stop, degenerate = loops.stop_point(ids)
@@ -2343,8 +2432,11 @@ def _run_vllm_unified_on_llm(
                         ids = watch.tokens
                         stop, degenerate = watch.stop, watch.degenerate
                     if stop is not None:
+                        u_loops += 1
                         st_flush_buf.append((orig_idx, local_i, req_key, prompt, ids[:stop], "loop", degenerate, p_path))
                     else:
+                        if fin == "length":
+                            u_len_hits += 1
                         st_flush_buf.append((orig_idx, local_i, req_key, prompt, ids, "length" if fin == "length" else "stop", False, p_path))
                     done_units += 1
                     progressed = True
@@ -2397,15 +2489,31 @@ def _run_vllm_unified_on_llm(
         raise
     finally:
         try:
-            _flush_st_buf()
+            try:
+                _flush_st_buf()
+            finally:
+                for fh in partial_fhs.values():
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+                partial_fhs.clear()
         finally:
-            for fh in partial_fhs.values():
-                try:
-                    fh.close()
-                except OSError:
-                    pass
-            partial_fhs.clear()
-
+            if u_fins:
+                _timing.record_vllm_gen(
+                    "unified",
+                    n_total=total_units,
+                    n_resumed=total_units - len(u_fins),
+                    n_generated=len(u_fins),
+                    elapsed_s=time.monotonic() - t0,
+                    out_tokens=out_tokens,
+                    loops=u_loops,
+                    length_hits=u_len_hits,
+                    lora_adapters=len({lr.lora_path for lr in all_active_lora_reqs if getattr(lr, "lora_path", None)}),
+                    latencies_s=u_lats,
+                    finish_offsets_s=u_fins,
+                    token_counts=u_toks,
+                )
     return [[r for r in res if r is not None] for res in job_results], mt_results
 
 

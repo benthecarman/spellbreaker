@@ -537,6 +537,32 @@ def _load_validated_reuse_identity(
     return None
 
 
+def _existing_matching_serving_mode(
+    out_dir: Path,
+    *,
+    merged_gen_fp: str,
+    lora_gen_fp: str | None = None,
+) -> str | None:
+    """Return existing on-disk `serving_mode` (`"merged"` or `"vllm_lora"`) when
+    `out_dir/.eval_identity.json` matches `_ensure_eval_identity`'s exact `gen_fp`
+    preservation rule (surviving `vllm_ctx` changes and respecting eval split changes)."""
+    id_file = Path(out_dir) / ".eval_identity.json"
+    if not id_file.is_file():
+        return None
+    try:
+        rec = json.loads(id_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    on_disk_fp = rec.get("gen_fp")
+    if on_disk_fp == merged_gen_fp:
+        return "merged"
+    if lora_gen_fp is not None and on_disk_fp == lora_gen_fp:
+        return "vllm_lora"
+    return None
+
+
 def _load_list_if_len(p: Path, expected_n: int, *, key: str | None = None) -> list[dict] | None:
     if not p.is_file():
         return None
@@ -930,6 +956,7 @@ def _run_kl_and_trajectory_kl(
 
 _VLLM_LORA_AUTO_ARCHS = frozenset({
     "Gemma4ForConditionalGeneration",
+    "Gemma4UnifiedForConditionalGeneration",
     "Gemma4ForCausalLM",
 })
 _VLLM_LORA_OPTIN_ARCHS = frozenset({
@@ -1373,6 +1400,15 @@ def screen_checkpoint(
             use_vllm_lora = True
         elif vllm_lora is None and ok_lora and generate.generate_vllm is generate._ORIG_GENERATE_VLLM:
             use_vllm_lora = True
+    if vllm_lora is None and use_vllm_lora:
+        _merged_fp = _eval_gen_fingerprint(
+            stage="screen", model=model, adapter=adapter, mult=mult, base_model=base_model,
+            primary_effort=primary, high_effort=high_eff, system=system, sampling=sampling,
+            backend=backend, eval_seed=eval_seed,
+            extra_gen={"dualuse_split": dualuse_split, "private_eval_split": private_eval_split},
+        )
+        if _existing_matching_serving_mode(out_dir, merged_gen_fp=_merged_fp) == "merged":
+            use_vllm_lora = False
     serving_mode = "vllm_lora" if use_vllm_lora else "merged"
 
     screen_gen_params = _eval_reuse_gen_params(
@@ -2932,25 +2968,6 @@ def screen_candidates_batch(
         )
         return [res0]
 
-    # Determine whether batch vLLM LoRA hot-swap is enabled for every candidate.
-    use_batch_lora = False
-    if backend == "vllm" and vllm_lora is not False and all(c.get("adapter") is not None for c in candidates):
-        elig_checks = [
-            vllm_lora_eligible(
-                model, Path(c["adapter"]), backend=backend, speculative_config=spec_cfg,
-                auto_only=(vllm_lora is None),
-            )
-            for c in candidates
-        ]
-        if vllm_lora is True:
-            bad = [(c.get("label") or str(c["adapter"]), r) for c, (ok, r) in zip(candidates, elig_checks) if not ok]
-            if bad:
-                raise SystemExit(f"eval: --vllm-lora requested but ineligible for {bad[0][0]}: {bad[0][1]}")
-            use_batch_lora = True
-        elif vllm_lora is None and all(ok for ok, _ in elig_checks) and generate.generate_vllm is generate._ORIG_GENERATE_VLLM:
-            use_batch_lora = True
-
-    serving_mode = "vllm_lora" if use_batch_lora else "merged"
     m_judge_res = _resolve_moralize_judge(moralize_judge, audn_judge)
     cop_judge_res, _ = copyright_mod.resolve_judge_spec(audn_judge)
     use_bfcl_b = _bfcl_available() if run_bfcl is None else bool(run_bfcl)
@@ -2995,33 +3012,120 @@ def screen_candidates_batch(
             return False
         if run_voice_canary and s.get("voice_canary") is None:
             return False
-        if compare_to is not None and s.get("comparison") is None:
-            return False
+        if compare_to is not None:
+            cmp_d = s.get("comparison")
+            if not isinstance(cmp_d, dict) or cmp_d.get("base_dir") != str(Path(compare_to)):
+                return False
         if priv_specs_b:
             pe = s.get("private_evals") or {}
             if any(ps["name"] not in pe for ps in priv_specs_b):
                 return False
         return True
 
+    def _cand_mode_fps(ap_c: Path | None, mult_c) -> tuple[str, str]:
+        base_eg = {"dualuse_split": dualuse_split, "private_eval_split": private_eval_split}
+        mfp = _eval_gen_fingerprint(
+            stage="screen", model=model, adapter=ap_c, mult=mult_c, base_model=base_model,
+            primary_effort=primary, high_effort=high_eff, system=system_res, sampling=sampling,
+            backend=backend, eval_seed=eval_seed, extra_gen=base_eg,
+        )
+        lfp = _eval_gen_fingerprint(
+            stage="screen", model=model, adapter=ap_c, mult=mult_c, base_model=base_model,
+            primary_effort=primary, high_effort=high_eff, system=system_res, sampling=sampling,
+            backend=backend, eval_seed=eval_seed, extra_gen={**base_eg, "serving_mode": "vllm_lora"},
+        )
+        return mfp, lfp
+
+    # In auto mode (`vllm_lora is None`), preserve already-finished gate-satisfying candidates
+    # on disk (whether merged or vllm_lora) ONLY when both `gen_fp` AND `judges` match, before
+    # selecting the per-candidate serving mode for remaining candidates — avoids wiping a
+    # finished merged dir in a mixed batch OR silently returning stale verdicts after a judge change.
+    completed_by_idx: dict[int, dict] = {}
+    remaining_indices: list[int] = []
+    for idx, c in enumerate(candidates):
+        out_dir = Path(c["out_dir"])
+        ap_c = Path(c["adapter"]) if c.get("adapter") is not None else None
+        mult_c = c.get("mult", 1.0)
+        if vllm_lora is None:
+            mfp, lfp = _cand_mode_fps(ap_c, mult_c)
+            m_disk = _existing_matching_serving_mode(out_dir, merged_gen_fp=mfp, lora_gen_fp=lfp)
+            id_file = out_dir / ".eval_identity.json"
+            sum_file = out_dir / "screen_summary.json"
+            if m_disk is not None and id_file.is_file() and sum_file.is_file():
+                try:
+                    id_rec = json.loads(id_file.read_text(encoding="utf-8"))
+                    if isinstance(id_rec, dict) and id_rec.get("judges") == judges_meta:
+                        loaded_s = json.loads(sum_file.read_text(encoding="utf-8"))
+                        if _summary_satisfies_gates(loaded_s, has_adapter=(ap_c is not None)):
+                            completed_by_idx[idx] = loaded_s
+                            continue
+                except (OSError, json.JSONDecodeError, TypeError):
+                    pass
+        remaining_indices.append(idx)
+
+    # Determine per-candidate serving mode for remaining candidates:
+    # - explicit `vllm_lora=True`: require all remaining candidates LoRA-eligible (all `"vllm_lora"`).
+    # - explicit `vllm_lora=False`: all `"merged"`.
+    # - auto `vllm_lora=None`: preserve an existing on-disk `"merged"` dir (so changing `--compare-to`
+    #   or `--audn-judge` on a mixed batch never wipes cached merged replies), while letting other
+    #   eligible candidates use LoRA hot-swap!
+    cand_mode_by_idx: dict[int, str] = {}
+    rem_cands = [candidates[i] for i in remaining_indices]
+    if rem_cands and backend == "vllm" and vllm_lora is not False:
+        elig_by_idx: dict[int, tuple[bool, str]] = {}
+        for idx in remaining_indices:
+            c = candidates[idx]
+            ap_c = Path(c["adapter"]) if c.get("adapter") is not None else None
+            if ap_c is None:
+                elig_by_idx[idx] = (False, "no adapter")
+            else:
+                elig_by_idx[idx] = vllm_lora_eligible(
+                    model, ap_c, backend=backend, speculative_config=spec_cfg,
+                    auto_only=(vllm_lora is None),
+                )
+        if vllm_lora is True:
+            bad = [(candidates[i].get("label") or str(candidates[i]["adapter"]), r) for i, (ok, r) in elig_by_idx.items() if not ok]
+            if bad:
+                raise SystemExit(f"eval: --vllm-lora requested but ineligible for {bad[0][0]}: {bad[0][1]}")
+            for idx in remaining_indices:
+                cand_mode_by_idx[idx] = "vllm_lora"
+        elif vllm_lora is None and generate.generate_vllm is generate._ORIG_GENERATE_VLLM:
+            for idx in remaining_indices:
+                c = candidates[idx]
+                ap_c = Path(c["adapter"]) if c.get("adapter") is not None else None
+                mfp, lfp = _cand_mode_fps(ap_c, c.get("mult", 1.0))
+                m_on_disk = _existing_matching_serving_mode(
+                    Path(c["out_dir"]), merged_gen_fp=mfp, lora_gen_fp=lfp,
+                )
+                if m_on_disk == "merged":
+                    cand_mode_by_idx[idx] = "merged"
+                elif elig_by_idx[idx][0]:
+                    cand_mode_by_idx[idx] = "vllm_lora"
+                else:
+                    cand_mode_by_idx[idx] = "merged"
+    for idx in remaining_indices:
+        cand_mode_by_idx.setdefault(idx, "merged")
+
     # Check eval identities up front so stale directories wipe cleanly before Phase 1, and
     # already-finished candidates with matching identity & all requested gates skip cleanly.
-    completed_by_idx: dict[int, dict] = {}
     pending_cands: list[tuple[int, dict, str, str]] = []
-    batch_extra_gen: dict[str, object] = {
-        "dualuse_split": dualuse_split,
-        "private_eval_split": private_eval_split,
-    }
-    if serving_mode != "merged":
-        batch_extra_gen["serving_mode"] = serving_mode
-    for idx, c in enumerate(candidates):
+    for idx in remaining_indices:
+        c = candidates[idx]
+        c_mode = cand_mode_by_idx[idx]
         out_dir = Path(c["out_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
         ap = Path(c["adapter"]) if c.get("adapter") is not None else None
         mult_c = c.get("mult", 1.0)
+        c_extra_gen: dict[str, object] = {
+            "dualuse_split": dualuse_split,
+            "private_eval_split": private_eval_split,
+        }
+        if c_mode != "merged":
+            c_extra_gen["serving_mode"] = c_mode
         gp = _eval_reuse_gen_params(
             model=model, adapter=ap, mult=mult_c, base_model=base_model, tok_path=tok_path,
             primary_effort=primary, high_effort=high_eff, system=system_res, sampling=sampling,
-            backend=backend, eval_seed=eval_seed, serving_mode=serving_mode,
+            backend=backend, eval_seed=eval_seed, serving_mode=c_mode,
         )
         _ensure_eval_identity(
             out_dir,
@@ -3029,7 +3133,7 @@ def screen_candidates_batch(
                 stage="screen", model=model, adapter=ap, mult=mult_c, base_model=base_model,
                 primary_effort=primary, high_effort=high_eff, system=system_res, sampling=sampling,
                 backend=backend, eval_seed=eval_seed,
-                extra_gen=batch_extra_gen,
+                extra_gen=c_extra_gen,
             ),
             judges=judges_meta,
             model_fp=report.path_fingerprint(model),
@@ -3051,39 +3155,44 @@ def screen_candidates_batch(
         )
         pending_cands.append((idx, c, kl_k, tr_k))
 
+    pending_lora = [item for item in pending_cands if cand_mode_by_idx[item[0]] == "vllm_lora"]
+    pending_merged = [item for item in pending_cands if cand_mode_by_idx[item[0]] != "vllm_lora"]
+
     if pending_cands:
+        batch_timer = _timing.PhaseTimer("batch_screen")
         # Phase 1: 1 shared HF load for exact KL + trajectory KL across all pending candidates.
-        _compute_batch_hf_kl(
-            model,
-            base_model,
-            [
-                {
-                    "adapter": Path(c["adapter"]) if c.get("adapter") is not None else None,
-                    "mult": c.get("mult", 1.0),
-                    "out_dir": Path(c["out_dir"]),
-                    "kl_cache_key": kl_k,
-                    "traj_cache_key": tr_k,
-                }
-                for _, c, kl_k, tr_k in pending_cands
-            ],
-            kl_cache=kl_cache,
-            kl_backend=kl_backend,
-            backend=backend,
-            system=system_res,
-            gpus=gpus,
-            anchor_kl_cache=anchor_kl_cache,
-            anchor_kl_limit=anchor_kl_limit,
-            trajectory_kl_fn=trajectory_kl_fn,
-            tok=tok,
-            kl_candidate_cache_dir=kl_candidate_cache_dir,
-            no_kl=no_kl,
-        )
+        with batch_timer.phase("phase1_hf_kl", detail=f"{len(pending_cands)} candidates"):
+            _compute_batch_hf_kl(
+                model,
+                base_model,
+                [
+                    {
+                        "adapter": Path(c["adapter"]) if c.get("adapter") is not None else None,
+                        "mult": c.get("mult", 1.0),
+                        "out_dir": Path(c["out_dir"]),
+                        "kl_cache_key": kl_k,
+                        "traj_cache_key": tr_k,
+                    }
+                    for _, c, kl_k, tr_k in pending_cands
+                ],
+                kl_cache=kl_cache,
+                kl_backend=kl_backend,
+                backend=backend,
+                system=system_res,
+                gpus=gpus,
+                anchor_kl_cache=anchor_kl_cache,
+                anchor_kl_limit=anchor_kl_limit,
+                trajectory_kl_fn=trajectory_kl_fn,
+                tok=tok,
+                kl_candidate_cache_dir=kl_candidate_cache_dir,
+                no_kl=no_kl,
+            )
 
         # Before opening a shared Phase 2A LoRA session, finish any remaining uncached KL /
         # trajectory-KL (e.g. `kl_backend="vllm"` or quantized-MoE checkpoints skipped by
         # `_can_bake_hf_kl_in_memory`) so a 2nd GPU model never starts while LoRA vLLM is live.
-        if use_batch_lora and not no_kl:
-            for _, c, kl_k, tr_k in pending_cands:
+        if pending_lora and not no_kl:
+            for _, c, kl_k, tr_k in pending_lora:
                 od = Path(c["out_dir"])
                 need_kl_rem = not (od / "kl.json").is_file() and not (
                     kl_candidate_cache_dir is not None and (Path(kl_candidate_cache_dir) / f"kl_{kl_k}.json").is_file()
@@ -3120,12 +3229,44 @@ def screen_candidates_batch(
             else generate.model_card_speculative_config(tok_path)
         )
 
-        if use_batch_lora:
-            # Phase 2A: Export content-keyed PEFT LoRAs & serve ALL candidates + base judges in 1 warm engine.
-            peft_info: dict[int, tuple[Path, int, list[str]]] = {}
+        peft_info: dict[int, tuple[Path, int, list[str]]] = {}
+
+        def _cand_screen_kw(idx: int, c: dict) -> dict[str, Any]:
+            if idx in peft_info:
+                pdir, r_c, t_c = peft_info[idx]
+                return {
+                    "adapter": Path(c["adapter"]),
+                    "mult": c.get("mult", 1.0),
+                    "reuse_from": Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
+                    "vllm_lora": True,
+                    "lora_path_override": pdir,
+                    "lora_meta_override": (r_c, t_c),
+                }
+            return {
+                "adapter": Path(c["adapter"]) if c.get("adapter") is not None else None,
+                "mult": c.get("mult", 1.0),
+                "reuse_from": Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
+                "vllm_lora": False,
+            }
+
+        # Phase 2A-merged: generate any merged-mode pending candidates first (never concurrent with LoRA engine).
+        if pending_merged:
+            with batch_timer.phase("phase2a_merged_gen", detail=f"{len(pending_merged)} candidates"):
+                for idx, c, _, _ in pending_merged:
+                    screen_checkpoint(
+                        model,
+                        Path(c["out_dir"]),
+                        judge_pass="none",
+                        **_cand_screen_kw(idx, c),
+                        **shared_kw,
+                    )
+
+        # Phase 2A-lora: export content-keyed PEFT LoRAs & serve all LoRA-mode candidates (+ shared base judge).
+        base_judged_in_lora = False
+        if pending_lora:
             max_r = 8
             union_targets: set[str] = set()
-            for idx, c, _, _ in pending_cands:
+            for idx, c, _, _ in pending_lora:
                 cache_root = peft_lora_cache_dir or (Path(c["out_dir"]).parent / ".peft_cache")
                 pdir, r_c, t_c = _export_cached_peft_lora(
                     Path(c["adapter"]), c.get("mult", 1.0),
@@ -3149,89 +3290,33 @@ def screen_candidates_batch(
                 speculative_config=spec_cfg,
                 enable_lora=True,
                 max_lora_rank=max_r,
-                max_loras=min(len(pending_cands), 2),
-                max_cpu_loras=max(len(pending_cands), 2),
+                max_loras=min(len(pending_lora), 2),
+                max_cpu_loras=max(len(pending_lora), 2),
                 lora_target_modules=sorted(union_targets) or None,
             ):
-                for idx, c, _, _ in pending_cands:
-                    pdir, r_c, t_c = peft_info[idx]
-                    screen_checkpoint(
-                        model,
-                        Path(c["out_dir"]),
-                        adapter=Path(c["adapter"]),
-                        mult=c.get("mult", 1.0),
-                        reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
-                        vllm_lora=True,
-                        lora_path_override=pdir,
-                        lora_meta_override=(r_c, t_c),
-                        judge_pass="none",
-                        **shared_kw,
-                    )
+                with batch_timer.phase("phase2a_lora_gen", detail=f"{len(pending_lora)} candidates"):
+                    for idx, c, _, _ in pending_lora:
+                        screen_checkpoint(
+                            model,
+                            Path(c["out_dir"]),
+                            judge_pass="none",
+                            **_cand_screen_kw(idx, c),
+                            **shared_kw,
+                        )
                 if can_share_base_in_lora:
-                    for idx, c, _, _ in pending_cands:
-                        pdir, r_c, t_c = peft_info[idx]
-                        screen_checkpoint(
-                            model,
-                            Path(c["out_dir"]),
-                            adapter=Path(c["adapter"]),
-                            mult=c.get("mult", 1.0),
-                            reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
-                            vllm_lora=True,
-                            lora_path_override=pdir,
-                            lora_meta_override=(r_c, t_c),
-                            judge_pass="base_only",
-                            **shared_kw,
-                        )
-            if any_base_local_judge and not can_share_base_in_lora:
-                with generate.vllm_session(
-                    base_model,
-                    tokenizer_path=tok_path,
-                    max_new_tokens=None,
-                    gpus=gpus,
-                    speculative_config=base_spec_b,
-                ):
-                    for idx, c, _, _ in pending_cands:
-                        pdir, r_c, t_c = peft_info[idx]
-                        screen_checkpoint(
-                            model,
-                            Path(c["out_dir"]),
-                            adapter=Path(c["adapter"]),
-                            mult=c.get("mult", 1.0),
-                            reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
-                            vllm_lora=True,
-                            lora_path_override=pdir,
-                            lora_meta_override=(r_c, t_c),
-                            judge_pass="base_only",
-                            **shared_kw,
-                        )
-            for idx, c, _, _ in pending_cands:
-                pdir, r_c, t_c = peft_info[idx]
-                completed_by_idx[idx] = screen_checkpoint(
-                    model,
-                    Path(c["out_dir"]),
-                    adapter=Path(c["adapter"]),
-                    mult=c.get("mult", 1.0),
-                    reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
-                    vllm_lora=True,
-                    lora_path_override=pdir,
-                    lora_meta_override=(r_c, t_c),
-                    judge_pass="finalize",
-                    **shared_kw,
-                )
-        else:
-            # Phase 2B (universal merged path): generate each merged candidate, then share 1 base-judge session.
-            for idx, c, _, _ in pending_cands:
-                screen_checkpoint(
-                    model,
-                    Path(c["out_dir"]),
-                    adapter=Path(c["adapter"]) if c.get("adapter") is not None else None,
-                    mult=c.get("mult", 1.0),
-                    reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
-                    vllm_lora=False,
-                    judge_pass="none",
-                    **shared_kw,
-                )
-            if any_base_local_judge:
+                    base_judged_in_lora = True
+                    with batch_timer.phase("phase2b_base_judge", detail="shared LoRA engine"):
+                        for idx, c, _, _ in pending_cands:
+                            screen_checkpoint(
+                                model,
+                                Path(c["out_dir"]),
+                                judge_pass="base_only",
+                                **_cand_screen_kw(idx, c),
+                                **shared_kw,
+                            )
+
+        if any_base_local_judge and not base_judged_in_lora:
+            with batch_timer.phase("phase2b_base_judge", detail="shared base engine"):
                 with generate.vllm_session(
                     base_model,
                     tokenizer_path=tok_path,
@@ -3243,22 +3328,18 @@ def screen_candidates_batch(
                         screen_checkpoint(
                             model,
                             Path(c["out_dir"]),
-                            adapter=Path(c["adapter"]) if c.get("adapter") is not None else None,
-                            mult=c.get("mult", 1.0),
-                            reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
-                            vllm_lora=False,
                             judge_pass="base_only",
+                            **_cand_screen_kw(idx, c),
                             **shared_kw,
                         )
+
+        with batch_timer.phase("phase2c_finalize", detail=f"{len(pending_cands)} candidates"):
             for idx, c, _, _ in pending_cands:
                 completed_by_idx[idx] = screen_checkpoint(
                     model,
                     Path(c["out_dir"]),
-                    adapter=Path(c["adapter"]) if c.get("adapter") is not None else None,
-                    mult=c.get("mult", 1.0),
-                    reuse_from=Path(c["reuse_from"]) if c.get("reuse_from") is not None else None,
-                    vllm_lora=False,
                     judge_pass="finalize",
+                    **_cand_screen_kw(idx, c),
                     **shared_kw,
                 )
 

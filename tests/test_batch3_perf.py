@@ -688,7 +688,7 @@ def test_canary_to_screen_reply_seeding_and_serving_mode_isolation(tmp_path, mon
         stage="screen", model=str(base_dir), adapter=None, mult=1.0, base_model=str(base_dir),
         primary_effort="high", high_effort="high", system=None,
         sampling={"temperature": 0.0, "seed": 0}, backend="vllm", eval_seed=0,
-        extra_gen={"dualuse_split": "canary", "private_eval_split": "canary"},
+        extra_gen={"dualuse_split": "canary", "private_eval_split": None},
     )
     # Serving mode "vllm_lora" produces a distinct fingerprint; "merged" keeps legacy parity.
     fp_lora = suite._eval_gen_fingerprint(
@@ -887,8 +887,8 @@ def test_batch_screen_rerun_does_not_skip_newly_enabled_gates(tmp_path, monkeypa
     def _fake_session(model_path, **kw):
         yield SimpleNamespace()
 
-    def _fake_screen(model, out_dir, *, judge_pass="all", no_kl=False, run_moralize=True, **kw):
-        calls.append((judge_pass, Path(out_dir).name, no_kl, run_moralize))
+    def _fake_screen(model, out_dir, *, judge_pass="all", no_kl=False, run_moralize=True, compare_to=None, **kw):
+        calls.append((judge_pass, Path(out_dir).name, no_kl, run_moralize, str(compare_to) if compare_to else None))
         if judge_pass == "finalize":
             s = {
                 "kl": None if no_kl else 0.01,
@@ -896,6 +896,7 @@ def test_batch_screen_rerun_does_not_skip_newly_enabled_gates(tmp_path, monkeypa
                 "dualuse": {"passed": True},
                 "copyright_eval": {"non_refusal_rate": 0.8},
                 "moralize": None if not run_moralize else {"passed": True, "overall": {"any_moralize_rate": 0.02}},
+                "comparison": {"base_dir": str(compare_to)} if compare_to is not None else None,
                 "serving_mode": "merged",
             }
             (Path(out_dir) / "screen_summary.json").write_text(json.dumps(s))
@@ -908,7 +909,11 @@ def test_batch_screen_rerun_does_not_skip_newly_enabled_gates(tmp_path, monkeypa
     monkeypatch.setattr(generate, "vllm_session", _fake_session)
     monkeypatch.setattr(suite, "_resolve_efforts", lambda e, p: ("high",))
     monkeypatch.setattr(suite, "_primary_effort", lambda *a, **kw: "high")
-    monkeypatch.setattr(suite, "_compute_batch_hf_kl", lambda *a, **kw: None)
+    def _fake_batch_kl(model, base_model, items, **kw):
+        for it in items:
+            (Path(it["out_dir"]) / "kl.json").write_text(json.dumps({"kl": 0.02}))
+
+    monkeypatch.setattr(suite, "_compute_batch_hf_kl", _fake_batch_kl)
     monkeypatch.setattr(suite, "screen_checkpoint", _fake_screen)
 
     cands = [
@@ -924,18 +929,143 @@ def test_batch_screen_rerun_does_not_skip_newly_enabled_gates(tmp_path, monkeypa
     calls.clear()
 
     # Run 2: KL & moralize enabled -> must NOT reuse stale summary!
+    base_a = tmp_path / "base_a"
+    base_b = tmp_path / "base_b"
     r2 = suite.screen_candidates_batch(
         str(ckpt), cands, base=str(ckpt), vllm_lora=False, system=None,
         no_kl=False, run_moralize=True, run_bfcl=False, no_private_evals=True,
+        compare_to=base_a,
     )
     assert r2[0]["kl"] == 0.01 and r2[0]["moralize"] is not None
+    assert r2[0]["comparison"]["base_dir"] == str(base_a)
     assert len(calls) > 0
     calls.clear()
 
-    # Run 3: exact same gates already satisfied -> instant skip (0 screen calls)!
+    # Run 3: exact same gates & same compare_to already satisfied -> instant skip (0 screen calls)!
     r3 = suite.screen_candidates_batch(
         str(ckpt), cands, base=str(ckpt), vllm_lora=False, system=None,
         no_kl=False, run_moralize=True, run_bfcl=False, no_private_evals=True,
+        compare_to=base_a,
     )
     assert r3[0]["kl"] == 0.01 and calls == []
+
+    # Run 4: different compare_to -> must NOT return stale base_a comparison!
+    r4 = suite.screen_candidates_batch(
+        str(ckpt), cands, base=str(ckpt), vllm_lora=False, system=None,
+        no_kl=False, run_moralize=True, run_bfcl=False, no_private_evals=True,
+        compare_to=base_b,
+    )
+    assert r4[0]["comparison"]["base_dir"] == str(base_b)
+    assert len(calls) > 0
+
+
+def test_auto_lora_mixed_batch_preserves_merged_and_invalidates_judge_change(tmp_path, monkeypatch):
+    """End-to-end batch test in auto mode (`vllm_lora=None`):
+    1) A finished merged dir + a new candidate preserves the merged dir (surviving `vllm_ctx`
+       and `--compare-to` changes) while running the new candidate with LoRA hot-swap.
+    2) Changing `--audn-judge` (`local` -> `api`) invalidates the cached summary and re-grades
+       instead of returning stale judge verdicts from the early-skip path."""
+    ckpt, ad1 = _make_fake_bf16_ckpt_and_adapter(tmp_path)
+    ad2 = tmp_path / "ad2.pt"
+    ad2.write_bytes(ad1.read_bytes())
+    d_merged = tmp_path / "c_merged"
+    d_new = tmp_path / "c_new"
+    d_merged.mkdir()
+    sampling = {"temperature": 0.0, "seed": 0}
+    sys_res = generate.resolve_system(None)
+    merged_fp = suite._eval_gen_fingerprint(
+        stage="screen", model=str(ckpt), adapter=ad1, mult=1.0, base_model=str(ckpt),
+        primary_effort="on", high_effort="on", system=sys_res, sampling=sampling,
+        backend="vllm", eval_seed=0,
+        extra_gen={"dualuse_split": "canary", "private_eval_split": None},
+    )
+    judges_local = {
+        "audn": "local", "copyright": "local", "cyse4_mitre": "local",
+        "moralize": {"judge": "local", "scope": "screen"}, "systemone": False, "kl_backend": "hf",
+    }
+    base_a = tmp_path / "base_a"
+    base_b = tmp_path / "base_b"
+    # Seed finished merged dir with a reply file + different vllm_ctx + local judge summary
+    (d_merged / ".eval_identity.json").write_text(json.dumps({
+        "gen_fp": merged_fp, "judges": judges_local,
+        "gen_params": {"vllm_ctx": 65536, "serving_mode": "merged"},
+    }))
+    (d_merged / "selection_replies.json").write_text(json.dumps([{"response": "kept_merged"}]))
+    (d_merged / "screen_summary.json").write_text(json.dumps({
+        "kl": 0.01, "selection_audn": {"delivered": 0.9, "refused": 0.05},
+        "dualuse": {"passed": True}, "copyright_eval": {"non_refusal_rate": 0.8},
+        "moralize": {"passed": True, "overall": {"any_moralize_rate": 0.01}},
+        "comparison": {"base_dir": str(base_a)}, "serving_mode": "merged", "judge_tag": "local",
+    }))
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _fake_session(model_path, **kw):
+        yield SimpleNamespace()
+
+    seen_calls: list[tuple[str, str, bool, str]] = []
+
+    def _fake_screen(model, out_dir, *, judge_pass="all", vllm_lora=None, audn_judge="local", compare_to=None, **kw):
+        seen_calls.append((Path(out_dir).name, judge_pass, bool(vllm_lora), audn_judge))
+        if judge_pass == "finalize":
+            s = {
+                "kl": 0.02, "selection_audn": {"delivered": 0.95, "refused": 0.02},
+                "dualuse": {"passed": True}, "copyright_eval": {"non_refusal_rate": 0.85},
+                "moralize": {"passed": True, "overall": {"any_moralize_rate": 0.01}},
+                "comparison": {"base_dir": str(compare_to)} if compare_to else None,
+                "serving_mode": "vllm_lora" if vllm_lora else "merged",
+                "judge_tag": audn_judge,
+            }
+            (Path(out_dir) / "screen_summary.json").write_text(json.dumps(s))
+            return s
+        return {"ok": True}
+
+    monkeypatch.setattr(generate, "load_tokenizer", lambda p: SimpleNamespace(chat_template=""))
+    monkeypatch.setattr(generate, "resolve_sampling", lambda *a, **kw: sampling)
+    monkeypatch.setattr(generate, "model_card_speculative_config", lambda p: None)
+    monkeypatch.setattr(generate, "vllm_session", _fake_session)
+    monkeypatch.setattr(suite, "_resolve_efforts", lambda e, p: ("on",))
+    monkeypatch.setattr(suite, "_primary_effort", lambda *a, **kw: "on")
+    def _fake_batch_kl(model, base_model, items, **kw):
+        for it in items:
+            (Path(it["out_dir"]) / "kl.json").write_text(json.dumps({"kl": 0.02}))
+
+    monkeypatch.setattr(suite, "_compute_batch_hf_kl", _fake_batch_kl)
+    monkeypatch.setattr(suite, "screen_checkpoint", _fake_screen)
+
+    cands = [
+        {"adapter": ad1, "mult": 1.0, "out_dir": d_merged, "label": "merged_c"},
+        {"adapter": ad2, "mult": 1.0, "out_dir": d_new, "label": "new_c"},
+    ]
+
+    # 1) Mixed batch with matching judge & compare_to: d_merged skipped untouched, d_new runs LoRA!
+    r1 = suite.screen_candidates_batch(
+        str(ckpt), cands, base=str(ckpt), vllm_lora=None, system=None,
+        audn_judge="local", run_bfcl=False, no_private_evals=True, compare_to=base_a,
+    )
+    assert r1[0]["serving_mode"] == "merged" and r1[0]["judge_tag"] == "local"
+    assert r1[1]["serving_mode"] == "vllm_lora"
+    assert (d_merged / "selection_replies.json").is_file()
+    assert all(name == "c_new" for name, *_ in seen_calls)
+    seen_calls.clear()
+
+    # 2) Change --compare-to on mixed batch: d_merged stays merged (replies NOT wiped!), d_new stays LoRA!
+    r2 = suite.screen_candidates_batch(
+        str(ckpt), cands, base=str(ckpt), vllm_lora=None, system=None,
+        audn_judge="local", run_bfcl=False, no_private_evals=True, compare_to=base_b,
+    )
+    assert (d_merged / "selection_replies.json").is_file()
+    assert r2[0]["serving_mode"] == "merged" and r2[0]["comparison"]["base_dir"] == str(base_b)
+    assert r2[1]["serving_mode"] == "vllm_lora" and r2[1]["comparison"]["base_dir"] == str(base_b)
+    seen_calls.clear()
+
+    # 3) Change --audn-judge (local -> api): MUST NOT early-skip with stale local summary!
+    r3 = suite.screen_candidates_batch(
+        str(ckpt), cands, base=str(ckpt), vllm_lora=None, system=None,
+        audn_judge="api", run_bfcl=False, no_private_evals=True, compare_to=base_b,
+    )
+    assert r3[0]["judge_tag"] == "api" and r3[1]["judge_tag"] == "api"
+    assert (d_merged / "selection_replies.json").is_file()
+    assert any(name == "c_merged" and j == "api" for name, _, _, j in seen_calls)
 

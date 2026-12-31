@@ -45,8 +45,8 @@ def ensure_ssh_control_dir() -> Path:
     except OSError:
         pass
     return SSH_CONTROL_DIR
-# A run folder without its exports, which are full copies of the model.
-RUN_FILTER = ["--exclude", "/exports/*"]
+# A run folder without its exports (full copies of the model) or host-only remote telemetry.
+RUN_FILTER = ["--exclude", "/exports/*", "--exclude", "/remote_analytics.jsonl"]
 # What the final copy leaves out: `download_exports()` brings `release/` itself, with retries.
 FINAL_COPY_BACK_FILTER = [
     *RUN_FILTER,
@@ -230,6 +230,7 @@ NVFP4_FRACTION = 0.35
 
 
 class Driver:
+    PROVIDER = "vast"
     outputs_persist = False  # whether the run's folder outlives the machine (Modal's Volume does)
     _periodic_copy_back = False
 
@@ -526,6 +527,12 @@ class Driver:
             except (json.JSONDecodeError, KeyError, TypeError):
                 self.log(f"could not rent offer {offer['id']}")
                 continue
+            self.hourly_rate: float | None = None
+            if offer.get("dph_total") is not None:
+                try:
+                    self.hourly_rate = float(offer["dph_total"])
+                except (TypeError, ValueError):
+                    self.hourly_rate = None
             self.log(f"rented offer {offer['id']} (${offer['dph_total']:.2f}/h, {offer.get('geolocation')}) "
                      f"as instance {self.instance}")
             boot_deadline = time.monotonic() + 20 * 60  # up to 20 minutes wall-clock to boot
@@ -1000,10 +1007,33 @@ class Driver:
         self.rsync(f"root@{self.host}:/workspace/out/run.log", str(self.local / "run.log"))
         return copied
 
+    def _remote_hourly_rate(self) -> float | None:
+        return float(self.hourly_rate) if getattr(self, "hourly_rate", None) else None
+
+    def _remote_analytics_file(self) -> Path:
+        return self.local / "remote_analytics.jsonl"
+
     def finish_run(self, why: str) -> bool:
         """Copy back run outputs & exports and terminate the compute machine."""
+        from .. import timing as _timing
+
+        rate = self._remote_hourly_rate()
+        t0 = time.monotonic()
         ok_copy = self.copy_back()
+        _timing.record_remote_phase(
+            self.PROVIDER, "copy_back", time.monotonic() - t0,
+            gpu_billed=bool(self.gpus > 0), hourly_rate=rate,
+            detail=self.name, succeeded=ok_copy,
+            analytics_file=self._remote_analytics_file(),
+        )
+        t1 = time.monotonic()
         ok_exp = self.download_exports()
+        _timing.record_remote_phase(
+            self.PROVIDER, "download_exports", time.monotonic() - t1,
+            gpu_billed=bool(self.gpus > 0), hourly_rate=rate,
+            detail=self.name, succeeded=ok_exp,
+            analytics_file=self._remote_analytics_file(),
+        )
         self.destroy(why)
         return ok_copy and ok_exp
 
@@ -1028,65 +1058,130 @@ class Driver:
         try:
             for attempt in range(max_attempts):  # optionally replace a preempted machine and resume
                 _timing.emit_paseo_progress(detail=f"remote ({self.name}): renting {self.gpus}x {self.gpu}")
+                _t_rent0 = time.monotonic()
                 if stop.is_set() or not self.rent():
+                    _timing.record_remote_phase(
+                        self.PROVIDER, "rent", time.monotonic() - _t_rent0,
+                        gpu_billed=False, detail=self.name, succeeded=False,
+                        analytics_file=self._remote_analytics_file(),
+                    )
                     return 1
+                _rate = self._remote_hourly_rate()
+                _timing.record_remote_phase(
+                    self.PROVIDER, "rent", time.monotonic() - _t_rent0,
+                    gpu_billed=False, detail=self.name,
+                    analytics_file=self._remote_analytics_file(),
+                )
                 _timing.emit_paseo_progress(detail=f"remote ({self.name}): provisioning sandbox")
+                _t_setup0 = time.monotonic()
                 if not self.setup(work):
+                    _timing.record_remote_phase(
+                        self.PROVIDER, "setup", time.monotonic() - _t_setup0,
+                        gpu_billed=bool(self.gpus > 0), hourly_rate=_rate,
+                        detail=self.name, succeeded=False,
+                        analytics_file=self._remote_analytics_file(),
+                    )
                     self.destroy("setup failed")
                     if stop.is_set():
                         return 1
                     continue
+                _timing.record_remote_phase(
+                    self.PROVIDER, "setup", time.monotonic() - _t_setup0,
+                    gpu_billed=bool(self.gpus > 0), hourly_rate=_rate,
+                    detail=self.name, analytics_file=self._remote_analytics_file(),
+                )
                 if stop.is_set():
                     self.destroy("stopped")
                     return 1
                 self.tunnel()
                 self.start()
+                _t_cmd0 = time.monotonic()
+                _cmd_recorded = False
+                _cmd_ok = False
                 _timing.emit_paseo_progress(
                     detail=f"remote ({self.name}): running spellbreaker {self.command[0]}",
                     metrics={"gpu": f"{self.gpus}x {self.gpu}"},
                 )
                 poll_every = min(15, self.copy_every)
                 last_copy = time.monotonic()
-                while not stop.wait(poll_every):
-                    # Longer than ssh's keepalive (3 x 30 s), so a network blip is a failed check, not an end.
-                    marker_res = self.ssh("ls /workspace/out", timeout=150)
-                    marker_tokens = set((marker_res.stdout or "").split())
-                    if "DONE" in marker_tokens or "FAILED" in marker_tokens:
-                        _timing.emit_paseo_progress(detail=f"remote ({self.name}): syncing final outputs & exports")
-                        ok = "DONE" in marker_tokens
-                        self.remote_job_failed = not ok
-                        copied_ok = self.finish_run("done" if ok else "failed")
-                        return 0 if (ok and copied_ok) else 1
-                    now = time.monotonic()
-                    did_copy = False
-                    if now - last_copy >= self.copy_every:
-                        self._periodic_copy_back = True
-                        try:
+                try:
+                    while not stop.wait(poll_every):
+                        # Longer than ssh's keepalive (3 x 30 s), so a network blip is a failed check, not an end.
+                        marker_res = self.ssh("ls /workspace/out", timeout=150)
+                        marker_tokens = set((marker_res.stdout or "").split())
+                        if "DONE" in marker_tokens or "FAILED" in marker_tokens:
+                            _timing.emit_paseo_progress(detail=f"remote ({self.name}): syncing final outputs & exports")
+                            ok = "DONE" in marker_tokens
+                            _cmd_ok = ok
+                            _cmd_recorded = True
+                            _timing.record_remote_phase(
+                                self.PROVIDER, "gpu_command", time.monotonic() - _t_cmd0,
+                                gpu_billed=bool(self.gpus > 0), hourly_rate=_rate,
+                                detail=str(self.command[0]) if self.command else self.name,
+                                succeeded=ok, analytics_file=self._remote_analytics_file(),
+                            )
+                            self.remote_job_failed = not ok
+                            copied_ok = self.finish_run("done" if ok else "failed")
+                            return 0 if (ok and copied_ok) else 1
+                        now = time.monotonic()
+                        did_copy = False
+                        if now - last_copy >= self.copy_every:
+                            self._periodic_copy_back = True
+                            try:
+                                self.copy_back()
+                            finally:
+                                self._periodic_copy_back = False
+                            last_copy = time.monotonic()
+                            did_copy = True
+                        # Time spent waiting for a machine to start bills nothing and is not the run's.
+                        if time.time() - start - self.waited_s > self.max_hours * 3600:
+                            _cmd_recorded = True
+                            _timing.record_remote_phase(
+                                self.PROVIDER, "gpu_command", time.monotonic() - _t_cmd0,
+                                gpu_billed=bool(self.gpus > 0), hourly_rate=_rate,
+                                detail=f"{self.command[0]} (max_hours)" if self.command else "max_hours",
+                                succeeded=False, analytics_file=self._remote_analytics_file(),
+                            )
+                            self.finish_run(f"hit the {self.max_hours}-hour cap")
+                            return 1
+                        if (marker_res.returncode != 0 or did_copy) and self.gone():
+                            _cmd_recorded = True
+                            _timing.record_remote_phase(
+                                self.PROVIDER, "gpu_command", time.monotonic() - _t_cmd0,
+                                gpu_billed=bool(self.gpus > 0), hourly_rate=_rate,
+                                detail=f"{self.command[0]} (preempted)" if self.command else "preempted",
+                                succeeded=False, analytics_file=self._remote_analytics_file(),
+                            )
+                            if attempt + 1 < max_attempts:
+                                self.log("the machine disappeared or stopped; renting another to resume")
+                                self.destroy("gone")  # a stopped machine is still listed, and bills for its disk
+                                break
+                            self.log("the machine disappeared or stopped; not re-renting (max_retries=0)")
+                            self.destroy("gone")
+                            return 1
+                    else:
+                        _cmd_recorded = True
+                        _timing.record_remote_phase(
+                            self.PROVIDER, "gpu_command", time.monotonic() - _t_cmd0,
+                            gpu_billed=bool(self.gpus > 0), hourly_rate=_rate,
+                            detail=f"{self.command[0]} (stopped)" if self.command else "stopped",
+                            succeeded=False, analytics_file=self._remote_analytics_file(),
+                        )
+                        # On Modal, outputs already persist on /vol; terminate immediately on stop
+                        # rather than blocking in slow copy_back/sync while the user is cancelling.
+                        if getattr(self, "sandbox", None) is None:
                             self.copy_back()
-                        finally:
-                            self._periodic_copy_back = False
-                        last_copy = time.monotonic()
-                        did_copy = True
-                    # Time spent waiting for a machine to start bills nothing and is not the run's.
-                    if time.time() - start - self.waited_s > self.max_hours * 3600:
-                        self.finish_run(f"hit the {self.max_hours}-hour cap")
+                            self.download_exports()
+                        self.destroy("stopped")
                         return 1
-                    if (marker_res.returncode != 0 or did_copy) and self.gone():
-                        if attempt + 1 < max_attempts:
-                            self.log("the machine disappeared or stopped; renting another to resume")
-                            self.destroy("gone")  # a stopped machine is still listed, and bills for its disk
-                            break
-                        self.log("the machine disappeared or stopped; not re-renting (max_retries=0)")
-                        self.destroy("gone")
-                        return 1
-                else:
-                    # On Modal, outputs already persist on /vol; terminate immediately on stop
-                    # rather than blocking in slow copy_back/sync while the user is cancelling.
-                    if getattr(self, "sandbox", None) is None:
-                        self.copy_back()
-                        self.download_exports()
-                    self.destroy("stopped")
-                    return 1
+                finally:
+                    if not _cmd_recorded:
+                        _timing.record_remote_phase(
+                            self.PROVIDER, "gpu_command", time.monotonic() - _t_cmd0,
+                            gpu_billed=bool(self.gpus > 0), hourly_rate=_rate,
+                            detail=f"{self.command[0]} (stopped)" if self.command else "stopped",
+                            succeeded=_cmd_ok, analytics_file=self._remote_analytics_file(),
+                        )
             return 1
         finally:
             import shutil

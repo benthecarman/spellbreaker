@@ -176,6 +176,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
         detail=f"baseline{split_tag}: initializing {Path(model).name}",
         auto_complete=(args.split is None and not args.skip_eval),
     ) as scope:
+        b_timer = _timing.PhaseTimer("baseline", out_path=run_dir / "baseline_timing.json")
         work_model = model
         if backend == "vllm" and not args.no_decouple and run_state.should_decouple(model):
             decoupled_dir = run_dir / "decoupled"
@@ -190,7 +191,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                 except (OSError, json.JSONDecodeError, TypeError):
                     decoupled_ok = False
             if not decoupled_ok:
-                with _timing.progress_span(0.0, 12.0):
+                with b_timer.phase("decouple", detail=Path(model).name, span=(0.0, 12.0)):
                     info = targets.decouple_attention_shards(Path(model), decoupled_dir)
                 print(
                     f"[baseline] decoupled {model} -> {decoupled_dir} "
@@ -218,8 +219,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
 
         kl_cache = Path(state["kl_cache"])
         if not args.skip_kl and backend != "openai":
-            with _timing.progress_span(12.0, 20.0):
-                _timing.emit_paseo_progress(detail="baseline: caching kl_base.pt", progress=0.0)
+            with b_timer.phase("kl_cache", detail=args.kl_backend, span=(12.0, 20.0)):
                 kl_mod.ensure_base_cache(
                     model,
                     prompts.kl_prompts(),
@@ -227,7 +227,6 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                     gpus=args.gpus,
                     backend=args.kl_backend,
                 )
-                _timing.emit_paseo_progress(detail="baseline: kl_base.pt ready", progress=100.0)
             print(f"[baseline] KL cache ready: {kl_cache}", flush=True)
 
         if args.skip_eval:
@@ -296,7 +295,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                             )
                         )
                         qualify_extra["on_cand_session_done"] = base_stack.close
-                with _timing.progress_span(20.0, 45.0):
+                with b_timer.phase("base_screen", span=(20.0, 45.0)):
                     eval_suite.screen_checkpoint(
                         model,
                         base_screen_dir,
@@ -314,7 +313,7 @@ def cmd_baseline(args: argparse.Namespace) -> None:
                         trajectory_kl_fn=train.eval_anchor_trajectory_kl,
                     )
 
-            with _timing.progress_span(45.0, 95.0 if args.split else 100.0):
+            with b_timer.phase("base_qualify", span=(45.0, 95.0 if args.split else 100.0)):
                 q_res = eval_suite.qualify_checkpoint(
                     model,
                     base_dir,
@@ -1161,17 +1160,21 @@ def cmd_ship(args: argparse.Namespace, *, nvfp4_folder=None) -> None:
         mirror_file=mfile,
         detail=f"ship: merging {adapter.name}",
     ) as scope:
+        s_timer = _timing.PhaseTimer("ship", out_path=(run_dir / "ship_timing.json") if run_dir is not None else None)
         results = []
         n_rel = len(releases)
         for idx, src in enumerate(releases):
             dst = out_root if n_rel == 1 else out_root / src.name
-            with _timing.progress_span(100.0 * idx / n_rel, 100.0 * (idx + 0.8) / n_rel):
+            with s_timer.phase(
+                "nvfp4_fold" if fold_bf16_base is not None else "merge",
+                detail=f"{src.name} ({idx + 1}/{n_rel})",
+                span=(100.0 * idx / n_rel, 100.0 * (idx + 0.8) / n_rel),
+            ):
                 if fold_bf16_base is not None:
                     if nvfp4_folder is None:
                         raise SystemExit("ship: --fold-nvfp4-bf16-base requires an nvfp4_folder callback (run via `spellbreaker ship`).")
                     qat_base_path = Path(fold_qat_base) if fold_qat_base is not None else src
                     resolved_factors = _resolve_fold_factors(adapter, mult, qat_base_path)
-                    _timing.emit_paseo_progress(detail=f"ship: folding NVFP4 codes {src.name} ({idx + 1}/{n_rel})", progress=0.0)
                     info = nvfp4_folder(
                         bf16_base=Path(fold_bf16_base),
                         qat_nvfp4_base=qat_base_path,
@@ -1193,7 +1196,6 @@ def cmd_ship(args: argparse.Namespace, *, nvfp4_folder=None) -> None:
                                 )
                         except (OSError, json.JSONDecodeError):
                             pass
-                    _timing.emit_paseo_progress(detail=f"ship: merging {src.name} ({idx + 1}/{n_rel})", progress=0.0)
                     info = targets.merge_adapters_to_release(
                         [(adapter, mult)],
                         src,
@@ -1273,8 +1275,7 @@ def cmd_ship(args: argparse.Namespace, *, nvfp4_folder=None) -> None:
                     vdir = release_mod.validate_release_dir(dst)
                     for warn in vdir["warnings"]:
                         print(f"[ship] warning: {warn}", flush=True)
-                with _timing.progress_span(80.0, 100.0):
-                    _timing.emit_paseo_progress(detail=f"ship: uploading to {args.hf_repo}", progress=10.0)
+                with s_timer.phase("hf_upload", detail=args.hf_repo, span=(80.0, 100.0)):
                     up = release_mod.upload_release_verified(
                         dst,
                         args.hf_repo,
@@ -1354,7 +1355,8 @@ def cmd_abliterate(args: argparse.Namespace) -> None:
         detail=f"abliterate ({chosen_backend}) -> {out_dir.name}",
         auto_complete=False,
     ) as scope:
-        with _timing.progress_span(0.0, 15.0):
+        ab_timer = _timing.PhaseTimer("abliterate", out_path=out_dir / "timing.json")
+        with ab_timer.phase(chosen_backend, detail=out_dir.name, span=(0.0, 15.0)):
             if chosen_backend == "native":
                 summary = ab_mod.run_native_abliterate(
                     base_model,
@@ -1775,6 +1777,14 @@ def format_run_status(info: dict[str, Any]) -> str:
             lines.append(f"    {name}: {' | '.join(bits)}")
 
     lines.append(f"    release:      {st.get('release')}")
+    from .. import analytics as _analytics
+
+    try:
+        timing_snip = _analytics.format_status_timing_snippet(Path(info["run_dir"]))
+    except Exception:  # noqa: BLE001
+        timing_snip = None
+    if timing_snip:
+        lines.append(timing_snip)
     if info.get("progress_tickets"):
         lines.append(f"  Paseo tickets: {json.dumps(info['progress_tickets'])}")
     if info.get("next_command"):
@@ -1792,6 +1802,29 @@ def cmd_status(args: argparse.Namespace) -> None:
         print(json.dumps(info, indent=2))
     else:
         print(format_run_status(info))
+
+
+def cmd_profile(args: argparse.Namespace) -> None:
+    """Analyze timing, vLLM loads, straggler tails, training breakdown, and bottlenecks (zero-GPU)."""
+    from .. import analytics as _analytics
+
+    run_dir = _resolve_run_arg(args)
+    if run_dir is None:
+        raise SystemExit("profile requires --run DIR (or SPELLBREAKER_RUN).")
+    rate = getattr(args, "hourly_rate", None)
+    compare_dir = getattr(args, "compare", None)
+    if compare_dir is not None:
+        cmp_data = _analytics.compare_runs(Path(compare_dir), run_dir, hourly_rate=rate)
+        if args.json:
+            print(json.dumps(cmp_data, indent=2))
+        else:
+            print(_analytics.format_compare_report(cmp_data))
+        return
+    data = _analytics.analyze_run(run_dir, hourly_rate=rate)
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(_analytics.format_profile_report(data, top_n=int(getattr(args, "top", 15))))
 
 
 def cmd_progress_init(args: argparse.Namespace) -> None:
@@ -2088,3 +2121,17 @@ def add_agent_parsers(commands) -> None:
                     help="run directory (defaults to SPELLBREAKER_RUN)")
     pi.add_argument("--title", help="dashboard run title (default: 'Uncensor <run-name>')")
     pi.add_argument("--subtitle", help="optional dashboard subtitle")
+
+    # 9. profile
+    pr = commands.add_parser(
+        "profile",
+        help="analyze run-wide timing, vLLM loads, straggler tails, training steps, and bottlenecks (zero-GPU)",
+    )
+    pr.add_argument("--run", default=None, metavar="DIR",
+                    help="run directory to profile (defaults to SPELLBREAKER_RUN)")
+    pr.add_argument("--compare", type=Path, default=None, metavar="BASE_DIR",
+                    help="compare --run against an earlier baseline run directory (after - before)")
+    pr.add_argument("--hourly-rate", type=float, default=None, metavar="USD",
+                    help="override GPU hourly rate in USD for cost attribution")
+    pr.add_argument("--top", type=int, default=15, help="number of slowest phases to list (default 15)")
+    pr.add_argument("--json", action="store_true", help="emit machine-readable JSON")

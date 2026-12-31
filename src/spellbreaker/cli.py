@@ -1000,6 +1000,7 @@ def main() -> None:
         "ship": _ship_cmd,
         "abliterate": distill_run.cmd_abliterate,
         "status": distill_run.cmd_status,
+        "profile": distill_run.cmd_profile,
         "progress-init": distill_run.cmd_progress_init,
         "quantize": quantize,
         "drafting": drafting,

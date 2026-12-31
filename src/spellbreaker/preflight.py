@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 from . import models
 from .safetensors_io import read_safetensors_header
@@ -334,6 +335,7 @@ def probe_context_details(
     no_spec: bool = False,
     speculative_config: dict | None = None,
     verbose: bool = True,
+    analytics_file: Path | None = None,
 ) -> dict:
     """Find the largest verified context length a model's vLLM engine starts and generates with,
     returning structured metadata (verified `max_model_len`, native ceiling, KV cache size,
@@ -374,6 +376,7 @@ def probe_context_details(
     kv_ceiling: int | None = None
     tried: set[int] = set()
     idx = 0
+    t_probe0 = time.monotonic()
     while idx < len(candidates):
         length = candidates[idx]
         idx += 1
@@ -415,6 +418,22 @@ def probe_context_details(
             }
             if meta.get("spec_skipped_reason"):
                 details["spec_skipped_reason"] = meta["spec_skipped_reason"]
+            from . import timing as _timing
+
+            _timing.emit_analytics_event(
+                "probe_context",
+                {
+                    "model": str(model),
+                    "elapsed_s": round(time.monotonic() - t_probe0, 2),
+                    "attempts": len(tried),
+                    "max_model_len": verified_len,
+                    "kv_cache_tokens": details["kv_cache_tokens"],
+                    "spec_enabled": isinstance(details.get("speculative_config"), dict),
+                    "no_spec": details["no_spec"],
+                },
+                stage="probe_context",
+                analytics_file=analytics_file,
+            )
             return details
         reported = _parse_kv_ceiling(combined)
         if reported is not None:
@@ -458,6 +477,7 @@ def probe_context(
 def cmd_probe_context(args: argparse.Namespace) -> None:
     emit_json = bool(getattr(args, "json", False))
     no_spec = bool(getattr(args, "no_spec", False))
+    run_dir = getattr(args, "run", None)
     details = probe_context_details(
         args.model,
         args.lengths or None,
@@ -468,8 +488,8 @@ def cmd_probe_context(args: argparse.Namespace) -> None:
         images=int(getattr(args, "images", 0) or 0),
         no_spec=no_spec,
         verbose=not emit_json,
+        analytics_file=(Path(run_dir) / "analytics.jsonl") if run_dir else None,
     )
-    run_dir = getattr(args, "run", None)
     if run_dir:
         from .distill import run_state
 

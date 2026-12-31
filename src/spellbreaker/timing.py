@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any
 
 _PROGRESS_LOCK = threading.Lock()
+_ANALYTICS_LOCK = threading.Lock()
+_NESTING = threading.local()
 _LAST_HTTP_PUSH: float = 0.0
 _HTTP_THROTTLE_S = 5.0
 _HWM_BY_SCOPE: dict[str, float] = {}
@@ -115,6 +117,248 @@ def active_progress_mirror_file() -> Path | None:
     """Return an optional mirror status file (e.g. `<RUN>/progress.json`) from env."""
     raw = os.environ.get("SPELLBREAKER_PROGRESS_MIRROR", "").strip()
     return Path(raw) if raw else None
+
+
+def active_analytics_file() -> Path | None:
+    """Return the active run-wide structured analytics JSONL path from env, if any."""
+    raw = os.environ.get("SPELLBREAKER_ANALYTICS_FILE", "").strip()
+    return Path(raw) if raw else None
+
+
+def _sanitize_json_value(v: Any) -> Any:
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if isinstance(v, float):
+        return None if not math.isfinite(v) else round(v, 5)
+    if isinstance(v, Path):
+        return str(v)
+    if isinstance(v, dict):
+        return {str(k): _sanitize_json_value(val) for k, val in v.items() if val is not None}
+    if isinstance(v, (list, tuple)):
+        return [_sanitize_json_value(x) for x in v]
+    return str(v)[:200]
+
+
+def emit_analytics_event(
+    kind: str,
+    data: dict[str, Any],
+    *,
+    stage: str | None = None,
+    analytics_file: Path | None = None,
+) -> None:
+    """Append one structured timing/analytics event line to `<RUN>/analytics.jsonl`.
+
+    Pure stdlib, thread-safe, and strictly best-effort (never raises into callers).
+    """
+    target = analytics_file or active_analytics_file()
+    if target is None:
+        return
+    resolved_stage = (
+        stage
+        if stage is not None
+        else (os.environ.get("SPELLBREAKER_PROGRESS_STAGE", "").strip() or None)
+    )
+    rec: dict[str, Any] = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "kind": str(kind),
+        "pid": os.getpid(),
+    }
+    if resolved_stage:
+        rec["stage"] = resolved_stage
+    for k, v in data.items():
+        if v is None:
+            continue
+        sv = _sanitize_json_value(v)
+        if sv is not None:
+            rec[str(k)] = sv
+    try:
+        line = json.dumps(rec, separators=(",", ":"), allow_nan=False) + "\n"
+        with _ANALYTICS_LOCK:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+    except (OSError, ValueError):
+        pass
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    idx = max(0, min(len(sorted_vals) - 1, math.ceil(q * len(sorted_vals)) - 1))
+    return float(sorted_vals[idx])
+
+
+def record_vllm_load(
+    model: str,
+    elapsed_s: float,
+    *,
+    gpus: int = 1,
+    ctx: int | None = None,
+    spec_enabled: bool = False,
+    enable_lora: bool = False,
+    max_lora_rank: int | None = None,
+) -> None:
+    emit_analytics_event(
+        "vllm_load",
+        {
+            "model": str(model),
+            "model_name": Path(str(model)).name,
+            "elapsed_s": round(float(elapsed_s), 2),
+            "cold_autotune": bool(elapsed_s >= 300.0),
+            "gpus": int(gpus),
+            "ctx": int(ctx) if ctx is not None else None,
+            "spec_enabled": bool(spec_enabled),
+            "enable_lora": bool(enable_lora),
+            "max_lora_rank": int(max_lora_rank) if (enable_lora and max_lora_rank is not None) else None,
+        },
+    )
+
+
+def record_vllm_session_close(model: str, active_s: float, *, enable_lora: bool = False) -> None:
+    emit_analytics_event(
+        "vllm_session_close",
+        {
+            "model": str(model),
+            "model_name": Path(str(model)).name,
+            "active_s": round(float(active_s), 2),
+            "enable_lora": bool(enable_lora),
+        },
+    )
+
+
+def record_vllm_gen(
+    mode: str,
+    *,
+    n_total: int,
+    n_resumed: int,
+    n_generated: int,
+    elapsed_s: float,
+    out_tokens: int,
+    loops: int = 0,
+    length_hits: int = 0,
+    lora_adapters: int = 0,
+    latencies_s: list[float] | None = None,
+    finish_offsets_s: list[float] | None = None,
+    token_counts: list[int] | None = None,
+    label: str | None = None,
+) -> None:
+    el = max(0.0, float(elapsed_s))
+    tok_s = round(out_tokens / el, 1) if el > 0.0 and out_tokens > 0 else 0.0
+    req_s = round(n_generated / el, 3) if el > 0.0 and n_generated > 0 else 0.0
+    lats = sorted(float(x) for x in (latencies_s or ()) if x >= 0.0)
+    toks = sorted(float(x) for x in (token_counts or ()) if x >= 0.0)
+    fins = sorted(float(x) for x in (finish_offsets_s or ()) if x >= 0.0)
+    tail_drain_s = 0.0
+    tail_drain_pct = 0.0
+    if len(fins) >= 5 and el > 0.0:
+        p90_fin = _percentile(fins, 0.90)
+        if p90_fin is not None:
+            tail_drain_s = max(0.0, fins[-1] - p90_fin)
+            tail_drain_pct = min(100.0, (tail_drain_s / el) * 100.0)
+    emit_analytics_event(
+        "vllm_gen",
+        {
+            "mode": mode,
+            "label": label,
+            "n_total": int(n_total),
+            "n_resumed": int(n_resumed),
+            "n_generated": int(n_generated),
+            "elapsed_s": round(el, 2),
+            "out_tokens": int(out_tokens),
+            "tok_per_s": tok_s,
+            "req_per_s": req_s,
+            "loops": int(loops),
+            "length_hits": int(length_hits),
+            "lora_adapters": int(lora_adapters),
+            "p50_s": round(_percentile(lats, 0.50), 2) if lats else None,
+            "p90_s": round(_percentile(lats, 0.90), 2) if lats else None,
+            "p99_s": round(_percentile(lats, 0.99), 2) if lats else None,
+            "max_s": round(lats[-1], 2) if lats else None,
+            "p50_tok": int(round(_percentile(toks, 0.50))) if toks else None,
+            "p99_tok": int(round(_percentile(toks, 0.99))) if toks else None,
+            "max_tok": int(round(toks[-1])) if toks else None,
+            "tail_drain_s": round(tail_drain_s, 2),
+            "tail_drain_pct": round(tail_drain_pct, 1),
+        },
+    )
+
+
+def record_train_breakdown(
+    *,
+    tag: str,
+    total_steps: int,
+    steps_run: int,
+    total_s: float,
+    step_times_s: list[float],
+    ipo_s: float,
+    anchor_kl_s: float,
+    opt_proj_s: float,
+    ckpt_save_s: float,
+    total_tokens: int = 0,
+    peak_vram_gb: float | None = None,
+    ckpt_gate_skipped: int = 0,
+    ckpt_gate_enabled: int = 0,
+) -> None:
+    st = sorted(float(x) for x in step_times_s if x >= 0.0)
+    mean_s = (sum(st) / len(st)) if st else 0.0
+    emit_analytics_event(
+        "train_breakdown",
+        {
+            "tag": tag,
+            "total_steps": int(total_steps),
+            "steps_run": int(steps_run),
+            "total_s": round(float(total_s), 2),
+            "mean_step_s": round(mean_s, 3),
+            "p50_step_s": round(_percentile(st, 0.50), 3) if st else None,
+            "p90_step_s": round(_percentile(st, 0.90), 3) if st else None,
+            "max_step_s": round(st[-1], 3) if st else None,
+            "ipo_s": round(float(ipo_s), 2),
+            "anchor_kl_s": round(float(anchor_kl_s), 2),
+            "opt_proj_s": round(float(opt_proj_s), 2),
+            "ckpt_save_s": round(float(ckpt_save_s), 2),
+            "total_tokens": int(total_tokens),
+            "tok_per_s": round(total_tokens / max(1e-6, float(total_s)), 1) if total_tokens > 0 else 0.0,
+            "peak_vram_gb": round(float(peak_vram_gb), 2) if peak_vram_gb is not None else None,
+            "ckpt_gate_skipped": int(ckpt_gate_skipped),
+            "ckpt_gate_enabled": int(ckpt_gate_enabled),
+        },
+    )
+
+
+def record_remote_phase(
+    provider: str,
+    phase: str,
+    elapsed_s: float,
+    *,
+    gpu_billed: bool = False,
+    hourly_rate: float | None = None,
+    detail: str | None = None,
+    succeeded: bool = True,
+    analytics_file: Path | None = None,
+) -> None:
+    el = max(0.0, float(elapsed_s))
+    est_cost = (
+        round((el / 3600.0) * float(hourly_rate), 4)
+        if (gpu_billed and hourly_rate is not None and hourly_rate > 0)
+        else None
+    )
+    emit_analytics_event(
+        "remote_phase",
+        {
+            "provider": str(provider),
+            "phase": str(phase),
+            "elapsed_s": round(el, 2),
+            "gpu_billed": bool(gpu_billed),
+            "hourly_rate": round(float(hourly_rate), 4) if (gpu_billed and hourly_rate is not None) else None,
+            "est_cost_usd": est_cost,
+            "detail": detail,
+            "succeeded": bool(succeeded),
+        },
+        stage=f"remote:{provider}",
+        analytics_file=analytics_file,
+    )
 
 
 def _active_scope_id() -> str:
@@ -233,6 +477,7 @@ def capture_progress_context() -> dict[str, Any]:
         "SPELLBREAKER_PROGRESS_TICKET",
         "SPELLBREAKER_PROGRESS_FILE",
         "SPELLBREAKER_PROGRESS_MIRROR",
+        "SPELLBREAKER_ANALYTICS_FILE",
         "SPELLBREAKER_PROGRESS_STAGE",
         "SPELLBREAKER_PROGRESS_SPAN",
         "SPELLBREAKER_PROGRESS_SCOPE_ID",
@@ -259,6 +504,7 @@ def apply_progress_context(ctx: dict[str, Any] | None):
         "SPELLBREAKER_PROGRESS_TICKET",
         "SPELLBREAKER_PROGRESS_FILE",
         "SPELLBREAKER_PROGRESS_MIRROR",
+        "SPELLBREAKER_ANALYTICS_FILE",
         "SPELLBREAKER_PROGRESS_STAGE",
         "SPELLBREAKER_PROGRESS_SPAN",
         "SPELLBREAKER_PROGRESS_SCOPE_ID",
@@ -508,6 +754,7 @@ def progress_scope(
     ticket: str | None = None,
     progress_file: Path | None = None,
     mirror_file: Path | None = None,
+    analytics_file: Path | None = None,
     detail: str | None = None,
     auto_complete: bool = True,
 ):
@@ -524,6 +771,7 @@ def progress_scope(
         "PASEO_PROGRESS_TICKET",
         "SPELLBREAKER_PROGRESS_FILE",
         "SPELLBREAKER_PROGRESS_MIRROR",
+        "SPELLBREAKER_ANALYTICS_FILE",
         "SPELLBREAKER_PROGRESS_STAGE",
         "SPELLBREAKER_PROGRESS_SPAN",
         "SPELLBREAKER_PROGRESS_SCOPE_ID",
@@ -542,6 +790,16 @@ def progress_scope(
         os.environ["SPELLBREAKER_PROGRESS_FILE"] = str(progress_file)
     if mirror_file is not None:
         os.environ["SPELLBREAKER_PROGRESS_MIRROR"] = str(mirror_file)
+    eff_analytics = analytics_file or (
+        mirror_file.parent / "analytics.jsonl"
+        if (mirror_file is not None and not os.environ.get("SPELLBREAKER_ANALYTICS_FILE", "").strip())
+        else None
+    )
+    if eff_analytics is not None:
+        os.environ["SPELLBREAKER_ANALYTICS_FILE"] = str(eff_analytics)
+    t_scope0 = time.monotonic()
+    scope_depth = int(getattr(_NESTING, "scope_depth", 0))
+    _NESTING.scope_depth = scope_depth + 1
     os.environ["SPELLBREAKER_PROGRESS_STAGE"] = stage
     os.environ["SPELLBREAKER_PROGRESS_PID"] = str(os.getpid())
     scope_id = f"{stage}:{os.getpid()}:{time.monotonic_ns()}"
@@ -588,6 +846,18 @@ def progress_scope(
         if isinstance(exc, SystemExit) and exc.code in (0, None):
             done_msg = final_detail[0] if final_detail else f"{stage}: done"
             exit_prog = 100.0 if effective_complete else kept_prog
+            emit_analytics_event(
+                "stage_summary",
+                {
+                    "stage": stage,
+                    "depth": scope_depth,
+                    "elapsed_s": round(time.monotonic() - t_scope0, 2),
+                    "succeeded": True,
+                    "detail": done_msg,
+                    "metrics": final_metrics or None,
+                },
+                stage=stage,
+            )
             emit_paseo_progress(
                 status="done" if (effective_complete and resolved_ticket) else None,
                 stage=stage,
@@ -600,6 +870,18 @@ def progress_scope(
                 force_http=True,
             )
             raise
+        emit_analytics_event(
+            "stage_summary",
+            {
+                "stage": stage,
+                "depth": scope_depth,
+                "elapsed_s": round(time.monotonic() - t_scope0, 2),
+                "succeeded": False,
+                "error": err_msg,
+                "metrics": final_metrics or None,
+            },
+            stage=stage,
+        )
         if suppress_blocked[0]:
             # Still mark the ticket blocked (covers OOM/SIGKILL/pre-scope crashes) while
             # omitting detail/note so Paseo preserves any detailed note sent by the remote job.
@@ -630,6 +912,18 @@ def progress_scope(
         done_msg = final_detail[0] if final_detail else f"{stage}: done"
         hwm_now = current_hwm()
         exit_prog = 100.0 if effective_complete else (hwm_now if (hwm_now is not None and hwm_now > 0.0) else None)
+        emit_analytics_event(
+            "stage_summary",
+            {
+                "stage": stage,
+                "depth": scope_depth,
+                "elapsed_s": round(time.monotonic() - t_scope0, 2),
+                "succeeded": True,
+                "detail": done_msg,
+                "metrics": final_metrics or None,
+            },
+            stage=stage,
+        )
         emit_paseo_progress(
             status="done" if (effective_complete and resolved_ticket) else None,
             stage=stage,
@@ -642,6 +936,7 @@ def progress_scope(
             force_http=True,
         )
     finally:
+        _NESTING.scope_depth = max(0, int(getattr(_NESTING, "scope_depth", 1)) - 1)
         with _PROGRESS_LOCK:
             _HWM_BY_SCOPE.pop(scope_id, None)
         for k, v in saved.items():
@@ -690,12 +985,23 @@ class PhaseTimer:
         *,
         detail: str | None = None,
         span: tuple[float, float] | None = None,
+        metrics: dict[str, Any] | None = None,
     ):
         t_start = time.monotonic()
         suffix = f" ({detail})" if detail else ""
         print(f"[{self.label}] phase={name} started{suffix}", flush=True)
         eff_span = span or self._resolve_span(name)
         span_ctx = progress_span(eff_span[0], eff_span[1]) if eff_span is not None else contextlib.nullcontext()
+        phase_metrics: dict[str, Any] = dict(metrics or {})
+        phase_stack: list[list[bool]] = getattr(_NESTING, "phase_stack", None)
+        if phase_stack is None:
+            phase_stack = []
+            _NESTING.phase_stack = phase_stack
+        depth = len(phase_stack)
+        if phase_stack:
+            phase_stack[-1][0] = True  # mark parent phase as having nested children
+        my_marker = [False]
+        phase_stack.append(my_marker)
         succeeded = False
         with span_ctx:
             emit_paseo_progress(
@@ -704,18 +1010,49 @@ class PhaseTimer:
                 eta="",
             )
             try:
-                yield
+                yield phase_metrics
                 succeeded = True
             finally:
+                if phase_stack and phase_stack[-1] is my_marker:
+                    phase_stack.pop()
+                has_children = bool(my_marker[0])
                 dt = time.monotonic() - t_start
                 cum = time.monotonic() - self._t0
                 self.phases[name] = round(self.phases.get(name, 0.0) + dt, 2)
-                self.events.append({
+                ev: dict[str, Any] = {
                     "phase": name,
                     "elapsed_s": round(dt, 2),
                     "cum_s": round(cum, 2),
+                    **({"detail": detail} if detail else {}),
+                    **({"metrics": _sanitize_json_value(phase_metrics)} if phase_metrics else {}),
                     **({} if succeeded else {"failed": True}),
-                })
+                }
+                self.events.append(ev)
+                rel_out: str | None = None
+                if self.out_path is not None:
+                    af_cur = active_analytics_file()
+                    if af_cur is not None:
+                        try:
+                            rel_out = self.out_path.resolve().relative_to(af_cur.resolve().parent).as_posix()
+                        except ValueError:
+                            rel_out = str(self.out_path)
+                    else:
+                        rel_out = str(self.out_path)
+                emit_analytics_event(
+                    "phase",
+                    {
+                        "label": self.label,
+                        "phase": name,
+                        "depth": depth,
+                        "has_children": has_children,
+                        "out_path": rel_out,
+                        "detail": detail,
+                        "elapsed_s": round(dt, 2),
+                        "cum_s": round(cum, 2),
+                        "succeeded": succeeded,
+                        "metrics": phase_metrics or None,
+                    },
+                )
                 if succeeded:
                     print(
                         f"[{self.label}] phase={name} done in {format_duration(dt)} "
@@ -737,9 +1074,13 @@ class PhaseTimer:
                     self.save()
 
     def summary(self) -> dict:
+        total_s = round(self.elapsed_s(), 2)
+        tracked_s = round(sum(self.phases.values()), 2)
         return {
             "label": self.label,
-            "total_s": round(self.elapsed_s(), 2),
+            "total_s": total_s,
+            "tracked_s": tracked_s,
+            "unaccounted_s": round(max(0.0, total_s - tracked_s), 2),
             "phases": dict(self.phases),
             "events": list(self.events),
         }
