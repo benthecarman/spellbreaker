@@ -607,9 +607,12 @@ def _finalize_anchors(tok, eos_seq: list[int], jobs, all_reps: list[list[dict]],
     )
 
     for (kind, eff, inputs, tools_list, sys_prompt), reps in zip(jobs, all_reps):
+        # Give every reasoning-ON effort (including `low`/`on`/`medium` families, not just
+        # `high`/`xhigh`/`max`) the full `2 * max_anchor_tokens` ceiling so anchors cover the same
+        # sequence lengths as `max_seq_tokens` pairs.
         tok_cap = (
             max_anchor_tokens * 2
-            if (eff in ("high", "xhigh", "max") or (eff == "on" and not has_high_tier))
+            if eff in ("low", "on", "medium", "high", "xhigh", "max")
             else max_anchor_tokens
         )
         if kind.startswith("epistemic_"):

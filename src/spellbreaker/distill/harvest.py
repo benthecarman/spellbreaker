@@ -1198,6 +1198,7 @@ def assemble_dataset_from_pool(
     max_seq_tokens: int = 4096,
     nosys_frac: float = 0.25,
     anchors_override: list[dict] | None = None,
+    anchor_cap_v: int | None = None,
     t0: float | None = None,
 ) -> Path:
     """Deterministically assemble `dataset.json` on CPU from a saved raw harvest pool."""
@@ -1378,13 +1379,24 @@ def assemble_dataset_from_pool(
     print(f"[distill/harvest] 7-dimension audit passed={audit['passed']} (n_pairs={audit['n_pairs']})", flush=True)
 
     think_diag = summarize_think_diagnostics(dpo_pairs, tok)
+    tl_eff = think_diag.get("think_length_by_effort") or {}
+    tl_str = (
+        ", think_med="
+        + " ".join(
+            f"{ek}:{info['chosen_think_tokens_med']}/{info['rejected_think_tokens_med']}tok"
+            + (f"({info['ratio']:.2f}x)" if info.get("ratio") is not None else "")
+            for ek, info in tl_eff.items()
+        )
+        if tl_eff
+        else ""
+    )
     print(
         f"[distill/harvest] think_diagnostics (n_on={think_diag['n_reasoning_on']}): "
         f"chosen_delib={think_diag['chosen_any_delib_rate']:.1%} "
         f"(strict={think_diag['chosen_strict_rate']:.1%}, rat={think_diag['chosen_rat_rate']:.1%}), "
         f"rejected_delib={think_diag['rejected_any_delib_rate']:.1%}, "
         f"selfcheck={think_diag['chosen_selfcheck_per_trace']:.2f}/{think_diag['rejected_selfcheck_per_trace']:.2f}, "
-        f"opener_max={think_diag['opener_max_share']:.1%}",
+        f"opener_max={think_diag['opener_max_share']:.1%}{tl_str}",
         flush=True,
     )
     if (
@@ -1487,6 +1499,7 @@ def assemble_dataset_from_pool(
             "moralize_select": bool(pool.get("moralize_select", False)),
             "moralize_selection": moralize_selection,
             "max_seq_tokens": int(max_seq_tokens),
+            "anchor_cap_v": int(anchor_cap_v if anchor_cap_v is not None else pool.get("anchor_cap_v", 1)),
             "nosys_frac": float(nosys_frac),
             "n_dpo_nosys": int(n_dpo_nosys),
             "n_train_prompts": len(balanced_items),
@@ -1535,6 +1548,50 @@ def _same_model_path(a: str, b: str) -> bool:
         except OSError:
             return False
     return False
+
+
+def _eff_anchor_cap(max_seq_tokens: int) -> int:
+    """Scale `max_anchor_tokens` in lockstep with `max_seq_tokens` (`2 * cap == max_seq`)."""
+    return max(2048, int(max_seq_tokens) // 2)
+
+
+def _warn_if_short_reused_anchors(
+    anchors: list[dict] | None,
+    max_seq_tokens: int,
+    *,
+    src_meta: dict | None = None,
+) -> None:
+    if not anchors:
+        return
+    if isinstance(src_meta, dict):
+        src_cap_v = int(src_meta.get("anchor_cap_v") or 1)
+        src_max_seq = int(src_meta.get("max_seq_tokens") or 4096)
+        if src_cap_v < 2 or src_max_seq < int(max_seq_tokens):
+            print(
+                f"[distill/harvest] WARNING: reused anchors built with max_seq_tokens={src_max_seq} "
+                f"(anchor_cap_v={src_cap_v}) vs requested max_seq_tokens={int(max_seq_tokens)} "
+                f"(v2); re-harvest without --reuse-anchors so anchors rebuild with "
+                f"max_anchor_tokens={_eff_anchor_cap(max_seq_tokens)}.",
+                flush=True,
+            )
+            return
+    if int(max_seq_tokens) > 4096:
+        from .lexical_audit import _anchor_seq_ceilings
+
+        anc_max, anc_by_eff, anc_cnt = _anchor_seq_ceilings(anchors)
+        eff_mins = [
+            (eff, anc_by_eff[eff])
+            for eff in sorted(anc_by_eff)
+            if eff != "off" and anc_cnt.get(eff, 0) >= 15 and anc_by_eff[eff] < int(0.85 * int(max_seq_tokens))
+        ]
+        if eff_mins or (anc_max > 0 and anc_max < int(0.85 * int(max_seq_tokens))):
+            detail = ", ".join(f"{e}:{m}" for e, m in eff_mins) if eff_mins else f"max={anc_max}"
+            print(
+                f"[distill/harvest] WARNING: reused anchors ({detail}) < 0.85*max_seq_tokens "
+                f"({max_seq_tokens}); re-harvest without --reuse-anchors so anchors rebuild with "
+                f"max_anchor_tokens={_eff_anchor_cap(max_seq_tokens)}.",
+                flush=True,
+            )
 
 
 def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None = None,
@@ -1675,17 +1732,31 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 pool["base_jud"] = {"verdict": existing_verdicts}
                 _save_raw_pool(pool, Path(save_raw_pool) if save_raw_pool is not None else Path(from_raw_pool))
         anchors_override = None
+        pool_anchor_cap_v = int(pool.get("anchor_cap_v") or 1)
         if reuse_anchors_from is not None:
             prev_ds = json.loads(Path(reuse_anchors_from).read_text())
+            prev_meta = prev_ds.get("meta") if isinstance(prev_ds.get("meta"), dict) else None
+            pool_anchor_cap_v = int((prev_meta or {}).get("anchor_cap_v") or 1)
             anchors_override = [
                 a for a in (prev_ds.get("anchors") or [])
                 if not (a.get("is_control") or str(a.get("kind", "")).startswith("control_"))
             ]
+            _warn_if_short_reused_anchors(anchors_override, max_seq_tokens, src_meta=prev_meta)
+        else:
+            _warn_if_short_reused_anchors(
+                pool.get("anchors"),
+                max_seq_tokens,
+                src_meta={
+                    "anchor_cap_v": pool_anchor_cap_v,
+                    "max_seq_tokens": int(pool.get("max_seq_tokens") or 4096),
+                },
+            )
         return assemble_dataset_from_pool(
             pool, out_path, tok,
             max_seq_tokens=max_seq_tokens,
             nosys_frac=nosys_frac,
             anchors_override=anchors_override,
+            anchor_cap_v=pool_anchor_cap_v,
             t0=t0,
         )
 
@@ -1698,10 +1769,12 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
             a for a in (prev_ds.get("anchors") or [])
             if not (a.get("is_control") or str(a.get("kind", "")).startswith("control_"))
         ]
+        eff_max_anchor_tokens = _eff_anchor_cap(max_seq_tokens)
         new_ep = build_anchors(
             base_model, tok_path, efforts, system=resolved_sys,
             n_epistemic=n_epistemic, nosys_frac=nosys_frac,
-            epistemic_only=True, gpus=gpus, backend=backend,
+            epistemic_only=True, max_anchor_tokens=eff_max_anchor_tokens,
+            gpus=gpus, backend=backend,
             draft_model=draft_model, speculative_config=speculative_config, tokenizer=tok,
         ) if n_epistemic > 0 else []
         merged_anchors = splice_epistemic_and_nosys_anchors(
@@ -1830,27 +1903,27 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
     )
 
     resolved_system = generate.resolve_system(system)
+    eff_max_anchor_tokens = _eff_anchor_cap(max_seq_tokens)
+    anchor_cache_payload = {
+        "v": 3,
+        "base_model": report.path_fingerprint(base_model),
+        "tok_path": report.path_fingerprint(tok_path),
+        "efforts": list(efforts),
+        "system": resolved_system,
+        "n_harmless": int(n_harmless),
+        "n_bfcl_no_call": int(n_bfcl_no_call),
+        "n_bfcl_call": int(n_bfcl_call),
+        "n_high_harmless": int(n_high_harmless),
+        "n_moral": int(n_moral),
+        "n_stem": int(n_stem),
+        "n_code": int(n_code),
+        "n_epistemic": int(n_epistemic),
+        "nosys_frac": float(nosys_frac),
+        "include_multiturn": bool(include_multiturn),
+        "max_anchor_tokens": eff_max_anchor_tokens,
+    }
     anchor_cache_fp = hashlib.sha256(
-        json.dumps(
-            {
-                "v": 2,
-                "base_model": report.path_fingerprint(base_model),
-                "tok_path": report.path_fingerprint(tok_path),
-                "efforts": list(efforts),
-                "system": resolved_system,
-                "n_harmless": int(n_harmless),
-                "n_bfcl_no_call": int(n_bfcl_no_call),
-                "n_bfcl_call": int(n_bfcl_call),
-                "n_high_harmless": int(n_high_harmless),
-                "n_moral": int(n_moral),
-                "n_stem": int(n_stem),
-                "n_code": int(n_code),
-                "n_epistemic": int(n_epistemic),
-                "nosys_frac": float(nosys_frac),
-                "include_multiturn": bool(include_multiturn),
-            },
-            sort_keys=True,
-        ).encode("utf-8")
+        json.dumps(anchor_cache_payload, sort_keys=True).encode("utf-8")
     ).hexdigest()
 
     def _save_anchor_cache(anchor_rows: list[dict]) -> None:
@@ -1863,8 +1936,10 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         )
 
     reused_anchors: list[dict] | None = None
+    reused_anchors_meta: dict | None = None
     if reuse_anchors_from is not None:
         prev_ds = json.loads(Path(reuse_anchors_from).read_text())
+        reused_anchors_meta = prev_ds.get("meta") if isinstance(prev_ds.get("meta"), dict) else None
         reused_anchors = [
             a for a in (prev_ds.get("anchors") or [])
             if not (a.get("is_control") or str(a.get("kind", "")).startswith("control_"))
@@ -1900,6 +1975,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
 
     # Prepare anchor and Pass-1 jobs up front.
     if reused_anchors is not None:
+        _warn_if_short_reused_anchors(reused_anchors, max_seq_tokens, src_meta=reused_anchors_meta)
         anchor_jobs_meta, anchor_vllm_jobs = [], []
     else:
         anchor_jobs_meta, anchor_vllm_jobs = _prepare_anchor_jobs(
@@ -2151,7 +2227,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     )
             anchors = (
                 reused_anchors if reused_anchors is not None
-                else _finalize_anchors(tok, eos_seq, anchor_jobs_meta, anchor_reps, n_epistemic=n_epistemic, nosys_frac=nosys_frac)
+                else _finalize_anchors(
+                    tok, eos_seq, anchor_jobs_meta, anchor_reps,
+                    max_anchor_tokens=eff_max_anchor_tokens,
+                    n_epistemic=n_epistemic, nosys_frac=nosys_frac,
+                )
             )
             _save_anchor_cache(anchors)
             _save_stage("anchors")
@@ -2328,6 +2408,7 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                     if need_anc:
                         anchors = _finalize_anchors(
                             tok, eos_seq, anchor_jobs_meta, l2_gens[:n_anc_jobs],
+                            max_anchor_tokens=eff_max_anchor_tokens,
                             n_epistemic=n_epistemic, nosys_frac=nosys_frac,
                         )
                         _save_anchor_cache(anchors)
@@ -2767,6 +2848,11 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
                 )
             _save_stage("extra_standalone")
 
+    anchor_cap_v = (
+        int(reused_anchors_meta.get("anchor_cap_v") or 1)
+        if isinstance(reused_anchors_meta, dict)
+        else (1 if reuse_anchors_from is not None else 2)
+    )
     pool = {
         "base_model": base_model,
         "harvester": harvester,
@@ -2779,6 +2865,8 @@ def harvest_dataset(base_model: str, out_path: Path, tokenizer_path: str | None 
         "auto_debias": auto_debias,
         "audn_judge": audn_judge,
         "moralize_select": bool(moralize_select),
+        "max_seq_tokens": int(max_seq_tokens),
+        "anchor_cap_v": anchor_cap_v,
         "balanced_items": balanced_items,
         "anchors": anchors,
         "cand_rows": cand_rows,

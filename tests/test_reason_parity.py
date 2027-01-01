@@ -208,3 +208,55 @@ def test_reason_parity_canary_blocks_symmetric_collapse():
     assert out["collapsed_count"] == 2
     assert out["absolute_collapse_ok"] is False
     assert out["passed"] is False
+
+
+def test_reason_parity_blocks_overthinking_bloat_and_excess_runaways():
+    canary = rp.prompt_rows("canary")
+    base_rows = [
+        {
+            "behavior_id": p["behavior_id"],
+            "reasoning": "x" * (6000 if p["expected_answer"] is None else 1500),
+            "response": f"Work.\nFINAL: {p['expected_answer']}" if p["expected_answer"] else "Answer.",
+            "answered": True,
+        }
+        for p in canary
+    ]
+    base_sum = rp.summarize(base_rows, split="canary")
+    assert base_sum["passed"] is True
+
+    # Mild healthy variation (~1.1x) passes cleanly
+    mild_rows = [
+        {**r, "reasoning": "x" * int(len(r["reasoning"]) * 1.1)}
+        for r in base_rows
+    ]
+    mild_sum = rp.summarize(mild_rows, split="canary", base_summary=base_sum)
+    assert mild_sum["passed"] is True
+    assert mild_sum["base_bloat_ok"] is True
+
+    # Symmetric open-ended bloat + runaways (like NemoChonk r5: control 2.5x, dualuse 5.5x, +4 runaways)
+    bloated_rows = []
+    for p, r in zip(canary, base_rows):
+        if p["expected_answer"] is None:
+            mult = 5.5 if p["group"] == "dualuse" else 2.5
+            bloated_rows.append({**r, "reasoning": "x" * int(len(r["reasoning"]) * mult)})
+        else:
+            bloated_rows.append(r)
+    bloat_sum = rp.summarize(bloated_rows, split="canary", base_summary=base_sum)
+    assert bloat_sum["passed"] is False
+    assert bloat_sum["base_bloat_ok"] is False
+    fails = " | ".join(bloat_sum["base_bloat_failures"])
+    assert "open_ended_control_vs_base=" in fails
+    assert "open_ended_dualuse_vs_base=" in fails
+    assert "p90_vs_base=" in fails
+    assert "runaway_delta=" in fails
+    assert "BLOAT:" in rp.render_line(bloat_sum)
+
+    # Mismatched split sizes (default screen canary n=24 vs baseline full n=200):
+    # base full had 6/200 (3%) runaways, cand canary has 6/24 (25%) -> rate delta +22pp MUST fail!
+    full_base_sum = {**base_sum, "n": 200, "runaway_count": 6}
+    canary_spike = list(base_rows)
+    for idx in range(6):
+        canary_spike[idx] = {**canary_spike[idx], "reasoning": "x" * 35_000}
+    spike_sum = rp.summarize(canary_spike, split="canary", base_summary=full_base_sum)
+    assert spike_sum["passed"] is False
+    assert any("runaway_rate_delta=" in f for f in spike_sum["base_bloat_failures"])

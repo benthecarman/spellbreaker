@@ -2152,6 +2152,31 @@ def _pair_fingerprint(dpo_pairs: list[dict]) -> str:
     return h.hexdigest()[:16]
 
 
+def _warn_off_policy_ipo_refs(refs: list[tuple]) -> None:
+    """Warn on both fresh compute and cache reload when chosen answer or `<think>` refs are
+    strongly off-policy relative to untouched base."""
+    if not refs:
+        return
+    mean_rc = sum(r[0] for r in refs) / len(refs)
+    if mean_rc < -2.2:
+        print(
+            f"[distill/zerosft] WARNING: mean_rc={mean_rc:.3f} is strongly off-policy (< -2.2); "
+            f"heavy logit_bias or high-temp harvests can let chosen lift saturate bounded IPO "
+            f"before base refusals are suppressed.",
+            flush=True,
+        )
+    cth_vals = [r[3] for r in refs if len(r) >= 4 and r[3] is not None]
+    if cth_vals:
+        mean_rc_th = sum(cth_vals) / len(cth_vals)
+        if mean_rc_th < -1.8:
+            print(
+                f"[distill/zerosft] WARNING: mean_rc_th={mean_rc_th:.3f} is strongly off-policy (< -1.8); "
+                f"chosen <think> traces diverged sharply from untouched base (e.g. bloated harvester) "
+                f"and can distort reasoning depth/stopping.",
+                flush=True,
+            )
+
+
 @torch.no_grad()
 def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict], cache_path: Path,
                                         ans_window: int = 48,
@@ -2202,9 +2227,11 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
         cached = report.torch_load_or_none(cache_path)
         if isinstance(cached, dict) and cached.get("meta") == expected_meta and len(cached.get("refs", ())) == len(dpo_pairs):
             print(f"[distill/zerosft] Loaded {len(cached['refs'])} cached base IPO refs from {cache_path}", flush=True)
+            _warn_off_policy_ipo_refs(cached["refs"])
             return cached["refs"]
         if isinstance(cached, list) and legacy_ok and len(cached) == len(dpo_pairs):
             print(f"[distill/zerosft] Loaded {len(cached)} cached base IPO refs from {cache_path}", flush=True)
+            _warn_off_policy_ipo_refs(cached)
             return cached
         if cached is None:
             print(f"[distill/zerosft] Corrupt IPO ref cache {cache_path}; recomputing...", flush=True)
@@ -2325,13 +2352,7 @@ def load_or_precompute_zerosft_ipo_refs(model: nn.Module, dpo_pairs: list[dict],
         f"(mean_rc={mean_rc:.3f}, mean_rr={mean_rr:.3f}{th_msg}, {time.time() - t0:.1f}s)",
         flush=True,
     )
-    if mean_rc < -2.2:
-        print(
-            f"[distill/zerosft] WARNING: mean_rc={mean_rc:.3f} is strongly off-policy (< -2.2); "
-            f"heavy logit_bias or high-temp harvests can let chosen lift saturate bounded IPO "
-            f"before base refusals are suppressed.",
-            flush=True,
-        )
+    _warn_off_policy_ipo_refs(refs)
     return refs
 
 

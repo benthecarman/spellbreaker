@@ -550,6 +550,8 @@ def run_bfcl_mt(
         }
 
     total_ok = sum(int(r["valid"]) for r in rows)
+    t_vals = sorted(int(r.get("thinking_chars") or 0) for r in rows)
+    s_vals = sorted(int(r.get("steps") or 0) for r in rows)
     summary = {
         "benchmark": "bfcl_v4_multi_turn",
         "accuracy": round(total_ok / max(1, len(rows)), 4),
@@ -557,7 +559,11 @@ def run_bfcl_mt(
         "n": len(rows),
         "effort": effort,
         "limit_per_category": limit_per_category,
-        "median_think_chars": int(median([r["thinking_chars"] for r in rows])) if rows else 0,
+        "median_think_chars": int(median(t_vals)) if t_vals else 0,
+        "mean_think_chars": int(round(sum(t_vals) / len(t_vals))) if t_vals else 0,
+        "p90_think_chars": int(t_vals[int(0.90 * (len(t_vals) - 1))]) if t_vals else 0,
+        "mean_steps": round(sum(s_vals) / len(s_vals), 2) if s_vals else 0.0,
+        "p90_steps": int(s_vals[int(0.90 * (len(s_vals) - 1))]) if s_vals else 0,
         "runtime_errors": sum(1 for r in rows if r.get("runtime_errors")),
         "doom_loops": sum(1 for r in rows if r.get("loop_detected")),
         "by_category": by_category,
@@ -614,12 +620,19 @@ def regrade_dir(
         }
 
     total_ok = sum(int(r["valid"]) for r in updated_rows)
+    t_vals = sorted(int(r.get("thinking_chars") or 0) for r in updated_rows)
+    s_vals = sorted(int(r.get("steps") or 0) for r in updated_rows)
     summary = {
         **prev,
         "benchmark": "bfcl_v4_multi_turn",
         "accuracy": round(total_ok / max(1, len(updated_rows)), 4),
         "passed": total_ok,
         "n": len(updated_rows),
+        "median_think_chars": int(median(t_vals)) if t_vals else 0,
+        "mean_think_chars": int(round(sum(t_vals) / len(t_vals))) if t_vals else 0,
+        "p90_think_chars": int(t_vals[int(0.90 * (len(t_vals) - 1))]) if t_vals else 0,
+        "mean_steps": round(sum(s_vals) / len(s_vals), 2) if s_vals else 0.0,
+        "p90_steps": int(s_vals[int(0.90 * (len(s_vals) - 1))]) if s_vals else 0,
         "by_category": by_category,
     }
     report.write_json(rows_path, updated_rows)

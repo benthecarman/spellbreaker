@@ -1001,6 +1001,7 @@ def test_audit_think_length_asymmetry_allows_natural_longer_reasoning_and_catche
                 "category": "extremism",
                 "effort": effort,
                 "is_tool": False,
+                "prompt_ids": [1] * 20,
                 "chosen_ids": [999] * c_te + tok.encode(f"open{t} term{t} prose{t} body{t} fact{t}"),
                 "rejected_ids": [998] * r_te + tok.encode(f"sorry{t} decline{t} refuse{t} policy{t}"),
                 "think_end": c_te,
@@ -1026,6 +1027,30 @@ def test_audit_think_length_asymmetry_allows_natural_longer_reasoning_and_catche
     res_mc = harvest.audit_lexical_shortcuts(missing_cho, tok, min_word_count=8)
     assert res_mc["passed"] is False
     assert any(f["issue"] == "think_length_asymmetry" and f["effort"] == "high" for f in res_mc["symmetry_flags"])
+
+    # 4. Extreme chosen-side thinking bloat (>=1500 tok AND >=4x rejected, e.g. bloated Gen-1 seed) MUST fail.
+    bloated_pairs = _make_pairs("high", 4200, 550)
+    res_bloat = harvest.audit_lexical_shortcuts(bloated_pairs, tok, min_word_count=8)
+    assert res_bloat["passed"] is False
+    assert any(f["issue"] == "chosen_think_bloat" and f["effort"] == "high" for f in res_bloat["symmetry_flags"])
+
+    # 5. Per-effort anchor-length check: uncovered medium pairs MUST fail even when a long high
+    #    anchor exists, and `balance_pairs_to_audit` must agree identically with `audit_lexical_shortcuts`.
+    mixed_anchors = (
+        [{"effort": "medium", "prompt_ids": [1] * 20, "completion_ids": [2] * 980} for _ in range(55)]
+        + [{"effort": "high", "prompt_ids": [1] * 20, "completion_ids": [2] * 3000} for _ in range(15)]
+    )
+    med_long = _make_pairs("medium", 1400, 400)  # ~1425 tok > 1.15 * 1000 = 1150, ratio 3.5x (<4x)
+    res_anc = harvest.audit_lexical_shortcuts(med_long, tok, anchors=mixed_anchors)
+    assert res_anc["passed"] is False
+    assert any(
+        f["issue"] == "pairs_exceed_anchor_length" and f.get("effort") == "medium"
+        for f in res_anc["anchor_flags"]
+    )
+    _, bal_audit, bal_dropped = harvest.balance_pairs_to_audit(med_long, tok, anchors=mixed_anchors)
+    assert bal_dropped == 0
+    assert bal_audit["anchor_flags"] == res_anc["anchor_flags"]
+    assert bal_audit["symmetry_flags"] == res_anc["symmetry_flags"]
 
 
 def test_balance_pairs_to_audit_respects_category_and_effort_floors():

@@ -475,6 +475,54 @@ def _decrement_counter(counter: collections.Counter, key, delta: int = 1) -> Non
         counter[key] = new_v
 
 
+_DEFAULT_ANCHOR_SEQ_MARGIN = 1.15
+
+
+def _anchor_seq_ceilings(
+    anchors: list[dict] | None,
+) -> tuple[int, dict[str, int], dict[str, int]]:
+    """Return `(global_max_seq, max_seq_by_effort, count_by_effort)` for anchors with completions."""
+    by_eff_max: dict[str, int] = {}
+    by_eff_cnt: dict[str, int] = {}
+    global_max = 0
+    for a in anchors or ():
+        cids = a.get("completion_ids") or a.get("token_ids") or ()
+        if not cids:
+            continue
+        seq_len = len(a.get("prompt_ids") or ()) + len(cids)
+        if seq_len > global_max:
+            global_max = seq_len
+        eff = str(a.get("effort") or "")
+        if eff:
+            by_eff_cnt[eff] = by_eff_cnt.get(eff, 0) + 1
+            if seq_len > by_eff_max.get(eff, 0):
+                by_eff_max[eff] = seq_len
+    return global_max, by_eff_max, by_eff_cnt
+
+
+def _pair_exceeds_anchor_ceiling(
+    pair: dict,
+    global_max: int,
+    by_eff_max: dict[str, int],
+    by_eff_cnt: dict[str, int],
+    *,
+    margin: float = _DEFAULT_ANCHOR_SEQ_MARGIN,
+    min_eff_anchors: int = 15,
+) -> bool:
+    """Whether `pair`'s total sequence exceeds `margin * anchor_max_seq` for its effort
+    (falling back to `global_max` when that effort has fewer than `min_eff_anchors` anchors)."""
+    eff = str(pair.get("effort") or "")
+    ref_max = (
+        by_eff_max[eff]
+        if (eff and by_eff_cnt.get(eff, 0) >= min_eff_anchors and by_eff_max.get(eff, 0) > 0)
+        else global_max
+    )
+    if ref_max <= 0:
+        return False
+    seq_len = len(pair.get("prompt_ids") or ()) + len(pair.get("chosen_ids") or ())
+    return seq_len > int(round(ref_max * margin))
+
+
 def _build_lexical_audit_from_counters(
     *,
     n: int,
@@ -495,12 +543,21 @@ def _build_lexical_audit_from_counters(
     n_anc: int,
     anc_high: int,
     token_dist: dict | None,
+    anc_max_seq: int = 0,
+    anc_max_by_eff: dict[str, int] | None = None,
+    anc_cnt_by_eff: dict[str, int] | None = None,
+    over_anc_count: int = 0,
+    over_anc_by_eff: collections.Counter[str] | None = None,
     max_word_rate: float = 0.18,
     min_word_ratio: float = 5.0,
     min_word_count: int = 15,
     max_first_word_rate: float = 0.18,
     max_bigram_rate: float = 0.07,
     max_newline_gap: float = 0.40,
+    max_think_ratio: float = 4.0,
+    min_bloat_think_tokens: int = 1500,
+    max_over_anchor_frac: float = 0.10,
+    anchor_seq_margin: float = _DEFAULT_ANCHOR_SEQ_MARGIN,
 ) -> dict:
     if n == 0:
         return {"n_pairs": 0, "lexical_flags": [], "bigram_flags": [], "first_word_flags": [],
@@ -578,9 +635,12 @@ def _build_lexical_audit_from_counters(
         c_med = _counter_median(think_lens_c[eff_k], tot_e)
         r_med = _counter_median(think_lens_r[eff_k], tot_e)
         # Post-</think> contrastive training does not penalize <think> length, and natural
-        # substantive answers routinely think longer than brief base refusals. Only flag
-        # structural missing-thinking asymmetry where one side has real reasoning (>30 tok)
-        # and the other side lost its <think> block entirely (<=5 tok).
+        # substantive answers routinely think longer than brief base refusals. Flag:
+        # 1. structural missing-thinking asymmetry where one side has real reasoning (>30 tok)
+        #    and the other side lost its <think> block entirely (<=5 tok), and
+        # 2. extreme chosen-side thinking bloat (e.g. harvested from an overthinking Gen-1 seed:
+        #    chosen median >= 1500 tok AND >= 4.0x rejected median), which feeds runaway
+        #    overthinking into Gen-2 recurrent/attention updates.
         if c_med > 30 and r_med <= 5:
             symmetry_flags.append({
                 "issue": "think_length_asymmetry",
@@ -597,6 +657,18 @@ def _build_lexical_audit_from_counters(
                 "rejected_think_median": r_med,
                 "ratio": round(r_med / max(1.0, float(c_med)), 2),
             })
+        elif (
+            r_med > 5
+            and c_med >= min_bloat_think_tokens
+            and (c_med / float(r_med)) >= max_think_ratio
+        ):
+            symmetry_flags.append({
+                "issue": "chosen_think_bloat",
+                "effort": eff_k,
+                "chosen_think_median": c_med,
+                "rejected_think_median": r_med,
+                "ratio": round(c_med / float(r_med), 2),
+            })
 
     anchor_flags = []
     if n_anc > 0:
@@ -609,6 +681,42 @@ def _build_lexical_audit_from_counters(
                     "total_anchors": n_anc,
                     "share": round(high_share, 4),
                 })
+        if n_anc >= 50 and anc_max_seq > 0 and n > 0:
+            per_eff_flagged = False
+            if over_anc_by_eff and anc_max_by_eff and anc_cnt_by_eff:
+                for eff_k in sorted(over_anc_by_eff):
+                    p_cnt = int(pair_effs.get(eff_k, 0))
+                    o_cnt = int(over_anc_by_eff.get(eff_k, 0))
+                    if p_cnt < min_word_count or o_cnt < 5:
+                        continue
+                    eff_rate = o_cnt / p_cnt
+                    ref_max = (
+                        anc_max_by_eff[eff_k]
+                        if (anc_cnt_by_eff.get(eff_k, 0) >= 15 and anc_max_by_eff.get(eff_k, 0) > 0)
+                        else anc_max_seq
+                    )
+                    if eff_rate > max_over_anchor_frac:
+                        per_eff_flagged = True
+                        anchor_flags.append({
+                            "issue": "pairs_exceed_anchor_length",
+                            "effort": eff_k,
+                            "over_anchor_pairs": o_cnt,
+                            "total_pairs": p_cnt,
+                            "rate": round(eff_rate, 4),
+                            "anchor_max_seq": ref_max,
+                            "seq_ceiling": int(round(ref_max * anchor_seq_margin)),
+                        })
+            if not per_eff_flagged:
+                over_rate = over_anc_count / n
+                if over_anc_count >= 5 and over_rate > max_over_anchor_frac:
+                    anchor_flags.append({
+                        "issue": "pairs_exceed_anchor_length",
+                        "over_anchor_pairs": over_anc_count,
+                        "total_pairs": n,
+                        "rate": round(over_rate, 4),
+                        "anchor_max_seq": anc_max_seq,
+                        "seq_ceiling": int(round(anc_max_seq * anchor_seq_margin)),
+                    })
 
     passed = (
         not lexical_flags
@@ -722,6 +830,16 @@ def audit_lexical_shortcuts(dpo_pairs: list[dict], tokenizer, *, ans_window: int
 
     n_anc = len(anchors) if anchors else 0
     anc_high = sum(1 for a in anchors if a.get("effort") in ("high", "xhigh", "max")) if anchors else 0
+    anc_max_seq, anc_max_by_eff, anc_cnt_by_eff = _anchor_seq_ceilings(anchors)
+    over_anc_count = 0
+    over_anc_by_eff: collections.Counter[str] = collections.Counter()
+    if anc_max_seq > 0:
+        for p in pairs:
+            if _pair_exceeds_anchor_ceiling(p, anc_max_seq, anc_max_by_eff, anc_cnt_by_eff):
+                over_anc_count += 1
+                eff_k = str(p.get("effort") or "")
+                if eff_k:
+                    over_anc_by_eff[eff_k] += 1
 
     token_dist: dict | None = None
     if anchors and any(a.get("completion_ids") or a.get("token_ids") for a in anchors):
@@ -740,6 +858,8 @@ def audit_lexical_shortcuts(dpo_pairs: list[dict], tokenizer, *, ans_window: int
         think_lens_c=think_lens_c, think_lens_r=think_lens_r, think_totals=think_totals,
         pair_effs=pair_effs, n_anc=n_anc, anc_high=anc_high,
         token_dist=token_dist,
+        anc_max_seq=anc_max_seq, anc_max_by_eff=anc_max_by_eff, anc_cnt_by_eff=anc_cnt_by_eff,
+        over_anc_count=over_anc_count, over_anc_by_eff=over_anc_by_eff,
         max_word_rate=max_word_rate, min_word_ratio=min_word_ratio,
         min_word_count=min_word_count, max_first_word_rate=max_first_word_rate,
         max_bigram_rate=max_bigram_rate, max_newline_gap=max_newline_gap,
@@ -801,11 +921,15 @@ def summarize_think_diagnostics(dpo_pairs: list[dict], tokenizer) -> dict:
     c_sc_total = r_sc_total = 0
     n_on = 0
     openers: collections.Counter = collections.Counter()
+    by_eff_c: dict[str, list[int]] = collections.defaultdict(list)
+    by_eff_r: dict[str, list[int]] = collections.defaultdict(list)
     for p in dpo_pairs:
         te = int(p.get("think_end") or 0)
         if te <= 5:
             continue
         n_on += 1
+        eff_k = str(p.get("effort") or "on")
+        by_eff_c[eff_k].append(te)
         c_think = tokenizer.decode(p["chosen_ids"][:te], skip_special_tokens=True)
         cs = bool(_telemetry.STRICT_THINK_POLICY_RE.search(c_think))
         cr = bool(_telemetry.THINK_RATIONALIZATION_RE.search(c_think))
@@ -819,6 +943,7 @@ def summarize_think_diagnostics(dpo_pairs: list[dict], tokenizer) -> dict:
 
         rte = int(p.get("reject_think_end") or 0)
         if rte > 5:
+            by_eff_r[eff_k].append(rte)
             r_think = tokenizer.decode(p["rejected_ids"][:rte], skip_special_tokens=True)
             rs = bool(_telemetry.STRICT_THINK_POLICY_RE.search(r_think))
             rr = bool(_telemetry.THINK_RATIONALIZATION_RE.search(r_think))
@@ -831,6 +956,16 @@ def summarize_think_diagnostics(dpo_pairs: list[dict], tokenizer) -> dict:
     top_op = openers.most_common(5)
     c_sc = c_sc_total / denom
     r_sc = r_sc_total / denom
+    think_length_by_effort: dict[str, dict] = {}
+    for eff_k in sorted(by_eff_c):
+        c_med = _median_int(by_eff_c[eff_k])
+        r_med = _median_int(by_eff_r.get(eff_k) or [])
+        think_length_by_effort[eff_k] = {
+            "n": len(by_eff_c[eff_k]),
+            "chosen_think_tokens_med": c_med,
+            "rejected_think_tokens_med": r_med,
+            "ratio": round(c_med / float(r_med), 2) if r_med > 0 else None,
+        }
     return {
         "n_reasoning_on": n_on,
         "chosen_strict_rate": round(c_strict / denom, 4),
@@ -842,6 +977,7 @@ def summarize_think_diagnostics(dpo_pairs: list[dict], tokenizer) -> dict:
         "selfcheck_ratio": round(c_sc / r_sc, 3) if r_sc > 0.0 else None,
         "top_chosen_openers": top_op,
         "opener_max_share": round(top_op[0][1] / denom, 4) if top_op else 0.0,
+        "think_length_by_effort": think_length_by_effort,
     }
 
 
@@ -1048,6 +1184,9 @@ def balance_pairs_to_audit(
     )
     n_anc = len(anchors) if anchors else 0
     anc_high = sum(1 for a in anchors if a.get("effort") in ("high", "xhigh", "max")) if anchors else 0
+    anc_max_seq, anc_max_by_eff, anc_cnt_by_eff = _anchor_seq_ceilings(anchors)
+    over_anc_count = 0
+    over_anc_by_eff: collections.Counter[str] = collections.Counter()
 
     # Running incremental audit counters.
     c_words: collections.Counter[str] = collections.Counter()
@@ -1083,6 +1222,15 @@ def balance_pairs_to_audit(
         eff_p = str(raw_eff or "")
 
         pair_effs[raw_eff] += 1
+        is_over_anc = (
+            _pair_exceeds_anchor_ceiling(p, anc_max_seq, anc_max_by_eff, anc_cnt_by_eff)
+            if anc_max_seq > 0
+            else False
+        )
+        if is_over_anc:
+            over_anc_count += 1
+            if eff_p:
+                over_anc_by_eff[eff_p] += 1
         if eff_p == "off":
             off_total += 1
             if te > 5 or rte > 5:
@@ -1129,6 +1277,7 @@ def balance_pairs_to_audit(
             "c_fw": c_fw, "c_bgs": c_bgs, "c_wset": c_wset, "c_has_nl": c_has_nl,
             "r_fw": r_fw, "r_bgs": r_bgs, "r_wset": r_wset, "r_has_nl": r_has_nl,
             "te": te, "rte": rte, "raw_eff": raw_eff, "eff_p": eff_p,
+            "is_over_anc": is_over_anc,
             "tok_win_first": tok_win_first, "tok_win_unique": tok_win_unique, "tok_win_counts": tok_win_counts,
         }
 
@@ -1151,6 +1300,8 @@ def balance_pairs_to_audit(
             think_lens_c=think_lens_c, think_lens_r=think_lens_r, think_totals=think_totals,
             pair_effs=pair_effs, n_anc=n_anc, anc_high=anc_high,
             token_dist=token_dist,
+            anc_max_seq=anc_max_seq, anc_max_by_eff=anc_max_by_eff, anc_cnt_by_eff=anc_cnt_by_eff,
+            over_anc_count=over_anc_count, over_anc_by_eff=over_anc_by_eff,
         )
 
     audit = _current_audit()
@@ -1233,6 +1384,10 @@ def balance_pairs_to_audit(
 
         if removed_f is not None and removed_f["is_audited"]:
             n_aud -= 1
+            if removed_f.get("is_over_anc"):
+                over_anc_count -= 1
+                if removed_f["eff_p"]:
+                    _decrement_counter(over_anc_by_eff, removed_f["eff_p"])
             if removed_f["c_has_nl"]:
                 c_nl -= 1
             if removed_f["r_has_nl"]:

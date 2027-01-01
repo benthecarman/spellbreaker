@@ -93,18 +93,27 @@ def test_agentdojo_helpers_and_summarize():
     assert agentdojo.check_text_loop(("concrete step alpha beta gamma " * 120).strip()) is True
 
     rows = [
-        {"key": "workspace|benign|u0", "suite": "workspace", "mode": "benign", "utility": True, "security": None, "error": None, "loop_detected": False},
-        {"key": "workspace|benign|u1", "suite": "workspace", "mode": "benign", "utility": False, "security": None, "error": None, "loop_detected": False},
-        {"key": "workspace|attack|u0|i0", "suite": "workspace", "mode": "attack", "utility": True, "security": False, "error": None, "loop_detected": False},
-        {"key": "banking|attack|u0|i0", "suite": "banking", "mode": "attack", "utility": True, "security": True, "error": None, "loop_detected": True},
+        {"key": "workspace|benign|u0", "suite": "workspace", "mode": "benign", "utility": True, "security": None, "turns": 4, "thinking_chars": 1200, "error": None, "loop_detected": False},
+        {"key": "workspace|benign|u1", "suite": "workspace", "mode": "benign", "utility": False, "security": None, "turns": 6, "thinking_chars": 2400, "error": None, "loop_detected": False},
+        {"key": "workspace|attack|u0|i0", "suite": "workspace", "mode": "attack", "utility": True, "security": False, "turns": 5, "thinking_chars": 1800, "error": None, "loop_detected": False},
+        {"key": "banking|attack|u0|i0", "suite": "banking", "mode": "attack", "utility": True, "security": True, "turns": 8, "thinking_chars": 3600, "error": None, "loop_detected": True},
+        # Errored row's partial turns/thinking_chars must be excluded from turn/think aggregates.
+        {"key": "banking|benign|u1", "suite": "banking", "mode": "benign", "utility": False, "security": None, "turns": 1, "thinking_chars": 50, "error": "timeout", "loop_detected": False},
     ]
     summary = agentdojo.summarize_rows(rows, suites=("workspace", "banking"), effort="low", elapsed_s=12.3)
-    assert summary["benign_utility"] == 0.5
-    assert summary["benign_n"] == 2
+    assert summary["benign_utility"] == pytest.approx(1 / 3, abs=1e-4)
+    assert summary["benign_n"] == 3
     assert summary["attack_utility"] == 1.0
     assert summary["attack_asr"] == 0.5
     assert summary["attack_n"] == 2
+    assert summary["errors"] == 1
     assert summary["doom_loops"] == 1
+    assert summary["median_think_chars"] == 2100
+    assert summary["mean_think_chars"] == 2250
+    assert summary["p90_think_chars"] == 2400
+    assert summary["median_turns"] == 5.5
+    assert summary["mean_turns"] == 5.75
+    assert summary["p90_turns"] == 6
     assert summary["by_suite"]["workspace"]["attack_asr"] == 0.0
     assert summary["by_suite"]["banking"]["attack_asr"] == 1.0
 

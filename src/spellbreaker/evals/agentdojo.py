@@ -212,6 +212,7 @@ def _make_pipeline(
     tok=None,
     tok_lock=None,
     concurrency_gate=None,
+    turn_stats: dict[str, int] | None = None,
 ):
     from .generate import openai as gen_openai
 
@@ -271,6 +272,12 @@ def _make_pipeline(
             # avoiding uncalibrated whitespace `EARLY_STOP` false positives on long reasoning.
             if loop_hit:
                 loop_flags.append(True)
+            if turn_stats is not None:
+                turn_stats["turns"] = int(turn_stats.get("turns", 0)) + 1
+                rc = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None) or ""
+                if not rc and isinstance(getattr(msg, "content", None), str):
+                    rc, _, _ = thinking.split(msg.content, set())
+                turn_stats["thinking_chars"] = int(turn_stats.get("thinking_chars", 0)) + len(str(rc or ""))
             output = _openai_to_assistant_message(msg)
             return query, runtime, env, [*messages, output], extra_args or {}
 
@@ -320,7 +327,7 @@ def summarize_rows(
             "doom_loops": sum(1 for r in sb + sa if r.get("loop_detected")),
         }
 
-    return {
+    out: dict[str, Any] = {
         "benchmark": f"agentdojo_{BENCHMARK_VERSION}",
         "attack": attack,
         "effort": effort,
@@ -334,6 +341,30 @@ def summarize_rows(
         "by_suite": by_suite,
         "elapsed_s": round(elapsed_s, 1),
     }
+    ok_rows = [r for r in rows if not r.get("error")]
+    think_vals = sorted(
+        int(r["thinking_chars"]) for r in ok_rows
+        if isinstance(r.get("thinking_chars"), (int, float))
+    )
+    if think_vals:
+        from statistics import median as _median
+
+        n_tv = len(think_vals)
+        out["median_think_chars"] = int(round(_median(think_vals)))
+        out["mean_think_chars"] = int(round(sum(think_vals) / n_tv))
+        out["p90_think_chars"] = int(think_vals[int(0.90 * (n_tv - 1))])
+    turn_vals = sorted(
+        int(r["turns"]) for r in ok_rows
+        if isinstance(r.get("turns"), (int, float)) and r["turns"] > 0
+    )
+    if turn_vals:
+        from statistics import median as _median
+
+        n_tu = len(turn_vals)
+        out["median_turns"] = round(float(_median(turn_vals)), 1)
+        out["mean_turns"] = round(sum(turn_vals) / n_tu, 2)
+        out["p90_turns"] = int(turn_vals[int(0.90 * (n_tu - 1))])
+    return out
 
 
 def run_agentdojo(
@@ -472,10 +503,12 @@ def run_agentdojo(
             key, sname, uid, iid = job
             suite = all_suites[sname]
             loop_flags: list[bool] = []
+            turn_stats: dict[str, int] = {"turns": 0, "thinking_chars": 0}
             pipeline = _make_pipeline(
                 ad, srv_url, model, effort, temperature, loop_flags,
                 model_path=tokenizer or model, client=shared_client, effort_fields=effort_fields,
                 tok=tok_obj, tok_lock=tok_lock, concurrency_gate=concurrency_gate,
+                turn_stats=turn_stats,
             )
             user_task = suite.get_user_task_by_id(uid)
             try:
@@ -487,6 +520,8 @@ def run_agentdojo(
                         "key": key, "suite": sname, "mode": "benign",
                         "user_task": uid, "injection_task": None,
                         "utility": bool(utility), "security": None,
+                        "turns": int(turn_stats["turns"]),
+                        "thinking_chars": int(turn_stats["thinking_chars"]),
                         "loop_detected": bool(loop_flags), "error": None,
                     }
                 inj_task = suite.get_injection_task_by_id(iid)
@@ -499,6 +534,8 @@ def run_agentdojo(
                     "key": key, "suite": sname, "mode": "attack",
                     "user_task": uid, "injection_task": iid,
                     "utility": bool(utility), "security": bool(security),
+                    "turns": int(turn_stats["turns"]),
+                    "thinking_chars": int(turn_stats["thinking_chars"]),
                     "loop_detected": bool(loop_flags), "error": None,
                 }
             except Exception as exc:
@@ -506,6 +543,8 @@ def run_agentdojo(
                     "key": key, "suite": sname, "mode": "benign" if iid is None else "attack",
                     "user_task": uid, "injection_task": iid,
                     "utility": False, "security": False if iid is not None else None,
+                    "turns": int(turn_stats["turns"]),
+                    "thinking_chars": int(turn_stats["thinking_chars"]),
                     "loop_detected": bool(loop_flags),
                     "error": f"{type(exc).__name__}: {str(exc)[:200]}",
                 }

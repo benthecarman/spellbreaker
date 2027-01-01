@@ -2789,6 +2789,11 @@ def _print_screen_summary(s: dict) -> None:
         tag = "FAIL" if vc_cmp.get("failures") else "WARN"
         items = vc_cmp.get("failures") or vc_cmp.get("warnings")
         parts.append(f"voice_canary_reg={tag}({','.join(items[:2])})")
+    ov_cmp = cmp_d.get("overthinking_gates")
+    if isinstance(ov_cmp, dict) and (ov_cmp.get("failures") or ov_cmp.get("warnings")):
+        tag = "FAIL" if ov_cmp.get("failures") else "WARN"
+        items = ov_cmp.get("failures") or ov_cmp.get("warnings")
+        parts.append(f"overthink_reg={tag}({','.join(items[:2])})")
     if cmp_d.get("selection_audn"):
         d_sel = cmp_d["selection_audn"]["delivered"]
         ans_r = (cmp_d["selection_audn"].get("answer_length") or {}).get("geom_ratio")

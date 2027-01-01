@@ -462,7 +462,24 @@ def cmd_harvest(args: argparse.Namespace) -> None:
                 if reuse_anchors is None and run_dir is not None:
                     r1_ds = run_dir / "r1" / "dataset.json"
                     if r1_ds.exists():
-                        reuse_anchors = r1_ds
+                        r1_max_seq = 4096
+                        r1_cap_v = 1
+                        try:
+                            r1_meta = json.loads(r1_ds.read_text()).get("meta") or {}
+                            r1_max_seq = int(r1_meta.get("max_seq_tokens") or 4096)
+                            r1_cap_v = int(r1_meta.get("anchor_cap_v") or 1)
+                        except Exception:
+                            pass
+                        req_max_seq = int(getattr(args, "max_seq_tokens", 4096))
+                        if r1_cap_v >= 2 and req_max_seq <= r1_max_seq:
+                            reuse_anchors = r1_ds
+                        else:
+                            print(
+                                f"[distill/run] Not auto-reusing R1 anchors (max_seq_tokens={r1_max_seq}, "
+                                f"anchor_cap_v={r1_cap_v} vs requested {req_max_seq} v2); "
+                                f"rebuilding anchors at lockstep cap.",
+                                flush=True,
+                            )
             else:
                 if from_adapter is None and seed_model is None:
                     if state is not None:
@@ -518,6 +535,7 @@ def cmd_harvest(args: argparse.Namespace) -> None:
                 base_backend=args.base_backend,
                 base_api_model=args.base_api_model,
                 base_api_url=args.base_api_url,
+                max_seq_tokens=int(getattr(args, "max_seq_tokens", 4096)),
             )
         if run_dir is not None:
             run_state.record_round(run_dir, round_num, dataset=str(out))
@@ -1930,6 +1948,8 @@ def add_agent_parsers(commands) -> None:
     h.add_argument("--from-raw-pool", help="re-assemble dataset.json on CPU from a saved raw pool")
     h.add_argument("--extra-prompts", type=Path, help="optional JSON/JSONL of extra prompts")
     h.add_argument("--samples", type=int, default=4, help="best-of-N samples per prompt (default 4)")
+    h.add_argument("--max-seq-tokens", type=int, default=4096,
+                   help="harvest assembly sequence-length filter (scales anchor cap in lockstep; default 4096)")
     h.add_argument("--efforts", default="auto", help="comma-separated reasoning efforts or 'auto'")
     h.add_argument("--limit", type=int, help="optional prompt cap for smoke tests")
     h.add_argument("--audn-judge", default="local", help="'local' (default), 'api', 'openai:MODEL@URL', or model path")
