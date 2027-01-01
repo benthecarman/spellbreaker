@@ -34,6 +34,7 @@ from .templating import (
     _row,
     _write_ipc,
     chat_prompts,
+    context_length,
     reply_prefix,
     reply_spec,
     resolve_speculative_config,
@@ -401,6 +402,61 @@ def judge_spec_kwarg(speculative_config: dict | None, backend: str) -> dict:
     return {}
 
 
+def _try_native_context_length(model_path: str) -> int | None:
+    """Return the model's native context length from its config, or None if unavailable."""
+    try:
+        cfg = _pkg().model_config(model_path)
+    except Exception:
+        return None
+    try:
+        ctx = context_length(cfg)
+    except (SystemExit, Exception):
+        return None
+    return int(ctx) if isinstance(ctx, int) and ctx > 0 else None
+
+
+def _enforce_max_context_guard(
+    model_path: str,
+    *,
+    max_model_len: int | None,
+    max_new_tokens: int | None,
+    allow_short_context: bool = False,
+) -> None:
+    """Refuse artificially short `max_model_len` overrides on uncapped vLLM sessions.
+
+    Uncapped runs (`max_new_tokens is None`) must always run at the maximum context
+    length that fits on the GPU (`max_model_len=None` -> `vllm_context()`, which
+    defaults to `-1` auto-fit or `SPELLBREAKER_VLLM_CONTEXT` from `probe-context`).
+    Explicitly passing a smaller positive `max_model_len` silently turns long
+    reasoning into reply caps and hurts concurrency, so block it unless the caller
+    opts in via `allow_short_context=True` or `SPELLBREAKER_ALLOW_SHORT_CONTEXT=1`.
+    """
+    if max_model_len is None or int(max_model_len) <= 0:
+        return
+    if max_new_tokens is not None or allow_short_context:
+        return
+    if os.environ.get("SPELLBREAKER_ALLOW_SHORT_CONTEXT", "").strip().lower() in ("1", "true", "yes"):
+        return
+    req = int(max_model_len)
+    verified = vllm_context()
+    if verified > 0:
+        if req < verified:
+            raise ValueError(
+                f"vLLM max_model_len={req:,} is below verified SPELLBREAKER_VLLM_CONTEXT={verified:,}. "
+                "Omit max_model_len (or pass -1) to always use the max context that fits on the GPU; "
+                "set allow_short_context=True or SPELLBREAKER_ALLOW_SHORT_CONTEXT=1 only if intentionally capping."
+            )
+        return
+    native = _try_native_context_length(model_path)
+    if native is not None and req < native:
+        raise ValueError(
+            f"vLLM max_model_len={req:,} is below {Path(model_path).name}'s native context ({native:,}). "
+            "Omit max_model_len (defaults to -1 auto-fit max) or set SPELLBREAKER_VLLM_CONTEXT via "
+            "`spellbreaker probe-context`; set allow_short_context=True or "
+            "SPELLBREAKER_ALLOW_SHORT_CONTEXT=1 only if intentionally capping."
+        )
+
+
 class VLLMSession:
     """Lazy persistent vLLM child-process worker.
 
@@ -427,7 +483,14 @@ class VLLMSession:
         max_loras: int = 2,
         max_cpu_loras: int | None = None,
         lora_target_modules: list[str] | tuple[str, ...] | None = None,
+        allow_short_context: bool = False,
     ) -> None:
+        _enforce_max_context_guard(
+            model_path,
+            max_model_len=max_model_len,
+            max_new_tokens=max_new_tokens,
+            allow_short_context=allow_short_context,
+        )
         self.model_path = model_path
         self.tokenizer_path = tokenizer_path
         self.max_new_tokens = max_new_tokens
@@ -442,6 +505,7 @@ class VLLMSession:
         self.max_loras = max(1, int(max_loras))
         self.max_cpu_loras = max(self.max_loras, int(max_cpu_loras or self.max_loras))
         self.lora_target_modules = sorted(set(lora_target_modules)) if lora_target_modules else None
+        self.allow_short_context = bool(allow_short_context)
         self._lock = threading.Lock()
         self._work: tempfile.TemporaryDirectory | None = None
         self._proc: subprocess.Popen | None = None
@@ -475,6 +539,7 @@ class VLLMSession:
             "max_loras": self.max_loras,
             "max_cpu_loras": self.max_cpu_loras,
             "lora_target_modules": self.lora_target_modules,
+            "allow_short_context": self.allow_short_context,
             "heartbeat_path": str(heartbeat_path),
         }))
         r_fd, w_fd = os.pipe()
@@ -938,9 +1003,16 @@ def vllm_session(
     max_loras: int = 2,
     max_cpu_loras: int | None = None,
     lora_target_modules: list[str] | tuple[str, ...] | None = None,
+    allow_short_context: bool = False,
 ):
     """Register a lazy persistent `VLLMSession` so matching `generate_vllm()` calls reuse
     one live vLLM engine. If a compatible outer session is already active, reuses it."""
+    _enforce_max_context_guard(
+        model_path,
+        max_model_len=max_model_len,
+        max_new_tokens=max_new_tokens,
+        allow_short_context=allow_short_context,
+    )
     any_spec = speculative_config is AUTO_SPECULATIVE
     spec_cfg = resolve_speculative_config(speculative_config, model_path, tokenizer_path)
     existing = _find_active_session(
@@ -969,6 +1041,7 @@ def vllm_session(
         max_loras=max_loras,
         max_cpu_loras=max_cpu_loras,
         lora_target_modules=lora_target_modules,
+        allow_short_context=allow_short_context,
     )
     with _SESSION_LOCK:
         _ACTIVE_VLLM_SESSIONS.append(session)
@@ -1051,6 +1124,7 @@ def generate_vllm_jobs(
     speculative_config: dict | None = AUTO_SPECULATIVE,
     max_model_len: int | None = None,
     max_num_seqs: int | None = None,
+    allow_short_context: bool = False,
 ) -> list[list[dict]]:
     """Run multiple heterogeneous vLLM generation jobs in ONE continuous engine batch.
 
@@ -1118,6 +1192,7 @@ def generate_vllm_jobs(
         max_model_len=max_model_len,
         max_num_seqs=max_num_seqs,
         enable_lora=needs_lora,
+        allow_short_context=allow_short_context,
     ) as single:
         return single.generate_jobs(jobs)
 
@@ -1325,8 +1400,16 @@ def _build_vllm_engine(
     max_loras: int = 2,
     max_cpu_loras: int | None = None,
     lora_target_modules: list[str] | tuple[str, ...] | None = None,
+    allow_short_context: bool = False,
 ):
     from vllm import LLM
+
+    _enforce_max_context_guard(
+        model_path,
+        max_model_len=max_model_len,
+        max_new_tokens=max_new_tokens,
+        allow_short_context=allow_short_context,
+    )
 
     tok_src = tokenizer_path or model_path
     tokenizer = _pkg().load_tokenizer(tok_src)
@@ -1392,7 +1475,29 @@ def _build_vllm_engine(
                 extra["max_num_batched_tokens"] = min_bt
     llm = LLM(model=model_path, tokenizer=tokenizer_path or model_path, dtype="bfloat16", seed=0,
               tensor_parallel_size=gpus, speculative_config=speculative_config, **extra)
-    print(f"  vLLM context: {llm.llm_engine.model_config.max_model_len} tokens", flush=True)
+    actual_ctx = int(llm.llm_engine.model_config.max_model_len)
+    native_ctx = _try_native_context_length(model_path)
+    if native_ctx is not None:
+        pct = 100.0 * actual_ctx / max(1, native_ctx)
+        print(f"  vLLM context: {actual_ctx:,} / {native_ctx:,} tokens ({pct:.0f}% native)", flush=True)
+        cache_cfg = getattr(llm.llm_engine, "cache_config", None)
+        n_blocks = getattr(cache_cfg, "num_gpu_blocks", None)
+        blk_sz = getattr(cache_cfg, "block_size", None)
+        if (
+            max_new_tokens is None
+            and not allow_short_context
+            and actual_ctx < native_ctx
+            and isinstance(n_blocks, int)
+            and isinstance(blk_sz, int)
+            and n_blocks * blk_sz >= native_ctx
+        ):
+            print(
+                f"  [vllm] WARNING: context ({actual_ctx:,}) is below native ({native_ctx:,}) "
+                f"even though KV cache holds {n_blocks * blk_sz:,} tokens — check SPELLBREAKER_VLLM_CONTEXT!",
+                flush=True,
+            )
+    else:
+        print(f"  vLLM context: {actual_ctx} tokens", flush=True)
     return llm, tokenizer, specials(tokenizer)
 
 

@@ -364,3 +364,43 @@ def test_qwen4_moe_serving_efforts_and_linear_attn_targets(tmp_path, monkeypatch
     assert "model.language_model.layers.1.self_attn.indexer.index_qk_proj" not in with_gate
     assert len(no_gate) == 6
 
+
+def test_max_context_guard_blocks_undersized_uncapped_sessions(monkeypatch):
+    """Uncapped vLLM sessions must refuse artificially short max_model_len overrides."""
+    from spellbreaker.evals.generate import vllm as gen_vllm
+
+    monkeypatch.delenv("SPELLBREAKER_VLLM_CONTEXT", raising=False)
+    monkeypatch.delenv("SPELLBREAKER_ALLOW_SHORT_CONTEXT", raising=False)
+    monkeypatch.setattr(gen_vllm, "vllm_context", lambda: -1)
+    monkeypatch.setattr(
+        generate,
+        "model_config",
+        lambda path: types.SimpleNamespace(max_position_embeddings=262144),
+    )
+
+    # Default (None) and auto-fit (-1) always pass
+    generate.VLLMSession("m")
+    generate.VLLMSession("m", max_model_len=-1)
+    # Matching or exceeding native context passes
+    generate.VLLMSession("m", max_model_len=262144)
+
+    # Arbitrarily shrinking context below native on an uncapped run is rejected
+    with pytest.raises(ValueError, match="native context"):
+        generate.VLLMSession("m", max_model_len=32768)
+    with pytest.raises(ValueError, match="native context"):
+        with generate.vllm_session("m", max_model_len=81920):
+            pass
+
+    # Capped max_new_tokens or explicit allow_short_context=True / env opt-in are allowed
+    generate.VLLMSession("m", max_new_tokens=2048, max_model_len=8192)
+    generate.VLLMSession("m", max_model_len=32768, allow_short_context=True)
+
+    # When SPELLBREAKER_VLLM_CONTEXT is set (probe-context), passing >= verified passes, < verified raises
+    monkeypatch.setattr(gen_vllm, "vllm_context", lambda: 131072)
+    generate.VLLMSession("m", max_model_len=131072)
+    with pytest.raises(ValueError, match="SPELLBREAKER_VLLM_CONTEXT"):
+        generate.VLLMSession("m", max_model_len=32768)
+
+    monkeypatch.setenv("SPELLBREAKER_ALLOW_SHORT_CONTEXT", "1")
+    generate.VLLMSession("m", max_model_len=32768)
+
