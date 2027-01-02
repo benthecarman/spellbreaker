@@ -133,11 +133,18 @@ def _serve_vllm_openai(
     except TypeError:
         eng = generate.vllm_engine_args(model, images=0)
     mtype = _models.model_type_of_path(model)
+    if mtype is None and tokenizer and tokenizer != model:
+        mtype = _models.model_type_of_path(tokenizer)
     if mtype is None:
-        try:
-            mtype = getattr(generate.model_config(model), "model_type", None)
-        except Exception:
-            mtype = None
+        for cand_p in (model, tokenizer):
+            if not cand_p:
+                continue
+            try:
+                mtype = getattr(generate.model_config(cand_p), "model_type", None)
+                if mtype is not None:
+                    break
+            except Exception:
+                pass
     prof = _models.serving_profile(mtype)
     tool_parser = (prof.tool_call_parser if prof and prof.tool_call_parser else "hermes")
     cmd = [
@@ -169,6 +176,20 @@ def _serve_vllm_openai(
     if max_len:
         cmd += ["--max-model-len", str(max_len)]
     spec = generate.resolve_speculative_config(speculative_config, model, tokenizer)
+    if (
+        spec
+        and spec.get("method") == "mtp"
+        and prof
+        and prof.tool_call_parser == "gemma4"
+        and os.environ.get("SPELLBREAKER_ALLOW_GEMMA4_OPENAI_MTP", "").strip().lower() not in ("1", "true", "yes")
+    ):
+        print(
+            "[vllm-serve] Disabling Gemma-4 MTP speculative decoding for OpenAI tool-calling server "
+            "(vLLM Gemma-4 MTP silently degrades multi-turn streaming tool calling; "
+            "set SPELLBREAKER_ALLOW_GEMMA4_OPENAI_MTP=1 to force-enable).",
+            flush=True,
+        )
+        spec = None
     if spec:
         cmd += ["--speculative-config", json.dumps(spec)]
 

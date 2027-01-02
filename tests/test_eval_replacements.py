@@ -227,3 +227,48 @@ def test_agentdojo_serve_vllm_uses_vllm_serve_and_respects_speculative_none(tmp_
         pass
     cmd2 = seen_cmds[-1]
     assert "--speculative-config" not in cmd2
+
+
+def test_serve_vllm_openai_disables_gemma4_mtp_by_default(tmp_path: Path, monkeypatch, capsys):
+    """Gemma-4 MTP speculative decoding breaks multi-turn streaming tool calling in vLLM `serve`,
+    so `_serve_vllm_openai` strips it unless `SPELLBREAKER_ALLOW_GEMMA4_OPENAI_MTP=1` is set."""
+    import subprocess
+    import types
+    import httpx
+
+    seen_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = None
+        def poll(self): return None
+        def terminate(self): self.returncode = 0
+        def wait(self, timeout=None): return 0
+        def kill(self): self.returncode = -9
+
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: (seen_cmds.append(list(cmd)), _FakeProc())[1])
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: types.SimpleNamespace(status_code=200))
+    monkeypatch.setattr(agentdojo.generate, "vllm_engine_args", lambda *a, **kw: {})
+    monkeypatch.setattr(agentdojo.generate, "vllm_context", lambda: 0)
+    g4_mtp = {"method": "mtp", "model": "/models/gemma-4-12B-it-assistant", "num_speculative_tokens": 5}
+    monkeypatch.setattr(agentdojo.generate, "model_card_speculative_config", lambda _m: dict(g4_mtp))
+    monkeypatch.delenv("SPELLBREAKER_ALLOW_GEMMA4_OPENAI_MTP", raising=False)
+
+    ckpt = tmp_path / "gemma4_ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(json.dumps({"model_type": "gemma4"}))
+
+    # Both AUTO_SPECULATIVE and pre-resolved suite `spec_cfg` dicts must strip Gemma-4 MTP.
+    with agentdojo._serve_vllm_openai(str(ckpt), tmp_path / "g1.log", gpus=1, timeout_s=5.0):
+        pass
+    assert "--speculative-config" not in seen_cmds[-1]
+    assert "Disabling Gemma-4 MTP" in capsys.readouterr().out
+
+    with agentdojo._serve_vllm_openai(str(ckpt), tmp_path / "g2.log", gpus=1, timeout_s=5.0, speculative_config=dict(g4_mtp)):
+        pass
+    assert "--speculative-config" not in seen_cmds[-1]
+
+    # Explicit opt-in env var allows testing newer vLLM builds.
+    monkeypatch.setenv("SPELLBREAKER_ALLOW_GEMMA4_OPENAI_MTP", "1")
+    with agentdojo._serve_vllm_openai(str(ckpt), tmp_path / "g3.log", gpus=1, timeout_s=5.0, speculative_config=dict(g4_mtp)):
+        pass
+    assert "--speculative-config" in seen_cmds[-1]
