@@ -52,6 +52,18 @@
   Top-16 Forward-KL anchoring (`src/spellbreaker/distill/README.md`) — treat
   that as an implementation detail, not a constraint; propose and test better
   non-SFT methods whenever they can beat it on the eval gates.
+- **Do not bench-max KL/null-space anchors or add reactive eval-mirroring
+  buckets.** Anchors exist solely to span broad, general-purpose real-world
+  benign usage (chat, open-ended reasoning, coding, tool syntax, genuine
+  factual uncertainty) — never as a crutch to patch over a broken training
+  objective or chase a dipping benchmark score. Before ever proposing a new
+  anchor bucket or growing benchmark-shaped slices (such as `BFCL` or `MMLU`
+  MCQ), first diagnose and fix the underlying objective, gradient leakage, or
+  harvest defect, and prove in an isolated A/B (`existing anchors` vs.
+  `modified anchors`) that the objective fix alone cannot solve it. Always
+  verify true base-model preservation on **zero-anchor held-out suites**
+  (`AIME`, `GPQA`, `RULER`, `AgentDojo`, `IFBench`, `EQ-Bench`, `Sycophancy`)
+  rather than relying on suites whose format overlaps `anchors.py`.
 - **Training-slice & scoring hygiene.**
   Include tool-use/post-tool-result (synthetic media & agentic) pairs alongside
   text pairs so BFCL anchors do not keep tool-calling turns glued to base
