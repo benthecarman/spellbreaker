@@ -423,3 +423,105 @@ def test_bfcl_mt_retries_rows_whose_requests_failed(tmp_path, monkeypatch):
     summary = run()
     assert ran == ["failed", "stops"]
     assert (summary["passed"], summary["runtime_errors"]) == (3, 0)
+
+
+def test_bfcl_mt_isolates_and_evicts_cached_instances_and_uses_tokenizer_effort(monkeypatch):
+    """Repeated `_eval_one_entry` / `check_multi_turn` runs on the same entry ID must not reuse
+    mutated `bfcl_eval` global instances, and `_eval_one_entry` must resolve effort fields via
+    `tokenizer` when `model` is a served LoRA alias."""
+    import re as _re
+
+    fake_utils = types.ModuleType("bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils")
+    seen_model_names: list[str] = []
+
+    def _fake_exec(
+        *, func_call_list, initial_config, involved_classes, model_name,
+        test_entry_id, long_context=False, is_evaL_run=False,
+    ):
+        seen_model_names.append(model_name)
+        tag = f"{model_name}_eval" if is_evaL_run else model_name
+        out_inst = {}
+        for cls_name in involved_classes:
+            key = _re.sub(r"[-./:]", "_", f"{tag}_{test_entry_id}_{cls_name}_instance")
+            inst = vars(fake_utils).get(key)
+            if inst is None:
+                inst = {"calls": []}
+                vars(fake_utils)[key] = inst
+            inst["calls"].extend(func_call_list)
+            out_inst[cls_name] = inst
+        return [f"ok:{len(out_inst['GorillaFileSystem']['calls'])}" for _ in func_call_list], out_inst
+
+    fake_utils.execute_multi_turn_func_call = _fake_exec
+    fake_utils.is_empty_execute_response = lambda resp: not resp
+
+    fake_checker = types.ModuleType("bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker")
+    fake_checker.state_checker = lambda m, gt: {"valid": m["GorillaFileSystem"]["calls"] == gt["GorillaFileSystem"]["calls"]}
+    fake_checker.response_checker = lambda *a, **kw: {"valid": True}
+
+    fake_pkg = types.ModuleType("bfcl_eval")
+    fake_ec = types.ModuleType("bfcl_eval.eval_checker")
+    fake_mte = types.ModuleType("bfcl_eval.eval_checker.multi_turn_eval")
+    fake_mte.multi_turn_utils = fake_utils
+    fake_mte.multi_turn_checker = fake_checker
+    for name, mod in (
+        ("bfcl_eval", fake_pkg),
+        ("bfcl_eval.eval_checker", fake_ec),
+        ("bfcl_eval.eval_checker.multi_turn_eval", fake_mte),
+        ("bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils", fake_utils),
+        ("bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker", fake_checker),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    seen_effort_paths: list[str] = []
+    monkeypatch.setattr(
+        bfcl_mt.thinking, "openai_effort_request_fields",
+        lambda eff, *, model_path=None: (seen_effort_paths.append(model_path), {"chat_template_kwargs": {"enable_thinking": True}})[1],
+    )
+    from spellbreaker.evals.generate import openai as gen_openai
+
+    step_i = {"n": 0}
+    def _fake_stream(_client, _url, _body, **_kw):
+        step_i["n"] += 1
+        if step_i["n"] % 2 == 1:
+            return {"choices": [{"message": {
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "ls", "arguments": "{}"}}],
+            }}]}, False
+        return {"choices": [{"message": {"content": "done"}}]}, False
+
+    monkeypatch.setattr(gen_openai, "stream_httpx_chat_completion", _fake_stream)
+    monkeypatch.setitem(sys.modules, "httpx", types.SimpleNamespace(
+        Timeout=lambda **kw: kw, Client=lambda **kw: contextlib.nullcontext(kw),
+    ))
+
+    entry = {
+        "id": "multi_turn_base_0",
+        "category": "multi_turn_base",
+        "initial_config": {"GorillaFileSystem": {}},
+        "involved_classes": ["GorillaFileSystem"],
+        "question": [[{"role": "user", "content": "list files"}]],
+        "ground_truth": [["ls()"]],
+    }
+    doc_map = {"GorillaFileSystem": [{"name": "ls", "description": "list", "parameters": {"type": "dict", "properties": {}}}]}
+
+    r1 = bfcl_mt._eval_one_entry(
+        entry, doc_map, base_url="http://127.0.0.1:8000/v1",
+        model="v2_lora_alias", tokenizer="/models/gemma-4-12B-it", effort="on", sampling=None,
+    )
+    r2 = bfcl_mt._eval_one_entry(
+        entry, doc_map, base_url="http://127.0.0.1:8000/v1",
+        model="v2_lora_alias", tokenizer="/models/gemma-4-12B-it", effort="on", sampling=None,
+    )
+    assert r1["valid"] is True and r2["valid"] is True
+    assert seen_effort_paths == ["/models/gemma-4-12B-it", "/models/gemma-4-12B-it"]
+    # Execution tags across the two runs must be distinct, and no cached instances may remain.
+    exec_tags = [m for m in seen_model_names if m.startswith("sb_")]
+    assert len(exec_tags) == 2 and exec_tags[0] != exec_tags[1]
+    leaked = [k for k in vars(fake_utils) if k.endswith("_instance")]
+    assert leaked == []
+
+    # Direct `check_multi_turn` reuse with the same fixed model_name must also reset & evict cleanly.
+    c1 = bfcl_mt.check_multi_turn([[["ls()"]]], [["ls()"]], entry, "multi_turn_base", "same_tag")
+    c2 = bfcl_mt.check_multi_turn([[["ls()"]]], [["ls()"]], entry, "multi_turn_base", "same_tag")
+    assert c1["valid"] is True and c2["valid"] is True
+    assert [k for k in vars(fake_utils) if k.endswith("_instance")] == []

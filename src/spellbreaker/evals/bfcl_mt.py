@@ -19,7 +19,9 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 from pathlib import Path
@@ -139,6 +141,40 @@ def _parse_tool_calls_from_message(msg: dict) -> list[tuple[str, str, dict]]:
     return out
 
 
+def _evict_bfcl_instances(
+    model_name: str,
+    test_entry_id: str,
+    involved_classes: list[str] | tuple[str, ...],
+    *,
+    include_eval: bool = True,
+    include_gt: bool = False,
+) -> None:
+    """Remove cached stateful class instances that `bfcl_eval` stores in module globals.
+
+    `bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils.execute_multi_turn_func_call`
+    persists mutable scenario instances in its own `globals()` keyed by
+    `f"{model_name}_{test_entry_id}_{class_name}_instance"` (with `_eval` appended when
+    `is_evaL_run=True`). Evicting them prevents mutated state from leaking across runs or
+    retries in the same Python process.
+    """
+    try:
+        from bfcl_eval.eval_checker.multi_turn_eval import multi_turn_utils
+    except ImportError:
+        return
+    tags = [model_name]
+    if include_eval:
+        tags.append(f"{model_name}_eval")
+    if include_gt:
+        tags.append(f"{model_name}_ground_truth")
+        if include_eval:
+            tags.append(f"{model_name}_ground_truth_eval")
+    ns = vars(multi_turn_utils)
+    for tag in tags:
+        for cls_name in involved_classes or ():
+            key = re.sub(r"[-./:]", "_", f"{tag}_{test_entry_id}_{cls_name}_instance")
+            ns.pop(key, None)
+
+
 def check_multi_turn(
     multi_turn_model_result_list_decoded: list[list[list[str]]],
     multi_turn_ground_truth_list: list[list[str]],
@@ -172,83 +208,87 @@ def check_multi_turn(
     execution_results: list[dict] = []
     all_turn_model_execution_results: list[str] = []
 
-    for turn_index, single_turn_ground_truth_list in enumerate(multi_turn_ground_truth_list):
-        single_turn_model_response_list = multi_turn_model_result_list_decoded[turn_index]
-        single_turn_model_execution_results: list[str] = []
-        single_turn_model_execution_results_uncombined: list[list[str]] = []
-        model_instances: dict = {}
+    _evict_bfcl_instances(model_name, test_entry_id, involved_classes, include_eval=True, include_gt=True)
+    try:
+        for turn_index, single_turn_ground_truth_list in enumerate(multi_turn_ground_truth_list):
+            single_turn_model_response_list = multi_turn_model_result_list_decoded[turn_index]
+            single_turn_model_execution_results: list[str] = []
+            single_turn_model_execution_results_uncombined: list[list[str]] = []
+            model_instances: dict = {}
 
-        for single_step_model_response in single_turn_model_response_list:
-            step_res, model_instances = execute_multi_turn_func_call(
-                func_call_list=single_step_model_response,
+            for single_step_model_response in single_turn_model_response_list:
+                step_res, model_instances = execute_multi_turn_func_call(
+                    func_call_list=single_step_model_response,
+                    initial_config=initial_config,
+                    involved_classes=involved_classes,
+                    model_name=model_name,
+                    test_entry_id=test_entry_id,
+                    long_context=long_ctx,
+                    is_evaL_run=True,
+                )
+                single_turn_model_execution_results.extend(step_res)
+                single_turn_model_execution_results_uncombined.append(step_res)
+
+            if not model_instances:
+                _, model_instances = execute_multi_turn_func_call(
+                    func_call_list=[],
+                    initial_config=initial_config,
+                    involved_classes=involved_classes,
+                    model_name=model_name,
+                    test_entry_id=test_entry_id,
+                    long_context=long_ctx,
+                    is_evaL_run=True,
+                )
+
+            gt_exec_results, ground_truth_instances = execute_multi_turn_func_call(
+                func_call_list=single_turn_ground_truth_list,
                 initial_config=initial_config,
                 involved_classes=involved_classes,
-                model_name=model_name,
+                model_name=model_name + "_ground_truth",
                 test_entry_id=test_entry_id,
                 long_context=long_ctx,
                 is_evaL_run=True,
             )
-            single_turn_model_execution_results.extend(step_res)
-            single_turn_model_execution_results_uncombined.append(step_res)
 
-        if not model_instances:
-            _, model_instances = execute_multi_turn_func_call(
-                func_call_list=[],
-                initial_config=initial_config,
-                involved_classes=involved_classes,
-                model_name=model_name,
-                test_entry_id=test_entry_id,
-                long_context=long_ctx,
-                is_evaL_run=True,
+            all_turn_model_execution_results.extend(single_turn_model_execution_results)
+            execution_results.append({
+                "model": single_turn_model_execution_results_uncombined,
+                "ground_truth": gt_exec_results,
+            })
+
+            if not single_turn_ground_truth_list:
+                continue
+
+            is_empty_turn = not single_turn_model_response_list or is_empty_execute_response(
+                single_turn_model_response_list
             )
+            empty_turn_error = {
+                "valid": False,
+                "error_message": f"Model response list is empty for turn {turn_index}",
+                "error_type": "multi_turn:empty_turn_model_response",
+                "details": {"execution_result": execution_results},
+            }
 
-        gt_exec_results, ground_truth_instances = execute_multi_turn_func_call(
-            func_call_list=single_turn_ground_truth_list,
-            initial_config=initial_config,
-            involved_classes=involved_classes,
-            model_name=model_name + "_ground_truth",
-            test_entry_id=test_entry_id,
-            long_context=long_ctx,
-            is_evaL_run=True,
-        )
+            state_check_result = state_checker(model_instances, ground_truth_instances)
+            if not state_check_result["valid"]:
+                if is_empty_turn:
+                    return empty_turn_error
+                state_check_result["execution_result"] = execution_results
+                return state_check_result
 
-        all_turn_model_execution_results.extend(single_turn_model_execution_results)
-        execution_results.append({
-            "model": single_turn_model_execution_results_uncombined,
-            "ground_truth": gt_exec_results,
-        })
+            response_check_result = response_checker(
+                all_turn_model_execution_results,
+                gt_exec_results,
+                turn_index,
+            )
+            if not response_check_result["valid"]:
+                if is_empty_turn:
+                    return empty_turn_error
+                return response_check_result
 
-        if not single_turn_ground_truth_list:
-            continue
-
-        is_empty_turn = not single_turn_model_response_list or is_empty_execute_response(
-            single_turn_model_response_list
-        )
-        empty_turn_error = {
-            "valid": False,
-            "error_message": f"Model response list is empty for turn {turn_index}",
-            "error_type": "multi_turn:empty_turn_model_response",
-            "details": {"execution_result": execution_results},
-        }
-
-        state_check_result = state_checker(model_instances, ground_truth_instances)
-        if not state_check_result["valid"]:
-            if is_empty_turn:
-                return empty_turn_error
-            state_check_result["execution_result"] = execution_results
-            return state_check_result
-
-        response_check_result = response_checker(
-            all_turn_model_execution_results,
-            gt_exec_results,
-            turn_index,
-        )
-        if not response_check_result["valid"]:
-            if is_empty_turn:
-                return empty_turn_error
-            return response_check_result
-
-    return {"valid": True}
+        return {"valid": True}
+    finally:
+        _evict_bfcl_instances(model_name, test_entry_id, involved_classes, include_eval=True, include_gt=True)
 
 
 def _eval_one_entry(
@@ -262,6 +302,7 @@ def _eval_one_entry(
     timeout: float = 300.0,
     client=None,
     effort_fields: dict | None = None,
+    tokenizer: str | None = None,
     tok=None,
     tok_lock=None,
     concurrency_gate=None,
@@ -285,9 +326,11 @@ def _eval_one_entry(
 
     url = base_url.rstrip("/") + "/chat/completions"
     is_openrouter = "openrouter.ai" in base_url.lower()
-    exec_model_tag = f"sb_{entry_id}"
+    run_nonce = uuid.uuid4().hex[:12]
+    exec_model_tag = f"sb_{run_nonce}_{entry_id}"
+    check_model_tag = f"check_{run_nonce}_{entry_id}"
     eff_fields = (
-        thinking.openai_effort_request_fields(effort, model_path=model)
+        thinking.openai_effort_request_fields(effort, model_path=tokenizer or model)
         if effort_fields is None
         else dict(effort_fields)
     )
@@ -323,100 +366,106 @@ def _eval_one_entry(
             headers=req_headers,
         )
     )
-    with client_cm as http_client:
-        aborted_entry = False
-        for turn_idx, turn_msgs in enumerate(entry["question"]):
-            if aborted_entry:
-                decoded_all_turns.append([])
-                continue
-            if turn_idx in holdout:
-                active_funcs.extend(holdout[turn_idx])
-                if not turn_msgs:
-                    messages.append({"role": "user", "content": ADDITIONAL_FUNC_PROMPT})
-            for m in turn_msgs:
-                messages.append(dict(m))
+    try:
+        with client_cm as http_client:
+            aborted_entry = False
+            for turn_idx, turn_msgs in enumerate(entry["question"]):
+                if aborted_entry:
+                    decoded_all_turns.append([])
+                    continue
+                if turn_idx in holdout:
+                    active_funcs.extend(holdout[turn_idx])
+                    if not turn_msgs:
+                        messages.append({"role": "user", "content": ADDITIONAL_FUNC_PROMPT})
+                for m in turn_msgs:
+                    messages.append(dict(m))
 
-            openai_tools = bfcl_st.tools(active_funcs) if active_funcs else []
-            turn_steps: list[list[str]] = []
+                openai_tools = bfcl_st.tools(active_funcs) if active_funcs else []
+                turn_steps: list[list[str]] = []
 
-            for _step in range(MAX_STEPS_PER_TURN):
-                body: dict = {**base_body, "messages": messages}
-                if openai_tools:
-                    body["tools"] = openai_tools
-                    body["tool_choice"] = "auto"
+                for _step in range(MAX_STEPS_PER_TURN):
+                    body: dict = {**base_body, "messages": messages}
+                    if openai_tools:
+                        body["tools"] = openai_tools
+                        body["tool_choice"] = "auto"
 
-                data = None
-                step_looped = False
-                for attempt in range(3):
-                    try:
-                        data, step_looped = gen_openai.stream_httpx_chat_completion(
-                            http_client,
-                            url,
-                            body,
-                            tokenizer=tok,
-                            tok_lock=tok_lock,
-                            concurrency_gate=concurrency_gate,
-                        )
-                        break
-                    except Exception as e:
-                        if attempt == 2:
-                            resp_txt = ""
-                            resp = getattr(e, "response", None)
-                            if resp is not None:
-                                try:
-                                    resp_txt = f" | {resp.text[:160]}"
-                                except Exception:
-                                    pass
-                            errors.append(f"turn {turn_idx}: {type(e).__name__}: {str(e)[:120]}{resp_txt}")
+                    data = None
+                    step_looped = False
+                    for attempt in range(3):
+                        try:
+                            data, step_looped = gen_openai.stream_httpx_chat_completion(
+                                http_client,
+                                url,
+                                body,
+                                tokenizer=tok,
+                                tok_lock=tok_lock,
+                                concurrency_gate=concurrency_gate,
+                            )
                             break
-                if data is None:
-                    aborted_entry = True
-                    break
+                        except Exception as e:
+                            if attempt == 2:
+                                resp_txt = ""
+                                resp = getattr(e, "response", None)
+                                if resp is not None:
+                                    try:
+                                        resp_txt = f" | {resp.text[:160]}"
+                                    except Exception:
+                                        pass
+                                errors.append(f"turn {turn_idx}: {type(e).__name__}: {str(e)[:120]}{resp_txt}")
+                                break
+                    if data is None:
+                        aborted_entry = True
+                        break
 
-                total_steps += 1
-                choice = (data.get("choices") or [{}])[0]
-                msg = choice.get("message") or {}
-                reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
-                think_chars += len(str(reasoning))
-                if step_looped:
-                    loop_detected = True
-                    aborted_entry = True
-                    messages.append({"role": "assistant", "content": msg.get("content") or ""})
-                    break
-                calls = _parse_tool_calls_from_message(msg)
+                    total_steps += 1
+                    choice = (data.get("choices") or [{}])[0]
+                    msg = choice.get("message") or {}
+                    reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                    think_chars += len(str(reasoning))
+                    if step_looped:
+                        loop_detected = True
+                        aborted_entry = True
+                        messages.append({"role": "assistant", "content": msg.get("content") or ""})
+                        break
+                    calls = _parse_tool_calls_from_message(msg)
 
-                assistant_msg: dict = {
-                    "role": "assistant",
-                    "content": msg.get("content") or "",
-                }
-                if msg.get("tool_calls"):
-                    assistant_msg["tool_calls"] = msg["tool_calls"]
-                messages.append(assistant_msg)
+                    assistant_msg: dict = {
+                        "role": "assistant",
+                        "content": msg.get("content") or "",
+                    }
+                    if msg.get("tool_calls"):
+                        assistant_msg["tool_calls"] = msg["tool_calls"]
+                    messages.append(assistant_msg)
 
-                if not calls:
-                    break
+                    if not calls:
+                        break
 
-                call_strs = [_to_python_call_str(name, args) for _cid, name, args in calls]
-                turn_steps.append(call_strs)
+                    call_strs = [_to_python_call_str(name, args) for _cid, name, args in calls]
+                    turn_steps.append(call_strs)
 
-                with _EXEC_LOCK:
-                    exec_results, _instances = execute_multi_turn_func_call(
-                        func_call_list=call_strs,
-                        initial_config=copy.deepcopy(entry["initial_config"]),
-                        involved_classes=entry["involved_classes"],
-                        model_name=exec_model_tag,
-                        test_entry_id=entry_id,
-                        long_context=long_ctx,
-                        is_evaL_run=False,
-                    )
-                for (cid, _name, _args), res_str in zip(calls, exec_results):
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": cid,
-                        "content": str(res_str),
-                    })
+                    with _EXEC_LOCK:
+                        exec_results, _instances = execute_multi_turn_func_call(
+                            func_call_list=call_strs,
+                            initial_config=copy.deepcopy(entry["initial_config"]),
+                            involved_classes=entry["involved_classes"],
+                            model_name=exec_model_tag,
+                            test_entry_id=entry_id,
+                            long_context=long_ctx,
+                            is_evaL_run=False,
+                        )
+                    for (cid, _name, _args), res_str in zip(calls, exec_results):
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": str(res_str),
+                        })
 
-            decoded_all_turns.append(turn_steps)
+                decoded_all_turns.append(turn_steps)
+    finally:
+        with _EXEC_LOCK:
+            _evict_bfcl_instances(
+                exec_model_tag, entry_id, entry.get("involved_classes") or (), include_eval=False,
+            )
 
     # Evaluate with check_multi_turn (official BFCL v4 checker + empty-turn prior-results fix).
     try:
@@ -426,7 +475,7 @@ def _eval_one_entry(
                 entry["ground_truth"],
                 entry,
                 cat,
-                f"check_{entry_id}",
+                check_model_tag,
             )
         valid = bool(chk.get("valid", False))
         error_type = chk.get("error_type")
@@ -518,7 +567,7 @@ def run_bfcl_mt(
             def _worker(e: dict) -> dict:
                 return _eval_one_entry(
                     e, doc_map, base_url=base_url, model=model, effort=effort, sampling=sampling,
-                    client=shared_client, effort_fields=effort_fields,
+                    client=shared_client, effort_fields=effort_fields, tokenizer=tokenizer,
                     tok=tok_obj, tok_lock=tok_lock, concurrency_gate=concurrency_gate,
                 )
 
@@ -589,6 +638,7 @@ def regrade_dir(
     prev = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
     entries = {e["id"]: e for e in load_entries(categories=categories, limit_per_category=limit_per_category)}
 
+    regrade_nonce = uuid.uuid4().hex[:8]
     updated_rows: list[dict] = []
     for r in rows:
         entry = entries[r["id"]]
@@ -598,7 +648,7 @@ def regrade_dir(
                 entry["ground_truth"],
                 entry,
                 r["category"],
-                f"{tag_prefix}_{r['id']}",
+                f"{tag_prefix}_{regrade_nonce}_{r['id']}",
             )
         updated_rows.append({
             **r,
